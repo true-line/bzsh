@@ -152,8 +152,6 @@ int bzsys_stat_full(const char *path, int fd, int follow, uint64_t *out, size_t 
     return 0;
 }
 
-int64_t bzsys_read_link(const char *path, char *out, size_t n) { return (int64_t)readlink(path, out, n); }
-
 /* Fails with ENOENT when nobody has the number. */
 int64_t bzsys_id_name(uint32_t id, int group, char *out, size_t n) {
     const char *name = NULL;
@@ -213,8 +211,6 @@ int64_t bzsys_login_name(char *out, size_t n) {
     if (len) memcpy(out, name, len);
     return (int64_t)len;
 }
-
-int bzsys_ppid(void) { return (int)getppid(); }
 
 /* ---- descriptors ---- */
 
@@ -319,68 +315,7 @@ int bzsys_error_count(void) {
 /* ---- arithmetic ---- */
 
 /* `which` counts through `FUNCTIONS` in shell/mathfunc.blood. */
-double bzsys_math(int which, double a, double b, int64_t wide) {
-    int n = (int)wide;
-    switch (which) {
-    case 1: return acos(a);
-    case 2: return acosh(a);
-    case 3: return asin(a);
-    case 4: return asinh(a);
-    case 5: return atan(a);
-    case 6: return atanh(a);
-    case 7: return cbrt(a);
-    case 8: return ceil(a);
-    case 9: return copysign(a, b);
-    case 10: return cos(a);
-    case 11: return cosh(a);
-    case 12: return erf(a);
-    case 13: return erfc(a);
-    case 14: return exp(a);
-    case 15: return expm1(a);
-    case 16: return fabs(a);
-    case 17: return a;
-    case 18: return floor(a);
-    case 19: return fmod(a, b);
-    case 20: return tgamma(a);
-    case 21: return hypot(a, b);
-    case 24: return j0(a);
-    case 25: return j1(a);
-    case 26: return jn(n, b);
-    case 27: return ldexp(a, n);
-    case 28: return lgamma(a);
-    case 29: return log(a);
-    case 30: return log10(a);
-    case 31: return log1p(a);
-    case 32: return log2(a);
-    case 33: return logb(a);
-    case 34: return nextafter(a, b);
-    case 36: return rint(a);
-    case 37: return scalbn(a, n);
-    case 39: return sin(a);
-    case 40: return sinh(a);
-    case 41: return sqrt(a);
-    case 42: return tan(a);
-    case 43: return tanh(a);
-    case 44: return y0(a);
-    case 45: return y1(a);
-    case 46: return yn(n, b);
-    case 47: return atan2(a, b);
-    }
-    return 0;
-}
-
-int64_t bzsys_ilogb(double a) { return ilogb(a); }
 int64_t bzsys_signgam(void) { return signgam; }
-
-/* `seed` is three 16-bit numbers and steps on. */
-double bzsys_rand48(int64_t *seed, size_t n) {
-    unsigned short s[3];
-    if (n < 3) return 0;
-    for (int i = 0; i < 3; i++) s[i] = (unsigned short)seed[i];
-    double r = erand48(s);
-    for (int i = 0; i < 3; i++) seed[i] = s[i];
-    return r;
-}
 
 /* `items` is pairs of a descriptor and what to wait for: 1 to read, 2 to write, 4 for exceptions. The
  * second of each pair becomes what it is ready for. Returns how many are ready. */
@@ -429,25 +364,6 @@ int bzsys_has_noatime(void) {
 }
 
 /* ---- who runs the shell ---- */
-
-int64_t bzsys_id(int which) {
-    switch (which) {
-    case 0: return getuid();
-    case 1: return geteuid();
-    case 2: return getgid();
-    default: return getegid();
-    }
-}
-
-int bzsys_set_id(int which, int64_t id) {
-    if (id < 0 || id >= UINT32_MAX) return invalid();
-    switch (which) {
-    case 0: return setuid((uid_t)id);
-    case 1: return seteuid((uid_t)id);
-    case 2: return setgid((gid_t)id);
-    default: return setegid((gid_t)id);
-    }
-}
 
 /* 0, the errno of the group that couldn't be set, or that of the user, negative. */
 int bzsys_become_user(const char *name) {
@@ -508,8 +424,6 @@ void bzsys_seed_random(int64_t seed, int fresh) {
     }
     srand(s);
 }
-
-int64_t bzsys_next_random(void) { return rand() & 0x7fff; }
 
 int64_t bzsys_tty_idle(void) {
     struct stat st;

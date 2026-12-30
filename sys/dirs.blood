@@ -10,9 +10,10 @@ pub extern service Dirs {
     priv fn chdir_strict(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_chdir_strict";
     priv fn dir_leave(fd: i32) -> i32 = "close";
     priv fn stat(at: i32, @ptr path: [u8], follow: i32, mut out: Status) -> i32 fails { std.os.Errno } = "bzsys_status";
-    priv fn clock() -> i64 = "bzsys_clock";
+    priv fn time(out: u64) -> i64 = "time";
     priv fn id_of(@ptr name: [u8], group: i32) -> i64 = "bzsys_id_of";
-    priv fn own_id(group: i32) -> i64 = "bzsys_own_id";
+    priv fn geteuid() -> u32 = "geteuid";
+    priv fn getegid() -> u32 = "getegid";
     priv fn collate(@ptr a: [u8], @ptr b: [u8]) -> i32 = "bzsys_collate";
     priv fn collate_text(a: [u8], b: [u8]) -> i32 = "bzsys_collate_text";
     priv fn collates_bytes() -> i32 = "bzsys_collates_bytes";
@@ -140,7 +141,7 @@ pub fn Entries.next(mut e: Entries, buf: [u8], used: u64) -> Option<Entry> {
 }
 
 /// Seconds since 1970.
-pub fn clock() -> i64 needs { Dirs } { Dirs.clock() }
+pub fn clock() -> i64 needs { Dirs } { Dirs.time(0) }
 
 pub fn user_id(name: [u8]) -> Option<i64> needs { Dirs } { found(Dirs.id_of(until_nul(name), 0)) }
 
@@ -149,9 +150,9 @@ pub fn group_id(name: [u8]) -> Option<i64> needs { Dirs } { found(Dirs.id_of(unt
 priv fn found(id: i64) -> Option<i64> { if id < 0 { .None } else { .Some(id) } }
 
 /// The effective user of this process.
-pub fn own_user() -> i64 needs { Dirs } { Dirs.own_id(0) }
+pub fn own_user() -> i64 needs { Dirs } { Dirs.geteuid().to_i64() }
 
-pub fn own_group() -> i64 needs { Dirs } { Dirs.own_id(1) }
+pub fn own_group() -> i64 needs { Dirs } { Dirs.getegid().to_i64() }
 
 /// Compares two strings in the locale's order. It is quicker if both end in NUL, because C can take
 /// them as they are.

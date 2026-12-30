@@ -94,8 +94,6 @@ int bzsys_link_or_move(int what, const char *old, const char *to) {
     return what == 0 ? rename(old, to) : what == 1 ? link(old, to) : symlink(old, to);
 }
 
-void bzsys_sync(void) { sync(); }
-
 /* The main group of a user, or -1. */
 int64_t bzsys_main_group(int64_t uid) {
     const struct passwd *p = getpwuid((uid_t)uid);
@@ -121,8 +119,6 @@ int bzsys_open_regular(const char *path, int write, int64_t *size, size_t n) {
     size[0] = (int64_t)st.st_size;
     return fd;
 }
-
-int bzsys_cut_file(int fd, int64_t size) { return ftruncate(fd, (off_t)size); }
 
 /* ---- langinfo ---- */
 

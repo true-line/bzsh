@@ -186,10 +186,6 @@ int bzsys_status(int at, const char *path, int follow, struct bz_status *out) {
     return 0;
 }
 
-int64_t bzsys_clock(void) {
-    return (int64_t)time(NULL);
-}
-
 /* ---- users ---- */
 
 /* The id of a user, or of a group; -1 if there is none. */
@@ -200,10 +196,6 @@ int64_t bzsys_id_of(const char *name, int group) {
     }
     const struct passwd *p = getpwnam(name);
     return p == NULL ? -1 : (int64_t)p->pw_uid;
-}
-
-int64_t bzsys_own_id(int group) {
-    return group ? (int64_t)getegid() : (int64_t)geteuid();
 }
 
 /* ---- sorting ---- */

@@ -1,0 +1,26 @@
+namespace bzsys
+
+test "arithmetic from the C library" {
+    provide { Files } {
+        assert math_call(8, 1.2, 0.0, 0) == 2.0 && math_call(41, 9.0, 0.0, 0) == 3.0 && math_call(17, 1.5, 0.0, 0) == 1.5
+        assert math_call(19, -7.0, 3.0, 0) == -1.0 && math_call(9, 2.0, -1.0, 0) == -2.0
+        assert math_call(27, 3.0, 0.0, 2) == 12.0 && math_call(37, -7.0, 0.0, 3) == -56.0
+        assert math_call(26, 0.0, 0.0, 0) == 1.0 && math_call(99, 5.0, 5.0, 5) == 0.0
+        assert ilogb(9.0) == 3
+        // The numbers that `erand48` is defined by: a step of 0x5deece66d and 11.
+        let seed: Vec<i64> = [0, 0, 0]
+        assert rand48(mut seed) == 11.0 / 281474976710656.0 && seed == [11, 0, 0]
+    }
+}
+
+test "users, the mask and times" {
+    provide { Posix, Files, Dirs } {
+        assert id(.EffectiveUser) == own_user() && id(.EffectiveGroup) == own_group() && user().to_i64() == own_user()
+        for bad in [-1i64, 0xffffffff, 0x100000000] {
+            assert (try { set_id(.EffectiveUser, bad)?; 0 } catch { std.os.Errno { code } => code }) == std.os.EINVAL
+        }
+        let old = umask(0o27)
+        assert umask(old) == 0o27 && old >= 0 && old <= 0o777
+        assert now() - clock() <= 1 && now() > 1700000000
+    }
+}

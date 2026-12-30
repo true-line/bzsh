@@ -129,15 +129,28 @@ pub fn login_name() -> Vec<u8> needs { Files } {
 
 pub fn ppid() -> i32 needs { Files } { Files.ppid() }
 
-/// In the order `modules.c` numbers them.
-@derive(Copy, Eq, Show, std.arena.Ordinal)
+@derive(Copy, Eq, Show)
 pub enum Id { User, EffectiveUser, Group, EffectiveGroup }
 
-pub fn id(which: Id) -> i64 needs { Files } { Files.id(std.arena.Ordinal.index(which).to_i32()) }
+pub fn id(which: Id) -> i64 needs { Files } {
+    match which {
+        .User => Files.getuid().to_i64(),
+        .EffectiveUser => Files.geteuid().to_i64(),
+        .Group => Files.getgid().to_i64(),
+        .EffectiveGroup => Files.getegid().to_i64(),
+    }
+}
 
 /// Fails with `EINVAL` for a number no id can have, where C would cut it down, perhaps to root's.
 pub fn set_id(which: Id, id: i64) needs { Files } fails { std.os.Errno } {
-    let _ = Files.set_id(std.arena.Ordinal.index(which).to_i32(), id)?
+    if id < 0 || id >= 0xffffffff { fail std.os.Errno { code: std.os.EINVAL } }
+    let n = id.to_u32()
+    let _ = match which {
+        .User => Files.setuid(n)?,
+        .EffectiveUser => Files.seteuid(n)?,
+        .Group => Files.setgid(n)?,
+        .EffectiveGroup => Files.setegid(n)?,
+    }
 }
 
 /// Where `become_user` stopped.
@@ -158,7 +171,7 @@ pub fn seed_random(seed: Option<i64>) needs { Files } {
 }
 
 /// The C library's own sequence, 0 to 32767, so that scripts get what zsh gives them for a seed.
-pub fn next_random() -> i64 needs { Files } { Files.next_random() }
+pub fn next_random() -> i64 needs { Files } { (Files.rand() & 0x7fff).to_i64() }
 
 /// What `$CPUTYPE`, `$MACHTYPE`, `$OSTYPE` and `$VENDOR` say, in the order `modules.c` numbers them.
 @derive(Copy, Eq, Show, std.arena.Ordinal)
@@ -299,16 +312,69 @@ pub fn error_names() -> Vec<Vec<u8>> needs { Files } {
 
 // ---- arithmetic ----
 
-/// One of the C library's functions, by the number that `bzsys_math` in `modules.c` gives it.
-pub fn math_call(which: i32, a: f64, b: f64, n: i64) -> f64 needs { Files } { Files.math(which, a, b, n) }
+/// One of the C library's functions, by its place in `MATH` in `shell/mathfunc.blood`.
+pub fn math_call(which: i32, a: f64, b: f64, n: i64) -> f64 needs { Files } {
+    let whole = n.to_i32()
+    match which {
+        1 => Files.acos(a),
+        2 => Files.acosh(a),
+        3 => Files.asin(a),
+        4 => Files.asinh(a),
+        5 => Files.atan(a),
+        6 => Files.atanh(a),
+        7 => Files.cbrt(a),
+        8 => Files.ceil(a),
+        9 => Files.copysign(a, b),
+        10 => Files.cos(a),
+        11 => Files.cosh(a),
+        12 => Files.erf(a),
+        13 => Files.erfc(a),
+        14 => Files.exp(a),
+        15 => Files.expm1(a),
+        16 => Files.fabs(a),
+        17 => a,
+        18 => Files.floor(a),
+        19 => Files.fmod(a, b),
+        20 => Files.tgamma(a),
+        21 => Files.hypot(a, b),
+        24 => Files.j0(a),
+        25 => Files.j1(a),
+        26 => Files.jn(whole, b),
+        27 => Files.ldexp(a, whole),
+        28 => Files.lgamma(a),
+        29 => Files.log(a),
+        30 => Files.log10(a),
+        31 => Files.log1p(a),
+        32 => Files.log2(a),
+        33 => Files.logb(a),
+        34 => Files.nextafter(a, b),
+        36 => Files.rint(a),
+        37 => Files.scalbn(a, whole),
+        39 => Files.sin(a),
+        40 => Files.sinh(a),
+        41 => Files.sqrt(a),
+        42 => Files.tan(a),
+        43 => Files.tanh(a),
+        44 => Files.y0(a),
+        45 => Files.y1(a),
+        46 => Files.yn(whole, b),
+        47 => Files.atan2(a, b),
+        _ => 0.0,
+    }
+}
 
-pub fn ilogb(a: f64) -> i64 needs { Files } { Files.ilogb(a) }
+pub fn ilogb(a: f64) -> i64 needs { Files } { Files.ilogb(a).to_i64() }
 
 /// The sign of the last gamma function's result.
 pub fn signgam() -> i64 needs { Files } { Files.signgam() }
 
 /// `erand48`: a number from 0 up to 1. `seed` is three 16-bit numbers, which step on.
-pub fn rand48(mut seed: [i64]) -> f64 needs { Files } { Files.rand48(mut seed) }
+pub fn rand48(mut seed: [i64]) -> f64 needs { Files } {
+    let s: [u16; 3] = [seed[0].to_u16(), seed[1].to_u16(), seed[2].to_u16()]
+    let r = Files.erand48(mut s)
+    for i in 0..3 { seed[i] = s[i].to_i64() }
+    r
+}
 
 /// A seed for `rand48` that nobody can guess.
 pub fn fresh_seed() -> Vec<i64> needs { Files } {
