@@ -1,0 +1,509 @@
+// Ported from zsh 5.9 `Src/Zle/iwidgets.list`, `zle_bindings.c` and `zle_thingy.c`. See LICENSE-zsh.
+namespace zle
+
+// What a command does besides its own work.
+
+/// Doesn't end the choosing of a completion from a menu.
+pub const MENU: u16 = 1
+pub const YANK_AFTER: u16 = 2
+pub const YANK_BEFORE: u16 = 4
+pub const YANK: u16 = 6
+/// Moves by lines, so an operator takes whole ones.
+pub const LINE_MOVE: u16 = 8
+/// Reads a movement after it.
+pub const OPERATOR: u16 = 16
+/// Looks after `Editor.column` itself.
+pub const KEEP_COLUMN: u16 = 32
+pub const KILL: u16 = 64
+/// Looks after the removable suffix itself.
+pub const KEEP_SUFFIX: u16 = 128
+/// Doesn't count as the last command.
+pub const NOT_COMMAND: u16 = 256
+/// Can be the base of a completion widget.
+pub const COMPLETES: u16 = 512
+pub const NO_LAST: u16 = 1024
+
+/// The commands that the editor comes with, in zsh's order.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Command {
+    AcceptAndHold,
+    AcceptAndInferNextHistory,
+    AcceptAndMenuComplete,
+    AcceptLine,
+    AcceptLineAndDownHistory,
+    AcceptSearch,
+    ArgumentBase,
+    AutoSuffixRemove,
+    AutoSuffixRetain,
+    BackwardChar,
+    BackwardDeleteChar,
+    BackwardDeleteWord,
+    BackwardKillLine,
+    BackwardKillWord,
+    BackwardWord,
+    Beep,
+    BeginningOfBufferOrHistory,
+    BeginningOfHistory,
+    BeginningOfLine,
+    BeginningOfLineHist,
+    BracketedPaste,
+    CapitalizeWord,
+    ClearScreen,
+    CompleteWord,
+    CopyPrevWord,
+    CopyPrevShellWord,
+    CopyRegionAsKill,
+    DeactivateRegion,
+    DeleteChar,
+    DeleteCharOrList,
+    DeleteWord,
+    DescribeKeyBriefly,
+    DigitArgument,
+    DownCaseWord,
+    DownHistory,
+    DownLine,
+    DownLineOrHistory,
+    DownLineOrSearch,
+    EmacsBackwardWord,
+    EmacsForwardWord,
+    EndOfBufferOrHistory,
+    EndOfHistory,
+    EndOfLine,
+    EndOfLineHist,
+    EndOfList,
+    ExchangePointAndMark,
+    ExecuteLastNamedCmd,
+    ExecuteNamedCmd,
+    ExpandCmdPath,
+    ExpandHistory,
+    ExpandOrComplete,
+    ExpandOrCompletePrefix,
+    ExpandWord,
+    ForwardChar,
+    ForwardWord,
+    GetLine,
+    GosmacsTransposeChars,
+    HistoryBeginningSearchBackward,
+    HistoryBeginningSearchForward,
+    HistoryIncrementalSearchBackward,
+    HistoryIncrementalSearchForward,
+    HistoryIncrementalPatternSearchBackward,
+    HistoryIncrementalPatternSearchForward,
+    HistorySearchBackward,
+    HistorySearchForward,
+    InferNextHistory,
+    InsertLastWord,
+    KillBuffer,
+    KillLine,
+    KillRegion,
+    KillWholeLine,
+    KillWord,
+    ListChoices,
+    ListExpand,
+    MagicSpace,
+    MenuComplete,
+    MenuExpandOrComplete,
+    NegArgument,
+    OverwriteMode,
+    PoundInsert,
+    PushInput,
+    PushLine,
+    PushLineOrEdit,
+    PutReplaceSelection,
+    QuotedInsert,
+    QuoteLine,
+    QuoteRegion,
+    ReadCommand,
+    RecursiveEdit,
+    Redisplay,
+    Redo,
+    ResetPrompt,
+    ReverseMenuComplete,
+    RunHelp,
+    SelectAWord,
+    SelectInWord,
+    SelectABlankWord,
+    SelectInBlankWord,
+    SelectAShellWord,
+    SelectInShellWord,
+    SelfInsert,
+    SelfInsertUnmeta,
+    SendBreak,
+    SetMarkCommand,
+    SplitUndo,
+    SpellWord,
+    SetLocalHistory,
+    TransposeChars,
+    TransposeWords,
+    UndefinedKey,
+    Undo,
+    UniversalArgument,
+    UpCaseWord,
+    UpHistory,
+    UpLine,
+    UpLineOrHistory,
+    UpLineOrSearch,
+    ViAddEol,
+    ViAddNext,
+    ViBackwardBlankWord,
+    ViBackwardChar,
+    ViBackwardDeleteChar,
+    ViBackwardKillWord,
+    ViBackwardWord,
+    ViBackwardWordEnd,
+    ViBackwardBlankWordEnd,
+    ViBeginningOfLine,
+    ViCapsLockPanic,
+    ViChange,
+    ViChangeEol,
+    ViChangeWholeLine,
+    ViCmdMode,
+    ViDelete,
+    ViDeleteChar,
+    ViDigitOrBeginningOfLine,
+    ViDownCase,
+    ViDownLineOrHistory,
+    ViEndOfLine,
+    ViFetchHistory,
+    ViFindNextChar,
+    ViFindNextCharSkip,
+    ViFindPrevChar,
+    ViFindPrevCharSkip,
+    ViFirstNonBlank,
+    ViForwardBlankWord,
+    ViForwardBlankWordEnd,
+    ViForwardChar,
+    ViForwardWord,
+    ViForwardWordEnd,
+    ViGotoColumn,
+    ViGotoMark,
+    ViGotoMarkLine,
+    ViHistorySearchBackward,
+    ViHistorySearchForward,
+    ViIndent,
+    ViInsert,
+    ViInsertBol,
+    ViJoin,
+    ViKillEol,
+    ViKillLine,
+    ViMatchBracket,
+    ViOpenLineAbove,
+    ViOpenLineBelow,
+    ViOperSwapCase,
+    ViPoundInsert,
+    ViPutAfter,
+    ViPutBefore,
+    ViQuotedInsert,
+    ViRepeatChange,
+    ViRepeatFind,
+    ViRepeatSearch,
+    ViReplace,
+    ViReplaceChars,
+    ViRevRepeatFind,
+    ViRevRepeatSearch,
+    ViSetBuffer,
+    ViSetMark,
+    ViSubstitute,
+    ViSwapCase,
+    ViUndoChange,
+    ViUnindent,
+    ViUpCase,
+    ViUpLineOrHistory,
+    ViYank,
+    ViYankEol,
+    ViYankWholeLine,
+    VisualLineMode,
+    VisualMode,
+    WhatCursorPosition,
+    WhereIs,
+    WhichCommand,
+    Yank,
+    YankPop,
+}
+
+priv const COUNT: u64 = 193
+
+priv const COMMANDS: [(str, u16); 193] = [
+    ("accept-and-hold", 0),
+    ("accept-and-infer-next-history", 0),
+    ("accept-and-menu-complete", MENU | KEEP_SUFFIX),
+    ("accept-line", 0),
+    ("accept-line-and-down-history", 0),
+    ("accept-search", 0),
+    ("argument-base", MENU | KEEP_SUFFIX | KEEP_COLUMN | NOT_COMMAND),
+    ("auto-suffix-remove", NOT_COMMAND),
+    ("auto-suffix-retain", KEEP_SUFFIX | NOT_COMMAND),
+    ("backward-char", 0),
+    ("backward-delete-char", KEEP_SUFFIX),
+    ("backward-delete-word", KEEP_SUFFIX),
+    ("backward-kill-line", KILL | KEEP_SUFFIX),
+    ("backward-kill-word", KILL | KEEP_SUFFIX),
+    ("backward-word", 0),
+    ("beep", 0),
+    ("beginning-of-buffer-or-history", LINE_MOVE),
+    ("beginning-of-history", 0),
+    ("beginning-of-line", 0),
+    ("beginning-of-line-hist", 0),
+    ("bracketed-paste", MENU | KEEP_SUFFIX | YANK_BEFORE),
+    ("capitalize-word", 0),
+    ("clear-screen", MENU | KEEP_SUFFIX | KEEP_COLUMN | NOT_COMMAND),
+    ("complete-word", MENU | KEEP_SUFFIX | COMPLETES),
+    ("copy-prev-word", KEEP_SUFFIX),
+    ("copy-prev-shell-word", KEEP_SUFFIX),
+    ("copy-region-as-kill", KEEP_SUFFIX),
+    ("deactivate-region", 0),
+    ("delete-char", KEEP_SUFFIX),
+    ("delete-char-or-list", MENU | KEEP_SUFFIX | COMPLETES),
+    ("delete-word", KEEP_SUFFIX),
+    ("describe-key-briefly", MENU | KEEP_SUFFIX | KEEP_COLUMN),
+    ("digit-argument", MENU | KEEP_SUFFIX | KEEP_COLUMN | NOT_COMMAND),
+    ("down-case-word", 0),
+    ("down-history", 0),
+    ("down-line", LINE_MOVE | KEEP_COLUMN),
+    ("down-line-or-history", LINE_MOVE | KEEP_COLUMN),
+    ("down-line-or-search", LINE_MOVE | KEEP_COLUMN),
+    ("emacs-backward-word", 0),
+    ("emacs-forward-word", 0),
+    ("end-of-buffer-or-history", LINE_MOVE),
+    ("end-of-history", 0),
+    ("end-of-line", 0),
+    ("end-of-line-hist", 0),
+    ("end-of-list", MENU | KEEP_SUFFIX | KEEP_COLUMN),
+    ("exchange-point-and-mark", 0),
+    ("execute-last-named-cmd", 0),
+    ("execute-named-cmd", 0),
+    ("expand-cmd-path", 0),
+    ("expand-history", 0),
+    ("expand-or-complete", MENU | KEEP_SUFFIX | COMPLETES),
+    ("expand-or-complete-prefix", MENU | KEEP_SUFFIX | COMPLETES),
+    ("expand-word", 0),
+    ("forward-char", 0),
+    ("forward-word", 0),
+    ("get-line", 0),
+    ("gosmacs-transpose-chars", 0),
+    ("history-beginning-search-backward", 0),
+    ("history-beginning-search-forward", 0),
+    ("history-incremental-search-backward", 0),
+    ("history-incremental-search-forward", 0),
+    ("history-incremental-pattern-search-backward", 0),
+    ("history-incremental-pattern-search-forward", 0),
+    ("history-search-backward", 0),
+    ("history-search-forward", 0),
+    ("infer-next-history", 0),
+    ("insert-last-word", MENU | KEEP_SUFFIX),
+    ("kill-buffer", KILL | KEEP_SUFFIX),
+    ("kill-line", KILL | KEEP_SUFFIX),
+    ("kill-region", KILL | KEEP_SUFFIX),
+    ("kill-whole-line", KILL | KEEP_SUFFIX),
+    ("kill-word", KILL | KEEP_SUFFIX),
+    ("list-choices", MENU | KEEP_SUFFIX | KEEP_COLUMN | COMPLETES),
+    ("list-expand", MENU | KEEP_SUFFIX | KEEP_COLUMN),
+    ("magic-space", KEEP_SUFFIX | MENU),
+    ("menu-complete", MENU | KEEP_SUFFIX | COMPLETES),
+    ("menu-expand-or-complete", MENU | KEEP_SUFFIX | COMPLETES),
+    ("neg-argument", MENU | KEEP_SUFFIX | KEEP_COLUMN | NOT_COMMAND),
+    ("overwrite-mode", 0),
+    ("pound-insert", 0),
+    ("push-input", 0),
+    ("push-line", 0),
+    ("push-line-or-edit", 0),
+    ("put-replace-selection", KEEP_SUFFIX),
+    ("quoted-insert", MENU | KEEP_SUFFIX),
+    ("quote-line", 0),
+    ("quote-region", 0),
+    ("read-command", NOT_COMMAND),
+    ("recursive-edit", MENU | KEEP_SUFFIX | KEEP_COLUMN),
+    ("redisplay", MENU | KEEP_SUFFIX | KEEP_COLUMN),
+    ("redo", KEEP_SUFFIX),
+    ("reset-prompt", MENU | KEEP_SUFFIX | KEEP_COLUMN | NOT_COMMAND | NO_LAST),
+    ("reverse-menu-complete", MENU | KEEP_SUFFIX | COMPLETES),
+    ("run-help", MENU | KEEP_SUFFIX | KEEP_COLUMN),
+    ("select-a-word", KEEP_SUFFIX),
+    ("select-in-word", KEEP_SUFFIX),
+    ("select-a-blank-word", KEEP_SUFFIX),
+    ("select-in-blank-word", KEEP_SUFFIX),
+    ("select-a-shell-word", KEEP_SUFFIX),
+    ("select-in-shell-word", KEEP_SUFFIX),
+    ("self-insert", MENU | KEEP_SUFFIX),
+    ("self-insert-unmeta", MENU | KEEP_SUFFIX),
+    ("send-break", 0),
+    ("set-mark-command", MENU | KEEP_SUFFIX | KEEP_COLUMN),
+    ("split-undo", MENU | KEEP_SUFFIX | KEEP_COLUMN | NOT_COMMAND),
+    ("spell-word", 0),
+    ("set-local-history", KEEP_COLUMN),
+    ("transpose-chars", 0),
+    ("transpose-words", 0),
+    ("undefined-key", 0),
+    ("undo", KEEP_SUFFIX),
+    ("universal-argument", MENU | KEEP_SUFFIX | KEEP_COLUMN | NOT_COMMAND),
+    ("up-case-word", 0),
+    ("up-history", 0),
+    ("up-line", LINE_MOVE | KEEP_COLUMN),
+    ("up-line-or-history", LINE_MOVE | KEEP_COLUMN),
+    ("up-line-or-search", LINE_MOVE | KEEP_COLUMN),
+    ("vi-add-eol", 0),
+    ("vi-add-next", 0),
+    ("vi-backward-blank-word", 0),
+    ("vi-backward-char", 0),
+    ("vi-backward-delete-char", KEEP_SUFFIX),
+    ("vi-backward-kill-word", KEEP_SUFFIX),
+    ("vi-backward-word", 0),
+    ("vi-backward-word-end", 0),
+    ("vi-backward-blank-word-end", 0),
+    ("vi-beginning-of-line", 0),
+    ("vi-caps-lock-panic", KEEP_COLUMN),
+    ("vi-change", KEEP_COLUMN | OPERATOR),
+    ("vi-change-eol", 0),
+    ("vi-change-whole-line", 0),
+    ("vi-cmd-mode", 0),
+    ("vi-delete", KEEP_SUFFIX | KEEP_COLUMN | OPERATOR),
+    ("vi-delete-char", KEEP_SUFFIX),
+    ("vi-digit-or-beginning-of-line", 0),
+    ("vi-down-case", KEEP_COLUMN | OPERATOR),
+    ("vi-down-line-or-history", LINE_MOVE),
+    ("vi-end-of-line", KEEP_COLUMN),
+    ("vi-fetch-history", LINE_MOVE),
+    ("vi-find-next-char", 0),
+    ("vi-find-next-char-skip", 0),
+    ("vi-find-prev-char", 0),
+    ("vi-find-prev-char-skip", 0),
+    ("vi-first-non-blank", 0),
+    ("vi-forward-blank-word", 0),
+    ("vi-forward-blank-word-end", 0),
+    ("vi-forward-char", 0),
+    ("vi-forward-word", 0),
+    ("vi-forward-word-end", 0),
+    ("vi-goto-column", 0),
+    ("vi-goto-mark", 0),
+    ("vi-goto-mark-line", LINE_MOVE),
+    ("vi-history-search-backward", 0),
+    ("vi-history-search-forward", 0),
+    ("vi-indent", KEEP_COLUMN | OPERATOR),
+    ("vi-insert", 0),
+    ("vi-insert-bol", 0),
+    ("vi-join", 0),
+    ("vi-kill-eol", KEEP_SUFFIX),
+    ("vi-kill-line", KEEP_SUFFIX),
+    ("vi-match-bracket", 0),
+    ("vi-open-line-above", 0),
+    ("vi-open-line-below", 0),
+    ("vi-oper-swap-case", KEEP_COLUMN | OPERATOR),
+    ("vi-pound-insert", 0),
+    ("vi-put-after", YANK_AFTER | KEEP_SUFFIX),
+    ("vi-put-before", YANK_BEFORE | KEEP_SUFFIX),
+    ("vi-quoted-insert", MENU | KEEP_SUFFIX),
+    ("vi-repeat-change", 0),
+    ("vi-repeat-find", 0),
+    ("vi-repeat-search", 0),
+    ("vi-replace", 0),
+    ("vi-replace-chars", 0),
+    ("vi-rev-repeat-find", 0),
+    ("vi-rev-repeat-search", 0),
+    ("vi-set-buffer", MENU | KEEP_SUFFIX | KEEP_COLUMN),
+    ("vi-set-mark", MENU | KEEP_SUFFIX | KEEP_COLUMN),
+    ("vi-substitute", 0),
+    ("vi-swap-case", KEEP_COLUMN),
+    ("vi-undo-change", KEEP_SUFFIX),
+    ("vi-unindent", KEEP_COLUMN | OPERATOR),
+    ("vi-up-case", KEEP_COLUMN | OPERATOR),
+    ("vi-up-line-or-history", LINE_MOVE),
+    ("vi-yank", KEEP_COLUMN | OPERATOR),
+    ("vi-yank-eol", 0),
+    ("vi-yank-whole-line", 0),
+    ("visual-line-mode", MENU | KEEP_COLUMN),
+    ("visual-mode", MENU | KEEP_COLUMN),
+    ("what-cursor-position", MENU | KEEP_SUFFIX | KEEP_COLUMN),
+    ("where-is", MENU | KEEP_SUFFIX | KEEP_COLUMN),
+    ("which-command", MENU | KEEP_SUFFIX | KEEP_COLUMN),
+    ("yank", YANK_BEFORE | KEEP_SUFFIX),
+    ("yank-pop", KEEP_SUFFIX | NOT_COMMAND),
+]
+
+pub fn Command.name(c: Command) -> str { COMMANDS[std.arena.Ordinal.index(c)].0 }
+pub fn Command.flags(c: Command) -> u16 { COMMANDS[std.arena.Ordinal.index(c)].1 }
+
+/// The name of a widget, whether or not one has it. A key is bound to the name.
+@derive(Copy, Eq, Show)
+pub struct Thingy { priv id: u32 }
+
+/// What a name stands for.
+pub enum Widget {
+    Command(Command),
+    /// `zle -N`: a shell function.
+    Function(Vec<u8>),
+    /// `zle -C`
+    Completion { like: Command, name: Vec<u8>, function: Vec<u8> },
+}
+
+priv struct Entry { name: Vec<u8>, widget: Option<Widget>, fixed: bool }
+
+/// All names. The first are the commands, and then the same with a `.` in front, which can't be changed.
+pub struct Widgets { priv all: Vec<Entry>, priv by_name: Map<Vec<u8>, u32> }
+
+pub fn Widgets.new() -> Widgets {
+    let w = Widgets { all: Vec.with_capacity(COUNT * 2 + 16), by_name: Map.new() }
+    for i in 0..COUNT * 2 {
+        let command = std.arena.Ordinal.of<Command>(i % COUNT)
+        let name: Vec<u8> = []
+        if i >= COUNT { name.push('.') }
+        name.push_str(command.name())
+        w.by_name.insert(name.clone(), i.to_u32())
+        w.all.push(Entry { name: move name, widget: .Some(.Command(command)), fixed: i >= COUNT })
+    }
+    w
+}
+
+/// The name of a command as it is before anyone changes it.
+pub fn Command.thingy(c: Command) -> Thingy { Thingy { id: std.arena.Ordinal.index(c).to_u32() } }
+
+/// The same with a `.` in front.
+pub fn Command.fixed(c: Command) -> Thingy { Thingy { id: (std.arena.Ordinal.index(c) + COUNT).to_u32() } }
+
+/// The command that this is the name of, with or without the `.`, whatever widget has the name now.
+priv fn names_command(t: Thingy) -> Option<Command> {
+    let id = t.id.to_u64()
+    if id >= COUNT * 2 { return .None }
+    .Some(std.arena.Ordinal.of<Command>(id % COUNT))
+}
+
+pub fn Widgets.find(w: Widgets, name: [u8]) -> Option<Thingy> {
+    if w.by_name.lookup(name.to_vec()) is .Some(id) { .Some(Thingy { id }) } else { .None }
+}
+
+/// Finds a name or adds it, without a widget.
+pub fn Widgets.intern(mut w: Widgets, name: [u8]) -> Thingy {
+    if w.find(name) is .Some(t) { return t }
+    let id = w.all.len().to_u32()
+    w.by_name.insert(name.to_vec(), id)
+    w.all.push(Entry { name: name.to_vec(), widget: .None, fixed: false })
+    Thingy { id }
+}
+
+pub fn Widgets.name(w: Widgets, t: Thingy) -> [u8] { w.all[t.id.to_u64()].name }
+
+pub fn Widgets.widget(w: Widgets, t: Thingy) -> Option<view Widget> {
+    if w.all[t.id.to_u64()].widget is .Some(x) { .Some(x) } else { .None }
+}
+
+/// Gives a name a widget. False if the name is protected.
+pub fn Widgets.define(mut w: Widgets, t: Thingy, move widget: Widget) -> bool {
+    let i = t.id.to_u64()
+    if w.all[i].fixed { return false }
+    w.all[i].widget = .Some(move widget)
+    true
+}
+
+/// Takes the widget from a name. False if the name is protected.
+pub fn Widgets.remove(mut w: Widgets, t: Thingy) -> bool {
+    let i = t.id.to_u64()
+    if w.all[i].fixed { return false }
+    w.all[i].widget = .None
+    true
+}
+
+/// The names that have a widget, sorted.
+pub fn Widgets.names(w: Widgets) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [x.name.clone() for x in w.all if x.widget is .Some(_)]
+    out.sort_by { a, b => std.bytes.cmp(a, b) }
+    out
+}

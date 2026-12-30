@@ -209,6 +209,16 @@ priv fn class_has_wide(n: Named, code: u32, env: Env) -> bool {
     }
 }
 
+/// Whether a character is in a class. `code` may be any character.
+pub fn is_class(code: u32, n: Named, env: Env) -> bool {
+    if code >= 128 { return class_has_wide(n, code, env) }
+    let c = code.to_u8()
+    if class_varies(n) { class_has_varying(n, c, env) } else { class_has_ascii(n, c) }
+}
+
+pub fn to_lower(code: u32) -> u32 { lower(code) }
+pub fn to_upper(code: u32) -> u32 { upper(code) }
+
 priv fn is_letter(c: std.text.Char, kind: u32) -> bool { (kind == 0 || kind == TITLE) && std.text.is_alphabetic(c) }
 
 priv fn is_control(c: u32, kind: u32) -> bool { c < 0xa0 || kind == FORMAT }

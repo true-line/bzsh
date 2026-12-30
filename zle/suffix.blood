@@ -1,0 +1,135 @@
+// A suffix that completion added and that goes away again, depending on the next key. Ported from zsh
+// 5.9 `Src/Zle/zle_misc.c`. See LICENSE-zsh.
+namespace zle
+
+priv struct Trigger {
+    chars: Vec<u32>,
+    /// `chars` is the first and last of a range.
+    is_range: bool,
+    /// The suffix goes for every character but these.
+    except: bool,
+    len: i64,
+    /// Leave a space in its place.
+    space: bool = false,
+}
+
+pub struct Suffix {
+    priv triggers: Vec<Trigger> = [],
+    /// The shell function that takes the suffix away, if there is one.
+    priv function: Option<Vec<u8>> = .None,
+    /// In characters, before the cursor.
+    pub len: i64 = 0,
+    /// It also goes when a command runs that inserts nothing.
+    priv on_command: bool = false,
+}
+
+/// What a suffix made without more to say goes away for.
+pub const REMOVE_CHARS: str = " \t\n;&|"
+
+/// `fixsuffix`: makes the suffix part of the text.
+pub fn Editor.fix_suffix(mut e: Editor) { e.suffix = .{} }
+
+/// `addsuffixstring`: also removes `len` characters when one of `chars` is typed.
+pub fn Editor.add_suffix(mut e: Editor, chars: [u8], len: i64) {
+    let t = Trigger { chars: decode(chars, e.rules.utf8), is_range: false, except: false, len }
+    e.suffix.triggers.push(move t)
+}
+
+/// `makesuffix`. `remove` is `$ZLE_REMOVE_SUFFIX_CHARS` and `space` is `$ZLE_SPACE_SUFFIX_CHARS`,
+/// metafied.
+pub fn Editor.make_suffix(mut e: Editor, len: i64, remove: Option<Vec<u8>>, space: Option<Vec<u8>>) {
+    if remove is .Some(chars) { e.add_suffix(chars, len) } else { e.add_suffix(std.bytes.of_str(REMOVE_CHARS), len) }
+    if space is .Some(chars) && !chars.is_empty() {
+        let t = Trigger { chars: decode(chars, e.rules.utf8), is_range: false, except: false, len, space: true }
+        e.suffix.triggers.push(move t)
+    }
+    e.suffix.len = len
+    e.suffix.on_command = true
+}
+
+/// `makeparamsuffix`: for a parameter name, in braces or not.
+pub fn Editor.make_param_suffix(mut e: Editor, braces: bool, len: i64) {
+    if braces { e.add_suffix(b":[#%?-+=", len) } else if !e.rules.ksh_arrays { e.add_suffix(b":[", len) }
+}
+
+/// The first half of `makesuffixstr`: the function that `compadd -R` names.
+pub fn Editor.make_suffix_function(mut e: Editor, function: [u8], len: i64) {
+    e.suffix.function = .Some(function.to_vec())
+    e.suffix.len = len
+}
+
+/// The second half: the characters that `compadd -r` gives, which may have ranges and a `^` or `!` in
+/// front. `\-` stands for anything that inserts nothing.
+pub fn Editor.make_suffix_for(mut e: Editor, chars: [u8], len: i64) {
+    let except = chars.len() > 0 && (chars[0] == '^' || chars[0] == '!')
+    // The escape for "nothing inserted" is not one that `format.unescape` knows.
+    let source: Vec<u8> = []
+    let other = false
+    let i: u64 = if except { 1 } else { 0 }
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            if chars[i + 1] == '-' { other = true } else { source.push_bytes(chars[i..i + 2]) }
+            i += 2
+        } else {
+            source.push(chars[i])
+            i += 1
+        }
+    }
+    let raw = format.unescape(source, .Bindkey, e.rules.utf8).text
+    let set = decode(base.tok.metafy(raw), e.rules.utf8)
+    e.suffix.on_command = other != except
+    e.suffix.len = len
+    let from: u64 = 0
+    let at: u64 = 0
+    let all: [u32] = set
+    while at < all.len() {
+        if all.len() - at >= 3 && all[at + 1] == '-' {
+            if at > from { e.suffix.triggers.push(Trigger { chars: all[from..at].to_vec(), is_range: false, except, len }) }
+            e.suffix.triggers.push(Trigger { chars: [all[at], all[at + 2]], is_range: true, except, len })
+            at += 3
+            from = at
+        } else {
+            at += 1
+        }
+    }
+    if at > from { e.suffix.triggers.push(Trigger { chars: all[from..at].to_vec(), is_range: false, except, len }) }
+}
+
+/// `iremovesuffix`: takes the suffix away if it doesn't go with `next`, the character about to be
+/// inserted. `.None` is for a command that inserts nothing. `keep_list` leaves the completion list.
+pub fn Editor.remove_suffix(mut e: Editor, next: Option<u32>, keep_list: bool, ask: (mut Editor, Ask) -> Answer) {
+    if e.suffix.function is .Some(f) {
+        let name = f.clone()
+        let size: Vec<u8> = []
+        size.push_i64(e.suffix.len)
+        let _ = ask(mut e, .Function { name: move name, args: [move size], kind: .Suffix })
+        e.fix_suffix()
+        return
+    }
+    let (n, space) = if next is .Some(c) { e.suffix.taken_by(c) } else { (if e.suffix.on_command { e.suffix.len } else { 0 }, false) }
+    if n > 0 {
+        delete_left(mut e, std.num.min(n, e.cursor))
+        if space {
+            insert_one(mut e, ' ')
+            e.cursor += 1
+        }
+        if !keep_list { let _ = ask(mut e, .ForgetList) }
+    }
+    e.fix_suffix()
+}
+
+/// How many characters go for `c`, and whether a space comes instead.
+priv fn Suffix.taken_by(s: Suffix, c: u32) -> (i64, bool) {
+    let otherwise: i64 = 0
+    for back in 0..s.triggers.len() {
+        let i = s.triggers.len() - 1 - back
+        let hit = if s.triggers[i].is_range {
+            s.triggers[i].chars[0] <= c && c <= s.triggers[i].chars[1]
+        } else {
+            s.triggers[i].chars.contains(c)
+        }
+        if hit { return (if s.triggers[i].except { 0 } else { s.triggers[i].len }, s.triggers[i].space) }
+        if s.triggers[i].except { otherwise = s.triggers[i].len }
+    }
+    (otherwise, false)
+}

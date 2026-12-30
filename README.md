@@ -2,15 +2,15 @@
 
 Blood Z-Shell: a zsh-compatible shell for macOS, written in [Blood](https://blood-lang.org/).
 
-Early work. `bzsh` runs many scripts, but it has no line editor, job control on a terminal, traps or
-completion yet. What is missing says `not ported yet`.
+Early work. `bzsh` runs many scripts, but it has no line editor or completion yet.
+What is missing says `not ported yet`.
 
 - `bzsh/`: the program. `shell/` is what it runs: parameters, expansion, execution and builtins.
 - `base/`: options, token bytes, character classes and the syntax tree, ported from zsh.
-- `syntax/`, `pattern/`, `glob/`, `math/`, `text/`, `format/`, `prompt/`, `history/`: parts of zsh that
-  work on their own.
-- `jobs/`: the job table. Scripts use it for background jobs, `wait` and `kill`. It does not control a
-  terminal in `bzsh` yet; `tools/jobcheck/` is a tiny shell that shows it doing so.
+- `syntax/`, `pattern/`, `glob/`, `math/`, `text/`, `format/`, `prompt/`, `history/`,
+  `term/`, `zle/`, `screen/`, `complete/`: parts of zsh that work on their own. `bzsh` does not use the
+  last three yet.
+- `jobs/`: the job table, for scripts and terminals. `tools/jobcheck/` is a tiny shell that tests it.
 - `sys/` (`bzsys`): processes, job control, signals, descriptors and terminals. The rest of the shell
   goes through it and never calls the OS for these directly. `bzsys.c` holds the parts that need C
   headers or run between `fork` and `exec`.

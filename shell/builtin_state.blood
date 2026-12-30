@@ -309,11 +309,18 @@ priv fn show_options(mut sh: Shell, name: [u8], as_commands: bool) needs { bzsys
 /// `set` without arguments.
 priv fn list_params(mut sh: Shell, name: [u8], arrays: bool, only_names: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out: Vec<u8> = []
-    for var in sh.params.names() {
+    for var in all_params(sh) {
+        if !arrays && sh.modules.has_stub('p', var) { out.push_bytes(var); out.push('\n'); continue }
+        sh.freshen(var)
         if sh.params.get(var) is .Some(p) {
             if arrays && !(p.data is .Array { .. }) { continue }
             out.push_bytes(var)
             if !only_names && !p.attrs.hide_value { out.push('='); out.push_bytes(value_text(sh, p, false)) }
+            out.push('\n')
+        } else if computed_param(sh, var) is .Some(p) {
+            if arrays && !(p.data is .Array { .. }) { continue }
+            out.push_bytes(var)
+            if !only_names { out.push('='); out.push_bytes(value_text(sh, p, false)) }
             out.push('\n')
         }
     }
@@ -439,8 +446,8 @@ priv fn run_unset(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<
                 bad = true
                 continue
             }
-            for var in sh.params.names() {
-                if prog.matches(var, sh.env) { any = true; if !forget(mut sh, name, var) { bad = true } }
+            for var in all_params(sh) {
+                if prog.matches(var, sh.env) { any = true; sh.modules.drop_stub('p', var); if !forget(mut sh, name, var) { bad = true } }
             }
         }
         sh.status = if bad || !any { 1 } else { 0 }
@@ -457,6 +464,7 @@ priv fn run_unset(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<
             bad = true
             continue
         }
+        if sh.params.find(var) is .None { let _ = sh.load_param(var) }
         if sh.params.get(var) is .None { continue }
         if !has_index { if !forget(mut sh, name, var) { bad = true }; continue }
         if !unset_part(mut sh, name, a, var, a[open + 1..a.len() - 1]) { bad = true }
@@ -468,6 +476,12 @@ priv fn run_unset(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<
 priv fn unset_part(mut sh: Shell, name: [u8], target: [u8], var: [u8], inside: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let place = whole(var)
     if is_hash(sh, place) {
+        if sh.is_live(var) {
+            let r = try { sh.params.may_change(var)?; Option<Vec<u8>>.None } catch { Refused { message } => .Some(message.clone()) }
+            if r is .Some(m) { sh.fail_with(m); return false }
+            live_unset(mut sh, var, inside)
+            return true
+        }
         let r = try { sh.params.remove_key(var, inside)?; Option<Vec<u8>>.None } catch { Refused { message } => .Some(message.clone()) }
         if r is .Some(m) { sh.fail_with(m); return false }
         return true

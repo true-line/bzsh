@@ -1,0 +1,240 @@
+// What zsh's loadable modules need from the system; `modules.c` has the C side.
+namespace bzsys
+
+// ---- time ----
+
+/// The time zone for everything that shows a local time; `.None` for the system's.
+pub fn set_zone(zone: Option<Vec<u8>>) needs { Files } fails { std.os.Errno } {
+    match zone {
+        .Some(z) => { let _ = Files.set_zone(c_bytes(z)?, 1)? },
+        .None => { let _ = Files.set_zone(b"\0", 0)? },
+    }
+}
+
+/// The language of month names and such. Fails if the system doesn't have it.
+pub fn set_time_locale(name: [u8]) needs { Files } fails { std.os.Errno } {
+    let _ = Files.set_time_locale(c_bytes(name)?)?
+}
+
+/// The same fields as `local_now`, for any time.
+pub fn time_fields(seconds: i64, gmt: bool) -> Vec<i64> needs { Files } fails { std.os.Errno } {
+    let out: Vec<i64> = Vec.filled(9, 0)
+    let _ = Files.time_fields(seconds, if gmt { 1 } else { 0 }, mut out)?
+    out
+}
+
+/// `strftime`. The format ends in NUL. Empty if the result has more than `most` bytes.
+pub fn time_text_in(seconds: i64, gmt: bool, format: [u8], most: u64) -> Vec<u8> needs { Files } {
+    let buf: Vec<u8> = Vec.filled(most + 1, 0)
+    let n = Files.time_text_in(seconds, if gmt { 1 } else { 0 }, format, mut buf)
+    buf.truncate(n.to_u64())
+    buf
+}
+
+/// `strptime`: the time, and how many bytes of `text` it used. Fails if the format doesn't match.
+pub fn parse_time(text: [u8], format: [u8]) -> (i64, u64) needs { Files } fails { std.os.Errno } {
+    let out: Vec<i64> = [0, 0]
+    let _ = Files.parse_time(c_bytes(text)?, c_bytes(format)?, mut out)?
+    (out[0], out[1].to_u64())
+}
+
+/// Seconds since 1970 and nanoseconds.
+pub fn time_now() -> (i64, i64) needs { Files } fails { std.os.Errno } {
+    let out: Vec<i64> = [0, 0]
+    let _ = Files.time_now(0, mut out)?
+    (out[0], out[1])
+}
+
+/// Microseconds on a clock that never goes back.
+pub fn steady_us() -> i64 needs { Files } fails { std.os.Errno } {
+    let out: Vec<i64> = [0, 0]
+    let _ = Files.time_now(1, mut out)?
+    out[0] * 1000000 + out[1] / 1000
+}
+
+pub fn sleep_us(us: i64) needs { Files } fails { std.os.Errno } { let _ = Files.sleep_us(us)? }
+
+// ---- files ----
+
+/// All that `stat` tells, in the order `bzsys_stat_full` in `modules.c` has it.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum StatField { Dev, Ino, Mode, Links, Uid, Gid, Rdev, Size, Atime, AtimeNs, Mtime, MtimeNs, Ctime, CtimeNs, BlockSize, Blocks }
+
+pub struct FullStatus { priv raw: Vec<u64> }
+
+pub fn FullStatus.get(s: FullStatus, f: StatField) -> u64 { s.raw[std.arena.Ordinal.index(f)] }
+
+pub fn stat_full(path: [u8], follow: bool) -> FullStatus needs { Files } fails { std.os.Errno } {
+    let raw: Vec<u64> = Vec.filled(16, 0)
+    let _ = Files.stat_full(c_bytes(path)?, -1, if follow { 1 } else { 0 }, mut raw)?
+    FullStatus { raw }
+}
+
+pub fn stat_fd(fd: i32) -> FullStatus needs { Files } fails { std.os.Errno } {
+    if fd < 0 { fail std.os.Errno { code: std.os.EBADF } }
+    let raw: Vec<u64> = Vec.filled(16, 0)
+    let _ = Files.stat_full(b"\0", fd, 1, mut raw)?
+    FullStatus { raw }
+}
+
+/// Where a symbolic link points.
+pub fn read_link(path: [u8]) -> Vec<u8> needs { Files } fails { std.os.Errno } {
+    let out: Vec<u8> = Vec.filled(4096, 0)
+    let n = Files.read_link(c_bytes(path)?, mut out)?
+    out.truncate(n.to_u64())
+    out
+}
+
+// ---- users ----
+
+/// The name that goes with a user or group number, if there is one.
+pub fn id_name(id: u32, is_group: bool) -> Option<Vec<u8>> needs { Files } {
+    let out: Vec<u8> = Vec.filled(1024, 0)
+    try {
+        let n = Files.id_name(id, if is_group { 1 } else { 0 }, mut out)?
+        out.truncate(n.to_u64())
+        .Some(out)
+    } catch { std.os.Errno { .. } => .None }
+}
+
+/// The groups this process is in, the effective one included.
+pub fn groups() -> Vec<u32> needs { Files } fails { std.os.Errno } {
+    let out: Vec<u32> = Vec.filled(65536, 0)
+    let n = Files.groups(mut out)?
+    out.truncate(n.to_u64())
+    out
+}
+
+/// Every user as `name:directory`.
+pub fn users() -> Vec<Vec<u8>> needs { Files } {
+    let all: Vec<Vec<u8>> = []
+    let one: Vec<u8> = Vec.filled(8192, 0)
+    Files.users_start()
+    while true {
+        let n = Files.users_next(mut one)
+        if n < 0 { break }
+        if n > 0 { all.push(one[..n.to_u64()].to_vec()) }
+    }
+    Files.users_end()
+    all
+}
+
+pub fn ppid() -> i32 needs { Files } { Files.ppid() }
+
+/// In the order `modules.c` numbers them.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Id { User, EffectiveUser, Group, EffectiveGroup }
+
+pub fn id(which: Id) -> i64 needs { Files } { Files.id(std.arena.Ordinal.index(which).to_i32()) }
+
+/// Fails with `EINVAL` for a number no id can have, where C would cut it down, perhaps to root's.
+pub fn set_id(which: Id, id: i64) needs { Files } fails { std.os.Errno } {
+    let _ = Files.set_id(std.arena.Ordinal.index(which).to_i32(), id)?
+}
+
+/// Where `become_user` stopped.
+@derive(Copy, Eq, Show)
+pub enum UserStep { Done, Group, User }
+
+/// Changes to a user with their groups. Gives the step that failed and its error. An unknown user, or the
+/// one that runs already, changes nothing.
+pub fn become_user(name: [u8]) -> (UserStep, i32) needs { Files } fails { std.os.Errno } {
+    // The group's error is positive, the user's negative.
+    let r = Files.become_user(c_bytes(name)?)
+    if r == 0 { (.Done, 0) } else if r > 0 { (.Group, r) } else { (.User, -r) }
+}
+
+/// Starts `next_random` from a seed, or from one nobody can guess.
+pub fn seed_random(seed: Option<i64>) needs { Files } {
+    match seed { .Some(n) => { Files.seed_random(n, 0) }, .None => { Files.seed_random(0, 1) } }
+}
+
+/// The C library's own sequence, 0 to 32767, so that scripts get what zsh gives them for a seed.
+pub fn next_random() -> i64 needs { Files } { Files.next_random() }
+
+/// What `$CPUTYPE`, `$MACHTYPE`, `$OSTYPE` and `$VENDOR` say, in the order `modules.c` numbers them.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Fact { Cpu, Machine, System, Vendor }
+
+pub fn fact(which: Fact) -> Vec<u8> needs { Files } {
+    let out: Vec<u8> = Vec.filled(256, 0)
+    let n = Files.fact(std.arena.Ordinal.index(which).to_i32(), mut out) catch { std.os.Errno { .. } => return b"unknown".to_vec() }
+    out.truncate(n.to_u64())
+    out
+}
+
+/// Seconds since anything was typed at the terminal; -1 without one.
+pub fn tty_idle() -> i64 needs { Files } { Files.tty_idle() }
+
+// ---- descriptors ----
+
+/// In the order of the bits that `bzsys_sys_open` in `modules.c` takes.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum OpenBit { Write, ReadWrite, Append, CloseOnExec, NoFollow, Sync, NoAtime, NonBlock, Exclusive, Create, Truncate }
+
+/// macOS has no such flag.
+pub fn has_noatime() -> bool needs { Files } { Files.has_noatime() == 1 }
+
+/// `open` with exactly these flags, on the lowest free descriptor.
+pub fn sys_open(path: [u8], bits: [OpenBit], mode: i32) -> i32 needs { Files } fails { std.os.Errno } {
+    let all: i32 = 0
+    for b in bits { all = all | (1 << std.arena.Ordinal.index(b).to_i32()) }
+    Files.sys_open(c_bytes(path)?, all, mode)?
+}
+
+/// Moves to `to` from the start (0), the current place (1) or the end (2). Returns the new place.
+pub fn seek_to(fd: i32, to: i64, whence: i32) -> i64 needs { Files } fails { std.os.Errno } { Files.seek_to(fd, to, whence)? }
+
+pub fn close_on_exec(fd: i32, on: bool) needs { Files } fails { std.os.Errno } { let _ = Files.close_on_exec(fd, if on { 1 } else { 0 })? }
+
+@derive(Copy, Eq)
+pub enum Lock { Shared, Exclusive }
+
+/// Locks a whole file. Without `wait` it fails with `EAGAIN` or `EACCES` if another process has it.
+pub fn lock_file(fd: i32, how: Lock, wait: bool) needs { Files } fails { std.os.Errno } {
+    let _ = Files.lock_file(fd, if how == .Shared { 1 } else { 0 }, if wait { 1 } else { 0 })?
+}
+
+/// One `write(2)`: how much of `bytes` went out.
+pub fn write_some(fd: i32, bytes: [u8]) -> u64 needs { Posix } fails { std.os.Errno } { Posix.write(fd, bytes)?.to_u64() }
+
+/// Waits until one of several descriptors is ready, for `ms` milliseconds or, if that is negative,
+/// for ever. Each descriptor comes with what to wait for (1 to read, 2 to write, 4 for exceptions),
+/// which becomes what it is ready for. Returns how many are ready.
+pub fn wait_many(mut items: [i64], ms: i64) -> i32 needs { Files } fails { std.os.Errno } { Files.wait_many(mut items, ms)? }
+
+// ---- errors ----
+
+/// The names of the error numbers from 1 on, such as `EPERM`; `E41` where there is none.
+pub fn error_names() -> Vec<Vec<u8>> needs { Files } {
+    let out: Vec<Vec<u8>> = []
+    for code in 1..=Files.error_count() {
+        let name: Vec<u8> = Vec.filled(32, 0)
+        let n = try { Files.error_name(code, mut name)? } catch { std.os.Errno { .. } => -1 }
+        if n < 0 { out.push(std.bytes.of_str("E$code")) } else {
+            name.truncate(n.to_u64())
+            out.push(move name)
+        }
+    }
+    out
+}
+
+// ---- arithmetic ----
+
+/// One of the C library's functions, by the number that `bzsys_math` in `modules.c` gives it.
+pub fn math_call(which: i32, a: f64, b: f64, n: i64) -> f64 needs { Files } { Files.math(which, a, b, n) }
+
+pub fn ilogb(a: f64) -> i64 needs { Files } { Files.ilogb(a) }
+
+/// The sign of the last gamma function's result.
+pub fn signgam() -> i64 needs { Files } { Files.signgam() }
+
+/// `erand48`: a number from 0 up to 1. `seed` is three 16-bit numbers, which step on.
+pub fn rand48(mut seed: [i64]) -> f64 needs { Files } { Files.rand48(mut seed) }
+
+/// A seed for `rand48` that nobody can guess.
+pub fn fresh_seed() -> Vec<i64> needs { Files } {
+    let out: Vec<i64> = [0, 0, 0]
+    Files.fresh_seed(mut out)
+    out
+}

@@ -1,0 +1,312 @@
+// Ported from the first half of `zrefresh` in zsh 5.9 `Src/Zle/zle_refresh.c`, and from `nextline`,
+// `snextline` and `addmultiword`. See LICENSE-zsh.
+namespace screen
+
+/// `struct rparams`: where the next character goes.
+@derive(Copy)
+priv struct Pen {
+    row: u64,
+    col: u64,
+    /// How many more lines the text may scroll by.
+    can_scroll: u64,
+    cursor_row: Option<u64>,
+    cursor_col: u64,
+    /// The first line of the status text.
+    status_row: u64,
+    /// The status text itself doesn't fit.
+    more_status: bool,
+}
+
+/// Fills `new` with the text, and returns the row and column of the cursor.
+priv fn lay_out(mut s: Screen, special: u64, f: Frame, cursor: u64) -> (u64, u64) {
+    let p = Pen { row: 0, col: s.left_width, can_scroll: 0, cursor_row: .None, cursor_col: 0, status_row: 0, more_status: false }
+    open_row(mut s.new[0], s.columns)
+    let text = std.mem.take(mut s.text)
+    let done = lay_text(mut s, mut p, text, special, f.combining, cursor)
+    if done == cursor {
+        p.cursor_row = .Some(p.row)
+        p.cursor_col = p.col
+        if p.col == s.columns {
+            let _ = next_line(mut s, mut p, true)
+            s.new[p.row][p.col] = END
+            p.cursor_col = 0
+            p.cursor_row = .Some(p.row)
+        }
+    }
+    if done != text.len() { s.more_below = true }
+    s.text = text
+    if f.status is .Some(status) { lay_status(mut s, mut p, status, special) }
+    s.new[p.row][p.col] = END
+    if s.more_below {
+        let last = if f.status is .Some(_) { p.status_row } else { s.height }
+        let tail = [Cell { ch: ' ' }, Cell { ch: '<' }, Cell { ch: '.' }, Cell { ch: '.' }, Cell { ch: '.' }, Cell { ch: '.' }]
+        cut_row(mut s.new[last - 1], s.columns, tail, [Cell { ch: ' ' }])
+    }
+    if p.more_status {
+        let tail = [Cell { ch: ' ' }, Cell { ch: '<' }, Cell { ch: '.' }, Cell { ch: '.' }, Cell { ch: '.' }, Cell { ch: '.' }]
+        cut_row(mut s.new[p.status_row], s.columns, tail, [Cell { ch: '>' }, Cell { ch: ' ' }])
+    }
+    s.lines = p.row + 1
+    for i in s.lines..s.height { s.new[i].clear() }
+    (p.cursor_row ?? 0, p.cursor_col)
+}
+
+/// Puts `first` and `last` at the end of a row, to say that there is more. A wide character that
+/// would be cut in two goes, and dots take its place.
+priv fn cut_row(mut row: Vec<Cell>, columns: u64, first: [Cell], last: [Cell]) {
+    open_row(mut row, columns)
+    let at = columns.saturating_sub(first.len() + last.len())
+    let used = std.num.min(width(row), at)
+    if used < at {
+        for i in used..at { row[i] = SPACE }
+        row[at] = END
+    }
+    let dots: u64 = 0
+    while at > 0 && row[at].ch == WIDE {
+        at = at - 1
+        dots = dots + 1
+    }
+    for c in first { set_cell(mut row, columns, mut at, c) }
+    // zsh puts the dots after the space at the end of the text's mark, but inside the status one.
+    if last.len() > 1 { for _ in 0..dots { set_cell(mut row, columns, mut at, Cell { ch: '.' }) } }
+    for c in last { set_cell(mut row, columns, mut at, c) }
+    if last.len() == 1 { for _ in 0..dots { set_cell(mut row, columns, mut at, Cell { ch: '.' }) } }
+    row[columns] = END
+    row[columns + 1] = END
+}
+
+priv fn set_cell(mut row: Vec<Cell>, columns: u64, mut at: u64, c: Cell) {
+    if at < columns { row[at] = c }
+    at = at + 1
+}
+
+/// Lays out characters until the screen is full. Returns how many it got through.
+priv fn lay_text(mut s: Screen, mut p: Pen, text: [u32], special: u64, combining: bool, cursor: u64) -> u64 {
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        let (on, off) = s.paint[i]
+        let (all_on, all_off) = special_attr(special, on)
+        if i == cursor {
+            p.cursor_row = .Some(p.row)
+            p.cursor_col = p.col
+        }
+        let took: u64 = 1
+        let columns = if c < BAD_BYTE { prompt.char_width(c) ?? 0 } else { 0 }
+        if c == '\n' {
+            if !next_line(mut s, mut p, false) { return i }
+        } else if c == '\t' {
+            if (p.col | 7) + 1 >= s.columns {
+                if !next_line(mut s, mut p, true) { return i }
+            } else {
+                add(mut s, mut p, ' ', on)
+                while p.col & 7 != 0 { add(mut s, mut p, ' ', on) }
+                add_off(mut s, p, off)
+            }
+        } else if columns > 0 && !is_control(c) {
+            if columns > s.columns - p.col {
+                while p.col < s.columns { add(mut s, mut p, ' ', all_on) }
+                add_off(mut s, p, all_off)
+                if !next_line(mut s, mut p, true) { return i }
+                if i == cursor {
+                    p.cursor_row = .Some(p.row)
+                    p.cursor_col = p.col
+                }
+            }
+            if combining { took = glyph_len(text, i) }
+            if cursor > i && cursor < i + took {
+                p.cursor_row = .Some(p.row)
+                p.cursor_col = p.col
+            }
+            if columns > s.columns - p.col {
+                add(mut s, mut p, '?', all_on | all_off)
+            } else {
+                add_glyph(mut s, mut p, text[i..i + took], columns, on | off)
+            }
+        } else if is_control(c) {
+            add(mut s, mut p, '^', all_on)
+            if p.col == s.columns {
+                add_off(mut s, p, all_off)
+                if !next_line(mut s, mut p, true) { return i }
+            }
+            add(mut s, mut p, control_letter(c), all_on | all_off)
+        } else {
+            let shown = number_text(c)
+            for j in 0..shown.len() {
+                add(mut s, mut p, shown[j].to_u32(), all_on)
+                if j + 1 == shown.len() || p.col == s.columns { add_off(mut s, p, all_off) }
+                if p.col == s.columns && !next_line(mut s, mut p, true) { return i }
+            }
+        }
+        if p.col == s.columns && !next_line(mut s, mut p, true) { return i }
+        i = i + took
+    }
+    i
+}
+
+/// The attributes for something shown in place of a character.
+priv fn special_attr(special: u64, on: u64) -> (u64, u64) {
+    let all = if special & (attr.FG | attr.BG) != 0 { special | (on & ~attr.COLOR) } else { special | on }
+    (all, attr.undo(all))
+}
+
+@inline
+priv fn add(mut s: Screen, mut p: Pen, ch: u32, bits: u64) {
+    s.new[p.row][p.col] = Cell { ch, attr: bits }
+    p.col = p.col + 1
+}
+
+/// Turns attributes off after the last character.
+priv fn add_off(mut s: Screen, p: Pen, off: u64) {
+    if p.col > 0 { s.new[p.row][p.col - 1].attr = s.new[p.row][p.col - 1].attr | off }
+}
+
+priv fn add_glyph(mut s: Screen, mut p: Pen, text: [u32], columns: u64, bits: u64) {
+    let c = glyph_cell(mut s, text, bits)
+    s.new[p.row][p.col] = c
+    p.col = p.col + 1
+    for _ in 1..columns { add(mut s, mut p, WIDE, bits) }
+}
+
+/// The cell for a character with its combining ones.
+priv fn glyph_cell(mut s: Screen, text: [u32], bits: u64) -> Cell {
+    if text.len() == 1 { return Cell { ch: text[0], attr: bits } }
+    let key = text.to_vec()
+    if s.glyph_index.lookup(key) is .Some(at) { return Cell { ch: at, attr: bits | attr.GLYPH } }
+    let at = s.glyphs.len().to_u32()
+    s.glyphs.push(text.len().to_u32())
+    s.glyphs.append_copy(key)
+    s.glyph_index.insert(key, at)
+    Cell { ch: at, attr: bits | attr.GLYPH }
+}
+
+/// How many characters are drawn together with the one at `i`.
+priv fn glyph_len(text: [u32], i: u64) -> u64 {
+    if is_space(text[i]) { return 1 }
+    let n: u64 = 1
+    while i + n < text.len() && text[i + n] != 0 && prompt.char_width(text[i + n]) == .Some(0) { n = n + 1 }
+    n
+}
+
+/// Spaces that nothing combines with, as in C's `iswspace`.
+priv fn is_space(c: u32) -> bool {
+    c == ' ' || c == 0x1680 || (c >= 0x2000 && c <= 0x200a && c != 0x2007) || c == 0x205f || c == 0x3000
+}
+
+priv fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c < 160) }
+
+/// The letter after `^`.
+priv fn control_letter(c: u32) -> u32 { if c & ~0x80u32 > 31 { '?' } else { c | '@' } }
+
+/// `<ff>` for a bad byte, and `<200b>` or `<000e0001>` for a character that can't be shown.
+priv fn number_text(c: u32) -> Vec<u8> {
+    let out: Vec<u8> = b"<"
+    if c >= BAD_BYTE {
+        out.push_hex((c - BAD_BYTE).to_u64(), 2, .Lower)
+    } else {
+        out.push_hex(c.to_u64(), if c > 0xffff { 8 } else { 4 }, .Lower)
+    }
+    out.push('>')
+    out
+}
+
+/// Goes to the next line, scrolling if it must. False if the rest doesn't fit.
+priv fn next_line(mut s: Screen, mut p: Pen, wrapped: bool) -> bool {
+    s.new[p.row][s.columns + 1] = if wrapped { Cell { ch: 10 } } else { END }
+    s.new[p.row][p.col] = END
+    if p.row != s.height - 1 {
+        p.row = p.row + 1
+    } else {
+        if p.can_scroll == 0 {
+            if p.cursor_row is .Some(row) {
+                if row != s.height - 1 && (s.scrolls + 1 != s.old_scrolls || row <= s.height / 2) { return false }
+            }
+            s.scrolls = s.scrolls + 1
+            p.can_scroll = std.num.max(s.height / 2, 1)
+        }
+        p.can_scroll = p.can_scroll - 1
+        scroll(mut s, 0)
+        cursor_up(mut p)
+    }
+    open_row(mut s.new[p.row], s.columns)
+    p.col = 0
+    true
+}
+
+priv fn cursor_up(mut p: Pen) {
+    if p.cursor_row is .Some(row) { p.cursor_row = if row > 0 { .Some(row - 1) } else { .None } }
+}
+
+/// Moves the lines below `from` up by one. The one at `from` goes to the bottom, to be used again.
+priv fn scroll(mut s: Screen, from: u64) {
+    for i in from..s.height - 1 { s.new.swap(i, i + 1) }
+    if from == 0 { s.more_above = true }
+}
+
+/// The same for the status text, which takes room from the main text.
+priv fn next_status_line(mut s: Screen, mut p: Pen) {
+    s.new[p.row][p.col] = END
+    let cursor = p.cursor_row ?? 0
+    if p.row != s.height - 1 {
+        p.row = p.row + 1
+    } else if p.status_row > p.row {
+        p.status_row = p.status_row - 1
+        if cursor > 1 {
+            scroll(mut s, 0)
+            cursor_up(mut p)
+        } else {
+            s.more_below = true
+        }
+    } else if p.status_row > 2 && cursor > 1 {
+        p.status_row = p.status_row - 1
+        if p.status_row <= cursor {
+            scroll(mut s, 0)
+            cursor_up(mut p)
+        } else {
+            scroll(mut s, p.status_row)
+            s.more_below = true
+        }
+    } else {
+        p.more_status = true
+        scroll(mut s, p.status_row + 1)
+    }
+    open_row(mut s.new[p.row], s.columns)
+    p.col = 0
+}
+
+priv fn lay_status(mut s: Screen, mut p: Pen, text: [u32], special: u64) {
+    let off = attr.undo(special)
+    p.status_row = p.row + 1
+    s.new[p.row][s.columns + 1] = END
+    next_status_line(mut s, mut p)
+    for c in text {
+        let columns = if c < BAD_BYTE { prompt.char_width(c) ?? 0 } else { 0 }
+        if is_control(c) {
+            add(mut s, mut p, '^', special)
+            if p.col == s.columns { wrap_status(mut s, mut p) }
+            add(mut s, mut p, control_letter(c), special | off)
+        } else if columns > 0 {
+            if columns > s.columns - p.col {
+                while p.col < s.columns { add(mut s, mut p, ' ', 0) }
+                wrap_status(mut s, mut p)
+            }
+            if columns > s.columns - p.col {
+                add(mut s, mut p, '?', special | off)
+            } else {
+                add_glyph(mut s, mut p, [c], columns, 0)
+            }
+        } else {
+            // zsh sends these as they are, and then loses count of the columns.
+            for b in number_text(c) {
+                add(mut s, mut p, b.to_u32(), special | off)
+                if p.col == s.columns { wrap_status(mut s, mut p) }
+            }
+        }
+        if p.col == s.columns { wrap_status(mut s, mut p) }
+    }
+}
+
+priv fn wrap_status(mut s: Screen, mut p: Pen) {
+    s.new[p.row][s.columns + 1] = Cell { ch: 10 }
+    next_status_line(mut s, mut p)
+}
