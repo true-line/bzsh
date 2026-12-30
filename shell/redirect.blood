@@ -249,6 +249,10 @@ priv fn redirect_to(mut sh: Shell, r: base.ast.Redirect, given: base.ast.Op, wor
         }
         op = .ErrWrite
     }
+    if sh.options.is_on(.Restricted) && !(op is .Read | .HereString) {
+        sh.warn("writing redirection not allowed in restricted mode")
+        return false
+    }
     let clobber = sh.options.is_on(.Clobber)
     try {
         let fd: i32 = match op {

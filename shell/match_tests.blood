@@ -1,0 +1,55 @@
+// What zsh 5.9 prints for each script.
+namespace shell
+
+/// Runs a script that puts what it has to say in `out`. Gives that, `=` and the last status.
+priv fn said(script: str) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let sh = Shell.new("zsh", base.Options.new(.Zsh))
+    let p = syntax.parse(std.bytes.of_str(script), sh.names, sh.options, 1) catch { syntax.SyntaxError { .. } => {
+        let _ = move sh.close()
+        return "syntax error"
+    } }
+    sh.run(p, false)
+    let out = match sh.params.get(b"out") { .Some(x) => std.text.from_utf8_lossy(base.tok.unmetafy(x.text())), .None => "" }
+    let status = move sh.close()
+    "$out=$status"
+}
+
+test "regular expressions in conditions" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert said(r#"[[ xadb =~ 'a(d)b(x)?' ]]; out="$MATCH $MBEGIN $MEND $#match $mbegin $mend""#) == "adb 2 4 2 3 -1 3 -1=0"
+        assert said(r#"setopt ksharrays; [[ xab =~ 'a(b)' ]]; out="$MATCH $MBEGIN $MEND ${mbegin[0]}""#) == "ab 1 2 2=0"
+        assert said(r#"setopt bashrematch; [[ abc =~ '(b)c' ]]; out="$BASH_REMATCH $MATCH""#) == "bc b =0"
+        assert said(r#"[[ aBc =~ b ]]; out=$?; setopt nocasematch; [[ aBc =~ b ]]; out+=$?$MATCH"#) == "10B=0"
+        // Quoting doesn't make the expression literal.
+        assert said(r#"[[ axb =~ "a.b" ]]; out=$?"#) == "0=0"
+        // A bad expression is only false.
+        assert said(r#"[[ a =~ '(' ]] 2>/dev/null; out=$?"#) == "1=0"
+    }
+}
+
+test "conditions that make no sense stop the command" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert said(r#"x='(b'; { [[ a = $~x ]]; out=no } 2>/dev/null"#) == "=2"
+        assert said("{ [[ 1 -eq 1/0 ]]; out=no } 2>/dev/null") == "=1"
+        assert said(r#"[[ -o nosuchoption ]] 2>/dev/null; out=$?"#) == "3=0"
+    }
+}
+
+test "histsubstpattern" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let on = "setopt histsubstpattern extendedglob; s=foobarfoo; "
+        for (what, want) in [
+            ("s/o#/X/", "Xfoobarfoo"), ("gs/o/X/", "fXXbarfXX"), ("s/#foo/X/", "Xbarfoo"), ("s/%foo/X/", "foobarX"),
+            ("s/#%foo*/X/", "X"), ("s/o*/[&]/", "f[&]"), (r"s/(#m)b/<$MATCH>/", "foo<b>arfoo"),
+            (r"gs/(#b)(o)/$mbegin/", "f23barf89"), ("s/zz/y/", "foobarfoo"),
+        ] { assert said("${on}out=$${s:$what}") == "$want=0" }
+    }
+}
+
+test "parts of parameters with -v" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let set = "s=abc a=(x y); typeset -A h; h=(k v); "
+        for name in ["s", "a", "a[2]", "a[-2]", "h", "h[k]", "h[(r)v]"] { assert said("$set[[ -v $name ]]") == "=0" }
+        for name in ["s[1]", "a[3]", "a[2,3]", "a[@]", "h[z]", "h[(r)z]", "none"] { assert said("$set[[ -v $name ]]") == "=1" }
+    }
+}

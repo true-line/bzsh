@@ -831,8 +831,8 @@ priv fn match_value(mut sh: Shell, body: [u8], colon: bool, f: Flags, mut w: Wor
         }
         let m = pattern.Matcher.new()
         if w.list != 0 {
-            for k in 0..w.items.len() { if !replace_in(mut sh, mut m, p, mut w.items[k], look, n, fixed) { return false } }
-        } else if !replace_in(mut sh, mut m, p, mut w.text, look, n, fixed) { return false }
+            for k in 0..w.items.len() { if replace_in(mut sh, mut m, p, mut w.items[k], look, n, fixed) is .None { return false } }
+        } else if replace_in(mut sh, mut m, p, mut w.text, look, n, fixed) is .None { return false }
         if !f.extended { sh.keep(ready, move p) }
         return true
     }
@@ -864,23 +864,24 @@ priv fn is_marked(s: [u8]) -> bool {
 }
 
 /// `fixed` is the replacement if it is the same for each match, otherwise `new` is expanded.
-priv fn replace_in(mut sh: Shell, mut m: pattern.Matcher, p: pattern.Prog, mut text: Vec<u8>, look: pattern.Look, new: [u8], fixed: Option<Vec<u8>>) -> bool
+/// Tells whether anything matched; `.None` after an error.
+priv fn replace_in(mut sh: Shell, mut m: pattern.Matcher, p: pattern.Prog, mut text: Vec<u8>, look: pattern.Look, new: [u8], fixed: Option<Vec<u8>>) -> Option<bool>
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let raw = base.tok.unmetafy(base.tok.untokenize(text))
     let hits = m.find(p, raw, look, sh.env)
-    if hits.len() == 0 { return true }
+    if hits.len() == 0 { return .Some(false) }
     if fixed is .Some(with) {
         text = base.tok.metafy(pattern.replace(raw, hits, [with.clone()]))
-        return true
+        return .Some(true)
     }
     let each: Vec<Vec<u8>> = []
     for h in hits {
         sh.set_match(p, raw, h)
-        let .Some(with) = sh.expand_text(new) else { return false }
+        let .Some(with) = sh.expand_text(new) else { return .None }
         each.push(base.tok.unmetafy(with))
     }
     text = base.tok.metafy(pattern.replace(raw, hits, each))
-    true
+    .Some(true)
 }
 
 /// `${x:^y}`, `${x:^^y}`, `${x:|y}` and `${x:*y}`.
@@ -1010,7 +1011,7 @@ priv fn rest_modifiers(mut sh: Shell, body: [u8], from: u64, mut w: Work) -> boo
     if !modify(mut sh, s, mut at, true, mut w) { return false }
     if at < s.len() {
         if at + 1 < s.len() && s[at] == ':' { sh.fail_with(joined("unrecognized modifier `", [base.tok.typed(s[at + 1]), '\''])) }
-        else { sh.fail_with("bad substitution") }
+        else { sh.fail_with("unrecognized modifier") }
         return false
     }
     true
