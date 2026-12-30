@@ -38,6 +38,35 @@ test "restricted mode can't be left" {
     }
 }
 
+test "what restricted mode refuses" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert base.is_restricted_name(b"rzsh") && !base.is_restricted_name(b"bzsh") && !base.is_restricted_name(b"")
+        for (code, says) in [
+            ("PATH=/x ls", "zsh:1: PATH: restricted"),
+            ("PATH=/x command ls", "zsh:1: PATH: restricted"),
+            ("SHELL=/x", "zsh:1: SHELL: restricted"),
+            ("HISTFILE=/x", "zsh:1: HISTFILE: restricted"),
+            ("LD_PRELOAD=/x ls", "zsh:1: LD_PRELOAD: restricted"),
+            ("f() { local HISTFILE=x; print no }; f", "f:local: HISTFILE: restricted"),
+            // zsh allows this one.
+            ("f() { local -h PATH=/x; print no }; f", "f:local: PATH: restricted"),
+        ] { assert output("setopt restricted; $code; print no")? == "$says\n=1" }
+        assert output("setopt restricted; ARGV0=x sh -c 'echo $$0'; export ARGV0=x; sh -c 'echo $$0'")? == "sh\nsh\n=0"
+        // zsh allows these, which can write any file.
+        assert output("setopt restricted; fc -p /tmp/x; fc -W /tmp/x; fc -A /tmp/x; zcompile /tmp/x; print $$?; zmodload zsh/files; zmodload -F zsh/system b:sysopen; print $$?; zmodload zsh/stat; print $$?")? ==
+            "zsh:fc:1: restricted\nzsh:fc:1: restricted\nzsh:fc:1: restricted\nzsh:zcompile:1: restricted\n1\nzsh:1: zsh/files: restricted\nzsh:1: zsh/system: restricted\n1\n0\n=0"
+    }
+}
+
+test "a user that doesn't exist" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        // zsh goes on as root.
+        let want = if bzsys.effective_user() == 0 { "zsh:1: failed to change user ID: no such user\n=1" } else { "on\n=0" }
+        assert output("USERNAME=no-such-user; print on")? == want
+        assert output("USERNAME=no-such-user sh -c 'echo on'")? == want
+    }
+}
+
 test "rights that were given up don't come back" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         assert output("setopt privileged; f() { setopt localoptions noprivileged }; f; [[ -o privileged ]]; print $$?")? == "1\n=0"

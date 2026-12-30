@@ -11,6 +11,37 @@ priv fn in_empty_dir(script: str) -> str needs { bzsys.Posix, bzsys.Files, bzsys
     output("(cd $dir; $script)")?
 }
 
+test "whose compiled files count" {
+    assert is_trusted_owner(0, 501, 502)
+    assert is_trusted_owner(501, 501, 502)
+    assert is_trusted_owner(502, 0, 502)
+    assert !is_trusted_owner(503, 501, 502)
+    assert !is_trusted_owner(503, 0, 0)
+}
+
+// zsh changes what the link in the tree points to.
+test "chmod -R and chown -R leave what links in a tree point to alone" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {
+        let start = "zmodload zsh/files zsh/stat; mkdir t; print >out; print >t/in; zf_chmod 600 out t/in; ln -s ../out t/l; ln -s nowhere t/gone"
+        assert in_empty_dir("$start; zf_chmod -R 700 t; print $$?; zf_chmod -Rs 700 t; print $$?; zstat -s +mode t t/in out")? == "0\n0\nt drwx------\nt/in -rwx------\nout -rw-------\n=0"
+        assert in_empty_dir("$start; zf_chown -R $$UID t; print $$?; zf_chown -Rh $$UID t; print $$?; zf_chmod -R 640 t/l; zstat -s +mode out")? == "0\n0\n-rw-r-----\n=0"
+    }
+}
+
+test "an empty file may be written without clobber" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {
+        assert in_empty_dir("setopt noclobber clobberempty; print >|full; : >|e; ln -s e l; print 1 >l; cat e; print 2 >e; print 3 >full; cat e; print 4 >new; cat new; print 5 >/dev/null; print $$?; unsetopt clobberempty; : >|e; print 6 >e")? ==
+            "1\nzsh:1: file exists: e\nzsh:1: file exists: full\n1\n4\n0\nzsh:1: file exists: e\n=1"
+    }
+}
+
+// zsh would try for ever.
+test "a history lock that can't be removed" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {
+        assert in_empty_dir("print one >h; mkdir h.LOCK; touch -t 200001010000 h.LOCK; fc -R h 2>/dev/null; print $$?; fc -l 1")? == "0\n    1  one\n=0"
+    }
+}
+
 test "zcompile and what it lists" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {
         assert in_empty_dir("print 'print hi $$1; return 3' >a; zcompile a; print bad >a; touch -t 200101010000 a; . ./a x; print $$?; zcompile -t a; zcompile -t a b; print $$?")? ==

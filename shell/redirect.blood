@@ -348,13 +348,7 @@ priv fn open(path: [u8], how: bzsys.Open) -> i32 needs { bzsys.Posix, bzsys.File
 /// For `>`. Without `clobber` an empty file may still count as new. (C: `clobber_open`)
 priv fn open_new(sh: Shell, path: [u8]) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
     if sh.options.is_on(.Clobber) { return open(path, .Truncate)? }
-    try { open(path, .Fresh)? } catch { std.os.Errno { code } => {
-        if code == std.os.EEXIST && sh.options.is_on(.ClobberEmpty) {
-            let info = bzsys.file_info(base.tok.unmetafy(path), true)?
-            if info.size == 0 && info.mode & 0xf000 == 0x8000 { return open(path, .Truncate)? }
-        }
-        fail std.os.Errno { code }
-    } }
+    open(path, if sh.options.is_on(.ClobberEmpty) { .FreshOrEmpty } else { .Fresh })?
 }
 
 // ---- process substitution ----

@@ -144,8 +144,8 @@ pub fn set_id(which: Id, id: i64) needs { Files } fails { std.os.Errno } {
 @derive(Copy, Eq, Show)
 pub enum UserStep { Done, Group, User }
 
-/// Changes to a user with their groups. Gives the step that failed and its error. An unknown user, or the
-/// one that runs already, changes nothing.
+/// Changes to a user with their groups. Gives the step that failed and its error. The one that
+/// runs already changes nothing, and nor does an unknown one unless this is root.
 pub fn become_user(name: [u8]) -> (UserStep, i32) needs { Files } fails { std.os.Errno } {
     // The group's error is positive, the user's negative.
     let r = Files.become_user(c_bytes(name)?)

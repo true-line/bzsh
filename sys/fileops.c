@@ -69,8 +69,8 @@ int bzsys_remove_at(int at, const char *path, int dir) {
     return unlinkat(from(at), path, dir ? AT_REMOVEDIR : 0);
 }
 
-int bzsys_chmod_at(int at, const char *path, int64_t mode) {
-    return fchmodat(from(at), path, (mode_t)mode, 0);
+int bzsys_chmod_at(int at, const char *path, int64_t mode, int follow) {
+    return fchmodat(from(at), path, (mode_t)mode, follow ? 0 : AT_SYMLINK_NOFOLLOW);
 }
 
 /* An id of -1 stays as it is. */

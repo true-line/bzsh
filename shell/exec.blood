@@ -1206,6 +1206,10 @@ priv fn own_values(mut sh: Shell, assigns: Vec<base.ast.Assign>) -> Map<Vec<u8>,
             let text = expand_assigned(mut sh, word) ?? []
             if sh.traces() { trace_assign(mut sh, a.name, a.append, .Text { text: text.clone() }) }
             if a.append && sh.params.get(a.name) is .Some(p) { text = joined(p.text(), text) }
+            if sh.params.restricted {
+                let refused: Option<Vec<u8>> = try { sh.params.may_change(a.name)?; .None } catch { Refused { message } => .Some(message) }
+                if refused is .Some(m) { sh.fail_with(m); return own }
+            }
             own.insert(a.name.clone(), move text)
         }
     }
@@ -1271,7 +1275,8 @@ priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, la
         return
     }
     let first: Option<Vec<u8>> = own.get_cloned(b"ARGV0".to_vec())
-    if first is .None && sh.params.get("ARGV0") is .Some(p) && p.attrs.exported { first = .Some(p.text()) }
+    if sh.options.is_on(.Restricted) { first = .None }
+    else if first is .None && sh.params.get("ARGV0") is .Some(p) && p.attrs.exported { first = .Some(p.text()) }
     let has_slash = std.bytes.find_byte(name, 0, name.len(), '/') < name.len()
     // What the last directory that has the file said, if none of them could run it.
     let problem: Option<i32> = .None

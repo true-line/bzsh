@@ -48,6 +48,10 @@ priv const LOADS_ITSELF: [str; 13] = ["zsh/compctl", "zsh/complete", "zsh/comput
 
 priv const PARAMETER_FEATURES: str = "p:aliases p:builtins p:commands p:dirstack p:dis_aliases p:dis_builtins p:dis_functions p:dis_functions_source p:dis_galiases p:dis_patchars p:dis_reswords p:dis_saliases p:funcfiletrace p:funcsourcetrace p:funcstack p:functions p:functions_source p:functrace p:galiases p:history p:historywords p:jobdirs p:jobstates p:jobtexts p:modules p:nameddirs p:options p:parameters p:patchars p:reswords p:saliases p:userdirs p:usergroups"
 
+/// Modules that can write any file or connect anywhere, which restricted mode is there to prevent. zsh
+/// loads them all the same.
+priv const NOT_RESTRICTED: [str; 7] = ["zsh/attr", "zsh/files", "zsh/mapfile", "zsh/net/socket", "zsh/net/tcp", "zsh/system", "zsh/zftp"]
+
 /// What is known about a module, loaded or not.
 priv struct Module {
     loaded: bool = false,
@@ -220,6 +224,10 @@ priv fn is_module_name(name: [u8]) -> bool {
 /// 0, 1 when it failed, or 2 when some features could not be added. (C: `require_module`)
 priv fn require(mut sh: Shell, name: [u8], wishes: Option<Vec<Wish>>, silent: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let (real, _) = sh.modules.find(name)
+    if sh.options.is_on(.Restricted) && NOT_RESTRICTED.any(|m| std.bytes.of_str(m) == real) {
+        if !silent { sh.warn(joined(real, ": restricted")) }
+        return 1
+    }
     if sh.modules.is_loaded(real) { return set_features(mut sh, real, wishes, false, false) }
     load(mut sh, real, wishes, silent)
 }

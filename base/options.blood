@@ -523,6 +523,9 @@ pub fn Emulation.from_name(name: [u8]) -> Emulation {
     }
 }
 
+/// Whether a program called `name` is restricted from the start.
+pub fn is_restricted_name(name: [u8]) -> bool { name.len() > 0 && name[0] == 'r' }
+
 /// The state of every option, and the emulation that chose the defaults.
 /// Checks such as "`interactive` cannot change" belong to the caller.
 pub struct Options {

@@ -452,12 +452,15 @@ int bzsys_set_id(int which, int64_t id) {
 /* 0, the errno of the group that couldn't be set, or that of the user, negative. */
 int bzsys_become_user(const char *name) {
     struct passwd *p = getpwnam(name);
-    if (!p || p->pw_uid == getuid()) return 0;
+    if (!p) return geteuid() == 0 ? -ENOENT : 0;
     uid_t uid = p->pw_uid;
     gid_t gid = p->pw_gid;
-    initgroups(name, gid);
+    if (uid == getuid() && uid == geteuid()) return 0;
+    /* Only root can, and must, change its groups. */
+    if (initgroups(name, gid) && geteuid() == 0) return errno;
     if (setgid(gid)) return errno;
     if (setuid(uid)) return -errno;
+    if (getuid() != uid || geteuid() != uid) return -EPERM;
     return 0;
 }
 

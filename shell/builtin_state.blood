@@ -4,6 +4,17 @@ namespace shell
 
 // ---- options ----
 
+/// Parameters that restricted mode keeps as they are, though they are not special otherwise. (C: `rparams`)
+priv const RESTRICTED_TOO: [str; 6] = ["SHELL", "HISTFILE", "LD_LIBRARY_PATH", "LD_AOUT_LIBRARY_PATH", "LD_PRELOAD", "LD_AOUT_PRELOAD"]
+
+/// Refuses in restricted mode, with a message, what could write any file. zsh allows some of it.
+fn Shell.is_restricted(mut sh: Shell, name: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.options.is_on(.Restricted) { return false }
+    sh.warn_from(name, "restricted")
+    sh.status = 1
+    true
+}
+
 /// Changes an option for a running script. False if it can't be changed. (C: `dosetopt`)
 fn Shell.change_option(mut sh: Shell, s: base.Setting, on: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let value = s.on == on
@@ -30,7 +41,10 @@ fn Shell.change_option(mut sh: Shell, s: base.Setting, on: bool) -> bool needs {
         _ => {},
     }
     sh.options.set(s.opt, value)
-    if s.opt == .Restricted && value { sh.params.restricted = true }
+    if s.opt == .Restricted && value {
+        for name in RESTRICTED_TOO { sh.params.restrict(std.bytes.of_str(name)) }
+        sh.params.restricted = true
+    }
     // Patterns and splitting keep some options with them.
     if s.opt == .Multibyte || s.opt == .PosixIdentifiers { sh.renew_env() }
     true

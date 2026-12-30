@@ -25,6 +25,19 @@ test "zftp with a server" {
     }
 }
 
+// zsh waits as long as lines keep coming.
+test "a reply that never ends" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let server = "zmodload zsh/net/tcp zsh/zftp zsh/zselect; ztcp -l 45393; l=$$REPLY; { ztcp -a $$l; c=$$REPLY; for i in {1..50}; do print -u $$c '220-hi\\r'; zselect -t 20; done } 2>/dev/null & "
+        assert output("${server}ZFTP_TMOUT=1; ZFTP_VERBOSE=; SECONDS=0; zftp open 127.0.0.1:45393; print $$? $$(( SECONDS < 5 )); kill %1")? == "zsh:zftp:1: timeout getting response\n1 1\n=0"
+    }
+}
+
+test "a listing for a terminal" {
+    assert shown_ftp_list(b"a\x1b[2J\tb\nc\x07\n\nd") == b"a^[[2J\tb\nc^G\n\nd"
+    assert shown_ftp_list(b"\xc3\xa9\xc2\x9b") == b"\xc3\xa9?"
+}
+
 test "replies about the data connection" {
     assert pasv_port(b"ok (127,0,0,1,177,80).") == .Some(45392)
     assert pasv_port(b"ok (127,0,0,1,177)") == .None
