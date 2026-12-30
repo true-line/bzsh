@@ -1,0 +1,1037 @@
+// Ported from zsh 5.9 `Src/parse.c`. See LICENSE-zsh.
+namespace syntax
+
+/// The parse failed. `Parser.messages` says why.
+@derive(Copy, Show)
+priv struct Bad {}
+
+/// What `Parser.event` found.
+pub enum Event {
+    /// Commands up to the end of a line. Run them before asking for more: they may change aliases
+    /// and options.
+    Program { program: base.ast.Program },
+    /// An empty line.
+    Blank,
+    /// The end of the input.
+    End,
+    /// `Lines` only: the commands go on after the text so far. `feed` a line and ask again.
+    More { open: Vec<Open> },
+}
+
+/// Adds text to the end of `Lines`.
+pub fn Parser.feed(mut p: Parser, text: [u8]) {
+    if p.top > 0 { p.levels[0].buf.push_bytes(text) } else { p.buf.push_bytes(text) }
+}
+
+/// Says that nothing more will be fed: what has been must do.
+pub fn Parser.close_input(mut p: Parser) { if p.source == .Lines { p.source = .File } }
+
+/// How many bytes of the text in hand are used. In a `File` that is where the next event starts.
+pub fn Parser.offset(p: Parser) -> u64 { if p.top > 0 { p.levels[0].pos } else { p.pos } }
+
+/// The line the next event starts on.
+pub fn Parser.line(p: Parser) -> u64 { p.line }
+
+/// Where to go back to when an event needs more lines.
+priv struct Mark {
+    /// Only if an alias from the last event isn't used up: a copy of the texts.
+    texts: Option<(Vec<u8>, Vec<Level>)>,
+    pos: u64,
+    flags: u8,
+    top: u64,
+    line: u64,
+}
+
+/// Reads the commands on the next line, and on more lines if they need them (`parse_event`). After
+/// an error in `Lines`, the rest of what was fed is dropped.
+pub fn Parser.event<N: Names>(mut p: Parser, names: N, o: base.Options) -> Event fails { SyntaxError } {
+    if p.top == 0 {
+        p.levels.clear()
+        if p.source == .Lines && p.pos > 0 {
+            p.buf.consume(p.pos)
+            p.pos = 0
+            p.not_math.clear()
+        }
+    }
+    p.back = .None
+    let texts: Option<(Vec<u8>, Vec<Level>)> = .None
+    if p.top > 0 && p.source == .Lines { texts = .Some((p.buf.clone(), p.levels.clone())) }
+    let mark = Mark { texts, pos: p.pos, flags: p.flags, top: p.top, line: p.line }
+    p.opts = Flags.of(o, p.source)
+    p.start()
+    p.alias_space = false
+    let items: Vec<base.ast.Item> = []
+    let parsed = try { p.event_items(names, .End, mut items)?; true } catch { Bad { .. } => false }
+    if p.starved {
+        let open = std.mem.take(mut p.open_at_end)
+        p.go_back(move mark)
+        return if p.top == 0 && p.pos == p.buf.len() { .End } else { .More { open } }
+    }
+    if !parsed || p.failed {
+        p.drop_levels()
+        if p.source == .Lines { p.pos = p.buf.len() }
+        fail SyntaxError { messages: p.take_messages() }
+    }
+    if items.len() == 0 { return if p.m.tok == .End { .End } else { .Blank } }
+    .Program { program: p.finish(base.ast.List { items }) }
+}
+
+priv fn Parser.go_back(mut p: Parser, move mark: Mark) {
+    let Mark { texts, pos, flags, top, line } = move mark
+    p.drop_levels()
+    if move texts is .Some((buf, levels)) {
+        p.buf = move buf
+        p.levels = move levels
+    }
+    p.pos = pos
+    p.flags = flags
+    p.top = top
+    p.line = line
+    p.start()
+}
+
+/// Reads all commands to the end of the text (`parse_list`).
+pub fn Parser.all<N: Names>(mut p: Parser, names: N, o: base.Options) -> base.ast.Program fails { SyntaxError } {
+    p.opts = Flags.of(o, p.source)
+    p.start()
+    let list = try {
+        p.lex(names)
+        let l = p.list(names)?
+        if p.m.tok != .End { fail Bad {} }
+        l
+    } catch {
+        Bad { .. } => {
+            p.leave_functions(0)
+            p.syntax_error()
+            base.ast.List { items: [] }
+        },
+    }
+    if p.failed { fail SyntaxError { messages: p.take_messages() } }
+    p.finish(move list)
+}
+
+/// Parses a string at once, for `eval`, `-c`, `$(...)` and function bodies. `line` is the number of
+/// its first line.
+pub fn parse<N: Names>(text: [u8], names: N, o: base.Options, line: u64) -> base.ast.Program fails { SyntaxError } {
+    let p = Parser.new(text.to_vec(), .Text, line)
+    p.all(names, o)?
+}
+
+fn Parser.take_messages(mut p: Parser) -> Vec<Message> {
+    p.failed = false
+    std.mem.take(mut p.messages)
+}
+
+fn Parser.start(mut p: Parser) {
+    p.reset_modes()
+    p.m.tok = .End
+    p.m.shown = .Nothing
+    p.m.stop = false
+    p.m.in_arith = false
+    p.m.raw = 0
+    p.m.no_aliases = false
+    p.m.in_time = false
+    p.m.newline = 0
+    p.m.patterns = 0
+    p.m.depth = 0
+    p.line_base = 0
+    p.starved = false
+    p.too_deep = false
+    p.failed = false
+    p.more_aliases = false
+    p.messages.clear()
+    p.pending.clear()
+    p.docs.clear()
+    p.open.clear()
+}
+
+/// Forgets aliases that are still being read.
+priv fn Parser.drop_levels(mut p: Parser) {
+    if p.top > 0 {
+        p.buf = std.mem.take(mut p.levels[0].buf)
+        p.pos = p.levels[0].pos
+        p.flags = p.levels[0].flags & ~IN_UNDER_ALIAS
+        p.back = .None
+        p.top = 0
+    }
+    p.levels.clear()
+}
+
+priv fn Parser.finish(mut p: Parser, move body: base.ast.List) -> base.ast.Program {
+    if p.docs.len() > 0 {
+        let docs = std.mem.take(mut p.docs)
+        fill_list(mut body, mut docs)
+    }
+    base.ast.Program { body, patterns: p.m.patterns }
+}
+
+/// Parses for `$(`, `<(` and the like, up to the `)`. The text matters, not the tree. False if the
+/// `)` isn't there.
+fn Parser.parse_nested<N: Names>(mut p: Parser, names: N) -> bool {
+    p.m.tok = .End
+    p.m.cmd_pos = true
+    let items: Vec<base.ast.Item> = []
+    let ok = try { p.event_items(names, .OutPar, mut items)?; true } catch { Bad { .. } => false }
+    ok && !p.failed && p.m.tok == .OutPar
+}
+
+/// The commands of one event, up to `end` (`par_event`).
+priv fn Parser.event_items<N: Names>(mut p: Parser, names: N, end: Tok, mut items: Vec<base.ast.Item>) fails { Bad } {
+    let line_base = p.line_base
+    // The first token is still read in the state around `$(`, as in zsh.
+    p.lex(names)
+    p.reset_modes()
+    while true {
+        while p.m.tok == .Sep {
+            if p.m.newline > 0 && end == .End { return }
+            p.lex(names)
+        }
+        if p.m.tok == .End || p.m.tok == end { return }
+        let chain: Option<base.ast.Chain> = try { p.chain(names)? } catch {
+            Bad { .. } => {
+                p.leave_functions(line_base)
+                p.syntax_error()
+                fail Bad {}
+            },
+        }
+        let run: base.ast.Run = .Wait
+        let done = false
+        match p.m.tok {
+            .Sep => { if p.m.newline <= 0 || end != .End { p.lex(names) } else { done = true } },
+            .Amp => {
+                run = .Background
+                p.lex(names)
+            },
+            .AmpBar => {
+                run = .Disown
+                p.lex(names)
+            },
+            .End => {},
+            _ => {
+                if p.m.tok != end { chain = .None }
+            },
+        }
+        let .Some(c) = move chain else {
+            p.syntax_error()
+            fail Bad {}
+        }
+        items.push(base.ast.Item { run, chain: c })
+        if done { return }
+    }
+}
+
+/// After an error in a function, counts lines again as outside it.
+priv fn Parser.leave_functions(mut p: Parser, line_base: u64) {
+    p.line += p.line_base - line_base
+    p.line_base = line_base
+}
+
+/// Says which token the parser could not take (`yyerror`).
+priv fn Parser.syntax_error(mut p: Parser) {
+    p.m.tok = .Bad
+    if p.failed { return }
+    let near: Vec<u8> = []
+    match p.m.shown {
+        .Nothing => {},
+        .Word => { near = base.tok.untokenize(p.word.view_of()[0..std.num.min(p.word.len(), 200)]) },
+        .Symbol { tok } => {
+            let t = tok.text()
+            near.push_str(t)
+        },
+    }
+    let n: u64 = 0
+    while n < 20 && n < near.len() && near[n] != '\n' { n += 1 }
+    let text: Vec<u8> = b"parse error".to_vec()
+    if n > 0 {
+        text.push_bytes(b" near `")
+        // Up to 20 characters, where a metafied one counts once.
+        let i: u64 = 0
+        let left = n
+        while left > 0 && i < near.len() {
+            if near[i] == base.tok.META && i + 1 < near.len() { i += 1 }
+            i += 1
+            left -= 1
+        }
+        text.push_bytes(near.view_of()[0..i])
+        if n == 20 { text.push_bytes(b"...") }
+        text.push('\'')
+    }
+    p.error(move text)
+}
+
+priv fn Parser.is_word(p: Parser, w: [u8]) -> bool { p.m.tok == .Word && p.word == w }
+
+/// The text of the current token.
+@inline
+fn Parser.text(p: Parser) -> Vec<u8> { p.word.view_of().to_vec() }
+
+/// Fails unless the current token is `t`.
+@inline
+fn Parser.expect(p: Parser, t: Tok) fails { Bad } { if p.m.tok != t { fail Bad {} } }
+
+priv fn Parser.skip_seps<N: Names>(mut p: Parser, names: N) { while p.m.tok == .Sep { p.lex(names) } }
+
+/// Commands up to a token that can't start one (`par_list`).
+priv fn Parser.list<N: Names>(mut p: Parser, names: N) -> base.ast.List fails { Bad } {
+    let items: Vec<base.ast.Item> = []
+    while true {
+        p.skip_seps(names)
+        let .Some(chain) = p.chain(names)? else { break }
+        let run: base.ast.Run = match p.m.tok {
+            .Amp => .Background,
+            .AmpBar => .Disown,
+            _ => .Wait,
+        }
+        items.push(base.ast.Item { run, chain })
+        if p.m.tok != .Sep && p.m.tok != .Amp && p.m.tok != .AmpBar { break }
+        p.m.cmd_pos = true
+        p.lex(names)
+    }
+    base.ast.List { items }
+}
+
+/// One chain where zsh allows a list without a delimiter (`par_list1`).
+priv fn Parser.short_list<N: Names>(mut p: Parser, names: N) -> base.ast.List fails { Bad } {
+    let items: Vec<base.ast.Item> = []
+    if p.chain(names)? is .Some(chain) { items.push(base.ast.Item { run: .Wait, chain }) }
+    base.ast.List { items }
+}
+
+/// Pipelines with `&&` and `||` between them (`par_sublist`).
+priv fn Parser.chain<N: Names>(mut p: Parser, names: N) -> Option<base.ast.Chain> fails { Bad } {
+    let .Some(first) = p.negatable(names)? else { return .None }
+    let rest: Vec<base.ast.Link> = []
+    let depth = p.open.len()
+    while p.m.tok == .OrOr || p.m.tok == .AndAnd {
+        let join: base.ast.Join = if p.m.tok == .OrOr { .Or } else { .And }
+        p.open.push(if p.m.tok == .OrOr { .Or } else { .And })
+        p.lex(names)
+        p.skip_seps(names)
+        // zsh takes a chain that ends in `&&`.
+        let .Some(pipeline) = p.negatable(names)? else { break }
+        rest.push(base.ast.Link { join, pipeline })
+    }
+    p.open.truncate(depth)
+    .Some(base.ast.Chain { first, rest })
+}
+
+/// A pipeline with `!` or `coproc`, if any, in front (`par_sublist2`).
+priv fn Parser.negatable<N: Names>(mut p: Parser, names: N) -> Option<base.ast.Pipeline> fails { Bad } {
+    let coproc = p.m.tok == .Coproc
+    let negate = p.m.tok == .Bang
+    if coproc || negate { p.lex(names) }
+    let commands: Vec<base.ast.Command> = []
+    let depth = p.open.len()
+    while true {
+        let line = p.m.tok_line
+        let .Some(c) = p.cmd(names, line, false)? else {
+            if commands.len() > 0 { fail Bad {} }
+            break
+        }
+        let both = p.m.tok == .BarAmp
+        if both { c.redirects.push(plain_redirect(.MergeOut, 2, b"1")) }
+        commands.push(c)
+        if p.m.tok != .Bar && !both { break }
+        p.open.push(if both { .ErrPipe } else { .Pipe })
+        p.lex(names)
+        p.skip_seps(names)
+    }
+    p.open.truncate(depth)
+    if commands.len() == 0 && !coproc && !negate { return .None }
+    .Some(base.ast.Pipeline { negate, coproc, commands })
+}
+
+priv fn plain_redirect(op: base.ast.Op, fd: i32, target: [u8]) -> base.ast.Redirect {
+    base.ast.Redirect { op, fd, into: .None, target: target.to_vec(), marker: .None }
+}
+
+/// One command with its redirections (`par_cmd`). `for_function` is for the body of `() cmd args`:
+/// the word after it is not a command.
+priv fn Parser.cmd<N: Names>(mut p: Parser, names: N, line: u64, for_function: bool) -> Option<base.ast.Command> fails { Bad } {
+    if !p.enter() { fail Bad {} }
+    let redirects: Vec<base.ast.Redirect> = []
+    while p.m.tok.is_redirect() { p.redirect(names, .None, mut redirects)? }
+    let depth = p.open.len()
+    let kind: base.ast.Kind = match p.m.tok {
+        .For | .Foreach | .Select => p.for_loop(names)?,
+        .Case => p.case_of(names)?,
+        .If => p.if_then(names)?,
+        .While | .Until => p.while_loop(names)?,
+        .Repeat => p.repeat_loop(names)?,
+        .InPar | .InBrace => p.group(names, for_function)?,
+        .Function => p.function(names)?,
+        .DoubleInBrack => {
+            p.open.push(.Cond)
+            p.m.cond = 1
+            p.m.cmd_pos = false
+            p.lex(names)
+            let expr = p.cond(names)?
+            p.expect(.DoubleOutBrack)?
+            p.m.cond = 0
+            p.m.cmd_pos = true
+            p.lex(names)
+            .Cond { expr }
+        },
+        .DoubleInPar => {
+            let expr = p.text()
+            p.lex(names)
+            .Arith { expr }
+        },
+        _ => {
+            let timed = p.m.tok == .Time && !p.m.in_time
+            if timed {
+                p.m.in_time = true
+                p.lex(names)
+                let what = p.negatable(names)?
+                p.m.in_time = false
+                if what is .Some(w) { .Time { what: .Some(Box.new(move w)) } } else { .Time { what: .None } }
+            } else {
+                if p.m.tok == .Time { p.m.tok = .Word }
+                let .Some(k) = p.simple(names, mut redirects)? else {
+                    p.m.depth -= 1
+                    return .None
+                }
+                k
+            }
+        },
+    }
+    p.open.truncate(depth)
+    while p.m.tok.is_redirect() { p.redirect(names, .None, mut redirects)? }
+    p.m.cmd_pos = true
+    p.m.case_pat = 0
+    p.m.cond = 0
+    p.m.typeset = false
+    p.m.depth -= 1
+    .Some(base.ast.Command { line: line.to_u32(), redirects, kind })
+}
+
+/// The body of a loop: `do ... done`, `{ ... }`, or what the options allow. `csh` is for `foreach`.
+priv fn Parser.loop_body<N: Names>(mut p: Parser, names: N, csh: bool, short: bool) -> base.ast.List fails { Bad } {
+    let end: Tok = match p.m.tok {
+        .Do => .Done,
+        .InBrace => .OutBrace,
+        _ => {
+            if !csh && !p.opts.csh_loops {
+                if !short { fail Bad {} }
+                return p.short_list(names)?
+            }
+            .EndLoop
+        },
+    }
+    if end != .EndLoop { p.lex(names) }
+    let body = p.list(names)?
+    p.expect(end)?
+    if end != .EndLoop { p.m.cmd_pos = false }
+    p.lex(names)
+    body
+}
+
+/// `for`, `foreach` and `select` (`par_for`).
+priv fn Parser.for_loop<N: Names>(mut p: Parser, names: N) -> base.ast.Kind fails { Bad } {
+    let tok = p.m.tok
+    let select = tok == .Select
+    p.open.push(if select { .Select } else if tok == .Foreach { .Foreach } else { .For })
+    p.m.cmd_pos = false
+    p.m.in_for = if tok == .For { 2 } else { 0 }
+    p.lex(names)
+    if p.m.tok == .DoubleInPar {
+        p.lex(names)
+        p.expect(.DoubleInPar)?
+        let init = p.text()
+        p.lex(names)
+        p.expect(.DoubleInPar)?
+        let cond = p.text()
+        p.lex(names)
+        p.expect(.DoubleOutPar)?
+        let step = p.text()
+        p.m.in_for = 0
+        p.m.cmd_pos = true
+        p.lex(names)
+        p.skip_seps(names)
+        let body = p.loop_body(names, false, p.opts.short_loops)?
+        return .ForArith { init, cond, step, body }
+    }
+    p.m.in_for = 0
+    if p.m.tok != .Word || !p.is_ident(names) { fail Bad {} }
+    let vars: Vec<Vec<u8>> = []
+    let no_aliases = p.m.no_aliases
+    p.m.cmd_pos = true
+    p.m.no_aliases = true
+    while true {
+        vars.push(p.text())
+        p.lex(names)
+        if p.m.tok != .Word || p.word == b"in" || select { break }
+        if !p.is_ident(names) { fail Bad {} }
+    }
+    p.m.no_aliases = no_aliases
+    let on_new_line = p.m.newline != 0
+    while p.m.newline != 0 { p.lex(names) }
+    let over: base.ast.Over = .Args
+    if p.is_word(b"in") {
+        p.m.cmd_pos = false
+        p.lex(names)
+        over = .Words { words: p.words(names, false) }
+        p.expect(.Sep)?
+    } else if !on_new_line && p.m.tok == .InPar {
+        p.m.cmd_pos = false
+        p.lex(names)
+        over = .Words { words: p.words(names, true) }
+        p.expect(.OutPar)?
+        p.m.cmd_pos = true
+        p.lex(names)
+    }
+    p.m.cmd_pos = true
+    p.skip_seps(names)
+    let body = p.loop_body(names, tok == .Foreach, p.opts.short_loops)?
+    if select {
+        let .Some(name) = vars.try_pop() else { fail Bad {} }
+        return .Select { name, over, body }
+    }
+    .For { names: vars, over, body }
+}
+
+/// Words up to anything else, or with `lines` across newlines too.
+priv fn Parser.words<N: Names>(mut p: Parser, names: N, lines: bool) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    while p.m.tok == .Word || (lines && p.m.tok == .Sep) {
+        if p.m.tok == .Word { out.push(p.text()) }
+        p.lex(names)
+    }
+    out
+}
+
+/// Whether the current word can name a parameter or an element of one (`isident`).
+priv fn Parser.is_ident<N: Names>(mut p: Parser, names: N) -> bool {
+    let w = p.text()
+    if w.len() == 0 { return false }
+    let i: u64 = 0
+    if is_digit(w[0]) {
+        while i < w.len() && is_digit(w[i]) { i += 1 }
+    } else {
+        i = ident_end(w, 0, p.opts)
+    }
+    if i == w.len() { return true }
+    if i == 0 || w[i] != '[' { return false }
+    if p.mark_subscript(names, w.view_of()[i + 1..], true, ']') is .Some(s) { return i + 1 + s.used + 1 == w.len() }
+    false
+}
+
+/// `case` (`par_case`).
+priv fn Parser.case_of<N: Names>(mut p: Parser, names: N) -> base.ast.Kind fails { Bad } {
+    p.open.push(.Case)
+    p.m.cmd_pos = false
+    p.lex(names)
+    p.expect(.Word)?
+    let word = p.text()
+    let no_aliases = p.m.no_aliases
+    p.m.cmd_pos = true
+    p.m.no_aliases = true
+    p.lex(names)
+    p.skip_seps(names)
+    let braces = p.m.tok == .InBrace
+    if !braces && !p.is_word(b"in") { fail Bad {} }
+    p.m.case_pat = 1
+    p.m.cmd_pos = false
+    p.m.no_aliases = no_aliases
+    p.lex(names)
+    let arms: Vec<base.ast.Arm> = []
+    while true {
+        p.skip_seps(names)
+        if p.m.tok == .OutBrace { break }
+        if p.m.tok == .InPar { p.lex(names) }
+        let text: Vec<u8> = []
+        let empty = p.m.tok == .Bar
+        if !empty {
+            p.expect(.Word)?
+            if p.word == b"esac" { break }
+            text = p.text()
+        }
+        // The next token is `)` or `|`, unless the word held all of a `(...)` pattern. Then it
+        // starts a command, so read it as one.
+        p.m.case_pat = -1
+        p.m.cmd_pos = true
+        if !empty { p.lex(names) }
+        let patterns: Vec<base.ast.Pattern> = []
+        while true {
+            if p.m.tok == .OutPar {
+                patterns.push(p.pattern(move text))
+                p.m.case_pat = 0
+                p.m.cmd_pos = true
+                p.lex(names)
+                break
+            }
+            if p.m.tok != .Bar {
+                if patterns.len() > 0 { fail Bad {} }
+                let .Some(inner) = whole_pattern(text) else { fail Bad {} }
+                patterns.push(p.pattern(move inner))
+                break
+            }
+            patterns.push(p.pattern(move text))
+            p.m.case_pat = 1
+            p.m.cmd_pos = false
+            p.lex(names)
+            text = []
+            if p.m.tok == .Word {
+                text = p.text()
+                p.lex(names)
+            } else if p.m.tok != .OutPar && p.m.tok != .Bar {
+                fail Bad {}
+            }
+        }
+        p.m.case_pat = 0
+        let body = p.list(names)?
+        let then: base.ast.Then = match p.m.tok {
+            .SemiAmp => .FallThrough,
+            .SemiBar => .KeepTesting,
+            _ => .Stop,
+        }
+        arms.push(base.ast.Arm { patterns, body, then })
+        if p.m.tok == (if braces { .OutBrace } else { .Esac }) { break }
+        if p.m.tok != .DoubleSemi && p.m.tok != .SemiAmp && p.m.tok != .SemiBar { fail Bad {} }
+        p.m.case_pat = 1
+        p.m.cmd_pos = false
+        p.lex(names)
+    }
+    p.m.cmd_pos = true
+    p.m.case_pat = 0
+    p.lex(names)
+    .Case { word, arms }
+}
+
+fn Parser.pattern(mut p: Parser, move text: Vec<u8>) -> base.ast.Pattern {
+    let id = p.m.patterns
+    p.m.patterns += 1
+    base.ast.Pattern { text, id }
+}
+
+/// A word that is one `(...)` from end to end, without those parentheses. Blanks next to the outer
+/// ones and to `|` go too, as they would if the lexer had split it.
+priv fn whole_pattern(s: [u8]) -> Option<Vec<u8>> {
+    if s.len() == 0 || s[0] != base.tok.INPAR { return .None }
+    let out: Vec<u8> = []
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == base.tok.INPAR { depth += 1 }
+        if depth == 0 { return .None }
+        if depth == 1 && (c == base.tok.BAR || c == base.tok.OUTPAR) {
+            while true {
+                let n = out.len()
+                if n < 2 || !is_blank(out[n - 1]) || out[n - 2] == base.tok.META { break }
+                out.truncate(n - 1)
+            }
+        }
+        out.push(c)
+        i += 1
+        if depth == 1 && (c == base.tok.BAR || c == base.tok.INPAR) { while i < s.len() && is_blank(s[i]) { i += 1 } }
+        if c == base.tok.OUTPAR { depth -= 1 }
+    }
+    if depth != 0 { return .None }
+    .Some(out.view_of()[1..out.len() - 1].to_vec())
+}
+
+/// `if` (`par_if`).
+priv fn Parser.if_then<N: Names>(mut p: Parser, names: N) -> base.ast.Kind fails { Bad } {
+    let arms: Vec<base.ast.Branch> = []
+    let otherwise: Option<base.ast.List> = .None
+    let depth = p.open.len()
+    let braces = false
+    let tok = p.m.tok
+    while true {
+        tok = p.m.tok
+        p.open.truncate(depth)
+        p.open.push(if tok == .If { .If } else { .Elif })
+        if tok == .Fi {
+            p.m.cmd_pos = false
+            p.lex(names)
+            break
+        }
+        p.lex(names)
+        if tok == .Else { break }
+        p.skip_seps(names)
+        if tok != .If && tok != .Elif { fail Bad {} }
+        let cond = p.list(names)?
+        p.m.cmd_pos = true
+        if p.m.tok == .End { fail Bad {} }
+        p.skip_seps(names)
+        p.open.truncate(depth)
+        p.open.push(if tok == .If { .Then } else { .ElifThen })
+        tok = .Fi
+        if p.m.tok == .Then {
+            braces = false
+            p.lex(names)
+            arms.push(base.ast.Branch { cond, body: p.list(names)? })
+            p.m.cmd_pos = true
+        } else if p.m.tok == .InBrace {
+            braces = true
+            p.lex(names)
+            arms.push(base.ast.Branch { cond, body: p.list(names)? })
+            p.expect(.OutBrace)?
+            // `else` may follow at once.
+            p.lex(names)
+            p.m.cmd_pos = true
+            if p.m.tok == .Sep { break }
+        } else if !p.opts.short_loops {
+            fail Bad {}
+        } else {
+            arms.push(base.ast.Branch { cond, body: p.short_list(names)? })
+            p.m.cmd_pos = true
+            break
+        }
+    }
+    p.open.truncate(depth)
+    if tok == .Else || p.m.tok == .Else {
+        p.open.push(.Else)
+        p.skip_seps(names)
+        if p.m.tok == .InBrace && braces {
+            p.lex(names)
+            otherwise = .Some(p.list(names)?)
+            p.expect(.OutBrace)?
+        } else {
+            otherwise = .Some(p.list(names)?)
+            p.expect(.Fi)?
+        }
+        p.m.cmd_pos = false
+        p.lex(names)
+    }
+    .If { arms, otherwise }
+}
+
+/// `while` and `until` (`par_while`).
+priv fn Parser.while_loop<N: Names>(mut p: Parser, names: N) -> base.ast.Kind fails { Bad } {
+    let until = p.m.tok == .Until
+    p.open.push(if until { .Until } else { .While })
+    p.lex(names)
+    let cond = p.list(names)?
+    p.m.cmd_pos = true
+    p.skip_seps(names)
+    let body = p.loop_body(names, false, p.opts.short_loops)?
+    .While { until, cond, body }
+}
+
+/// `repeat` (`par_repeat`).
+priv fn Parser.repeat_loop<N: Names>(mut p: Parser, names: N) -> base.ast.Kind fails { Bad } {
+    p.open.push(.Repeat)
+    p.m.cmd_pos = false
+    p.lex(names)
+    p.expect(.Word)?
+    let count = p.text()
+    p.m.cmd_pos = true
+    p.lex(names)
+    p.skip_seps(names)
+    let body = p.loop_body(names, false, p.opts.short_loops || p.opts.short_repeat)?
+    .Repeat { count, body }
+}
+
+/// `( ... )` and `{ ... }`, with `always` (`par_subsh`).
+priv fn Parser.group<N: Names>(mut p: Parser, names: N, for_function: bool) -> base.ast.Kind fails { Bad } {
+    let subshell = p.m.tok == .InPar
+    p.open.push(if subshell { .Subshell } else { .Braces })
+    p.lex(names)
+    let body = p.list(names)?
+    p.expect(if subshell { .OutPar } else { .OutBrace })?
+    p.m.cmd_pos = !for_function
+    p.lex(names)
+    if subshell { return .Subshell { body } }
+    if !p.is_word(b"always") { return .Group { body, always: .None } }
+    p.m.cmd_pos = true
+    p.lex(names)
+    p.skip_seps(names)
+    p.expect(.InBrace)?
+    p.close()
+    p.open.push(.Always)
+    p.lex(names)
+    let always = p.list(names)?
+    p.skip_seps(names)
+    p.m.cmd_pos = true
+    p.expect(.OutBrace)?
+    p.lex(names)
+    .Group { body, always: .Some(always) }
+}
+
+/// What to put back once a function body is done.
+@derive(Copy)
+priv struct Outer { line: u64, base: u64, patterns: u32 }
+
+/// Starts counting lines and patterns afresh.
+priv fn Parser.enter_function(mut p: Parser) -> Outer {
+    let o = Outer { line: p.line, base: p.line_base, patterns: p.m.patterns }
+    p.line_base += p.line
+    p.line = 0
+    p.m.patterns = 0
+    o
+}
+
+/// Gives how many patterns the function used.
+priv fn Parser.leave_function(mut p: Parser, o: Outer) -> u32 {
+    let n = p.m.patterns
+    p.line += o.line
+    p.line_base = o.base
+    p.m.patterns = o.patterns
+    n
+}
+
+/// `function name ...` (`par_funcdef`).
+priv fn Parser.function<N: Names>(mut p: Parser, names: N) -> base.ast.Kind fails { Bad } {
+    p.open.push(.Function)
+    let outer = p.enter_function()
+    p.m.cmd_pos = false
+    p.lex(names)
+    let traced = p.m.tok == .Word && is_option(p.word, 'T')
+    if traced { p.lex(names) }
+    if p.m.tok == .Word && is_option(p.word, base.tok.DASH) { p.lex(names) }
+    let called: Vec<Vec<u8>> = []
+    while p.m.tok == .Word {
+        if p.word.len() == 1 && (p.word[0] == base.tok.INBRACE || p.word[0] == '{') {
+            p.m.tok = .InBrace
+            break
+        }
+        called.push(p.text())
+        p.lex(names)
+    }
+    p.m.cmd_pos = true
+    if p.m.tok == .InOutPar { p.lex(names) }
+    p.skip_seps(names)
+    let body = if p.m.tok == .InBrace {
+        p.lex(names)
+        let b = p.list(names)?
+        p.expect(.OutBrace)?
+        // Words after an anonymous function are its arguments.
+        if called.len() == 0 { p.m.cmd_pos = false }
+        p.lex(names)
+        b
+    } else {
+        if !p.opts.short_loops { fail Bad {} }
+        p.short_list(names)?
+    }
+    let args = if called.len() == 0 { p.words(names, false) } else { [] }
+    let line = (p.line_base).to_u32()
+    let patterns = p.leave_function(outer)
+    .Function { def: base.ast.Function { names: called, body, patterns, args, traced, line } }
+}
+
+priv fn is_option(w: [u8], c: u8) -> bool { w.len() == 2 && w[0] == base.tok.DASH && w[1] == c }
+
+/// Splits `name[...]=value` or, with `plus`, `name[...]+=value`.
+priv fn split_assign(w: [u8], plus: bool) -> base.ast.Assign {
+    let i: u64 = 0
+    while i < w.len() && w[i] != base.tok.INBRACK && w[i] != '=' && w[i] != '+' { i += 1 }
+    i = skip_brackets(w, i)
+    let end = i
+    let append = plus && i < w.len() && w[i] == '+'
+    if append { i += 1 }
+    if i >= w.len() || w[i] != '=' {
+        i = 0
+        while i < w.len() && w[i] != '=' { i += 1 }
+        end = i
+    }
+    let from = std.num.min(i + 1, w.len())
+    base.ast.Assign { name: w[0..end].to_vec(), append, value: .Scalar { word: w[from..].to_vec() } }
+}
+
+/// Assignments, words and functions of the form `name()` (`par_simple`). `.None` if there is nothing,
+/// not even a redirection.
+priv fn Parser.simple<N: Names>(mut p: Parser, names: N, mut redirects: Vec<base.ast.Redirect>) -> Option<base.ast.Kind> fails { Bad } {
+    let assigns: Vec<base.ast.Assign> = []
+    let words: Vec<Vec<u8>> = []
+    let args: Vec<base.ast.Assign> = []
+    let typeset = false
+    let alias = p.current_alias()
+    let none = redirects.len() == 0
+    while true {
+        if p.m.tok == .Assign {
+            let a = split_assign(p.word, true)
+            p.word.truncate(a.name.len())
+            assigns.push(a)
+        } else if p.m.tok == .AssignArray {
+            let cmd_pos = p.m.cmd_pos
+            p.m.cmd_pos = false
+            let n = p.word.len()
+            let append = n > 1 && p.word[n - 1] == '+'
+            if append { p.word.truncate(n - 1) }
+            let name = p.text()
+            assigns.push(base.ast.Assign { name, append, value: p.array(names)? })
+            p.m.cmd_pos = cmd_pos
+        } else if p.m.tok.is_redirect() {
+            p.redirect(names, .None, mut redirects)?
+            continue
+        } else if p.m.tok != .Nocorrect {
+            break
+        }
+        none = false
+        p.lex(names)
+        if alias is .None { alias = p.current_alias() }
+    }
+    if p.m.tok == .Amp || p.m.tok == .AmpBar { fail Bad {} }
+    while true {
+        if p.m.tok == .Word || p.m.tok == .Typeset {
+            p.m.cmd_pos = false
+            if p.m.tok == .Typeset {
+                p.m.typeset = true
+                typeset = true
+            }
+            let w = p.text()
+            let fd_name = p.fd_name()
+            p.lex(names)
+            if alias is .None { alias = p.current_alias() }
+            if fd_name is .Some(_) && p.m.tok.is_redirect() && p.m.fd == -1 {
+                p.redirect(names, move fd_name, mut redirects)?
+            } else if args.len() > 0 {
+                args.push(base.ast.Assign { name: w, append: false, value: .Absent })
+            } else {
+                words.push(w)
+            }
+        } else if p.m.tok.is_redirect() {
+            p.redirect(names, .None, mut redirects)?
+        } else if p.m.tok == .Assign {
+            let a = split_assign(p.word, false)
+            p.word.truncate(a.name.len())
+            args.push(a)
+            p.lex(names)
+            if alias is .None { alias = p.current_alias() }
+        } else if p.m.tok == .AssignArray {
+            // The lexer must not look for assignments inside the array.
+            p.m.typeset = false
+            let name = p.text()
+            let value = p.array(names)?
+            args.push(base.ast.Assign { name, append: false, value })
+            p.m.typeset = true
+            p.lex(names)
+        } else if p.m.tok == .InOutPar {
+            if (!p.opts.multi_func && words.len() > 1) || assigns.len() > 0 || args.len() > 0 { fail Bad {} }
+            if p.opts.exec && !p.opts.alias_func_def && words.len() > 0 {
+                if alias is .Some(a) {
+                    if p.current_alias() != .Some(a.clone()) {
+                        let text: Vec<u8> = b"defining function based on alias `".to_vec()
+                        text.push_bytes(a)
+                        text.push('\'')
+                        p.warn(move text)
+                        fail Bad {}
+                    }
+                }
+            }
+            return .Some(p.function_body(names, move words, mut redirects)?)
+        } else {
+            break
+        }
+        none = false
+    }
+    if none && redirects.len() == 0 { return .None }
+    p.m.cmd_pos = true
+    p.m.typeset = false
+    .Some(if typeset { .Typeset { assigns, words, args } } else { .Simple { assigns, words } })
+}
+
+/// The name in `{name}`, which may stand for the descriptor of the redirection after it.
+priv fn Parser.fd_name(p: Parser) -> Option<Vec<u8>> {
+    let n = p.word.len()
+    if p.opts.ignore_braces || n < 3 || p.word[0] != base.tok.INBRACE || p.word[n - 1] != base.tok.OUTBRACE { return .None }
+    if ident_end(p.word, 1, p.opts) < n - 1 { return .None }
+    .Some(p.word.view_of()[1..n - 1].to_vec())
+}
+
+/// After `name=(`, up to the `)`.
+priv fn Parser.array<N: Names>(mut p: Parser, names: N) -> base.ast.Value fails { Bad } {
+    p.open.push(.Array)
+    p.lex(names)
+    let words = p.words(names, true)
+    p.close()
+    p.expect(.OutPar)?
+    .Array { words }
+}
+
+/// After `name ... ()`. Without names the function is anonymous and the words after it are its
+/// arguments.
+priv fn Parser.function_body<N: Names>(mut p: Parser, names: N, move called: Vec<Vec<u8>>, mut redirects: Vec<base.ast.Redirect>) -> base.ast.Kind fails { Bad } {
+    let outer = p.enter_function()
+    let anonymous = called.len() == 0
+    p.m.cmd_pos = true
+    p.open.push(.Function)
+    p.lex(names)
+    p.skip_seps(names)
+    let body = if p.m.tok == .InBrace {
+        p.lex(names)
+        let b = p.list(names)?
+        p.expect(.OutBrace)?
+        if anonymous { p.m.cmd_pos = false }
+        p.lex(names)
+        b
+    } else {
+        let .Some(c) = p.cmd(names, 0, anonymous)? else { fail Bad {} }
+        if anonymous { p.m.cmd_pos = false }
+        let first = base.ast.Pipeline { negate: false, coproc: false, commands: [c] }
+        base.ast.List { items: [base.ast.Item { run: .Wait, chain: base.ast.Chain { first, rest: [] } }] }
+    }
+    p.close()
+    let args: Vec<Vec<u8>> = []
+    while anonymous && (p.m.tok == .Word || p.m.tok.is_redirect()) {
+        if p.m.tok == .Word {
+            args.push(p.text())
+            p.lex(names)
+        } else {
+            p.redirect(names, .None, mut redirects)?
+        }
+    }
+    let line = (p.line_base).to_u32()
+    let patterns = p.leave_function(outer)
+    p.m.cmd_pos = true
+    p.m.typeset = false
+    .Function { def: base.ast.Function { names: called, body, patterns, args, traced: false, line } }
+}
+
+/// One redirection (`par_redir`).
+priv fn Parser.redirect<N: Names>(mut p: Parser, names: N, move into: Option<Vec<u8>>, mut out: Vec<base.ast.Redirect>) fails { Bad } {
+    let cmd_pos = p.m.cmd_pos
+    let tok = p.m.tok
+    let fd = p.m.fd
+    p.m.cmd_pos = false
+    p.lex(names)
+    if p.m.tok != .Word && p.m.tok != .Assign { fail Bad {} }
+    p.m.cmd_pos = cmd_pos
+    let from_process = starts_with(p.word, base.tok.INANG)
+    let to_process = starts_with(p.word, base.tok.OUTANG_PROC)
+    let op: base.ast.Op = match tok {
+        .Great => .Write,
+        .GreatBar => .WriteNow,
+        .DoubleGreat => .Append,
+        .DoubleGreatBar => .AppendNow,
+        .Less => .Read,
+        .LessGreat => .ReadWrite,
+        .LessAmp => .MergeIn,
+        .GreatAmp => .MergeOut,
+        .AmpGreat => .ErrWrite,
+        .AmpGreatBar => .ErrWriteNow,
+        .AmpDoubleGreat => .ErrAppend,
+        .AmpDoubleGreatBar => .ErrAppendNow,
+        _ => .HereString,
+    }
+    let input = op == .Read || op == .ReadWrite || op == .MergeIn || op == .HereString
+    match op {
+        .Write | .WriteNow => {
+            if from_process { fail Bad {} }
+            if to_process { op = .OutPipe }
+        },
+        .Read => {
+            if to_process { fail Bad {} }
+            if from_process { op = .InPipe }
+        },
+        .ReadWrite => { if from_process { op = .InPipe } else if to_process { op = .OutPipe } },
+        _ => {},
+    }
+    let target = p.text()
+    let marker: Option<Vec<u8>> = .None
+    if tok == .HereDoc || tok == .HereDocDash {
+        // The text comes after the line; until then `target` is where it will be in `docs`.
+        marker = .Some(target.clone())
+        let slot = p.docs.len()
+        p.pending.push(Pending { slot, marker: target, dash: tok == .HereDocDash })
+        p.docs.push([])
+        target = []
+        target.push_u64_le(slot)
+    }
+    out.push(base.ast.Redirect { op, fd: if fd >= 0 { fd } else if input { 0 } else { 1 }, into, target, marker })
+    p.lex(names)
+}
+
+priv fn starts_with(w: [u8], c: u8) -> bool { w.len() > 1 && w[0] == c && w[1] == base.tok.INPAR }
