@@ -172,7 +172,6 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
     }
     let old_traced = std.mem.replace(mut sh.traced_here, f.traced_local || (sh.traced_here && name == b"(anon)"))
     sh.options.set(.PrintExitValue, false)
-    let old_opts = sh.enter_options()
     sh.params.enter()
     let most: i64 = if sh.params.get("FUNCNEST") is .Some(p) && p.data is .Int { value } { value } else { MAX_DEPTH }
     // Where C would crash, running out of stack gives the same message.
