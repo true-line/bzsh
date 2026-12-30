@@ -1,0 +1,82 @@
+// Editing inside a widget, and commands that tell what keys do. Ported from zsh 5.9 `Src/Zle/zle_main.c`
+// and `processcmd` in `Src/Zle/zle_tricky.c`. See LICENSE-zsh.
+namespace zle
+
+/// How many keys `where-is` names.
+priv const MOST_KEYS: u64 = 4
+
+/// Edits until a command would end the line, and then goes on with the widget that asked.
+priv fn recursive_edit(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    e.depth += 1
+    redraw_hook(mut e, ask)
+    let _ = ask(mut e, .Refresh)
+    while !e.done && !e.broken {
+        if e.step(ask) == .Eof { break }
+        if !e.input.has_pushed() { let _ = ask(mut e, .Refresh) }
+    }
+    e.depth -= 1
+    let ok = !e.broken
+    e.broken = false
+    e.done = false
+    e.eof_sent = false
+    ok
+}
+
+priv fn describe_key_briefly(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    if e.status is .Some(_) { return false }
+    e.clear_list = true
+    e.status = .Some(line_of("Describe key briefly: _"))
+    let _ = ask(mut e, .Refresh)
+    if e.is_command_mode() && e.selection != .None {
+        let visual = e.keymaps.find(b"visual")
+        select_local(mut e, visual)
+    }
+    let bind = read_bind(mut e, ask)
+    select_local(mut e, .None)
+    e.status = .None
+    if e.input.keys.is_empty() { e.broken = true; return false }
+    let m: Vec<u8> = []
+    push_keys(e, mut m, e.input.keys)
+    m.push_str(" is ")
+    match bind {
+        .To(t) => m.push_bytes(shown_name(e, t)),
+        .Send(s) => push_keys(e, mut m, s),
+    }
+    let _ = ask(mut e, .Message(move m))
+    true
+}
+
+priv fn where_is(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let .Some(t) = read_name(mut e, b"Where is: ", ask) else { return false }
+    let m = shown_name(e, t)
+    let found: u64 = 0
+    for (keys, bind) in bindings(e.keymaps, e.keymaps.current) {
+        if bind != .To(t) { continue }
+        if found == 0 { m.push_str(" is on") }
+        found += 1
+        if found > MOST_KEYS { continue }
+        m.push(' ')
+        push_keys(e, mut m, keys)
+    }
+    if found == 0 { m.push_str(" is not bound to any key") } else if found > MOST_KEYS { m.push_str(" et al") }
+    let _ = ask(mut e, .Message(move m))
+    true
+}
+
+priv fn shown_name(e: Editor, t: Thingy) -> Vec<u8> { text.visible(e.widgets.name(t), e.rules.words, e.rules.options) }
+
+/// `run-help` and `which-command`: puts the line aside and runs a command of the same name on its command.
+priv fn process_command(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let .Text(command) = ask(mut e, .CommandWord) else { return false }
+    let count = std.mem.replace(mut e.modifier.count, 1)
+    let _ = ask_run(mut e, .PushLine, [], ask)
+    e.modifier.count = count
+    let line = if e.running is .Some(t) { e.widgets.name(t).to_vec() } else { [] }
+    line.push(' ')
+    line.push_bytes(text.quote(command, .Backslash, e.rules.words, e.rules.options))
+    line = base.tok.unmetafy(line)
+    let n = line.len()
+    e.set_text(line, n)
+    e.done = true
+    true
+}

@@ -26,6 +26,8 @@ pub enum Ask {
     /// The completion list no longer fits the text.
     ForgetList,
     SetParam { name: Vec<u8>, value: Vec<u8> },
+    /// The command that the cursor is on or after, as it was typed. Answer `Text`, or `Missing`.
+    CommandWord,
     /// The shell words of the text up to the cursor. Answer `Words`.
     Words,
     /// Where the shell word at the cursor of this text ends, and where the one `count - 1` words before

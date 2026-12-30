@@ -95,6 +95,25 @@ pub fn argument_at<N: Names>(text: [u8], cursor: u64, count: u64, names: N, o: b
     (if starts.len() >= count { starts[starts.len() - count] } else { 0 }, end)
 }
 
+/// The last command word up to the word at `cursor` of a metafied line. (C: `getcurcmd`)
+pub fn command_at<N: Names>(text: [u8], cursor: u64, names: N, o: base.Options) -> Option<Vec<u8>> {
+    let line = text.to_vec()
+    line.push(' ')
+    let p = Parser.new(move line, .Text, 1)
+    p.opts = Flags.of(o, .Text)
+    p.no_comments = true
+    p.m.no_aliases = true
+    let found: Option<Vec<u8>> = .None
+    loop {
+        let starts_command = p.m.cmd_pos
+        p.lex_alone(names)
+        if p.m.tok == .End || p.m.tok == .Bad { break }
+        if p.m.tok == .Word && starts_command { found = .Some(base.tok.untokenize(p.word)) }
+        if p.offset() >= cursor { break }
+    }
+    found
+}
+
 /// Unfinished text runs to the very end and so takes in the space that `words_of` added.
 priv fn drop_added_space(mut w: Vec<u8>) {
     let n = w.len()
