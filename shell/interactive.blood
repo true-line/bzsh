@@ -645,7 +645,7 @@ priv fn run_editor_command(mut sh: Shell, mut d: Desk, mut e: zle.Editor, c: zle
             if e.type_text([' '], { x, q => answer_editor(mut sh, mut d, mut x, q) }) { 0 } else { 1 }
         },
         .ExpandOrComplete | .ExpandOrCompletePrefix | .CompleteWord | .MenuComplete | .MenuExpandOrComplete | .ReverseMenuComplete
-            | .AcceptAndMenuComplete | .MenuSelect | .ListChoices | .DeleteCharOrList | .ExpandWord | .ListExpand => complete_typed(mut sh, mut d, mut e, c, .None, []),
+            | .AcceptAndMenuComplete | .MenuSelect | .ListChoices | .DeleteCharOrList | .ExpandWord | .ListExpand | .SpellWord => complete_typed(mut sh, mut d, mut e, c, .None, []),
         .AcceptAndHold => {
             sh.buffer.push(zle.encode(e.line))
             d.next_cursor = .Some(e.cursor)
@@ -698,6 +698,7 @@ priv fn tab_of(c: zle.Command) -> Tab {
         .AcceptAndMenuComplete => .AcceptAndMenu,
         .ListChoices | .DeleteCharOrList => .List,
         .ExpandWord => .Expand,
+        .SpellWord => .Spell,
         .ListExpand => .ListExpand,
         .ExpandOrComplete | .ExpandOrCompletePrefix => .ExpandOrComplete,
         .MenuExpandOrComplete => .MenuExpandOrComplete,

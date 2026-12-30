@@ -108,6 +108,7 @@ priv fn answer_prompt(mut sh: Shell, ask: prompt.Ask) -> prompt.Answer needs { b
             let s = sh.screen.caps.color(index, foreground)
             if s.len() > 0 { .Text(base.tok.metafy(s)) } else { .None }
         },
+        .Suggestion | .Typed if sh.spelled is .Some(_) => .Text(spelled(sh, ask is .Suggestion)),
         .Constructs => .Open(sh.around.clone()),
         .History => .Number(sh.history.current()),
         .Jobs => .Number(shown_jobs(sh)),

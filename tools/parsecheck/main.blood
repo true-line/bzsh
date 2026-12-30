@@ -41,6 +41,7 @@ priv fn by_line(text: [u8]) -> u64 fails { syntax.SyntaxError } {
     while true {
         match p.event(names, o)? {
             .Program { .. } => { events += 1 },
+            .Check { .. } => {},
             .Blank => {},
             .End | .More { .. } => {
                 if at >= text.len() {
