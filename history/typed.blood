@@ -58,6 +58,10 @@ pub fn History.begin(mut h: History, now: i64) -> Typed {
     Typed { default: h.offset(h.current(), -1, true) }
 }
 
+/// Says whether a line is being typed, after the events there are. Gives what it was, to go back to.
+/// `vared -h` needs this while a command runs.
+pub fn History.set_typing(mut h: History, on: bool) -> bool { std.mem.replace(mut h.typing, on) }
+
 /// For expanding text that is still being edited. Nothing of it gets into the history.
 pub fn History.edited(h: History) -> Typed { Typed { default: h.offset(h.current(), -1, true) } }
 

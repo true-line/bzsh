@@ -340,6 +340,17 @@ test "bindkey" {
     assert bound(mut e, "lL", [b"main".to_vec()]).0 == "bindkey -A viins main\n"
 }
 
+test "a borrowed keymap goes back" {
+    let k = Keymaps.new(.{}, false)
+    let old = k.find(b"main")
+    assert k.borrow(b"main", b"viins") && k.find(b"main") == k.find(b"viins")
+    // zsh complains when the map is the one that is there.
+    assert k.borrow(b"main", b"main")
+    k.give_back(b"main")
+    k.give_back(b"main")
+    assert k.find(b"main") == old && !k.borrow(b"main", b"nosuch")
+}
+
 // zsh says `bindkey -A emacs main` here, which would undo the point of `-N`.
 test "a new map under an old name" {
     let e = editor(false)
