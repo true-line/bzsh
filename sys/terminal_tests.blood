@@ -28,7 +28,10 @@ test "waiting for several descriptors" {
     provide { Posix, Files } {
         let p = pipe()?
         defer shut(p.r)
-        let many: Vec<i32> = Vec.filled(40, p.r)
+        // Copies, because macOS reports a descriptor once if it is there twice.
+        let many: Vec<i32> = []
+        for _ in 0..40 { many.push(dup_high(p.r)?) }
+        defer { for i in 0..many.len() { shut(many[i]) } }
         let found: Vec<i32> = Vec.filled(40, 9)
         assert wait_any(many, mut found, 0)? == 0 && found == Vec.filled(40, 0)
         let items: [i64; 4] = [p.r.to_i64(), 1, p.w.to_i64(), 3]

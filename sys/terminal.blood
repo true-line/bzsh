@@ -277,6 +277,9 @@ test "terminal modes" {
         raw.make_usable()
         assert raw.has(LOCAL, ICANON | ECHO)
         restore_mode(tty, first)?
-        assert save_mode(tty)?.raw.words == first.raw.words
+        let last = save_mode(tty)?
+        // macOS turns on PENDIN by itself when line input comes back.
+        if !LINUX { last.turn_off(LOCAL, 0x2000_0000) }
+        assert last.raw.words == first.raw.words
     }
 }
