@@ -18,6 +18,8 @@ pub enum Escapes {
     Dollars { posix: bool },
     /// Separators in parameter flags.
     Separator,
+    /// `${(g)...}`: only what its letters `e`, `o` and `c` ask for.
+    Chosen { keys: bool, octal: bool, control: bool },
 }
 
 /// `\M-x`, `\C-x` and `\E`, and an unknown escape loses its backslash.
@@ -25,15 +27,31 @@ priv fn Escapes.keys(e: Escapes) -> bool {
     match e {
         .Print | .Bindkey | .Dollars { .. } | .Separator => true,
         .Echo | .Format | .Argument => false,
+        .Chosen { keys, .. } => keys,
     }
 }
 
-priv fn Escapes.short_octal(e: Escapes) -> bool { e != .Echo && e != .Argument }
+priv fn Escapes.short_octal(e: Escapes) -> bool {
+    match e {
+        .Echo | .Argument => false,
+        .Chosen { octal, .. } => octal,
+        _ => true,
+    }
+}
+
+/// Whether `^X` counts.
+priv fn Escapes.carets(e: Escapes) -> bool {
+    match e {
+        .Bindkey => true,
+        .Chosen { control, .. } => control,
+        _ => false,
+    }
+}
 
 priv fn Escapes.can_stop(e: Escapes) -> bool {
     match e {
         .Echo | .Print | .Format | .Argument => true,
-        .Bindkey | .Dollars { .. } | .Separator => false,
+        .Bindkey | .Dollars { .. } | .Separator | .Chosen { .. } => false,
     }
 }
 
@@ -141,7 +159,7 @@ pub fn unescape(s: [u8], how: Escapes, utf8: bool) -> Unescaped {
         } else if dollars && c == base.tok.SNULL {
             r.used = next
             return r
-        } else if c == '^' && !control && how is .Bindkey && next < s.len() {
+        } else if c == '^' && !control && how.carets() && next < s.len() {
             control = true
             i = next
             continue

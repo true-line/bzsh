@@ -1,0 +1,325 @@
+// Ported from `bin_zmodload` and its helpers in zsh 5.9 `Src/module.c`. See LICENSE-zsh.
+namespace shell
+
+priv fn run_zmodload(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let kinds: u32 = 0
+    for c in b"bcpf" { if flags.has(c) { kinds += 1 } }
+    let moves = flags.has('a') || flags.has('u')
+    let problem: Option<str> = .None
+    if kinds > 0 && !moves { problem = .Some("-b, -c, -f, and -p must be combined with -a or -u") }
+    else if flags.has('F') && (kinds > 0 || flags.has('u')) { problem = .Some("-b, -c, -f, -p and -u cannot be combined with -F") }
+    else if (flags.has('A') || flags.has('R')) && (kinds > 0 || moves || flags.has('d') || (flags.has('R') && flags.has('e'))) {
+        problem = .Some("illegal flags combined with -A or -R")
+    } else if (flags.has('A') || flags.has('R')) && !flags.has('e') {
+        sh.status = module_aliases(mut sh, name, flags, args)
+        return
+    } else if flags.has('d') && flags.has('a') { problem = .Some("-d cannot be combined with -a") }
+    else if flags.has('u') && args.len() == 0 { problem = .Some("what do you want to unload?") }
+    else if flags.has('e') && (flags.has('I') || flags.has('L') || (flags.has('a') && !flags.has('F')) || flags.has('d') || flags.has('i') || flags.has('u')) {
+        problem = .Some("-e cannot be combined with other options")
+    } else if flags.has('l') && !flags.has('F') { problem = .Some("-l is only allowed with -F") }
+    else if flags.has('P') && !flags.has('F') { problem = .Some("-P is only allowed with -F") }
+    else if !flags.has('F') && !flags.has('e') && !flags.has('d') && kinds > 1 { problem = .Some("use only one of -b, -c, or -p") }
+    if problem is .Some(m) { sh.warn_from(name, m); sh.status = 1; return }
+    sh.status = if flags.has('F') { module_features(mut sh, name, flags, move args) }
+        else if flags.has('e') { modules_exist(mut sh, name, flags, args) }
+        else if flags.has('d') { module_deps(mut sh, name, flags, args) }
+        else if kinds > 0 || flags.has('a') { module_autoloads(mut sh, name, flags, args) }
+        else { modules_load(mut sh, name, flags, args) }
+}
+
+/// Without quotes, with control characters made visible. (C: `nicezputs`)
+priv fn push_shown(sh: Shell, mut out: Vec<u8>, s: [u8]) {
+    format.push_nice(mut out, base.tok.unmetafy(s), .{ utf8: sh.utf8(), eight_bit: sh.options.is_on(.PrintEightBit) })
+}
+
+/// ` name`, after `--` if it starts with a dash.
+priv fn push_operand(sh: Shell, mut out: Vec<u8>, name: [u8]) {
+    if at_or_0(name, 0) == '-' { out.push_bytes("-- ") }
+    out.push_bytes(sh.quoted(name))
+}
+
+priv fn push_list(sh: Shell, mut out: Vec<u8>, words: Vec<Vec<u8>>, quote: bool) {
+    for w in words {
+        out.push(' ')
+        if quote { out.push_bytes(sh.quoted(w)) } else { push_shown(sh, mut out, w) }
+    }
+    out.push('\n')
+}
+
+/// Loads or unloads modules, or lists the loaded ones.
+priv fn modules_load(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let result: i32 = 0
+    if flags.has('u') {
+        for a in args { if !unload(mut sh, name, a, flags.has('i')) { result = 1 } }
+        return result
+    }
+    if args.len() > 0 {
+        for a in args {
+            let r = require(mut sh, a, .None, flags.has('s'))
+            if r != 0 && result != 1 { result = r }
+        }
+        return result
+    }
+    let out: Vec<u8> = []
+    for m in sh.modules.names() {
+        if !sh.modules.is_loaded(m) { continue }
+        if flags.has('L') { out.push_bytes("zmodload "); push_operand(sh, mut out, m) } else { push_shown(sh, mut out, m) }
+        out.push('\n')
+    }
+    show(mut sh, name, out)
+}
+
+/// Writes a listing. The status is 0 unless that fails.
+priv fn show(mut sh: Shell, name: [u8], text: Vec<u8>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if text.len() == 0 { return 0 }
+    say(mut sh, name, 1, text)
+    sh.status
+}
+
+/// `zmodload -e`
+priv fn modules_exist(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if args.len() > 0 {
+        for a in args { if !sh.modules.is_loaded(sh.modules.find(a).0) { return 1 } }
+        return 0
+    }
+    let out: Vec<u8> = []
+    for m in sh.modules.names() {
+        let aliased = sh.modules.get(m).alias is .Some(_)
+        if (aliased && !flags.has('A')) || !sh.modules.is_loaded(sh.modules.find(m).0) { continue }
+        push_shown(sh, mut out, m)
+        out.push('\n')
+    }
+    show(mut sh, name, out)
+}
+
+/// `zmodload -d`
+priv fn module_deps(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if flags.has('u') {
+        let (real, known) = sh.modules.find(args[0])
+        if !known { return 0 }
+        sh.modules.change(real) { m => {
+            if args.len() == 1 { m.deps = [] } else { for d in args[1..] { m.deps.retain { x => x != d } } }
+        } }
+        let left = sh.modules.get(real)
+        if left.deps.len() == 0 && !left.loaded { let _ = sh.modules.table.remove(real) }
+        return 0
+    }
+    if args.len() > 1 {
+        let (real, _) = sh.modules.find(args[0])
+        sh.modules.change(real) { m => { for d in args[1..] { if !m.deps.contains(d) { m.deps.push(d.clone()) } } } }
+        return 0
+    }
+    let out: Vec<u8> = []
+    for m in if args.len() > 0 { args.clone() } else { sh.modules.names() } {
+        let deps = sh.modules.get(m).deps
+        if deps.len() == 0 { continue }
+        if flags.has('L') { out.push_bytes("zmodload -d "); push_operand(sh, mut out, m) } else { push_shown(sh, mut out, m); out.push(':') }
+        push_list(sh, mut out, deps, flags.has('L'))
+    }
+    show(mut sh, name, out)
+}
+
+/// `zmodload -A` and `-R`
+priv fn module_aliases(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let remove = flags.has('R')
+    let out: Vec<u8> = []
+    if args.len() == 0 {
+        if remove { sh.warn_from(name, "no module alias to remove"); return 1 }
+        for m in sh.modules.names() { push_alias(sh, mut out, m, flags.has('L')) }
+        return show(mut sh, name, out)
+    }
+    let problem: Vec<u8> = []
+    for a in args {
+        let eq = std.bytes.find_byte(a, 0, a.len(), '=')
+        let alias = a[..eq].to_vec()
+        let known = sh.modules.table.index_of_slice_opt(alias) is .Some(_)
+        let is_alias = sh.modules.get(alias).alias is .Some(_)
+        if !is_module_name(alias) { problem = about("invalid module name `", alias, "'", [], ""); break }
+        if remove && eq < a.len() { problem = joined("bad syntax for removing module alias: ", alias); break }
+        if eq < a.len() {
+            let target = a[eq + 1..].to_vec()
+            if !is_module_name(target) { problem = about("invalid module name `", target, "'", [], ""); break }
+            let at = target.clone()
+            let circle = false
+            while true {
+                if at == alias { circle = true; break }
+                match sh.modules.get(at).alias { .Some(next) => { at = next.clone() }, .None => break }
+            }
+            if circle { problem = joined("module alias would refer to itself: ", alias); break }
+            if known && !is_alias { problem = joined("module is not an alias: ", alias); break }
+            sh.modules.change(alias) { m => { m.alias = .Some(target.clone()) } }
+            continue
+        }
+        if !known { problem = joined("no such module alias: ", alias); break }
+        if !is_alias { problem = joined("module is not an alias: ", alias); break }
+        if remove { let _ = sh.modules.table.remove(alias) } else { push_alias(sh, mut out, alias, flags.has('L')) }
+    }
+    let shown = show(mut sh, name, out)
+    if problem.len() == 0 { return shown }
+    sh.warn_from(name, problem)
+    1
+}
+
+priv fn push_alias(sh: Shell, mut out: Vec<u8>, name: [u8], as_command: bool) {
+    let .Some(target) = sh.modules.get(name).alias else { return }
+    if as_command {
+        out.push_bytes("zmodload -A ")
+        push_operand(sh, mut out, name)
+        out.push('=')
+        out.push_bytes(sh.quoted(target))
+    } else {
+        push_shown(sh, mut out, name)
+        out.push_bytes(" -> ")
+        push_shown(sh, mut out, target)
+    }
+    out.push('\n')
+}
+
+/// `zmodload -a` and `-u` with one of `-b`, `-c`, `-f` and `-p`.
+priv fn module_autoloads(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let kind: u8 = if flags.has('c') { if flags.has('I') { 'C' } else { 'c' } } else if flags.has('p') { 'p' } else if flags.has('f') { 'f' } else { 'b' }
+    if args.len() == 0 {
+        let out: Vec<u8> = []
+        let kinds: Vec<u8> = if kind == 'C' { b"c".to_vec() } else { [kind] }
+        if kinds[0] == 'c' { kinds.push('C') }
+        for k in kinds {
+            for (feature, module) in sh.modules.stubs_of(k) {
+                if flags.has('L') {
+                    out.push_bytes(match k { 'C' => "zmodload -acI ", 'c' => "zmodload -ac ", 'p' => "zmodload -ap ", 'f' => "zmodload -af ", _ => "zmodload -ab " })
+                    if k == 'b' { push_operand(sh, mut out, module) } else { out.push_bytes(module) }
+                    if k != 'b' || feature != module { out.push(' '); out.push_bytes(if k == 'b' { sh.quoted(feature) } else { feature.clone() }) }
+                } else {
+                    if k == 'C' { out.push_bytes("infix ") } else if k == 'c' { out.push_bytes("post ") }
+                    push_shown(sh, mut out, feature)
+                    if k != 'b' || feature != module { out.push_bytes(" ("); push_shown(sh, mut out, module); out.push(')') }
+                }
+                out.push('\n')
+            }
+        }
+        return show(mut sh, name, out)
+    }
+    let how = Auto { ignore: flags.has('i'), all: true, remove: flags.has('u') }
+    let module: Option<Vec<u8>> = .None
+    let features = args.clone()
+    if !how.remove {
+        module = .Some(args[0].clone())
+        if args.len() > 1 { drop_front(mut features, 1) }
+    }
+    if autoload(mut sh, name, module, features, kind, how) { 0 } else { 1 }
+}
+
+/// `zmodload -F`
+priv fn module_features(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if args.len() == 0 {
+        if !flags.has('L') { sh.warn_from(name, "-F requires a module name"); return 1 }
+        if flags.has('P') { sh.warn_from(name, "-P is only allowed with a module name"); return 1 }
+        return list_features(mut sh, name, flags)
+    }
+    let module = args.remove(0) ?? []
+    let wishes: Vec<Wish> = []
+    for a in args {
+        let w = wish(a)
+        if flags.has('m') {
+            let text = w.text.clone()
+            sh.make_pattern(mut text)
+            w.prog = quiet_compile(mut sh, text)
+        }
+        wishes.push(move w)
+    }
+    if flags.has('l') || flags.has('L') || flags.has('e') { return show_features(mut sh, name, flags, module, args, wishes) }
+    if flags.has('P') { sh.warn_from(name, "-P can only be used with -l or -L"); return 1 }
+    if flags.has('a') {
+        if flags.has('m') { sh.warn_from(name, "-m cannot be used with -a"); return 1 }
+        return if autoload(mut sh, name, .Some(module), args, 0, Auto { ignore: true }) { 0 } else { 1 }
+    }
+    require(mut sh, module, .Some(move wishes), flags.has('s'))
+}
+
+/// `zmodload -FL` without a module.
+priv fn list_features(mut sh: Shell, name: [u8], flags: format.Flags) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<u8> = []
+    for m in sh.modules.names() {
+        let it = sh.modules.get(m)
+        if it.alias is .Some(_) { continue }
+        if flags.has('a') {
+            if it.autoloads.len() == 0 { continue }
+            out.push_bytes("zmodload -Fa ")
+            push_operand(sh, mut out, m)
+            push_list(sh, mut out, it.autoloads, true)
+            continue
+        }
+        let all = features_of(m) ?? []
+        if !it.loaded || all.len() == 0 { continue }
+        out.push_bytes("zmodload -F ")
+        push_operand(sh, mut out, m)
+        for f in all {
+            let on = sh.modules.is_on(f)
+            if flags.has('l') { out.push_bytes(if on { " +" } else { " -" }) } else if on { out.push(' ') } else { continue }
+            out.push_bytes(f)
+        }
+        out.push('\n')
+    }
+    show(mut sh, name, out)
+}
+
+/// `zmodload -F` with `-l`, `-L` or `-e` for one module.
+priv fn show_features(mut sh: Shell, name: [u8], flags: format.Flags, module: [u8], args: Vec<Vec<u8>>, wishes: Vec<Wish>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let asks = flags.has('e')
+    let (real, known) = sh.modules.find(module)
+    let it = sh.modules.get(real)
+    let into = flags.value('P')
+    if flags.has('a') {
+        if !known || it.autoloads.len() == 0 { return 1 }
+        if asks {
+            for w in wishes { if it.autoloads.contains(w.text) != w.on { return 1 } }
+            return 0
+        }
+        return deliver(mut sh, name, into, joined("zmodload -aF ", real), it.autoloads, flags.has('L'))
+    }
+    if !it.loaded {
+        if !asks { sh.warn_from(name, about("module `", module, "' is not yet loaded", [], "")) }
+        return 1
+    }
+    let .Some(all) = features_of(real) else { return 1 }
+    if real == b"zsh/main" {
+        if !asks { sh.warn_from(name, "module `zsh/main' does not support features") }
+        return 1
+    }
+    for i in 0..wishes.len() {
+        let w = wishes[i]
+        let signed = args[i].len() > w.text.len()
+        let found = false
+        for f in all {
+            if !hits(w, f, sh.env) { continue }
+            if asks && signed && w.on != sh.modules.is_on(f) { return 1 }
+            found = true
+        }
+        if !found {
+            if !asks { sh.warn_from(name, about("module `", module, if w.prog is .Some(_) { "' has no feature matching: `" } else { "' has no such feature: `" }, args[i], "'")) }
+            return 1
+        }
+    }
+    if asks { return 0 }
+    let out: Vec<Vec<u8>> = []
+    let only_on = flags.has('L') && !flags.has('l')
+    for f in all {
+        let asked = wishes.len() == 0
+        for w in wishes { if hits(w, f, sh.env) { asked = true } }
+        let on = sh.modules.is_on(f)
+        if !asked || (only_on && !on) { continue }
+        out.push(if only_on { f.clone() } else { joined(if on { b"+".to_vec() } else { b"-".to_vec() }, f) })
+    }
+    deliver(mut sh, name, into, joined("zmodload -F ", real), out, flags.has('L'))
+}
+
+/// A list of features, into an array, as a command or one on each line.
+priv fn deliver(mut sh: Shell, name: [u8], into: Option<Vec<u8>>, command: Vec<u8>, move items: Vec<Vec<u8>>, as_command: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if into is .Some(var) {
+        sh.store(var, .Items { items: move items }, false)
+        return if sh.failed { 1 } else { 0 }
+    }
+    let out: Vec<u8> = []
+    if as_command { out.push_bytes(command); push_list(sh, mut out, items, false) } else { for i in items { out.push_bytes(i); out.push('\n') } }
+    show(mut sh, name, out)
+}

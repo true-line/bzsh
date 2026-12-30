@@ -1,0 +1,397 @@
+// Ported from zsh 5.9 `Src/Modules/system.c` and `zselect.c`. See LICENSE-zsh.
+namespace shell
+
+/// The value of an option that takes a descriptor or a size. `.None` after a message.
+priv fn count_option(mut sh: Shell, name: [u8], flags: format.Flags, letter: u8, usual: i64) -> Option<i64> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(text) = flags.value(letter) else { return .Some(usual) }
+    let n = plain_int(text) ?? -1
+    if n < 0 || n > 2147483647 { sh.warn_from(name, joined("integer expected: ", text)); return .None }
+    .Some(n)
+}
+
+/// Whether what an option or argument names can be assigned to.
+priv fn check_target(mut sh: Shell, name: [u8], var: Option<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if var is .Some(v) && !is_target(v) { sh.warn_from(name, joined("not an identifier: ", v)); return false }
+    true
+}
+
+/// A system call failed: `syserror` and `$ERRNO` tell why.
+priv fn note_errno(mut sh: Shell, code: i32) { note(mut sh, "ERRNO", code.to_i64()) }
+
+/// The most `sysread` asks for at once. A read may always return less than was asked for.
+priv const MOST_READ: i64 = 67108864
+
+priv fn run_sysread(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let .Some(from) = count_option(mut sh, name, flags, 'i', 0) else { return }
+    let .Some(to) = count_option(mut sh, name, flags, 'o', 0) else { return }
+    let .Some(size) = count_option(mut sh, name, flags, 's', 8192) else { return }
+    let counter = flags.value('c')
+    if !check_target(mut sh, name, counter) { return }
+    let into: Option<Vec<u8>> = if args.len() > 0 { .Some(args[0].clone()) } else { .None }
+    if !check_target(mut sh, name, into) { return }
+    if flags.value('t') is .Some(text) {
+        let .Some(n) = sh.arith(text) else { return }
+        let ms = n.to_float() * 1000.0
+        if !bzsys.ready(from.to_i32(), if ms < 0.0 { -1 } else if ms > 2147483647.0 { 2147483647 } else { math.Number.Float { value: ms }.to_int() }) { sh.status = 4; return }
+    }
+    let buf: Vec<u8> = Vec.filled(std.num.min(size, MOST_READ).to_u64(), 0)
+    let n: i64 = -1
+    let again = true
+    while again {
+        again = false
+        n = try { bzsys.read(from.to_i32(), mut buf)?.to_i64() } catch { std.os.Errno { code } => {
+            if code == std.os.EINTR && !sh.stops() { again = true } else { note_errno(mut sh, code) }
+            -1
+        } }
+    }
+    if counter is .Some(var) { sh.assign_int(var, n) }
+    if n < 0 { sh.status = 2; return }
+    buf.truncate(n.to_u64())
+    if flags.has('o') {
+        if n == 0 { sh.status = 5; return }
+        let done = write_all_of(mut sh, to.to_i32(), buf)
+        sh.status = 0
+        if done < buf.len() {
+            if into is .Some(var) { sh.assign(var, base.tok.metafy(buf[done..])) }
+            if counter is .Some(var) { sh.assign_int(var, (buf.len() - done).to_i64()) }
+            sh.status = 3
+        }
+        return
+    }
+    sh.assign(into ?? b"REPLY".to_vec(), base.tok.metafy(buf))
+    sh.status = if n == 0 { 5 } else { 0 }
+}
+
+/// Writes until it is all out or something fails. Returns how much is out.
+priv fn write_all_of(mut sh: Shell, fd: i32, bytes: [u8]) -> u64 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let go_on = try { at += bzsys.write_some(fd, bytes[at..])?; true } catch { std.os.Errno { code } => {
+            let again = code == std.os.EINTR && !sh.stops()
+            if !again { note_errno(mut sh, code) }
+            again
+        } }
+        if !go_on { break }
+    }
+    at
+}
+
+priv fn run_syswrite(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let .Some(to) = count_option(mut sh, name, flags, 'o', 1) else { return }
+    let counter = flags.value('c')
+    if !check_target(mut sh, name, counter) { return }
+    let bytes = base.tok.unmetafy(args[0])
+    let done = write_all_of(mut sh, to.to_i32(), bytes)
+    if counter is .Some(var) { sh.assign_int(var, done.to_i64()) }
+    sh.status = if done < bytes.len() { 2 } else { 0 }
+}
+
+priv fn lower(s: [u8]) -> Vec<u8> { [if c >= 'A' && c <= 'Z' { c + 32 } else { c } for c in s] }
+
+priv fn run_sysopen(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let .Some(var) = flags.value('u') else { sh.warn_from(name, "file descriptor not specified"); return }
+    let explicit: Option<i32> = .None
+    if var.len() == 1 && is_digit(var[0]) { explicit = .Some((var[0] - '0').to_i32()) } else if !check_target(mut sh, name, .Some(var.clone())) { return }
+    let bits: Vec<bzsys.OpenBit> = []
+    if flags.has('a') { bits.push(.Append) }
+    if flags.has('a') || flags.has('w') { bits.push(if flags.has('r') { .ReadWrite } else { .Write }) }
+    let keep = true
+    if flags.value('o') is .Some(list) {
+        for one in split_tied(list, 44) {
+            let word = lower(one)
+            if word.len() >= 2 && word[..2] == b"o_" { word = word[2..].to_vec() }
+            let known = word_str(word)
+            if known == "noatime" && bzsys.has_noatime() { bits.push(.NoAtime); continue }
+            match known {
+                "cloexec" => { keep = false },
+                "nofollow" => { bits.push(.NoFollow) },
+                "sync" => { bits.push(.Sync) },
+                "nonblock" => { bits.push(.NonBlock) },
+                "excl" => { bits.push(.Exclusive); bits.push(.Create) },
+                "creat" | "create" => { bits.push(.Create) },
+                "truncate" | "trunc" => { bits.push(.Truncate) },
+                _ => {
+                    sh.warn_from(name, about("unsupported option: ", if word.len() + 2 == one.len() { one[2..].to_vec() } else { one.clone() }, "\n", [], ""))
+                    return
+                },
+            }
+        }
+    }
+    let mode: i32 = 0o666
+    if flags.value('m') is .Some(text) {
+        let n: i64 = 0
+        let good = text.len() >= 3
+        for c in text { if c < '0' || c > '7' { good = false } else { n = (n * 8 + (c - '0').to_i64()) & 0xffffff } }
+        if !good { sh.warn_from(name, joined("invalid mode ", text)); return }
+        mode = (n & 0o7777).to_i32()
+    }
+    let fd = bzsys.sys_open(base.tok.unmetafy(args[0]), bits, mode) catch { std.os.Errno { code } => {
+        note_errno(mut sh, code)
+        sh.warn_from(name, about("can't open file ", args[0], ": ", error_text(code), ""))
+        return
+    } }
+    let moved = try {
+        let to: i32 = fd
+        if explicit is .Some(n) { if n != fd { bzsys.dup2(fd, n)?; close_quietly(fd); to = n } }
+        else if fd < 10 { to = bzsys.dup_high(fd)?; close_quietly(fd) }
+        bzsys.close_on_exec(to, !keep)?
+        to
+    } catch { std.os.Errno { code } => {
+        note_errno(mut sh, code)
+        close_quietly(fd)
+        sh.warn_from(name, joined("can't open file ", args[0]))
+        return
+    } }
+    sh.status = 0
+    if explicit is .None {
+        sh.assign_int(var, moved.to_i64())
+        if sh.failed { close_quietly(moved); sh.status = 1 }
+    }
+}
+
+priv fn run_sysseek(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let .Some(fd) = count_option(mut sh, name, flags, 'u', 0) else { return }
+    let whence: i32 = 0
+    if flags.value('w') is .Some(text) {
+        let word = lower(text)
+        if word == b"current" || word == b"1" { whence = 1 } else if word == b"end" || word == b"2" { whence = 2 }
+        else if word != b"start" && word != b"0" { sh.warn_from(name, joined("unknown argument to -w: ", text)); return }
+    }
+    let to = sh.arith_int(args[0]) ?? 0
+    sh.status = try { let _ = bzsys.seek_to(fd.to_i32(), to, whence)?; 0 } catch { std.os.Errno { code } => { note_errno(mut sh, code); 2 } }
+}
+
+priv fn run_syserror(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let into = flags.value('e')
+    if !check_target(mut sh, name, into) { return }
+    let code: i64 = match sh.params.get("ERRNO") { .Some(p) => plain_int(p.text()) ?? 0, .None => 0 }
+    if args.len() > 0 {
+        let numeric = args[0].len() > 0
+        for c in args[0] { if !is_digit(c) { numeric = false } }
+        if numeric { code = plain_int(args[0]) ?? 0 } else {
+            code = 0
+            let names = bzsys.error_names()
+            for i in 0..names.len() { if code == 0 && names[i] == args[0] { code = i.to_i64() + 1 } }
+            if code == 0 { sh.status = 2; return }
+        }
+    }
+    let text = joined(flags.value('p') ?? [], base.tok.metafy(bzsys.error_text(code.to_i32())))
+    if into is .Some(var) { sh.assign(var, move text); sh.status = if sh.failed { 1 } else { 0 }; return }
+    text.push('\n')
+    say(mut sh, name, 2, base.tok.unmetafy(text))
+}
+
+priv fn run_zsystem(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let what = args.remove(0) ?? []
+    if what == b"flock" { sh.status = flock(mut sh, name, args); return }
+    if what != b"supports" { sh.warn_from(name, joined("unknown subcommand: ", what)); sh.status = 1; return }
+    if args.len() != 1 {
+        sh.warn_from(name, if args.len() == 0 { "supports: not enough arguments" } else { "supports: too many arguments" })
+        sh.status = 255
+        return
+    }
+    sh.status = if args[0] == b"supports" || args[0] == b"flock" { 0 } else { 1 }
+}
+
+/// C: `bin_zsystem_flock`
+priv fn flock(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let keep = false
+    let unlock = false
+    let shared = false
+    let limit: f64 = -1.0
+    let pause: i64 = 1000000
+    let into: Option<Vec<u8>> = .None
+    let i: u64 = 0
+    while i < args.len() && at_or_0(args[i], 0) == '-' {
+        let word = args[i].clone()
+        i += 1
+        if word.len() == 1 || word == b"--" { break }
+        let k: u64 = 1
+        while k < word.len() {
+            let c = word[k]
+            k += 1
+            match c {
+                'e' => { keep = true; continue },
+                'r' => { shared = true; continue },
+                'u' => { unlock = true; continue },
+                'f' | 't' | 'i' => {},
+                _ => { sh.warn_from(name, joined("flock: unknown option: ", [c])); return 1 },
+            }
+            let value: Option<Vec<u8>> = .None
+            if k < word.len() { value = .Some(word[k..].to_vec()); k = word.len() } else if i < args.len() { value = .Some(args[i].clone()); i += 1 }
+            if c == 'f' {
+                if value is .None || (value is .Some(v) && !is_target(v)) { sh.warn_from(name, "flock: option f requires a variable name"); return 1 }
+                into = move value
+                continue
+            }
+            let .Some(text) = move value else {
+                sh.warn_from(name, if c == 't' { "flock: option t requires a numeric timeout" } else { "flock: option i requires a numeric retry interval" })
+                return 1
+            }
+            let n = (sh.arith(text) ?? .Int { value: 0 }).to_float()
+            if c == 't' {
+                limit = n
+                if limit > 1073741823.0 { sh.warn_from(name, about("flock: invalid timeout value: '", text, "'", [], "")); return 1 }
+            } else {
+                let us = std.f64.ceil(n * 1000000.0)
+                if !(us >= 1.0 && us <= 9.214148664817921e18) { sh.warn_from(name, about("flock: invalid interval value: '", text, "'", [], "")); return 1 }
+                pause = math.Number.Float { value: us }.to_int()
+            }
+        }
+    }
+    if i >= args.len() { sh.warn_from(name, "flock: not enough arguments"); return 1 }
+    if i + 1 < args.len() { sh.warn_from(name, "flock: too many arguments"); return 1 }
+    let path = args[i].clone()
+    if unlock {
+        let fd = (sh.arith_int(path) ?? 0).to_i32()
+        if !sh.modules.locks.contains(fd) { sh.warn_from(name, std.bytes.of_str("flock: file descriptor $fd not in use for locking")); return 1 }
+        sh.modules.locks.retain { x => x != fd }
+        close_quietly(fd)
+        return 0
+    }
+    let how: Vec<bzsys.OpenBit> = if shared { [] } else { [.ReadWrite] }
+    let fd = bzsys.sys_open(base.tok.unmetafy(path), how, 0) catch { std.os.Errno { code } => {
+        note_errno(mut sh, code)
+        sh.warn_from(name, about("failed to open ", path, " for writing: ", error_text(code), ""))
+        return 1
+    } }
+    if fd < 10 {
+        let high = bzsys.dup_high(fd) catch { std.os.Errno { .. } => -1 }
+        close_quietly(fd)
+        if high < 0 { return 1 }
+        fd = high
+    }
+    let _ = try { bzsys.close_on_exec(fd, !keep)?; true } catch { std.os.Errno { .. } => false }
+    let r = take_lock(mut sh, name, path, fd, shared, limit, pause)
+    if r != 0 || sh.failed { close_quietly(fd); return std.num.max(r, 1) }
+    sh.modules.locks.push(fd)
+    if into is .Some(var) { sh.assign_int(var, fd.to_i64()) }
+    0
+}
+
+/// Waits for a lock. Returns 2 when time runs out, and 1 after a message.
+priv fn take_lock(mut sh: Shell, name: [u8], path: [u8], fd: i32, shared: bool, limit: f64, pause: i64) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let end = now_us() + math.Number.Float { value: std.num.max(limit, 0.0) * 1000000.0 }.to_int()
+    while true {
+        let problem = try { bzsys.lock_file(fd, if shared { .Shared } else { .Exclusive }, limit < 0.0)?; 0 } catch { std.os.Errno { code } => code }
+        if problem == 0 { return 0 }
+        if sh.stops() { return 1 }
+        if problem == std.os.EINTR && limit <= 0.0 { continue }
+        let busy = problem == std.os.EINTR || problem == std.os.EACCES || problem == std.os.EAGAIN
+        if !busy || limit <= 0.0 {
+            note_errno(mut sh, problem)
+            sh.warn_from(name, about("failed to lock file ", path, ": ", error_text(problem), ""))
+            return 1
+        }
+        let left = end - now_us()
+        if left <= 0 { return 2 }
+        let _ = try { bzsys.sleep_us(std.num.min(left, pause))?; true } catch { std.os.Errno { .. } => false }
+    }
+    1
+}
+
+priv fn now_us() -> i64 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } { bzsys.steady_us() catch { std.os.Errno { .. } => 0 } }
+
+// ---- zsh/zselect ----
+
+/// Adds a descriptor to wait for. False after a message.
+priv fn want_fd(mut sh: Shell, name: [u8], text: [u8], kind: i64, mut items: Vec<i64>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !is_digit(at_or_0(text, 0)) { sh.warn_from(name, joined("expecting file descriptor: ", text)); return false }
+    let end = digits_end(text)
+    if end < text.len() { sh.warn_from(name, joined("garbage after file descriptor: ", text[end..])); return false }
+    let fd = std.num.min(plain_int(text) ?? 0, 2147483647)
+    for i in 0..items.len() / 2 { if items[2 * i] == fd { items[2 * i + 1] = items[2 * i + 1] | kind; return true } }
+    items.push(fd)
+    items.push(kind)
+    true
+}
+
+priv fn digits_end(s: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && is_digit(s[i]) { i += 1 }
+    i
+}
+
+priv fn run_zselect(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let array = b"reply".to_vec()
+    let hash: Option<Vec<u8>> = .None
+    let kind: i64 = 1
+    let ms: i64 = -1
+    let items: Vec<i64> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if at_or_0(word, 0) != '-' {
+            if !want_fd(mut sh, name, word, kind, mut items) { return }
+            continue
+        }
+        let k: u64 = 1
+        while k < word.len() {
+            let c = word[k]
+            k += 1
+            match c {
+                'r' => { kind = 1; continue },
+                'w' => { kind = 2; continue },
+                'e' => { kind = 4; continue },
+                'a' | 'A' | 't' => {},
+                _ => { if !want_fd(mut sh, name, word[k - 1..], kind, mut items) { return }; break },
+            }
+            let value = word[k..].to_vec()
+            if value.len() == 0 {
+                if i >= args.len() { sh.warn_from(name, joined("argument expected after -", [c])); return }
+                value = args[i].clone()
+                i += 1
+            }
+            k = word.len()
+            if c == 't' {
+                if !is_digit(at_or_0(value, 0)) { sh.warn_from(name, "number expected after -t"); return }
+                let end = digits_end(value)
+                if end < value.len() { sh.warn_from(name, joined("garbage after -t argument: ", value[end..])); return }
+                ms = std.num.min(std.num.max(plain_int(value) ?? 0, 0), 214748364) * 10
+                continue
+            }
+            if is_digit(at_or_0(value, 0)) || !is_target(value) { sh.warn_from(name, joined("invalid array name: ", value)); return }
+            if c == 'a' { array = move value } else { hash = .Some(move value) }
+        }
+    }
+    let ready: i32 = -1
+    while true {
+        let code: i32 = 0
+        ready = try { bzsys.wait_many(mut items, ms)? } catch { std.os.Errno { code: e } => { code = e; -1 } }
+        if ready >= 0 { break }
+        if code == std.os.EINTR && !sh.failed { continue }
+        sh.warn_from(name, joined("error on select: ", error_text(code)))
+        return
+    }
+    if ready == 0 { return }
+    let order = [i for i in 0..items.len() / 2]
+    order.sort_by { a, b => items[2 * a].cmp(items[2 * b]) }
+    let out: Vec<Vec<u8>> = []
+    let kinds: [(i64, u8); 3] = [(1, 'r'), (2, 'w'), (4, 'e')]
+    if hash is .Some(var) {
+        for at in order {
+            let what: Vec<u8> = []
+            for (bit, letter) in kinds { if items[2 * at + 1] & bit != 0 { what.push(letter) } }
+            if what.len() > 0 { out.push(int_text(items[2 * at], 0, .{})); out.push(move what) }
+        }
+        sh.store_hash(var, move out)
+    } else {
+        for (bit, letter) in kinds {
+            let first = true
+            for at in order {
+                if items[2 * at + 1] & bit == 0 { continue }
+                if first { out.push(['-', letter]); first = false }
+                out.push(int_text(items[2 * at], 0, .{}))
+            }
+        }
+        sh.store(array, .Items { items: move out }, false)
+    }
+    sh.status = if sh.failed { 1 } else { 0 }
+}

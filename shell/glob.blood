@@ -8,7 +8,7 @@ priv struct GlobStopped {}
 
 priv fn glob_setup(mut sh: Shell) -> glob.Setup {
     sh.refresh_env()
-    glob.Setup { options: sh.options.clone(), disabled: pattern.Disabled.new(), env: sh.env.clone(), utf8: sh.utf8_locale }
+    glob.Setup { options: sh.options.clone(), disabled: sh.off_patterns, env: sh.env.clone(), utf8: sh.utf8_locale }
 }
 
 /// The files a word stands for, or the word itself without its tokens. `.None` after an error.
@@ -77,7 +77,9 @@ priv fn run_glob_code(mut sh: Shell, code: [u8], name: [u8]) -> Option<i32> need
         syntax.SyntaxError { messages } => { sh.bad_syntax(messages); sh.failed = false; return .None },
     }
     sh.assign(b"REPLY", name.to_vec())
+    sh.enter_context("globqual")
     sh.run(p, false)
+    sh.leave_context()
     let failed = sh.failed
     sh.failed = false
     if failed { .None } else { .Some(sh.status) }
