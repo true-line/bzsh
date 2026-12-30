@@ -55,13 +55,12 @@ priv fn answered(keys: str) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs
     let seen: Vec<u8> = []
     let buf: Vec<u8> = Vec.filled(256, 0)
     try {
-        while seen.len() == 0 || seen[seen.len() - 1] != 7 {
-            let n = bzsys.read(pty.fd, mut buf)?
-            seen.push_bytes(buf[..n])
-        }
+        while seen.len() == 0 || seen[seen.len() - 1] != 7 { let n = bzsys.read(pty.fd, mut buf)?; seen.push_bytes(buf[..n]) }
         // What is typed before the question is thrown away.
         bzsys.pause(200)
         bzsys.write_all(pty.fd, keys)?
+        // On macOS the shell can't change the terminal back before its answer has been read.
+        while seen[seen.len() - 1] != '\n' { let n = bzsys.read(pty.fd, mut buf)?; seen.push_bytes(buf[..n]) }
     } catch { std.os.Errno { .. } => { bzsys.exit_now(1) } }
     bzsys.exit_now(0)
     false
