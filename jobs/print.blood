@@ -68,8 +68,10 @@ priv fn describe(s: State, continued: bool) -> Vec<u8> needs { bzsys.Posix } {
 pub fn Table.print(mut t: Table, n: u64, how: How, o: base.Options, dir: [u8], mut out: Outcome) -> bool needs { bzsys.Posix, bzsys.Files } {
     let asked = how.when == .Listing || how.when == .Moved
     if asked && t.saved is .Some(old) {
-        if n >= old.len() || !old[n].used { return false }
-        let lines = t.lines(old[n], n, how, o, 9)
+        if n >= old.len() || !old[n].used || old[n].hidden { return false }
+        let widest: u64 = 9
+        for p in old[n].procs { if p.state != .Running { widest = std.num.max(widest, describe(p.state, false).len()) } }
+        let lines = t.lines(old[n], n, how, o, widest)
         out.out.push(.Text { text: move lines })
         if how.dirs { say_dir(mut out, "", old[n].dir, dir) }
         return true

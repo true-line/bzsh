@@ -106,6 +106,11 @@ pub fn child_max() -> u64 needs { Posix } { Posix.child_max().to_u64() }
 /// This process's group.
 pub fn process_group() -> i32 needs { Posix } { Posix.getpgrp() }
 
+/// Whether no process is left in a group.
+pub fn is_group_gone(group: i32) -> bool needs { Posix } {
+    try { kill_number(-group, 0)?; false } catch { std.os.Errno { code } => code == std.os.ESRCH }
+}
+
 /// Makes this process the leader of a group, and returns that group.
 pub fn lead_group() -> i32 needs { Posix } fails { std.os.Errno } {
     let me = Posix.getpid()
