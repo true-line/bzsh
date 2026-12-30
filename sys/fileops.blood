@@ -57,13 +57,15 @@ pub fn make_dir(path: [u8], mode: i64) needs { Files } fails { std.os.Errno } {
 @derive(Copy, Eq)
 pub enum Transfer { Rename, Link, Symlink }
 
-pub fn transfer(how: Transfer, old: [u8], to: [u8]) needs { Files } fails { std.os.Errno } {
+/// `to` starts at `at`.
+pub fn transfer(how: Transfer, old: [u8], to: [u8], at: At = At.here()) needs { Files } fails { std.os.Errno } {
     let a = c_bytes(old)?
     let b = c_bytes(to)?
     let _ = match how {
-        .Rename => Files.rename(a, b)?,
-        .Link => Files.link(a, b)?,
-        .Symlink => Files.symlink(a, b)?,
+        .Rename => Files.renameat(std.os.AT_FDCWD, a, base_of(at), b)?,
+        // As `link` does: only macOS follows a link to the file it gives another name.
+        .Link => Files.linkat(std.os.AT_FDCWD, a, base_of(at), b, if std.os.linux() { 0 } else { 0x40 })?,
+        .Symlink => Files.symlinkat(a, base_of(at), b)?,
     }
 }
 
@@ -77,30 +79,33 @@ pub fn main_group(uid: i64) -> Option<i64> needs { Files } {
 priv fn shut(fd: i32) needs { Posix } { let _ = try { Posix.close(fd)? } catch { std.os.Errno { .. } => 0 } }
 
 /// A descriptor and the size, but only for a regular file. FIFOs and terminals don't hold it up.
-priv fn open_regular(path: [u8], flags: i32) -> (i32, u64) needs { Files } fails { std.os.Errno } {
+priv fn open_regular(path: [u8], flags: i32) -> (i32, i64) needs { Files } fails { std.os.Errno } {
     let fd = Files.open(c_bytes(path)?, flags | O_NOCTTY | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0o666)?
     let s = status_of(raw_fd_status(fd) catch { std.os.Errno { .. } => std.sys.zero_stat() })
     if s.kind() != .Regular {
         drop_fd(fd)
         fail std.os.Errno { code: std.os.EINVAL }
     }
-    (fd, s.size.to_u64())
+    (fd, s.size)
 }
 
-/// All of a regular file. Anything else fails.
+/// The largest file that `read_regular` takes. A size costs nothing to claim, but the text must fit in memory.
+priv const MOST_TEXT: i64 = 1 << 30
+
+/// All of a regular file. Anything else fails, and so does one that is too large (`EFBIG`).
 pub fn read_regular(path: [u8]) -> Vec<u8> needs { Files, Posix } fails { std.os.Errno } {
     let (fd, size) = open_regular(path, std.os.O_RDONLY)?
-    let out: Vec<u8> = Vec.filled(size, 0)
-    let used: u64 = 0
-    let problem: i32 = 0
-    while used < out.len() {
-        let n: u64 = read(fd, mut out[used..]) catch { std.os.Errno { code } => { problem = code; 0 } }
+    let out: Vec<u8> = []
+    let problem: i32 = if size < 0 || size > MOST_TEXT { std.os.EFBIG } else { 0 }
+    let part: Vec<u8> = Vec.filled(if problem == 0 { std.num.min(size, 1 << 20).to_u64() } else { 0 }, 0)
+    while problem == 0 && out.len() < size.to_u64() {
+        let most = std.num.min(size.to_u64() - out.len(), part.len())
+        let n: u64 = read(fd, mut part[..most]) catch { std.os.Errno { code } => { problem = code; 0 } }
         if n == 0 { break }
-        used += n
+        out.push_bytes(part[..n])
     }
     shut(fd)
     if problem != 0 { fail std.os.Errno { code: problem } }
-    out.truncate(used)
     out
 }
 

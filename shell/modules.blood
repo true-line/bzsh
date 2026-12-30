@@ -224,14 +224,19 @@ priv fn is_module_name(name: [u8]) -> bool {
 /// 0, 1 when it failed, or 2 when some features could not be added. (C: `require_module`)
 priv fn require(mut sh: Shell, name: [u8], wishes: Option<Vec<Wish>>, silent: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let (real, _) = sh.modules.find(name)
-    if sh.options.is_on(.Restricted) && NOT_RESTRICTED.any(|m| std.bytes.of_str(m) == real) {
-        if !silent { sh.warn(joined(real, ": restricted")) }
-        return 1
-    }
+    if is_refused(mut sh, real, silent) { return 1 }
     if sh.modules.is_loaded(real) { return set_features(mut sh, real, wishes, false, false) }
     load(mut sh, real, wishes, silent)
 }
 
+/// Whether restricted mode refuses a module, after a message.
+priv fn is_refused(mut sh: Shell, real: [u8], silent: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.options.is_on(.Restricted) || !NOT_RESTRICTED.any(|m| std.bytes.of_str(m) == real) { return false }
+    if !silent { sh.warn(joined(real, ": restricted")) }
+    true
+}
+
+/// Also for the modules that another one needs, which don't come through `require`.
 /// C: `load_module`
 priv fn load(mut sh: Shell, name: [u8], wishes: Option<Vec<Wish>>, silent: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !is_module_name(name) {
@@ -241,6 +246,7 @@ priv fn load(mut sh: Shell, name: [u8], wishes: Option<Vec<Wish>>, silent: bool)
     let (real, known) = sh.modules.find(name)
     let old = sh.modules.get(real)
     if old.loaded { return 0 }
+    if is_refused(mut sh, real, silent) { return 1 }
     if old.busy {
         sh.fail_with(joined("circular dependencies for module ;", real))
         return 1

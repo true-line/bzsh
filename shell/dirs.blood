@@ -296,9 +296,9 @@ priv fn run_cd(mut sh: Shell, b: Builtin, name: [u8], flags: format.Flags, args:
     sh.status = 0
     if b != .Cd && interactive { if !sh.options.is_on(.PushdSilent) && !flags.has('q') { say_dirs(mut sh, name, false) } }
     else if (interactive || sh.options.is_on(.PosixCd)) && !sh.options.is_on(.CdSilent) && tell > 0 {
-        let line = sh.short_dir(sh.pwd.clone())
+        let line = dir_text(mut sh, sh.pwd.clone(), false, sh.says_to_terminal())
         line.push('\n')
-        say(mut sh, name, 1, base.tok.unmetafy(line))
+        say(mut sh, name, 1, line)
     }
     if !flags.has('q') { sh.call_hook("chpwd", []) }
     if sh.params.get("DIRSTACKSIZE") is .Some(p) {
@@ -323,14 +323,14 @@ fn Shell.call_hook(mut sh: Shell, name: str, args: Vec<Vec<u8>>) needs { bzsys.P
 }
 
 priv fn say_dirs(mut sh: Shell, name: [u8], long: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let here = sh.pwd.clone()
-    let out = if long { move here } else { sh.short_dir(here) }
+    let shows = sh.says_to_terminal()
+    let out = dir_text(mut sh, sh.pwd.clone(), long, shows)
     for d in sh.dirs.clone() {
         out.push(' ')
-        out.push_bytes(if long { d.clone() } else { sh.short_dir(d) })
+        out.push_bytes(dir_text(mut sh, d, long, shows))
     }
     out.push('\n')
-    say(mut sh, name, 1, base.tok.unmetafy(out))
+    say(mut sh, name, 1, out)
 }
 
 priv fn run_dirs(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
@@ -338,14 +338,15 @@ priv fn run_dirs(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<
         let long = flags.has('l')
         if !flags.has('v') && !flags.has('p') { say_dirs(mut sh, name, long); return }
         let out: Vec<u8> = []
+        let shows = sh.says_to_terminal()
         let all: Vec<Vec<u8>> = [sh.pwd.clone()]
         all.append_move(sh.dirs.clone())
         for i in 0..all.len() {
             if flags.has('v') { out.push_bytes("$i\t") }
-            out.push_bytes(if long { all[i].clone() } else { sh.short_dir(all[i]) })
+            out.push_bytes(dir_text(mut sh, all[i], long, shows))
             out.push('\n')
         }
-        say(mut sh, name, 1, base.tok.unmetafy(out))
+        say(mut sh, name, 1, out)
         return
     }
     sh.dirs = move args

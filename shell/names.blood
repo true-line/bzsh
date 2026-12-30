@@ -67,6 +67,30 @@ fn Shell.shown(sh: Shell, s: [u8]) -> Vec<u8> {
     base.tok.unmetafy(text.visible(s, sh.text_env(), sh.options))
 }
 
+/// Real text that others chose, for a terminal: control characters become visible and all UTF-8 stays,
+/// whatever the locale is.
+priv fn tame(text: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        let n: u64 = if c < 128 { 1 } else { try { std.bytes.decode_utf8_at(text, i)?.len } catch { std.Malformed { .. } => 1 } }
+        if c == 127 { out.push_bytes("^?") }
+        else if c < 32 && c != '\t' { out.push('^'); out.push(c + 64) }
+        // Terminals may obey 0x80 to 0x9f, as such a byte or as a character.
+        else if (n == 1 && c >= 128 && c < 160) || (n == 2 && c == 0xc2 && text[i + 1] < 160) { out.push('?') }
+        else { out.push_bytes(text[i..i + n]) }
+        i += n
+    }
+    out
+}
+
+/// A directory as `dirs` prints it, in real text that is safe for a terminal if it goes to one.
+priv fn dir_text(mut sh: Shell, d: [u8], long: bool, to_terminal: bool) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let text = base.tok.unmetafy(if long { d.to_vec() } else { sh.short_dir(d) })
+    if to_terminal { tame(text) } else { text }
+}
+
 /// Whether what a builtin says goes to a terminal, where control characters in a name could do harm.
 fn Shell.says_to_terminal(sh: Shell) -> bool needs { bzsys.Posix } { sh.capture is .None && bzsys.is_tty(1) }
 

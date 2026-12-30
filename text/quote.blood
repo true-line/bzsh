@@ -310,7 +310,10 @@ priv fn push_visible(mut out: Vec<u8>, s: [u8], utf8: bool, eight_bit: bool, quo
     while i < s.len() {
         let c = char_at(s, i, m)
         if quoted && (c.code == '\'' || c.code == '\\') { out.push('\\') }
-        push_visible_char(mut out, c.code, eight_bit, quoted)
+        // In UTF-8, 0x80 to 0x9f are control characters, also as single bytes.
+        let plain = if is_stray(c.code) { c.code - STRAY } else { c.code }
+        let c1 = utf8 && !quoted && plain >= 128 && plain < 160
+        push_visible_char(mut out, c.code, eight_bit && !c1, quoted)
         i += c.len
     }
 }

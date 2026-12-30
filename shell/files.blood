@@ -40,9 +40,9 @@ priv fn failed_on(mut sh: Shell, name: [u8], path: [u8], code: i32) -> bool need
     false
 }
 
-/// The status of a path, or an error number.
+/// The status of a path in real bytes, or an error number.
 priv fn look_at(at: bzsys.At, path: [u8], follow: bool) -> Result<bzsys.Status, i32> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    try { .Ok(bzsys.status(at, base.tok.unmetafy(path), follow)?) } catch { std.os.Errno { code } => .Err(code) }
+    try { .Ok(bzsys.status(at, path, follow)?) } catch { std.os.Errno { code } => .Err(code) }
 }
 
 priv fn is_dir(path: [u8], follow: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
@@ -111,6 +111,18 @@ priv fn run_rmdir(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.P
     }
 }
 
+/// Opens the folder that a path in real bytes is in, and gives the last part, with any `/` after it.
+/// All that is done with that part then happens in one folder, whatever becomes of the path meanwhile.
+/// Links on the way are followed. The caller must `leave` it.
+priv fn enter_parent(path: [u8]) -> (bzsys.At, Vec<u8>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let end = path.len()
+    while end > 0 && path[end - 1] == '/' { end -= 1 }
+    let from = end
+    while from > 0 && path[from - 1] != '/' { from -= 1 }
+    if from == 0 { return (bzsys.At.here(), path.to_vec()) }
+    (bzsys.At.here().enter(path[..from])?, path[from..].to_vec())
+}
+
 // ---- ln and mv ----
 
 @derive(Copy)
@@ -135,46 +147,53 @@ priv fn run_ln(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>
             if n > 2 || !force { let _ = failed_on(mut sh, name, target, if n > 2 { std.os.ENOTDIR } else { std.os.EEXIST }); return }
             let _ = try { bzsys.remove_at(bzsys.At.here(), real, false)?; true } catch { std.os.Errno { .. } => false }
         } else {
+            let at = bzsys.At.here().enter(real) catch { std.os.Errno { code } => { let _ = failed_on(mut sh, name, target, code); return } }
             let good = true
-            for a in args[..n - 1] { if !move_one(mut sh, name, a, joined(joined(target, "/"), last_part(a)), how) { good = false } }
+            for a in args[..n - 1] {
+                if !move_one(mut sh, name, a, at, base.tok.unmetafy(last_part(a)), joined(joined(target, "/"), last_part(a)), how) { good = false }
+            }
+            at.leave()
             sh.status = if good { 0 } else { 1 }
             return
         }
     }
     if n > 2 { sh.warn_from(name, "last of many arguments must be a directory"); return }
     let to = if n == 2 { target.clone() } else { last_part(args[0]).to_vec() }
-    if move_one(mut sh, name, args[0], to, how) { sh.status = 0 }
+    let (at, last) = enter_parent(base.tok.unmetafy(to)) catch { std.os.Errno { code } => { let _ = not_moved(mut sh, name, args[0], to, code); return } }
+    if move_one(mut sh, name, args[0], at, last, to, how) { sh.status = 0 }
+    at.leave()
 }
 
-/// (C: `domove`)
-priv fn move_one(mut sh: Shell, name: [u8], old: [u8], to: [u8], how: MoveHow) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn not_moved(mut sh: Shell, name: [u8], old: [u8], to: [u8], code: i32) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    // If the old one is there, it is the new one that can't be.
+    let at_fault = if code == std.os.ENOENT && look_at(bzsys.At.here(), base.tok.unmetafy(old), false) is .Ok(_) { to } else { old }
+    sh.warn_from(name, joined(about("`", at_fault, "': ", [], ""), error_text(code)))
+    false
+}
+
+/// The new one is `q` in `there`, in real bytes, and `to` in messages. (C: `domove`)
+priv fn move_one(mut sh: Shell, name: [u8], old: [u8], there: bzsys.At, q: [u8], to: [u8], how: MoveHow) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let here = bzsys.At.here()
     let p = base.tok.unmetafy(old)
-    let q = base.tok.unmetafy(to)
     if how.no_dirs {
         match look_at(here, p, false) {
             .Ok(st) => { if st.kind() == .Dir { return failed_on(mut sh, name, old, std.os.EISDIR) } },
             .Err(code) => { return failed_on(mut sh, name, old, code) },
         }
     }
-    if look_at(here, q, false) is .Ok(st) {
+    if look_at(there, q, false) is .Ok(st) {
         let replace = how.force
         if st.kind() == .Dir { sh.warn_from(name, joined(to, ": cannot overwrite directory")); return false }
         if how.ask {
             if !confirm(mut sh, name, "replace", to, "'? ") { return true }
             replace = true
-        } else if how.ask_readonly && st.kind() != .Link && !bzsys.may_write_at(here, q) {
+        } else if how.ask_readonly && st.kind() != .Link && !bzsys.may_write_at(there, q) {
             if !confirm(mut sh, name, "replace", to, "', overriding mode ${octal(st.perms())}? ") { return true }
         }
         // `rename` replaces it in one step.
-        if replace && how.how != .Rename { let _ = try { bzsys.remove_at(here, q, false)?; true } catch { std.os.Errno { .. } => false } }
+        if replace && how.how != .Rename { let _ = try { bzsys.remove_at(there, q, false)?; true } catch { std.os.Errno { .. } => false } }
     }
-    try { bzsys.transfer(how.how, p, q)?; true } catch { std.os.Errno { code } => {
-        // If the old one is there, it is the new one that can't be.
-        let at_fault = if code == std.os.ENOENT && look_at(here, p, false) is .Ok(_) { to } else { old }
-        sh.warn_from(name, joined(about("`", at_fault, "': ", [], ""), error_text(code)))
-        false
-    } }
+    try { bzsys.transfer(how.how, p, q, there)?; true } catch { std.os.Errno { code } => not_moved(mut sh, name, old, to, code) }
 }
 
 // ---- trees ----
@@ -196,7 +215,15 @@ priv fn run_tree(mut sh: Shell, name: [u8], paths: [Vec<u8>], how: TreeHow, work
     for path in paths {
         if sh.failed { break }
         let real = base.tok.unmetafy(path)
-        if !how.safe { if !tree_part(mut sh, name, bzsys.At.here(), path, real, how, work, true) { good = false }; continue }
+        if !how.safe {
+            let (at, last) = enter_parent(real) catch { std.os.Errno { code } => {
+                if !how.quiet { good = failed_on(mut sh, name, path, code) }
+                continue
+            } }
+            if !tree_part(mut sh, name, at, path, last, how, work, true) { good = false }
+            at.leave()
+            continue
+        }
         // Safe mode takes the way to the last part apart, and lets no link lead elsewhere.
         while real.len() > 1 && real[real.len() - 1] == '/' { real.truncate(real.len() - 1) }
         let last = last_part(real)

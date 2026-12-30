@@ -308,13 +308,16 @@ priv fn change_id(mut sh: Shell, which: bzsys.Id, n: i64, message: str) needs { 
     if problem != 0 { sh.fail_with(joined(message, error_text(problem))) }
 }
 
-/// `USERNAME=name`. For root a failure is an error, where zsh only warns or says nothing: what comes next
-/// was not meant to run as root. Others can't change anyway, and may use the name for something else.
+/// `USERNAME=name`. With rights to give up, any failure is an error, where zsh only warns or says nothing:
+/// what comes next was not meant to have them. Others can't change anyway, and may use the name for
+/// something else.
 priv fn become_user(mut sh: Shell, name: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let (step, problem) = bzsys.become_user(base.tok.unmetafy(name)) catch { std.os.Errno { .. } => return }
+    let (step, problem) = bzsys.become_user(base.tok.unmetafy(name)) catch { std.os.Errno { .. } => (bzsys.UserStep.User, std.os.ENOENT) }
     if step == .Done { return }
+    let must = bzsys.has_rights_to_lose()
+    if !must && problem == std.os.ENOENT { return }
     let m = joined(if step == .Group { "failed to change group ID: " } else { "failed to change user ID: " }, if problem == std.os.ENOENT { b"no such user".to_vec() } else { error_text(problem) })
-    if bzsys.effective_user() == 0 { sh.fail_with(m) } else { sh.warn(m) }
+    if must { sh.fail_with(m) } else { sh.warn(m) }
 }
 
 // ---- local ones ----
