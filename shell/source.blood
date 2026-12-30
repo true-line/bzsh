@@ -16,8 +16,8 @@ fn Source.of_text(move text: Vec<u8>, utf8: bool) -> Source {
     Source { fd: -1, utf8, ahead: move text, at: 0, held, regular: false, typed: true }
 }
 
-/// The next byte, or `.None` at the end of the file.
-priv fn Source.byte(mut s: Source) -> Option<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+/// The next byte, or `.None` at the end of the file. A signal that comes meanwhile runs its trap.
+priv fn Source.byte(mut s: Source, mut sh: Shell) -> Option<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if s.at == s.held {
         if s.typed { return .None }
         s.settle()
@@ -26,7 +26,16 @@ priv fn Source.byte(mut s: Source) -> Option<u8> needs { bzsys.Posix, bzsys.File
             s.held = try { bzsys.look_ahead(s.fd, mut s.ahead)? } catch { std.os.Errno { .. } => { s.regular = false; 0 } }
             if !s.regular { s.ahead = [0] }
         }
-        if !s.regular { s.held = try { bzsys.read(s.fd, mut s.ahead)? } catch { std.os.Errno { .. } => 0 } }
+        while !s.regular {
+            s.held = bzsys.read(s.fd, mut s.ahead) catch { std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    sh.poll_traps()
+                    if !sh.stops() { continue }
+                }
+                0
+            } }
+            break
+        }
         if s.held == 0 { return .None }
     }
     s.at += 1
@@ -42,11 +51,11 @@ fn Source.settle(mut s: Source) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
 }
 
 /// One character, as real bytes; none at the end of the file.
-fn Source.character(mut s: Source) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+fn Source.character(mut s: Source, mut sh: Shell) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out: Vec<u8> = []
     let want: u64 = 1
     while out.len() < want {
-        let .Some(c) = s.byte() else { break }
+        let .Some(c) = s.byte(mut sh) else { break }
         if out.len() == 0 && s.utf8 { want = if c < 0xc2 || c > 0xf4 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 } }
         // The character was cut short, and this byte belongs to the next one.
         if out.len() > 0 && c & 0xc0 != 0x80 { s.at -= 1; break }
