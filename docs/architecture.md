@@ -13,6 +13,7 @@ at a time, and zsh's own test suite decides when a subsystem is done.
 | `pattern` | `pattern.c` | `base` |
 | `math` | `math.c` | `base` |
 | `syntax` | `lex.c`, `parse.c`, `input.c`, and `text.c` to print a tree again | `base` |
+| `history` | `hist.c`: the history list, `!` expansion and the history file | `base`, `bzsys` |
 | `shell` | parameters, expansion, globbing, execution, builtins, jobs | all of the above |
 | `zle` | the line editor and completion | `shell` |
 

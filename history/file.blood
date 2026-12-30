@@ -1,0 +1,585 @@
+// Ported from the history file code in zsh 5.9 `Src/hist.c`. See LICENSE-zsh.
+namespace history
+
+/// What is known of the history file since the last read or write, to go on from there.
+priv struct FileMark {
+    /// The last event read or written, when it started and where in the file it begins.
+    text: Option<Vec<u8>> = .None,
+    start: i64 = 0,
+    pos: i64 = 0,
+    mtime: i64 = 0,
+    size: i64 = 0,
+    /// The first event that may not be in the file yet.
+    next_write: i64 = 0,
+    /// Events in the file.
+    lines: u64 = 0,
+}
+
+/// The lock on the history file. Locks nest.
+@derive(Copy)
+priv struct Lock { depth: u32 = 0, fd: i32 = -1 }
+
+/// `$HISTFILE` as it is, with `$HOST` for the lock.
+pub struct File { pub path: Vec<u8>, pub host: Vec<u8> }
+
+/// Something to tell the user. `text` is zsh's message with `%e` where the system's message for `errno`
+/// goes; `with` fills that in.
+pub struct Trouble {
+    pub text: Vec<u8>,
+    pub errno: i32 = 0,
+    /// Only a warning.
+    pub warning: bool = false,
+}
+
+/// The whole message. `reason` is what `strerror` says for `errno`.
+pub fn Trouble.with(t: Trouble, reason: [u8]) -> Vec<u8> {
+    let .Some(at) = find_bytes(t.text, b"%e", 0) else { return t.text.clone() }
+    if t.errno == 0 { return t.text.clone() }
+    let out = t.text.view_of()[0..at].to_vec()
+    for i in 0..reason.len() {
+        let c = reason[i]
+        let lower = i == 0 && c >= 'A' && c <= 'Z' && t.errno != std.os.EIO
+        out.push(if lower { c + 32 } else { c })
+    }
+    add(mut out, t.text.view_of()[at + 2..t.text.len()])
+    out
+}
+
+/// A message about a file, with `?` in `text` where its name goes.
+priv fn trouble(text: str, path: [u8], errno: i32) -> Trouble {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(text) { if c == '?' { add(mut out, path) } else { out.push(c) } }
+    Trouble { text: move out, errno }
+}
+
+// ---- locking ----
+
+@derive(Copy, Eq)
+priv enum Locked { Yes, Busy, Failed { errno: i32 } }
+
+priv fn real_bytes(path: [u8], suffix: [u8]) -> Vec<u8> {
+    let out = base.tok.unmetafy(path)
+    add(mut out, suffix)
+    out
+}
+
+/// `patient` waits up to ten seconds for another shell; otherwise the lock is tried only briefly.
+priv fn lock(mut h: History, f: File, patient: bool, opts: base.Options) -> Locked needs { bzsys.Files, bzsys.Posix } {
+    if h.lock.depth > 0 { h.lock.depth += 1; return .Yes }
+    let got = if opts.is_on(.HistFcntlLock) { lock_fd(mut h.lock, f, patient) } else { lock_link(f, patient) }
+    if got == .Yes { h.lock.depth = 1 }
+    got
+}
+
+priv fn lock_fd(mut l: Lock, f: File, patient: bool) -> Locked needs { bzsys.Files, bzsys.Posix } {
+    let fd = bzsys.private_open(real_bytes(f.path, b""), .ReadWrite) catch {
+        // There is nothing to protect in a file that isn't there.
+        std.os.Errno { code } => { return if code == std.os.ENOENT { .Yes } else { .Failed { errno: code } } }
+    }
+    let until = bzsys.now() + if patient { 10 } else { 1 }
+    let wait: i64 = 67
+    loop {
+        let ok = try { bzsys.try_lock(fd)?; true } catch { std.os.Errno { .. } => false }
+        if ok { l.fd = fd; return .Yes }
+        if bzsys.now() >= until { break }
+        bzsys.nap(wait)
+        wait = std.num.min(wait * 2, 1000)
+    }
+    close_quietly(fd)
+    .Busy
+}
+
+priv fn close_quietly(fd: i32) needs { bzsys.Posix } { bzsys.close(fd) ?? {} }
+
+/// A symbolic link that names its owner, which works on network disks too.
+priv fn lock_link(f: File, patient: bool) -> Locked needs { bzsys.Files, bzsys.Posix } {
+    let path = real_bytes(f.path, b".LOCK")
+    let target = std.bytes.Bytes.new()
+    target.push_str("/pid-")
+    target.push_i64(bzsys.pid().to_i64())
+    target.push_str("/host-")
+    target.push_bytes(base.tok.unmetafy(f.host))
+    let wait: i64 = 67
+    loop {
+        let code: i32 = try { bzsys.symlink(target, path)?; 0 } catch { std.os.Errno { code } => code }
+        if code == 0 { return .Yes }
+        if code != std.os.EEXIST { return .Failed { errno: code } }
+        if !patient { return .Busy }
+        let since = try { bzsys.file_info(path, false)?.mtime } catch {
+            std.os.Errno { code } if code == std.os.ENOENT => { continue },
+            std.os.Errno { code } => { return .Failed { errno: code } },
+        }
+        let now = bzsys.now()
+        // From the future: someone's clock is wrong.
+        if now + 10 < since { return .Failed { errno: std.os.EEXIST } }
+        if now - since < 10 {
+            bzsys.nap(wait)
+            wait = std.num.min(wait * 2, 1000)
+        } else {
+            // Its owner is gone.
+            bzsys.unlink(path) ?? {}
+        }
+    }
+}
+
+priv fn unlock(mut h: History, f: File) needs { bzsys.Files, bzsys.Posix } {
+    if h.lock.depth == 0 { return }
+    h.lock.depth -= 1
+    if h.lock.depth > 0 { return }
+    if h.lock.fd >= 0 { drop_lock_fd(mut h.lock) } else { bzsys.unlink(real_bytes(f.path, b".LOCK")) ?? {} }
+}
+
+priv fn drop_lock_fd(mut l: Lock) needs { bzsys.Posix } {
+    if l.fd >= 0 { close_quietly(l.fd) }
+    l.fd = -1
+}
+
+// ---- the format ----
+
+/// One event as the file has it, with a newline after it. `extended` puts the times first.
+pub fn encode(e: Event, extended: bool, mut out: std.bytes.Bytes) {
+    if extended {
+        out.push_str(": ")
+        out.push_i64(e.start)
+        out.push_byte(':')
+        out.push_i64(if e.finish != 0 { e.finish - e.start } else { 0 })
+        out.push_byte(';')
+    } else if !e.text.is_empty() && e.text[0] == ':' {
+        out.push_byte('\\')
+    }
+    // A backslash at the end would hide the newline, so a space goes in between.
+    let slashes = false
+    for c in e.text {
+        if c == '\n' { out.push_byte('\\') }
+        slashes = c == '\\' || (slashes && c == ' ')
+        out.push_byte(c)
+    }
+    if slashes { out.push_byte(' ') }
+    out.push_byte('\n')
+}
+
+/// An event in the file, and where the next one begins.
+priv struct Line { text: Vec<u8>, next: u64 }
+
+@derive(Copy, Eq, Show)
+priv struct Corrupt {}
+
+/// Reads the event at `at`. `.None` at the end of the file.
+priv fn read_event(data: [u8], at: u64) -> Option<Line> fails { Corrupt } {
+    let text: Vec<u8> = []
+    let i = at
+    loop {
+        // A line that ends the file after a backslash is lost, as in zsh.
+        if i >= data.len() { return .None }
+        let from = i
+        while i < data.len() && data[i] != '\n' {
+            if data[i] == 0 { fail Corrupt {} }
+            i += 1
+        }
+        if text.is_empty() { text = data[from..i].to_vec() } else { add(mut text, data[from..i]) }
+        if i == data.len() { return .Some(Line { text: move text, next: i }) }
+        i += 1
+        if text.is_empty() || text[text.len() - 1] != '\\' { break }
+        text[text.len() - 1] = '\n'
+    }
+    let end = text.len()
+    while end > 0 && text[end - 1] == ' ' { end -= 1 }
+    if end > 0 && end < text.len() && text[end - 1] == '\\' { text.truncate(text.len() - 1) }
+    .Some(Line { text: move text, next: i })
+}
+
+/// Files from old shells may have bytes that must be metafied now.
+priv fn metafied(move s: Vec<u8>) -> Vec<u8> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == base.tok.META && i + 1 < s.len() { i += 2; continue }
+        if base.tok.is_meta(s[i]) { return base.tok.metafy(base.tok.unmetafy(s)) }
+        i += 1
+    }
+    s
+}
+
+/// Splits `: start:duration;command`, or takes the `\` off a command that starts with `\:`.
+priv fn decode(move line: Vec<u8>) -> Event {
+    let s = metafied(move line)
+    if s.is_empty() || s[0] != ':' {
+        if s.len() > 1 && s[0] == '\\' && s[1] == ':' { s = s.view_of()[1..s.len()].to_vec() }
+        return Event { text: move s }
+    }
+    let i: u64 = 1
+    let start = number_at(s, i)
+    let finish = start
+    while i < s.len() && s[i] != ':' { i += 1 }
+    if i < s.len() {
+        i += 1
+        finish = number_at(s, i)
+        while i < s.len() && s[i] != ';' { i += 1 }
+        if i < s.len() { i += 1 }
+    }
+    if finish < start { finish = std.i64.saturating_add(start, finish) }
+    Event { text: s.view_of()[i..s.len()].to_vec(), start, finish }
+}
+
+priv fn number_at(s: [u8], at: u64) -> i64 {
+    let i = at
+    while i < s.len() && is_blank(s[i]) { i += 1 }
+    leading_number(s[i..s.len()])
+}
+
+// ---- reading ----
+
+@derive(Copy)
+pub struct Reading {
+    /// Only what other shells added since the last time (`SHARE_HISTORY`).
+    pub fast: bool = false,
+    /// Skip what is in the list already.
+    pub skip_old: bool = false,
+    /// This is `$HISTFILE`, so remember how far it was read.
+    pub own_file: bool = false,
+}
+
+priv fn read_all(fd: i32) -> Vec<u8> needs { bzsys.Posix } fails { std.os.Errno } {
+    let out: Vec<u8> = []
+    let chunk: Vec<u8> = Vec.filled(65536, 0)
+    loop {
+        let n = bzsys.read(fd, mut chunk) catch {
+            std.os.Errno { code } if code == std.os.EINTR => { continue },
+            _ => ?,
+        }
+        if n == 0 { return out }
+        add(mut out, chunk.view_of()[0..n])
+    }
+}
+
+/// Adds the events of a history file. `loud` reports a file that can't be read.
+pub fn History.read_file(
+    mut h: History,
+    f: File,
+    how: Reading,
+    loud: bool,
+    opts: base.Options,
+) -> Vec<Trouble> needs { bzsys.Files, bzsys.Posix } {
+    let told: Vec<Trouble> = []
+    let info = bzsys.file_info(real_bytes(f.path, b""), true) catch { std.os.Errno { .. } => { return told } }
+    if info.size == 0 { return told }
+    if how.fast {
+        if h.list.file.size == info.size && h.list.file.mtime == info.mtime { return told }
+        if lock(mut h, f, false, opts) != .Yes { return told }
+        h.list.file.size = info.size
+        h.list.file.mtime = info.mtime
+    } else {
+        match lock(mut h, f, true, opts) {
+            .Yes => {},
+            .Failed { errno } => {
+                told.push(Trouble { warning: true, ..trouble("locking failed for ?: %e: reading anyway", f.path, errno) })
+            },
+            .Busy => {
+                told.push(trouble("locking failed for ?: %e", f.path, std.os.EEXIST))
+                return told
+            },
+        }
+    }
+    let data: Option<Vec<u8>> = .None
+    let opened = try bzsys.private_open(real_bytes(f.path, b""), .Read)
+    if opened is .Ok(fd) {
+        let got = try read_all(fd)
+        close_quietly(fd)
+        data = (move got).ok()
+    }
+    if data is .Some(bytes) {
+        if !h.list.take_events(bytes, how, opts, bzsys.now()) { told.push(trouble("corrupt history file ?", f.path, 0)) }
+    } else if loud {
+        told.push(trouble("can't read history file ?", f.path, 0))
+    }
+    unlock(mut h, f)
+    told
+}
+
+/// Adds what is in `data`. False if it is corrupt, after adding what comes before that.
+priv fn List.take_events(mut l: List, data: [u8], how: Reading, opts: base.Options, now: i64) -> bool {
+    let at: u64 = 0
+    // Go on after the last event we know, if it is still where it was; else look for newer ones.
+    let check = false
+    let search = false
+    if how.fast && l.file.text is .Some(_) {
+        if l.file.pos < l.file.size { at = std.num.min(l.file.pos.to_u64(), data.len()); check = true } else {
+            l.file.lines = 0
+            search = true
+        }
+    }
+    let lexed = opts.is_on(.HistLexWords) && !how.fast
+    let syntax = Syntax { comments: true, rc_quotes: false, clobber: false, ..syntax_of(opts) }
+    let last: Option<Vec<u8>> = .None
+    let ok = true
+    loop {
+        let line = read_event(data, at) catch { Corrupt { .. } => { ok = false; break } }
+        let .Some(found) = line else { break }
+        let Line { text, next } = move found
+        let from = at
+        at = next
+        let e = decode(move text)
+        if check {
+            check = false
+            let same = if l.file.text is .Some(t) { e.start == l.file.start && same_text(e.text, t) } else { false }
+            if !same { at = 0; l.file.lines = 0; search = true }
+            continue
+        }
+        if search && e.start < l.file.start { l.file.lines += 1; continue }
+        search = false
+        if how.own_file {
+            l.file.lines += 1
+            l.file.pos = from.to_i64()
+            l.file.start = e.start
+            last = .Some(e.text.clone())
+        }
+        if e.start == 0 { e.start = now; e.finish = now }
+        e.words = if lexed { scan(e.text, syntax, .None).words } else { split_words(e.text) }
+        e.old = true
+        e.foreign = how.fast
+        append(mut l, move e, opts.is_on(.HistExpireDupsFirst), how.skip_old)
+    }
+    if last is .Some(t) { l.file.text = .Some(t.clone()) }
+    ok
+}
+
+// ---- writing ----
+
+@derive(Copy)
+pub struct Writing {
+    /// Only what is new, and only if there is any.
+    pub fast: bool = false,
+    pub append: bool = false,
+    pub skip_old: bool = false,
+    pub skip_dups: bool = false,
+    /// Leave out what other shells typed.
+    pub skip_foreign: bool = false,
+    /// Let the file grow past `$SAVEHIST`.
+    pub no_rewrite: bool = false,
+    /// This is `$HISTFILE`: the options decide how to write it, and how far it was written is
+    /// remembered.
+    pub own_file: bool = false,
+}
+
+priv fn appends(o: base.Options) -> bool {
+    o.is_on(.AppendHistory) || o.is_on(.IncAppendHistory) || o.is_on(.IncAppendHistoryTime) || o.is_on(.ShareHistory)
+}
+
+/// Writes the list to a file. `skip` says which commands `$HISTORY_IGNORE` leaves out, and `loud`
+/// reports a file that can't be written.
+pub fn History.write_file(
+    mut h: History,
+    f: File,
+    how: Writing,
+    loud: bool,
+    opts: base.Options,
+    skip: [u8] -> bool,
+) -> Vec<Trouble> needs { bzsys.Files, bzsys.Posix } {
+    let told: Vec<Trouble> = []
+    if !opts.is_on(.Interactive) || h.list.save == 0 || h.list.count == 0 { return told }
+    let flags = how
+    let from = h.list.oldest
+    if how.fast {
+        let .Some(first) = h.list.first_unwritten() else { return told }
+        from = first
+        if lock(mut h, f, false, opts) != .Yes { return told }
+        if h.list.file.lines > h.list.save + h.list.save / 5 { flags.fast = false }
+    } else {
+        let got = lock(mut h, f, true, opts)
+        if got != .Yes {
+            let errno = if got is .Failed { errno } { errno } else { std.os.EEXIST }
+            told.push(trouble("locking failed for ?: %e", f.path, errno))
+            return told
+        }
+    }
+    let extended = opts.is_on(.ExtendedHistory)
+    if how.own_file {
+        if appends(opts) { flags.append = true; flags.skip_old = true } else { h.list.file.lines = 0 }
+        if opts.is_on(.HistSaveNoDups) { flags.skip_dups = true }
+        if opts.is_on(.ShareHistory) { extended = true }
+    }
+    let failed: Option<Trouble> = .None
+    let out = try { open_output(f, flags, opts)? } catch {
+        Trouble { text, errno, warning } => { failed = .Some(Trouble { text, errno, warning }); Output { fd: -1, copy: false } },
+    }
+    if out.fd >= 0 {
+        let result = try h.list.put_events(out.fd, from, flags, extended, skip)
+        let saved: i32 = 0
+        if result is .Err(e) { saved = e.code }
+        try { bzsys.close(out.fd)? } catch { std.os.Errno { code } => { if saved == 0 { saved = code } } }
+        if saved != 0 {
+            failed = .Some(trouble(
+                if out.copy { "failed to write history file ?.new: %e" } else { "failed to write history file ?: %e" },
+                f.path,
+                saved,
+            ))
+        } else {
+            if out.copy {
+                let moved = try bzsys.rename(real_bytes(f.path, b".new"), real_bytes(f.path, b""))
+                if moved is .Err(_) {
+                    told.push(trouble("can't rename ?.new to $$HISTFILE", f.path, 0))
+                    unlock(mut h, f)
+                    return told
+                }
+                // The lock was on the file that is gone now.
+                drop_lock_fd(mut h.lock)
+            }
+            if flags.skip_old && !flags.fast && !flags.no_rewrite {
+                h.trim_file(f, loud, opts, skip, mut told)
+            }
+        }
+    }
+    if failed is .Some(t) { if loud { told.push(t.clone()) } }
+    unlock(mut h, f)
+    told
+}
+
+/// Goes past the events that are in the file already.
+priv fn List.first_unwritten(mut l: List) -> Option<u32> {
+    let i = l.newest
+    let found: Option<u32> = .None
+    while i != NONE && l.slots[i.to_u64()].event.num >= l.file.next_write {
+        found = .Some(i)
+        i = l.slots[i.to_u64()].up
+    }
+    i = found?
+    while i != NONE && l.slots[i.to_u64()].event.old {
+        l.file.next_write = l.slots[i.to_u64()].event.num + 1
+        i = l.slots[i.to_u64()].down
+    }
+    if i == NONE { .None } else { .Some(i) }
+}
+
+@derive(Copy)
+priv struct Output {
+    fd: i32,
+    /// Written next to the file, to be renamed over it.
+    copy: bool,
+}
+
+priv fn open_output(f: File, how: Writing, opts: base.Options) -> Output needs { bzsys.Files, bzsys.Posix } fails { Trouble } {
+    let path = real_bytes(f.path, b"")
+    let plain = "failed to write history file ?: %e"
+    if how.append || !opts.is_on(.HistSaveByCopy) {
+        let fd = bzsys.private_open(path, if how.append { .Append } else { .Truncate }) catch {
+            std.os.Errno { code } => { fail trouble(plain, f.path, code) }
+        }
+        return Output { fd, copy: false }
+    }
+    let copy = real_bytes(f.path, b".new")
+    let failed = "failed to write history file ?.new: %e"
+    let gone: i32 = try { bzsys.unlink(copy)?; 0 } catch { std.os.Errno { code } => code }
+    if gone != 0 && gone != std.os.ENOENT { fail trouble(failed, f.path, gone) }
+    let old = try bzsys.file_info(path, true)
+    let me = bzsys.effective_user()
+    if old is .Ok(info) && me != 0 && info.uid != me {
+        fail trouble(
+            if appends(opts) { "rewriting ? would change its ownership -- skipped" } else {
+                "rewriting ? would change its ownership -- history not saved"
+            },
+            f.path,
+            0,
+        )
+    }
+    let fd = bzsys.private_open(copy, .Fresh) catch {
+        std.os.Errno { code } => { fail trouble(failed, f.path, code) }
+    }
+    if old is .Ok(info) { bzsys.give_owner(fd, info) ?? {} }
+    Output { fd, copy: true }
+}
+
+priv fn List.put_events(
+    mut l: List,
+    fd: i32,
+    from: u32,
+    how: Writing,
+    extended: bool,
+    skip: [u8] -> bool,
+) needs { bzsys.Files, bzsys.Posix } fails { std.os.Errno } {
+    let out = std.bytes.Bytes.new()
+    // Where `out` begins in the file.
+    let begin: i64 = if how.append { bzsys.fd_info(fd)?.size } else { 0 }
+    let i = from
+    let last: Option<u32> = .None
+    while i != NONE {
+        let at = i.to_u64()
+        i = l.slots[at].down
+        let e = l.slots[at].event
+        if (how.skip_dups && e.dup) || (how.skip_foreign && e.foreign) || e.temporary { continue }
+        if skip(e.text) { continue }
+        if how.skip_old && (e.old || e.unwritten) { continue }
+        last = .Some(at.to_u32())
+        let num = e.num
+        let start = e.start
+        let pos = begin + out.len().to_i64()
+        encode(e, extended, mut out)
+        if how.skip_old {
+            l.slots[at].event.old = true
+            if how.own_file { l.file.next_write = num + 1 }
+        }
+        if how.own_file {
+            l.file.pos = pos
+            l.file.start = start
+            l.file.lines += 1
+        }
+    }
+    bzsys.write_all(fd, out)?
+    if last is .Some(k) && how.own_file {
+        let info = bzsys.fd_info(fd)?
+        l.file.size = info.size
+        l.file.mtime = info.mtime
+        l.file.text = .Some(l.slots[k.to_u64()].event.text.clone())
+    }
+}
+
+/// Reads the file back into a list of `$SAVEHIST` events and writes that, so the file never grows
+/// without end.
+priv fn History.trim_file(
+    mut h: History,
+    f: File,
+    loud: bool,
+    opts: base.Options,
+    skip: [u8] -> bool,
+    mut told: Vec<Trouble>,
+) needs { bzsys.Files, bzsys.Posix } {
+    let save = h.list.save.to_i64()
+    let mine = std.mem.replace(mut h.list, new_list(save, save))
+    h.list.unique = opts.is_on(.HistIgnoreAllDups) || opts.is_on(.HistSaveNoDups)
+    for t in h.read_file(f, .{}, loud, opts) { told.push(t.clone()) }
+    for t in h.write_file(f, .{}, loud, opts, skip) { told.push(t.clone()) }
+    h.list = move mine
+}
+
+// ---- around each command ----
+
+/// Before a line is read: `INC_APPEND_HISTORY_TIME` writes the last command now that its time is known.
+pub fn History.before_line(mut h: History, f: File, opts: base.Options, skip: [u8] -> bool) needs { bzsys.Files, bzsys.Posix } {
+    if !opts.is_on(.IncAppendHistoryTime) || opts.is_on(.ShareHistory) || opts.is_on(.IncAppendHistory) { return }
+    if h.aside.is_empty() { let _ = h.write_file(f, .{ fast: true, own_file: true }, false, opts, skip) }
+}
+
+/// `enter`, with the reading and writing of the history file that the options ask for around it. The
+/// file stays locked from one to the other.
+pub fn History.enter_shared(
+    mut h: History,
+    move t: Typed,
+    keep: Keep,
+    spaced: bool,
+    f: File,
+    opts: base.Options,
+    skip: [u8] -> bool,
+) -> Entered needs { bzsys.Files, bzsys.Posix } {
+    let share = opts.is_on(.ShareHistory)
+    let locked = false
+    if share {
+        h.typing = false
+        locked = lock(mut h, f, false, opts) == .Yes
+        if locked { let _ = h.read_file(f, .{ fast: true, own_file: true }, false, opts) }
+    }
+    let result = h.enter(move t, keep, spaced, opts, bzsys.now())
+    let write = if share { locked } else {
+        opts.is_on(.IncAppendHistory) || (opts.is_on(.IncAppendHistoryTime) && !h.aside.is_empty())
+    }
+    if write { let _ = h.write_file(f, .{ fast: true, own_file: true }, false, opts, skip) }
+    if locked { unlock(mut h, f) }
+    result
+}
