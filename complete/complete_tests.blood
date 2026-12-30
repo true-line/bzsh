@@ -87,7 +87,7 @@ priv fn Shell.reply(mut w: Shell, ask: Ask) -> Answer {
 /// Sets up the function for the word at the cursor.
 priv fn Typing.enter(mut t: Typing, e: Env) {
     let old = t.line.clone()
-    if find_word(old, b"", false, syntax.NoNames {}, e) is .Some(f) {
+    if find_word(old, b"", false, syntax.NoNames {}, e, { _ => true }) is .Some(f) {
         t.line = f.line.clone()
         t.c.begin(f.word, .Complete, f.line, old, 100, e)
     }
@@ -301,7 +301,7 @@ priv fn found(line: str) -> str {
     let all = l[..at].to_vec()
     all.push_bytes(l[at + 1..])
     let set = settings()
-    let .Some(f) = find_word(Line { text: move all, cursor: at }, b"", false, syntax.NoNames {}, set.env()) else { return "nothing" }
+    let .Some(f) = find_word(Line { text: move all, cursor: at }, b"", false, syntax.NoNames {}, set.env(), { _ => true }) else { return "nothing" }
     let w: view Word = f.word
     let out: Vec<u8> = b"[".to_vec()
     out.push_bytes(base.tok.untokenize(w.text[..w.at]))
@@ -342,7 +342,7 @@ test "finding the word at the cursor" {
 }
 
 priv fn find(line: str, e: Env) -> Option<Found> {
-    find_word(Line { text: std.bytes.of_str(line), cursor: line.len() }, b"", false, syntax.NoNames {}, e)
+    find_word(Line { text: std.bytes.of_str(line), cursor: line.len() }, b"", false, syntax.NoNames {}, e, { _ => true })
 }
 
 test "quotes and braces around the word" {

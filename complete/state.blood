@@ -57,6 +57,8 @@ pub struct Word {
     pub name: Option<Vec<u8>> = .None
     /// `insubscr`
     pub in_subscript: bool = false
+    /// The brackets of that end after the word.
+    pub is_closed: bool = false
     /// `linarr`
     pub in_array: bool = false
     /// The words of the command, with tokens, and which one this is. `clwords` and `clwpos`
@@ -408,6 +410,8 @@ pub struct Completion {
     /// `fromcomp`: the last completion put the word there, or moved the cursor into it.
     priv from_last: bool = false
     priv moved_in: bool = false
+    /// There is no completion function: the shell offers what fits.
+    priv by_shell: bool = false
     /// `$PREFIX` and `$SUFFIX` before the last completion function. `complastprefix` and `complastsuffix`
     pub first_prefix: Vec<u8> = []
     pub first_suffix: Vec<u8> = []

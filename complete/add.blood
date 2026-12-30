@@ -589,7 +589,7 @@ priv fn add_all(mut c: Completion, move d: Add, move words: Vec<Vec<u8>>, e: Env
     let auto_quote: Option<Vec<u8>> = .None
     if c.vars.quote.len() > 0 {
         let q: [u8] = c.vars.quote
-        auto_quote = .Some(if q[0] == '`' { [] } else {
+        auto_quote = .Some(if q[0] == '`' { if c.by_shell { b"`".to_vec() } else { [] } } else {
             quote_levels(if q[0] == '$' { q[1..] } else { q }, c.vars.stack, true, e)
         })
     }

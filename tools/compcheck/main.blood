@@ -254,7 +254,7 @@ priv fn run_case(mut r: Reader, mut c: complete.Completion, mut w: World, mut ou
     if fresh { c = complete.Completion.new() }
     let (word, line, old, menu, glob, tab, task) = read_word(mut r)
     // Find the word here, too. What zsh wrote is only used if that fails, so that the rest still shows.
-    if complete.find_word(old, b"", false, syntax.NoNames {}, e) is .Some(f) {
+    if complete.find_word(old, b"", false, syntax.NoNames {}, e, { _ => true }) is .Some(f) {
         word = f.word
         line = f.line
     }
@@ -343,7 +343,7 @@ priv fn find_case(mut r: Reader, mut out: Vec<u8>) {
     let rules = pattern.Rules.new(o, pattern.Disabled.new(), true)
     let e = complete.Env { text: env, no_history: quiet, pattern: penv, options: o, rules }
     out.push_str("ctx")
-    let .Some(f) = complete.find_word(old, b"", false, syntax.NoNames {}, e) else {
+    let .Some(f) = complete.find_word(old, b"", false, syntax.NoNames {}, e, { _ => true }) else {
         out.push('\n')
         return
     }

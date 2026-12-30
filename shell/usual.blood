@@ -1,0 +1,245 @@
+// What completion offers as long as nobody has set up anything with `compctl` or `compinit`: commands,
+// parameters, keys and files. Ported from `makecomplistglobal`, `makecomplistflags` and
+// `gen_matches_files` in zsh 5.9 `Src/Zle/compctl.c`. See LICENSE-zsh.
+//
+// In conditions zsh means to offer options after `-o` and only files after operators such as `-f`, but it
+// looks for a plain `-` where the lexer has left its own. Here that works. After a brace, as in `{a,$x`,
+// it finds no parameters or puts the brace in the wrong place. zsh also inserts commands with
+// blanks in their names without quotes, and it can crash in `$hash[$x`.
+namespace shell
+
+/// Which parameters to offer. Locals never count.
+@derive(Copy, Eq)
+priv enum Offered {
+    /// As zsh does in arithmetic and conditions, without the exported ones.
+    Unexported,
+    All,
+}
+
+@derive(Copy, Eq)
+priv enum FileKind {
+    All,
+    Dirs,
+    /// Those that can run, and directories.
+    Programs,
+}
+
+/// Whether a parameter is a hash, without its value. It may still have to be loaded.
+priv fn is_hash_name(sh: Shell, name: [u8]) -> bool {
+    if sh.params.get(name) is .Some(p) { return p.data is .Hash { .. } }
+    sh.modules.has_stub('p', name) && live_kind(name).0 == .Hash
+}
+
+priv fn add_usual(mut sh: Shell, mut c: complete.Completion, w: complete.Word, e: complete.Env) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    c.offer_usual()
+    let context = match c.get(.Context, e) { .Text(t) => t, _ => [] }
+    if context == b"parameter" || context == b"brace_parameter" { add_params(mut sh, mut c, .All, e); return }
+    if w.place == .Math {
+        if w.in_subscript && w.name is .Some(name) {
+            if is_hash_name(sh, name) { add_keys(mut sh, mut c, name, w.is_closed, e); return }
+        }
+        add_params(mut sh, mut c, .Unexported, e)
+        return
+    }
+    if w.place == .Condition {
+        let last: Vec<u8> = if w.word_at > 0 && w.word_at <= w.words.len() { base.tok.untokenize(w.words[w.word_at - 1]) } else { [] }
+        if last == b"-o" {
+            add_words(mut sh, mut c, [], [k.clone() for (k, _) in live_pairs(mut sh, b"options")], e)
+            return
+        }
+        // Files may leave out what is before the last slash.
+        let vars = c.vars.clone()
+        add_files(mut sh, mut c, .All, e)
+        c.vars = move vars
+        let only_files = (last.len() == 2 && last[0] == '-') || last == b"-nt" || last == b"-ot" || last == b"-ef"
+        if !only_files { add_params(mut sh, mut c, .Unexported, e) }
+        return
+    }
+    if !w.is_command || w.place == .Assignment || w.redirect is .Some(_) { add_files(mut sh, mut c, .All, e); return }
+    if has_byte(c.vars.prefix, '/') { add_files(mut sh, mut c, .Programs, e); return }
+    // A program in the current directory, only if `$path` has that.
+    let path: Vec<Vec<u8>> = match named_value(mut sh, b"path") { .Some(v) => arr_value(sh, v), .None => [] }
+    if has_byte(c.vars.suffix, '/') || starts_dir_name(sh, mut c, e) { add_files(mut sh, mut c, .Programs, e); return }
+    if path.any({ d => d.len() == 0 || d == b"." }) { add_files(mut sh, mut c, .Programs, e) }
+    add_commands(mut sh, mut c, e)
+}
+
+/// Whether the word is only a name after `~` or `=`.
+priv fn starts_dir_name(sh: Shell, mut c: complete.Completion, e: complete.Env) -> bool {
+    let quote = match c.get(.Quoting, e) { .Text(t) => t, _ => [] }
+    if (quote.len() > 0 && quote != b"backtick") || has_byte(c.vars.prefix, '/') { return false }
+    let first = at_or_0(c.vars.prefix, 0)
+    first == '~' || (first == '=' && sh.options.is_on(.Equals))
+}
+
+priv fn has_byte(s: [u8], b: u8) -> bool { std.bytes.find_byte(s, 0, s.len(), b) < s.len() }
+
+priv fn add_params(mut sh: Shell, mut c: complete.Completion, which: Offered, e: complete.Env) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let names: Vec<Vec<u8>> = []
+    for name in sh.params.names() {
+        if sh.params.get(name) is .Some(p) && p.level == 0 && (which == .All || !p.attrs.exported) { names.push(name.clone()) }
+    }
+    for name in COMPUTED {
+        let n = std.bytes.of_str(name)
+        if sh.params.get(n) is .None && param_type(mut sh, n) is .Some(_) { names.push(move n) }
+    }
+    for (name, _) in sh.modules.stubs_of('p') { names.push(name.clone()) }
+    add_words(mut sh, mut c, [b"-e".to_vec(), b"-Q".to_vec()], move names, e)
+}
+
+priv fn add_keys(mut sh: Shell, mut c: complete.Completion, name: [u8], is_closed: bool, e: complete.Env) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let at: u64 = 0
+    let got = fetch(mut sh, name, mut at, 1, Want { keys: true }, false)
+    let .Some(v) = move got else { return }
+    add_words(mut sh, mut c, [b"-S".to_vec(), if is_closed { [] } else { b"]".to_vec() }], arr_value(sh, v), e)
+}
+
+priv fn add_commands(mut sh: Shell, mut c: complete.Completion, e: complete.Env) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let words: Vec<Vec<u8>> = []
+    check_hash(mut sh)
+    for (name, _) in all_commands(sh) { words.push(name.clone()) }
+    add_words(mut sh, mut c, [], move words, e)
+    // The shell's own words mean something only without quotes, so `}` has none on the line either.
+    words = []
+    let later: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
+    if answer_completion(mut sh, .Unquote { text: c.vars.prefix.clone() }, mut later) is .Text(t) { c.vars.prefix = move t }
+    for (name, _) in builtin_names(sh, false) { words.push(name.clone()) }
+    for i in 0..sh.functions.len() { if !sh.functions.values_view()[i].off { words.push(sh.functions.keys_view()[i].clone()) } }
+    for name in sorted_names(sh.names.aliases) { words.push(name.clone()) }
+    words.append_move(reserved_words(sh, false))
+    if sh.options.is_on(.AutoCd) && sh.options.is_on(.CdableVars) {
+        for name in sh.params.names() {
+            if sh.params.get(name) is .Some(p) && p.level == 0 && p.data is .Scalar { text } && at_or_0(text, 0) == '/' { words.push(name.clone()) }
+        }
+    }
+    add_words(mut sh, mut c, [b"-Q".to_vec()], move words, e)
+}
+
+priv fn add_words(mut sh: Shell, mut c: complete.Completion, move options: Vec<Vec<u8>>, move words: Vec<Vec<u8>>, e: complete.Env) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if words.len() == 0 { return }
+    let args = move options
+    args.push(b"--".to_vec())
+    args.append_move(move words)
+    let later: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
+    let _ = c.add(args, e, { a => answer_completion(mut sh, a, mut later) })
+}
+
+/// Files in the directory that the word names so far, or names after a `~` or `=` at its start.
+priv fn add_files(mut sh: Shell, mut c: complete.Completion, kind: FileKind, e: complete.Env) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let typed = c.vars.prefix.clone()
+    let later: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
+    let first = at_or_0(typed, 0)
+    if starts_dir_name(sh, mut c, e) {
+        let _ = c.change([b"-P".to_vec(), b"?".to_vec()], e, { a => answer_completion(mut sh, a, mut later) })
+        let names: Vec<Vec<u8>> = []
+        if first == '~' {
+            for (name, _) in live_pairs(mut sh, b"userdirs") { names.push(name.clone()) }
+            for (name, _) in live_pairs(mut sh, b"nameddirs") { names.push(name.clone()) }
+        } else {
+            check_hash(mut sh)
+            for (name, path) in all_commands(sh) { if stat(path) is .Some(f) && f.mode & KIND == 0x8000 && f.mode & 0o111 != 0 { names.push(name.clone()) } }
+        }
+        add_words(mut sh, mut c, [b"-f".to_vec()], move names, e)
+        return
+    }
+    let cut = typed.len()
+    while cut > 0 && typed[cut - 1] != '/' { cut -= 1 }
+    let shown = typed[..cut].to_vec()
+    let name = typed[cut..].to_vec()
+    if has_byte(name, '$') && !has_byte(name, '\\') && c.get(.Quoting, e) != (complete.Value.Text(b"single".to_vec())) {
+        if answer_completion(mut sh, .ExpandPlain { text: name.clone() }, mut later) is .Text(t) {
+            name = move t
+            c.vars.prefix = joined(shown, name)
+        }
+    }
+    let real: Vec<u8> = if answer_completion(mut sh, .Unquote { text: shown.clone() }, mut later) is .Text(t) { move t } else { shown.clone() }
+    if has_byte(real, '$') && !has_byte(shown, '\\') && c.get(.Quoting, e) != (complete.Value.Text(b"single".to_vec())) {
+        if answer_completion(mut sh, .ExpandPlain { text: real.clone() }, mut later) is .Text(t) { real = move t }
+    }
+    if at_or_0(real, 0) == '~' {
+        real[0] = base.tok.TILDE
+        if answer_completion(mut sh, .Expand { text: real.clone() }, mut later) is .Text(t) { real = move t }
+    }
+    // The rest of a path after the cursor.
+    let rest: Vec<u8> = []
+    let after: [u8] = c.vars.suffix
+    let slash = std.bytes.find_byte(after, 0, after.len(), '/')
+    let only = kind
+    if slash < after.len() {
+        only = .Dirs
+        rest = if answer_completion(mut sh, .Unquote { text: after[slash..].to_vec() }, mut later) is .Text(t) { move t } else { after[slash..].to_vec() }
+    }
+    let path = base.tok.unmetafy(if real.len() > 0 { real.clone() } else { b".".to_vec() })
+    path.push(0)
+    let hidden = at_or_0(name, 0) == '.' || sh.options.is_on(.GlobDots)
+    let names: Vec<Vec<u8>> = []
+    let d = bzsys.Dir.open(bzsys.At.here(), path) catch { std.os.Errno { .. } => return }
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    loop {
+        let used = d.read(mut buf) catch { std.os.Errno { .. } => 0 }
+        if used == 0 { break }
+        let all = bzsys.Entries.new()
+        while all.next(buf, used) is .Some(entry) {
+            let name = buf[entry.from..entry.to]
+            if name == b"." || name == b".." || (name[0] == '.' && !hidden) { continue }
+            names.push(base.tok.metafy(name))
+        }
+    }
+    d.close()
+    if only != .All {
+        names.retain { n =>
+            let whole = joined(real, n)
+            let is_kept = match stat(whole) {
+                .Some(f) => f.mode & KIND == 0x4000 || (only == .Programs && f.mode & KIND == 0x8000 && f.mode & 0o111 != 0),
+                .None => false,
+            }
+            is_kept && (rest.len() == 0 || leads_on(mut sh, joined(whole, rest)))
+        }
+    }
+    let args: Vec<Vec<u8>> = [b"-f".to_vec()]
+    if shown.len() > 0 {
+        // What is typed of the directory stays as it is.
+        let _ = c.change([b"-P".to_vec(), b"*/".to_vec()], e, { a => answer_completion(mut sh, a, mut later) })
+        args.push(b"-W".to_vec())
+        args.push(move real)
+    }
+    if rest.len() > 0 {
+        args.push(b"-s".to_vec())
+        args.push(move rest)
+    } else if kind == .All && named_value(mut sh, b"fignore") is .Some(v) {
+        let ends: Vec<Vec<u8>> = arr_value(sh, v)
+        if ends.len() > 0 {
+            args.push(b"-F".to_vec())
+            args.push(ending_in(ends))
+        }
+    }
+    add_words(mut sh, mut c, move args, move names, e)
+}
+
+/// Whether there is a file of this name, or with `globcomplete`, one that begins like this.
+priv fn leads_on(mut sh: Shell, move path: Vec<u8>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.options.is_on(.GlobComplete) { return stat(path) is .Some(_) }
+    path.push(base.tok.STAR)
+    let null_glob = sh.options.is_on(.NullGlob)
+    sh.options.set(.NullGlob, true)
+    let found = glob_words(mut sh, [move path])
+    sh.options.set(.NullGlob, null_glob)
+    sh.failed = false
+    found is .Some(all) && all.len() > 0
+}
+
+/// A list for `compadd -F`: names with something before one of these endings.
+priv fn ending_in(ends: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = b"(".to_vec()
+    for end in ends {
+        out.push_bytes("?*")
+        for c in end {
+            // One backslash for the list, and one for the pattern.
+            if has_byte(b"#^*()|[]<>?~\\ \t,", c) { out.push_bytes("\\\\\\") }
+            out.push(c)
+        }
+        out.push(' ')
+    }
+    out.push(')')
+    out
+}

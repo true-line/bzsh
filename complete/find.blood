@@ -71,8 +71,10 @@ priv fn cut_bytes(mut s: Vec<u8>, at: u64, n: u64) {
 
 /// Finds the word at the cursor of a metafied line. `before` has the lines of the same command that were
 /// typed before this one. `prefix_only` ends the word at the cursor, as `expand-or-complete-prefix` does.
+/// `takes_all` tells whether all of a subscript of this parameter is the word, as for keys and for
+/// completion functions, or only the name at the cursor. For other arithmetic the parameter is empty.
 /// `None` if there can't be a word. The first half of `docomplete` in C, after history expansion.
-pub fn find_word<N: syntax.Names>(line: Line, before: [u8], prefix_only: bool, names: N, e: Env) -> Option<Found> {
+pub fn find_word<N: syntax.Names>(line: Line, before: [u8], prefix_only: bool, names: N, e: Env, takes_all: |[u8]| -> bool) -> Option<Found> {
     let all = before.to_vec()
     all.push_bytes(line.text)
     let cursor = before.len() + std.num.min(line.cursor, line.text.len())
@@ -91,7 +93,10 @@ pub fn find_word<N: syntax.Names>(line: Line, before: [u8], prefix_only: bool, n
     }
     if w.place != .Math { c.join_lines() }
     if w.place != .Math { find_subscript(mut w, at.at, e) }
-    if w.place == .Math { find_expression(mut w, mut c, names, e) }
+    if w.place == .Math {
+        let name: Vec<u8> = if w.in_subscript { w.name.clone() ?? [] } else { [] }
+        find_expression(mut w, mut c, names, e, takes_all(name))
+    }
     let edge = c.from
     c.to = std.num.min(std.num.max(c.to, edge), c.line.text.len())
     c.at = c.line.cursor.to_i64() - c.from.to_i64()
@@ -166,35 +171,38 @@ priv fn char_len(s: [u8], i: u64, e: Env) -> u64 {
 
 priv fn is_name_char(s: [u8], i: u64, e: Env) -> bool { name_end(s[i..std.num.min(i + char_len(s, i, e), s.len())], 0, false, e) > 0 }
 
-/// Takes all of the expression, or subscript, as the word.
-priv fn find_expression<N: syntax.Names>(mut w: Word, mut c: Cleaning, names: N, e: Env) {
+/// Takes all of the expression, or subscript, as the word, or else only the name at the cursor.
+priv fn find_expression<N: syntax.Names>(mut w: Word, mut c: Cleaning, names: N, e: Env, all: bool) {
     let l: [u8] = c.line.text
-    let level: u64 = 0
-    let i = c.line.cursor
-    let from: u64 = 0
-    let open: Option<u64> = .None
-    while i > 0 {
-        i -= 1
-        let b = l[i]
-        let stop = i == 0
-        if !stop {
-            if b == ']' || b == ')' { level += 1 }
-                else if b == '[' { if level == 0 { stop = true } else { level -= 1 } }
-                else if b == '(' { if level == 0 && l[i - 1] == '(' { stop = true } else if level > 0 { level -= 1 } }
+    if !all { find_name_at(mut c, e) } else {
+        let level: u64 = 0
+        let i = c.line.cursor
+        let from: u64 = 0
+        let open: Option<u64> = .None
+        while i > 0 {
+            i -= 1
+            let b = l[i]
+            let stop = i == 0
+            if !stop {
+                if b == ']' || b == ')' { level += 1 }
+                    else if b == '[' { if level == 0 { stop = true } else { level -= 1 } }
+                    else if b == '(' { if level == 0 && l[i - 1] == '(' { stop = true } else if level > 0 { level -= 1 } }
+            }
+            if stop {
+                from = i + 1
+                open = .Some(i)
+                break
+            }
         }
-        if stop {
-            from = i + 1
-            open = .Some(i)
-            break
+        c.from = from
+        if open is .Some(o) {
+            let b = l[o]
+            if b == '[' || b == '(' {
+                if skip_group(l, o, b, if b == '[' { ']' } else { ')' }) is .Some(end) { c.to = end - 1; w.is_closed = true }
+            }
         }
     }
-    c.from = from
-    if open is .Some(o) {
-        let b = l[o]
-        if b == '[' || b == '(' {
-            if skip_group(l, o, b, if b == '[' { ']' } else { ')' }) is .Some(end) { c.to = end - 1 }
-        }
-    }
+    let from = c.from
     let to = std.num.min(std.num.max(c.to, from), l.len())
     let s = l[from..to].to_vec()
     if from > 2 && l[from - 1] == '[' {
@@ -212,6 +220,25 @@ priv fn find_expression<N: syntax.Names>(mut w: Word, mut c: Cleaning, names: N,
         }
     }
     w.text = syntax.mark_unfinished(s, names, e.options)
+}
+
+/// Letters are longer than a byte, so this has to begin at the start of the line.
+priv fn find_name_at(mut c: Cleaning, e: Env) {
+    let l: [u8] = c.line.text
+    let cursor = std.num.min(c.line.cursor, l.len())
+    c.to = name_end(l, cursor, false, e)
+    let start: u64 = 0
+    loop {
+        let end = if start < l.len() { name_end(l, start, false, e) } else { start }
+        if end == start {
+            if start >= cursor { break }
+            start += char_len(l, start, e)
+            end = start
+        }
+        if end >= cursor { break }
+        start = end
+    }
+    c.from = std.num.min(start, cursor)
 }
 
 /// Double quotes around a name stay as they are, and all quotes in `${...}`.

@@ -2,6 +2,7 @@
 namespace shell
 
 /// Runs `script`, then one key for each step, and gives the line after each with `|` for the cursor.
+/// Without a function `fn` in it, the shell completes by itself.
 /// What a completion function wants to show goes into `$seen`, which comes last.
 priv fn keys(script: str, steps: Vec<(Tab, str)>) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { syntax.SyntaxError, std.Malformed } {
     let p = syntax.parse(std.bytes.of_str(script), NameTable.new(), base.Options.new(.Zsh), 1)?
@@ -10,6 +11,7 @@ priv fn keys(script: str, steps: Vec<(Tab, str)>) -> str needs { bzsys.Posix, bz
     let out: Vec<u8> = []
     let text: Vec<u8> = []
     let cursor: u64 = 0
+    let function: Option<Vec<u8>> = if sh.find_function(b"fn") is .Some(_) { .Some(b"fn".to_vec()) } else { .None }
     for (tab, line) in steps {
         let given = std.bytes.of_str(line)
         if given.len() > 0 {
@@ -19,7 +21,7 @@ priv fn keys(script: str, steps: Vec<(Tab, str)>) -> str needs { bzsys.Posix, bz
             text.push_bytes(given[std.num.min(bar + 1, given.len())..])
             sh.forget_completion()
         }
-        let done = sh.complete_line(Completing { tab, text: text.clone(), cursor, function: .Some(b"fn".to_vec()) }) { _ => .None }
+        let done = sh.complete_line(Completing { tab, text: text.clone(), cursor, function: function.clone() }) { _ => .None }
         text = done.text.clone()
         cursor = done.cursor
         out.push_bytes(text[..cursor])
@@ -144,5 +146,15 @@ test "a list in color" {
         assert list_of("${fn_with}; ZLS_COLORS='(one)=(#b)a(b)*=31=4:(two)no=1'", 40, 24, .None)? == "3:^[Jall 2\n^[31ma^[1m^[4mb^[1m^[0m  ^[1m^[0mbb^[1m\n^[1mcc"
         assert list_of("${fn_with}; LISTPROMPT=''", 10, 3, .None)? == "^[Jall 2\nab^[27m  ^[27mbb^[27m\n<^[7mAt Top:^[27m>cc^[27m\nbelow"
         assert list_of("${fn_with}; LISTPROMPT='%l %m %p'", 10, 3, .None)? == "^[Jall 2\nab^[27m  ^[27mbb^[27m\n<2/3 2/3>cc^[27m\nbelow"
+    }
+}
+
+test "completing without a function" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "typeset -A hash; hash=(one 1 only 2 'th ree' 3); apple=1; apricot=2; export apx=3; hash -d apd=/usr"
+        // A subscript is arithmetic, which leaves out exported parameters.
+        assert keys(script, [(.Complete, "echo a[app|"), (.Menu, "x[1+ap|"), (.Menu, ""), (.Menu, "")])? == "echo a[apple | 0\nx[1+apple| 1\nx[1+apricot| 0\nx[1+apple| 0\n"
+        assert keys(script, [(.Complete, "echo $$hash[th|"), (.Complete, "hash[on|]="), (.Menu, "")])? == "echo $$hash[th\\ ree]| 0\nhash[on|]= 1\nhash[one|]= 1\n"
+        assert keys(script, [(.Complete, "echo $$apx|"), (.Complete, "[[ -o autoconti|"), (.Complete, "echo ~ap|"), (.Complete, "echo `unal|")])? == "echo $$apx | 0\n[[ -o autocontinue | 0\necho ~apd/| 0\necho `unalias` | 0\n"
     }
 }

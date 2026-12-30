@@ -9,7 +9,7 @@ Small letters use the completion function `fn` of the script. What `fn` prints i
 
 With ZSH_SOURCE, zsh's own completion functions run, too, for the commands in FUNCTIONS.
 
-Left out, because zsh is wrong or needs compctl: `expand-word` deletes "$HOME"x and an empty "$x".
+Left out, because zsh is wrong: `expand-word` deletes "$HOME"x and an empty "$x".
 """
 import difflib, os, pty, select, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -67,6 +67,37 @@ oecho sp|ace
 pecho al|zzz
 pecho alzzz|x
 '''.strip().split('\n')),
+    # Without a function: subscripts, keys, conditions, names after `~`, and programs by path.
+    (r'''mkdir dd; : > dd/x > dd/run > f1 > f2 > sc > foo.o > foo.c; chmod +x dd/run sc; fignore=(.o); hash -d apd=/usr
+apple=1 apricot=2; export avenue=3; typeset -A hash; hash=(one 1 two 2 'th ree' 3 on 4); arr=(1 2); PATH=/usr/sbin; alias aple=ls''', '\n'.join(
+        f'C{line}\nC\nM\nM\nM' for line in r'''
+echo a[ap|
+echo $arr[1+ap|
+echo $arr[apple|]
+echo $arr[av|
+echo $hash[o|
+echo $hash[|
+echo $hash[th|
+echo $hash[o|]
+echo "$hash[o|
+hash[|]=
+(( hash[t|] ))
+(( 1+ap|
+echo $((ap|
+x[C|{a,
+[[ ap|
+[[ a == ap|
+echo ${hash[o|
+echo ${#arr[ap|
+echo $av|
+echo ~ap|
+echo ~ro|
+echo foo|
+./|
+./s|
+dd/|
+echo `apl|
+echo $(!|'''.strip().split('\n')).split('\n')),
     (r'''fn() { compadd -f -- alpha alpine dir direct ; }''', r'''
 Cls al|
 C

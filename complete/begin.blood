@@ -202,6 +202,7 @@ pub fn Completion.begin(mut c: Completion, w: Word, task: Task, line: Line, orig
     c.added = 0
     c.changed = false
     c.sorted = false
+    c.by_shell = false
     c.explain = .None
     c.explain_at = .None
     c.shared = Shared {}
@@ -288,6 +289,17 @@ pub fn Completion.begin(mut c: Completion, w: Word, task: Task, line: Line, orig
     c.is_set[at_key(.Quote)] = set
     c.is_set[at_key(.Quoting)] = set
     c.vars = move v
+}
+
+/// The shell itself is about to offer what fits. Braces around the name of a parameter are only text then;
+/// zsh puts them in the wrong place.
+pub fn Completion.offer_usual(mut c: Completion) {
+    c.by_shell = true
+    if c.in_parameter == 0 { return }
+    c.work.before = []
+    c.work.after = []
+    c.pre = .None
+    c.post = .None
 }
 
 /// Sets `$compstate`.
