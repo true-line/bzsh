@@ -125,7 +125,7 @@ priv fn read_qualifiers<S: std.Storable + ?Discard>(
     word: [u8],
     set: Setup,
     ask: (mut S, Ask) -> Answer fails E,
-) -> (Qualifiers, u64) needs { bzsys.Files } fails { Error, E } {
+) -> (Qualifiers, u64) needs { bzsys.Dirs } fails { Error, E } {
     let o = set.options
     let q = Qualifiers {
         null_glob: o.is_on(.NullGlob),
@@ -157,7 +157,7 @@ priv fn read_set<S: std.Storable + ?Discard>(
     set: Setup,
     mut q: Qualifiers,
     ask: (mut S, Ask) -> Answer fails E,
-) needs { bzsys.Files } fails { Error, E } {
+) needs { bzsys.Dirs } fails { Error, E } {
     let negate = false
     let follow = false
     let groups: Vec<Vec<Test>> = []
@@ -330,7 +330,7 @@ priv fn read_age(s: [u8], mut i: u64, time: Time) -> Check fails { Error } {
 }
 
 /// A user or group: a number, or a name between delimiters.
-priv fn read_owner(s: [u8], mut i: u64, set: Setup, group: bool) -> i64 needs { bzsys.Files } fails { Error } {
+priv fn read_owner(s: [u8], mut i: u64, set: Setup, group: bool) -> i64 needs { bzsys.Dirs } fails { Error } {
     if std.text.is_ascii_digit(peek(s, i)) { return read_number(s, mut i)? }
     let .Some(d) = delimited(s, i, is_utf8(set)) else {
         fail error(if group { "missing delimiter for 'g' glob qualifier" } else { "missing delimiter for 'u' glob qualifier" }, b"")

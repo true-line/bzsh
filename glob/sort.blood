@@ -8,7 +8,7 @@ priv fn sort<S: std.Storable + ?Discard>(
     mut found: Vec<Match>,
     q: Qualifiers,
     ask: (mut S, Ask) -> Answer fails E,
-) needs { bzsys.Files } fails { E } {
+) needs { bzsys.Dirs } fails { E } {
     if q.sorts[0].by == .Nothing || found.len() < 2 { return }
     let order = Order { numeric: q.numeric, by_bytes: bzsys.collates_bytes() }
     // The usual case: plain names in the order of their bytes.
@@ -61,7 +61,7 @@ priv fn sort_plain(mut found: Vec<Match>, down: bool) {
 }
 
 /// (C: `gmatchcmp`)
-priv fn compare(a: Match, b: Match, q: Qualifiers, order: Order) -> std.Ordering needs { bzsys.Files } {
+priv fn compare(a: Match, b: Match, q: Qualifiers, order: Order) -> std.Ordering needs { bzsys.Dirs } {
     let number: u64 = 0
     let text: u64 = 0
     for s in q.sorts {
@@ -125,7 +125,7 @@ pub struct Order {
 
 /// Compares two strings, real bytes that end in NUL, in the locale's order. With `numeric`, runs of
 /// digits go by value. (C: `zstrcmp`)
-pub fn compare_text(a: [u8], b: [u8], order: Order) -> std.Ordering needs { bzsys.Files } {
+pub fn compare_text(a: [u8], b: [u8], order: Order) -> std.Ordering needs { bzsys.Dirs } {
     if order.numeric {
         let i: u64 = 0
         while a[i] == b[i] && a[i] != 0 { i += 1 }

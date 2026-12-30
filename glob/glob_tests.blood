@@ -79,7 +79,7 @@ priv fn tokens(word: str) -> Vec<u8> {
 }
 
 /// The words with `dir` taken off, joined by spaces, or the message.
-priv fn run(mut sh: Shell, dir: str, word: str, set: Setup, mut tally: Tally) -> str needs { bzsys.Files } fails { Stopped } {
+priv fn run(mut sh: Shell, dir: str, word: str, set: Setup, mut tally: Tally) -> str needs { bzsys.Dirs } fails { Stopped } {
     // Flags must stay in front of the directory.
     let flags = if word.starts_with("(#") && word.byte(2) != 'q' { (word.find(")") ?? 0) + 1 } else { 0 }
     let full = tokens("${word[..flags]}$dir/${word[flags..]}")
@@ -95,7 +95,7 @@ priv fn run(mut sh: Shell, dir: str, word: str, set: Setup, mut tally: Tally) ->
     }
 }
 
-priv fn glob_in(dir: str, word: str) -> str needs { bzsys.Files } fails { Stopped } {
+priv fn glob_in(dir: str, word: str) -> str needs { bzsys.Dirs } fails { Stopped } {
     let sh = Shell {}
     let tally = Tally {}
     run(mut sh, dir, word, setup([], []), mut tally)?
@@ -114,7 +114,7 @@ priv fn tree(script: str) -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs,
 priv const FILES: str = "mkdir -p dir1 dir2 dir3/subdir dir4 .h; touch a b c dir1/a dir1/b dir1/c dir2/a dir2/b dir2/c .h/x x10 x9; ln -s dir1 ln; ln -s none gone; printf 12345 > b"
 
 test "what zsh gives" {
-    provide { std.sys.Host, bzsys.Files } {
+    provide { std.sys.Host, bzsys.Dirs } {
         let t = tree(FILES)?
         defer std.r#test.TempDir.close_quiet(move t)
         let wrong: Vec<str> = []
@@ -180,7 +180,7 @@ priv const CASES: [(str, str); 50] = [
 ]
 
 test "errors" {
-    provide { std.sys.Host, bzsys.Files } {
+    provide { std.sys.Host, bzsys.Dirs } {
         let t = tree("touch a")?
         defer std.r#test.TempDir.close_quiet(move t)
         let wrong: Vec<str> = []
@@ -215,7 +215,7 @@ priv const ERRORS: [(str, str); 19] = [
 ]
 
 test "code, modifiers and stopping" {
-    provide { std.sys.Host, bzsys.Files } {
+    provide { std.sys.Host, bzsys.Dirs } {
         let t = tree(FILES)?
         defer std.r#test.TempDir.close_quiet(move t)
         let d = t.path()
@@ -240,7 +240,7 @@ test "code, modifiers and stopping" {
 }
 
 test "options" {
-    provide { std.sys.Host, bzsys.Files } {
+    provide { std.sys.Host, bzsys.Dirs } {
         let t = tree(FILES)?
         defer std.r#test.TempDir.close_quiet(move t)
         let d = t.path()
@@ -268,7 +268,7 @@ test "options" {
 }
 
 test "zsh gets these wrong" {
-    provide { std.sys.Host, bzsys.Files } {
+    provide { std.sys.Host, bzsys.Dirs } {
         let t = tree("mkdir -p a/foo b/foo; touch a/bar b/bar a/foo/bar b/foo/bar; chmod 755 a/bar; chmod 600 b/bar")?
         defer std.r#test.TempDir.close_quiet(move t)
         let d = t.path()
@@ -285,7 +285,7 @@ test "zsh gets these wrong" {
 }
 
 test "deep trees" {
-    provide { std.sys.Host, bzsys.Files } {
+    provide { std.sys.Host, bzsys.Dirs } {
         // 60 levels of 40 characters is longer than macOS allows in one path.
         let t = tree("n=0123456789012345678901234567890123456789; i=0; while [ $$i -lt 60 ]; do mkdir $$n && cd $$n || exit; i=$$((i+1)); done; touch end")?
         defer std.r#test.TempDir.close_quiet(move t)

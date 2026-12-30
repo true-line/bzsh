@@ -6,7 +6,7 @@ priv fn c(s: str) -> Vec<u8> {
     v
 }
 
-priv fn names(at: At, path: str) -> Vec<str> needs { Files } fails { std.os.Errno, std.Malformed } {
+priv fn names(at: At, path: str) -> Vec<str> needs { Dirs } fails { std.os.Errno, std.Malformed } {
     let d = Dir.open(at, c(path))?
     defer d.close()
     let buf: Vec<u8> = Vec.filled(4096, 0)
@@ -24,8 +24,8 @@ priv fn names(at: At, path: str) -> Vec<str> needs { Files } fails { std.os.Errn
 }
 
 test "directories and status" {
-    provide { std.sys.Host, Files } {
-        let t = std.r#test.TempDir.with_prefix("bzfiles")?
+    provide { std.sys.Host, Dirs } {
+        let t = std.r#test.TempDir.with_prefix("bzdirs")?
         defer std.r#test.TempDir.close_quiet(move t)
         std.sys.Fs.make_dir_all(t.join("sub/é"))?
         std.sys.write_text(t.join("a file"), "hello")?
@@ -34,7 +34,7 @@ test "directories and status" {
         assert names(at, "sub")? == ["é Kind.Dir"]
         let s = status(at, c("a file"), false)?
         assert s.size == 5 && s.kind() == .Regular && s.uid == own_user()
-        assert (now() - s.mtime) < 100
+        assert (clock() - s.mtime) < 100
         assert status(at, c("sub/."), true)?.kind() == .Dir
         assert (try status(at, c("none"), false)).is_err()
         assert (try Dir.open(at, c("a file"))).is_err()
@@ -43,7 +43,7 @@ test "directories and status" {
 }
 
 test "users and order" {
-    provide { Files } {
+    provide { Dirs } {
         assert user_id(c("root")) == .Some(0)
         assert group_id(c("no such group")) == .None
         assert collates_bytes()

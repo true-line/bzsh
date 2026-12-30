@@ -75,7 +75,7 @@ pub fn expand<S: std.Storable + ?Discard>(
     set: Setup,
     mut tally: Tally,
     ask: (mut S, Ask) -> Answer fails E,
-) -> Vec<Vec<u8>> needs { bzsys.Files } fails { Error, E } {
+) -> Vec<Vec<u8>> needs { bzsys.Dirs } fails { Error, E } {
     let o = set.options
     let rules = pattern.Rules.new(o, set.disabled, set.utf8)
     let as_is = word.to_vec()

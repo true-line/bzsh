@@ -1,4 +1,4 @@
-/* C half of bzsys/files.blood: directories, file status, users and sorting order. Paths are relative
+/* C half of bzsys/dirs.blood: directories, file status, users and sorting order. Paths are relative
  * to the directory `at`, or to the current one when that is negative. Functions return 0 or a value
  * on success, -1 with errno on failure. */
 #ifndef _GNU_SOURCE
@@ -58,7 +58,7 @@ int64_t bzsys_dir_open(int at, const char *path) {
     return (int64_t)(intptr_t)d;
 }
 
-/* The letter `Kind` in files.blood knows a file type by. */
+/* The letter `Kind` in dirs.blood knows a file type by. */
 static uint8_t kind_of(const struct dirent *e) {
     switch (e->d_type) {
     case DT_REG: return 'f';
@@ -144,13 +144,13 @@ int bzsys_dir_enter(int at, const char *path) {
 
 /* ---- file status ---- */
 
-/* Laid out as `Status` in files.blood. */
+/* Laid out as `Status` in dirs.blood. */
 struct bz_status {
     int64_t dev, ino, mode, links, uid, gid, size;
     int64_t atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns;
 };
 
-int bzsys_stat(int at, const char *path, int follow, struct bz_status *out) {
+int bzsys_status(int at, const char *path, int follow, struct bz_status *out) {
     struct stat st;
     if (fstatat(base_fd(at), path, &st, follow ? 0 : AT_SYMLINK_NOFOLLOW) != 0) return -1;
     out->dev = (int64_t)st.st_dev;
@@ -174,7 +174,7 @@ int bzsys_stat(int at, const char *path, int follow, struct bz_status *out) {
     return 0;
 }
 
-int64_t bzsys_now(void) {
+int64_t bzsys_clock(void) {
     return (int64_t)time(NULL);
 }
 
