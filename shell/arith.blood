@@ -140,12 +140,14 @@ priv fn answer(mut sh: Shell, move ask: math.Ask<Place>, name: [u8]) -> math.Ans
         .Write { place, value } => {
             let _ = write_place(mut sh, name, place, value)?
             sh.wrote(base_of(name))
+            if name.len() > 9 && base_of(name) == b"compstate" && sh.is_live(b"compstate") { compstate_wrote(mut sh) }
             .Done
         },
         .Assign { value } => {
             let place = resolve(mut sh, name)?
             let kind = write_place(mut sh, name, place, value)?
             sh.wrote(base_of(name))
+            if name.len() > 9 && base_of(name) == b"compstate" && sh.is_live(b"compstate") { compstate_wrote(mut sh) }
             .Assigned { kind }
         },
         .Text => {

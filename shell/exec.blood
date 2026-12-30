@@ -132,6 +132,7 @@ pub linear struct Shell {
     /// Pattern characters turned off with `disable -p`.
     priv off_patterns: pattern.Disabled,
     priv modules: Modules,
+    priv assist: Assist,
 }
 
 pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
@@ -155,6 +156,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         started_us: bzsys.clock_us(), timing: false, front_text: .None, child_due: false,
         jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, trace: [], own_output: false, given_fds: [], functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
+        assist: Assist {},
     }
 }
 
@@ -208,6 +210,7 @@ pub fn Shell.warn(mut sh: Shell, message: [u8]) needs { bzsys.Posix, bzsys.Files
 
 /// `name:command:line: message`, for a builtin.
 pub fn Shell.warn_from(mut sh: Shell, command: [u8], message: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.assist.muted { return }
     let out: Vec<u8> = []
     let at_prompt = sh.options.is_on(.ShinStdin) && sh.params.level() == 0
     if at_prompt { out.push_bytes(if command.len() > 0 { base.tok.unmetafy(command) } else { b"zsh".to_vec() }); out.push_bytes(": ") } else {
