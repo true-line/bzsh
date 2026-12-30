@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -486,6 +487,55 @@ int bzsys_tty_raw(int tty) {
     return set_attrs(tty, &t);
 }
 
+#if defined(TAB3)
+#define EXPAND_TABS TAB3
+#elif defined(OXTABS)
+#define EXPAND_TABS OXTABS
+#else
+#define EXPAND_TABS XTABS
+#endif
+
+/* zsh's `zsetterm`. `out` gets the end-of-file character and whether tabs are expanded. */
+int bzsys_tty_edit(int tty, const uint8_t *buf, size_t len, int flow, int *out, size_t n) {
+    struct termios t;
+    if (len < sizeof t || n < 2) {
+        errno = EINVAL;
+        return -1;
+    }
+    memcpy(&t, buf, sizeof t);
+    out[0] = t.c_cc[VEOF] == _POSIX_VDISABLE ? 0 : t.c_cc[VEOF];
+    out[1] = (t.c_oflag & EXPAND_TABS) == EXPAND_TABS;
+    t.c_iflag |= INLCR | ICRNL;
+    t.c_lflag &= (tcflag_t) ~(ICANON | ECHO);
+#ifdef FLUSHO
+    t.c_lflag &= (tcflag_t)~FLUSHO;
+#endif
+    t.c_oflag &= (tcflag_t)~EXPAND_TABS;
+    t.c_oflag |= ONLCR;
+    t.c_cc[VQUIT] = t.c_cc[VSUSP] = _POSIX_VDISABLE;
+#ifdef VDISCARD
+    t.c_cc[VDISCARD] = _POSIX_VDISABLE;
+#endif
+#ifdef VDSUSP
+    t.c_cc[VDSUSP] = _POSIX_VDISABLE;
+#endif
+#ifdef VLNEXT
+    t.c_cc[VLNEXT] = _POSIX_VDISABLE;
+#endif
+    if (!flow) {
+        t.c_iflag &= (tcflag_t)~IXON;
+        t.c_cc[VSTART] = t.c_cc[VSTOP] = _POSIX_VDISABLE;
+    }
+    t.c_cc[VMIN] = 1;
+    t.c_cc[VTIME] = 0;
+    return set_attrs(tty, &t);
+}
+
+int bzsys_make_blocking(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+}
+
 int bzsys_tty_size(int tty, int *rows, int *cols) {
     struct winsize ws;
     if (ioctl(tty, TIOCGWINSZ, &ws) != 0) return -1;
@@ -551,6 +601,55 @@ int bzsys_umask(int mask) { return (int)umask((mode_t)mask); }
 int bzsys_ready(int fd, int64_t ms) {
     struct pollfd p = {.fd = fd, .events = POLLIN};
     return poll(&p, 1, ms < 0 ? -1 : ms > INT32_MAX ? INT32_MAX : (int)ms);
+}
+
+#ifdef __APPLE__
+/* poll() on macOS may refuse terminal devices that select() takes. */
+static int wait_select(const int *fds, size_t n, int *found, int ms) {
+    fd_set in;
+    int top = -1, count = 0;
+    struct timeval tv = {.tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000};
+    FD_ZERO(&in);
+    for (size_t i = 0; i < n; i++) {
+        found[i] = 0;
+        if (fds[i] < 0 || fds[i] >= FD_SETSIZE) continue;
+        FD_SET(fds[i], &in);
+        if (fds[i] > top) top = fds[i];
+    }
+    if (select(top + 1, &in, NULL, NULL, ms < 0 ? NULL : &tv) < 0) return -1;
+    for (size_t i = 0; i < n; i++)
+        if (fds[i] >= 0 && fds[i] < FD_SETSIZE && FD_ISSET(fds[i], &in)) {
+            found[i] = 1;
+            count++;
+        }
+    return count;
+}
+#endif
+
+int bzsys_wait_any(const int *fds, size_t n, int *found, size_t room, int64_t ms) {
+    struct pollfd few[16], *p = few;
+    int wait = ms < 0 ? -1 : ms > INT32_MAX ? INT32_MAX : (int)ms;
+    if (room < n) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (n > 16 && !(p = calloc(n, sizeof *p))) return -1;
+    for (size_t i = 0; i < n; i++) p[i] = (struct pollfd){.fd = fds[i], .events = POLLIN};
+    int rc = poll(p, (nfds_t)n, wait);
+    int saved = errno, refused = 0;
+    for (size_t i = 0; i < n; i++) {
+        int r = rc > 0 ? p[i].revents : 0;
+        found[i] = (r & POLLIN ? 1 : 0) | (r & POLLERR ? 2 : 0) | (r & POLLHUP ? 4 : 0) | (r & POLLNVAL ? 8 : 0);
+        if ((r & POLLNVAL) && fcntl(fds[i], F_GETFD) >= 0) refused = 1;
+    }
+    if (p != few) free(p);
+#ifdef __APPLE__
+    if (refused) return wait_select(fds, n, found, wait);
+#else
+    (void)refused;
+#endif
+    errno = saved;
+    return rc;
 }
 
 int bzsys_local_now(int64_t *out, size_t n) {
