@@ -1,10 +1,10 @@
 # Builds from source, because there is no release yet: brew install --HEAD true-line/bzsh/bzsh
+# On this branch it builds the last commit that passed every macOS job.
 class Bzsh < Formula
   desc "Port of zsh to the Blood language"
   homepage "https://github.com/true-line/bzsh"
   license "MIT-Modern-Variant"
-  # Set HOMEBREW_BZSH_BRANCH to build another branch.
-  head "https://github.com/true-line/bzsh.git", branch: ENV.fetch("HOMEBREW_BZSH_BRANCH", "main")
+  head "https://github.com/true-line/bzsh.git", revision: "52551a96eb61c6db2deb9d2cd052cc23fcb19608"
 
   depends_on arch: :arm64
   depends_on macos: :sequoia
