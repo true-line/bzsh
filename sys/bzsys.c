@@ -95,6 +95,13 @@ int bzsys_signal(int tag, int action) {
     return sigaction(signo, &sa, NULL);
 }
 
+/* Cheap enough to ask after every command: no system call. */
+int bzsys_signal_take(int tag) {
+    if (tag < 0 || tag >= NSIGNALS) return 0;
+    uint32_t bit = 1u << tag;
+    return (atomic_load(&pending) & bit) != 0 && (atomic_fetch_and(&pending, ~bit) & bit) != 0;
+}
+
 uint32_t bzsys_signals_take(void) {
     if (wake_fds[0] >= 0) {
         char buf[64];
@@ -555,6 +562,21 @@ int bzsys_tty_save(int tty, uint8_t *buf, size_t len) {
     return 0;
 }
 
+int bzsys_tty_make_usable(uint8_t *buf, size_t len) {
+    struct termios t;
+    if (len < sizeof t) {
+        errno = EINVAL;
+        return -1;
+    }
+    memcpy(&t, buf, sizeof t);
+    t.c_lflag |= ICANON | ECHO;
+#ifdef FLUSHO
+    t.c_lflag &= (tcflag_t)~FLUSHO;
+#endif
+    memcpy(buf, &t, sizeof t);
+    return 0;
+}
+
 int bzsys_tty_restore(int tty, const uint8_t *buf, size_t len) {
     struct termios t;
     if (len < sizeof t) {
@@ -574,6 +596,38 @@ int bzsys_tty_raw(int tty) {
     t.c_cc[VMIN] = 1;
     t.c_cc[VTIME] = 0;
     return set_attrs(tty, &t);
+}
+
+/* For `read`: no line buffering if `by_key`, no echo if `quiet`. The rest stays as it is. */
+int bzsys_tty_keys(int tty, int by_key, int quiet) {
+    struct termios t;
+    if (tcgetattr(tty, &t) != 0) return -1;
+    if (by_key) {
+        t.c_lflag &= (tcflag_t)~ICANON;
+        t.c_cc[VMIN] = 1;
+        t.c_cc[VTIME] = 0;
+    }
+    if (quiet) t.c_lflag &= (tcflag_t)~ECHO;
+    return set_attrs(tty, &t);
+}
+
+static int reads_and_writes(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    return flags >= 0 && (flags & O_ACCMODE) == O_RDWR;
+}
+
+/* zsh's `init_io`: the terminal of standard input, of standard output, or /dev/tty. */
+int bzsys_tty_open(void) {
+    const int flags = O_RDWR | O_NOCTTY | O_CLOEXEC;
+    int fd = -1;
+    if (isatty(0)) {
+        const char *name = ttyname(0);
+        if (name != NULL) fd = open(name, flags);
+        if (fd < 0 && reads_and_writes(0)) fd = bzsys_dup_high(0);
+    }
+    if (fd < 0 && isatty(1) && reads_and_writes(1)) fd = bzsys_dup_high(1);
+    if (fd < 0) fd = open("/dev/tty", flags);
+    return lift(fd);
 }
 
 #if defined(TAB3)

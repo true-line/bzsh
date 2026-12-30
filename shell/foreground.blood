@@ -1,0 +1,53 @@
+// The shell's terminal and job control on it. Ported from `init_io` in zsh 5.9 `Src/init.c`,
+// `acquire_pgrp` and `release_pgrp` in `Src/jobs.c`, and `zexit` in `Src/builtin.c`. See LICENSE-zsh.
+namespace shell
+
+/// Opens the terminal of an interactive shell and, unless `monitor` is off, leads a process group of
+/// its own there.
+fn Shell.open_terminal(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.jobs.tty = try { .Some(bzsys.dup_high(0)?) } catch { std.os.Errno { .. } => .None }
+    let .Some(tty) = sh.jobs.tty else { return }
+    let _ = try {
+        for s in [bzsys.Signal.Quit, .Term] { bzsys.on_signal(s, .Ignore)? }
+        true
+    } catch { std.os.Errno { .. } => false }
+    if sh.options.is_on(.Monitor) { let on = sh.take_terminal(); sh.options.set(.Monitor, on) }
+    sh.tty_mode = try { .Some(bzsys.save_mode(tty)?) } catch { std.os.Errno { .. } => .None }
+}
+
+/// Makes the shell the leader of the terminal's foreground group. False if it can't be.
+fn Shell.take_terminal(mut sh: Shell) -> bool needs { bzsys.Posix } {
+    let .Some(tty) = sh.jobs.tty else { return false }
+    let outer = bzsys.process_group()
+    let group = bzsys.take_terminal(tty) catch { std.os.Errno { .. } => { return false } }
+    sh.jobs.settle(tty, group, outer)
+    true
+}
+
+/// Goes back to the group the shell was started in.
+fn Shell.release_terminal(mut sh: Shell) needs { bzsys.Posix } {
+    if !sh.options.is_on(.Monitor) || sh.subshell > 0 { return }
+    let .Some(tty) = sh.jobs.tty else { return }
+    let _ = try { bzsys.leave_group(tty, sh.jobs.outer)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Whether the shell may exit now. The first time it warns about jobs instead.
+fn Shell.may_leave(mut sh: Shell) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.options.is_on(.Monitor) || sh.leave_warned > 0 { return true }
+    sh.check_jobs()
+    if !sh.options.is_on(.CheckJobs) { return true }
+    let .Some(why) = sh.jobs.objection(sh.options) else { return true }
+    sh.fail_with(why)
+    // One less with each command, so that only the next one can leave.
+    sh.leave_warned = 2
+    false
+}
+
+/// Tells the jobs that still run that the shell ends.
+fn Shell.hang_up_jobs(mut sh: Shell, by_signal: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.options.is_on(.Monitor) || sh.subshell > 0 { return }
+    let out = jobs.Outcome {}
+    sh.jobs.hang_up(by_signal, sh.options, mut out)
+    let fd = report_fd(sh)
+    sh.apply_jobs(move out, [], fd)
+}

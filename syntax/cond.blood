@@ -262,7 +262,8 @@ priv fn Parser.cond_double(mut p: Parser, move a: Vec<u8>, move b: Vec<u8>) -> b
 /// Two words with an operator between them.
 priv fn Parser.cond_triple(mut p: Parser, move a: Vec<u8>, move b: Vec<u8>, move c: Vec<u8>) -> base.ast.Cond fails { Bad } {
     // An `=` that starts a word, or ends one after it, may be a token.
-    let op = base.tok.untokenize(b)
+    let typed = base.tok.untokenize(b)
+    let op: [u8] = typed
     if op == b"=" || op == b"==" || op == b"!=" {
         let pattern = p.pattern(move c)
         return .Match { left: a, pattern, negate: op == b"!=", double: op == b"==" }

@@ -32,10 +32,7 @@ priv fn check(mut sh: Shell, c: base.ast.Cond, from: Option<Vec<u8>>) -> i32 nee
             if hit != negate { 0 } else { 1 }
         },
         .Regex { left, right } => match_regex(mut sh, left, right),
-        .Module { name, .. } => {
-            cond_warn(mut sh, from, joined("unknown condition: ", base.tok.untokenize(name)))
-            2
-        },
+        .Module { name, args, infix } => check_module(mut sh, name, args, infix, from),
         .Binary { op, left, right } => {
             let .Some(a) = cond_text(mut sh, left, from) else { return 2 }
             let .Some(b) = cond_text(mut sh, right, from) else { return 2 }
