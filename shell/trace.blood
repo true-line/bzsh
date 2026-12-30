@@ -194,6 +194,7 @@ priv fn run_select(mut sh: Shell, name: [u8], over: base.ast.Over, body: base.as
         },
     }
     if items.len() == 0 { sh.status = 0; return }
+    sh.around.push(.Select)
     sh.loops = sh.loops + 1
     let more = show_menu(mut sh, items, 0)
     while true {

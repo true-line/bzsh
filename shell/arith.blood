@@ -182,6 +182,7 @@ priv fn all_blank(text: [u8]) -> bool {
 priv fn run_arith(mut sh: Shell, expr: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let traces = sh.traces()
     if traces { sh.trace_start(); sh.trace_text(joined("((", joined(" ", base.tok.unmetafy(base.tok.untokenize(expr))))); sh.trace_text(b" ))"); sh.trace_end(2) }
+    sh.around.push(.Math)
     sh.status = match arith_word(mut sh, expr) {
         .Some(n) => if n.is_zero() { 1 } else { 0 },
         .None => {
@@ -196,6 +197,7 @@ priv fn run_for_arith(mut sh: Shell, init: [u8], cond: [u8], step: [u8], body: b
     if sh.traces() { sh.trace_line(base.tok.untokenize(init)) }
     if arith_word(mut sh, init) is .None { sh.status = 1; return }
     sh.status = 0
+    sh.around.push(.For)
     sh.loops = sh.loops + 1
     let plain = !base.tok.has_token(cond)
     while true {

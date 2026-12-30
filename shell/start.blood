@@ -440,6 +440,7 @@ priv fn source_text(mut sh: Shell, path: Vec<u8>, move text: Vec<u8>) -> bool ne
     let file = std.mem.replace(mut sh.file, path.clone())
     let line = std.mem.replace(mut sh.line, 1)
     let loops = std.mem.replace(mut sh.loops, 0)
+    let around = std.mem.replace(mut sh.around, [])
     // Comments and messages in a file are not those of typed text.
     let typed = sh.options.is_on(.ShinStdin)
     sh.options.set(.ShinStdin, false)
@@ -459,6 +460,7 @@ priv fn source_text(mut sh: Shell, path: Vec<u8>, move text: Vec<u8>) -> bool ne
     if !parsed { sh.failed = false }
     sh.options.set(.ShinStdin, typed)
     sh.loops = loops
+    sh.around = move around
     sh.name = move name
     sh.line = line
     parsed

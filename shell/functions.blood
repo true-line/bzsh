@@ -204,6 +204,7 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
     if sh.options.is_on(.FunctionArgzero) { sh.arg0 = called_as ?? name.to_vec() }
     let old_line = sh.line
     let old_loops = sh.loops
+    let around = std.mem.replace(mut sh.around, [])
     let old_options = sh.options.clone()
     let old_patterns = sh.off_patterns
     let switches = f.sticky is .Some(_) && f.sticky != sh.sticky
@@ -255,6 +256,7 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
     } else {
         body.with { b => run_list(mut sh, b.body, false) }
     }
+    sh.around = move around
     if sh.params.leave() { sh.find_locale() }
     sh.leave_options(old_opts)
     sh.quiet_return = quiet_return

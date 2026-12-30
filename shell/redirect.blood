@@ -370,12 +370,13 @@ priv fn start_process(mut sh: Shell, p: base.ast.Program, reads: bool) -> (i32, 
     let (ours, theirs, place) = if reads { (pipe.r, pipe.w, 1i32) } else { (pipe.w, pipe.r, 0i32) }
     match sh.fork(false)? {
         .Child => {
-            for s in sh.substs { if s.fd is .Some(fd) { close_quietly(fd) } }
+            // Those that are open stay so: this one may name them, as in `f() { cat <(cat $1); }; f <(x)`.
             sh.substs = []
             close_quietly(ours)
             let _ = try { bzsys.dup2(theirs, place)?; true } catch { std.os.Errno { .. } => { bzsys.exit_now(1); false } }
             close_quietly(theirs)
             sh.loops = 0
+            sh.around.push(.CmdSubst)
             sh.enter_context(if reads { "outsubst" } else { "insubst" })
             sh.run(p, true)
             sh.leave_child(true)
@@ -434,6 +435,7 @@ priv fn output_file(mut sh: Shell, p: base.ast.Program) -> Vec<u8> needs { bzsys
             let _ = try { bzsys.dup2(fd, 1)?; true } catch { std.os.Errno { .. } => { bzsys.exit_now(1); false } }
             close_quietly(fd)
             sh.loops = 0
+            sh.around.push(.CmdSubst)
             sh.enter_context("equalsubst")
             sh.run(p, true)
             sh.leave_child(true)
