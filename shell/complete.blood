@@ -408,6 +408,14 @@ priv fn run_completion_builtin(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>, ad
 priv fn check_module(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>, infix: bool, from: Option<Vec<u8>>) -> i32
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let shown = base.tok.untokenize(if is_dash(at_or_0(name, 0)) || args.len() == 0 { name } else { args[0].view_of() })
+    if infix && args.len() == 2 {
+        for kind in ["regex", "pcre"] {
+            let f = "$kind-match"
+            if shown != std.bytes.of_str("-$f") { continue }
+            if !sh.modules.is_on(feature_name('C', f)) && !(sh.modules.has_stub('C', f) && autoload_now(mut sh, 'C', f, "condition")) { continue }
+            return match_with(mut sh, args[0], args[1], kind == "pcre")
+        }
+    }
     let word = name.to_vec()
     let rest = args.clone()
     if infix || !sh.has_condition(word) {

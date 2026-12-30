@@ -124,6 +124,9 @@ priv const TABLE: [(str, Builtin, Style); 116] = [
     ("ulimit", .Ulimit, Style { own: true, in_module: true }),
     ("sched", .Sched, Style { own: true, in_module: true }),
     ("log", .Log, Style { most: 0, in_module: true }),
+    ("pcre_compile", .PcreCompile, Style { letters: "aimxs", least: 1, most: 1, in_module: true }),
+    ("pcre_match", .PcreMatch, Style { letters: "a:v:n:b", least: 1, most: 1, in_module: true }),
+    ("pcre_study", .PcreStudy, Style { most: 0, in_module: true }),
     ("chgrp", .Chgrp, Style { letters: "hRs", least: 2, in_module: true }),
     ("chmod", .Chmod, Style { letters: "Rs", least: 2, in_module: true }),
     ("chown", .Chown, Style { letters: "hRs", least: 2, in_module: true }),
@@ -351,6 +354,12 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Limit | .Unlimit => { run_limit(mut sh, name, flags, args, b == .Unlimit) },
         .Ulimit => { run_ulimit(mut sh, name, args) },
         .Sched => { run_sched(mut sh, name, args) },
+        .PcreCompile => { run_pcre_compile(mut sh, name, flags, args[0]) },
+        .PcreMatch => { run_pcre_match(mut sh, name, flags, args[0]) },
+        .PcreStudy => {
+            sh.status = if bzsys.pcre_ready(.Kept) { 0 } else { 1 }
+            if sh.status == 1 { sh.warn_from(name, "no pattern has been compiled for study") }
+        },
         .Log => { run_log(mut sh, name) },
         .Chgrp | .Chown => { run_chown(mut sh, name, flags, args, b == .Chgrp) },
         .Chmod => { run_chmod(mut sh, name, flags, args) },
