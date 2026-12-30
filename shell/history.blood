@@ -200,21 +200,18 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
                 if e is .More { open } { for c in open_constructs(open) { sh.around.push(c) } }
                 let again = true
                 while again {
-                    let line: Vec<u8> = if lines.edits {
-                        match sh.edit_line(typed.text()) {
-                            .Line(t) => t.clone(),
-                            .End => [],
-                            .Broken => {
-                                sh.failed = true
-                                if sh.status == 0 { sh.status = 1 }
-                                wrong = true
-                                if sh.desk is .Some(d) && d.took_back { typed = sh.history.begin(bzsys.now()) }
-                                break
-                            },
-                        }
-                    } else {
-                        if lines.ready is .None { show_prompt(mut sh, typed.text().len() == 0) }
-                        lines.next()
+                    let first = typed.text().len() == 0
+                    let entry = if lines.edits { sh.edit_line(typed.text()) } else if lines.ready is .None { unedited_line(mut sh, first) } else { Entry.Line(lines.next()) }
+                    let line: Vec<u8> = match entry {
+                        .Line(t) => t.clone(),
+                        .End => [],
+                        .Broken => {
+                            sh.failed = true
+                            if sh.status == 0 { sh.status = 1 }
+                            wrong = true
+                            if sh.desk is .Some(d) && d.took_back { typed = sh.history.begin(bzsys.now()) }
+                            break
+                        },
                     }
                     if line.len() == 0 { ended = true; parser.close_input(); break }
                     // The list is out of the shell meanwhile, because the answers need the shell.
@@ -277,7 +274,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
             sh.failed = false
         }
     }
-    if sh.leave_warned > 0 { sh.leave_warned = sh.leave_warned - 1 }
+    if programs.len() > 0 && sh.leave_warned > 0 { sh.leave_warned = sh.leave_warned - 1 }
     for p in programs { if sh.options.is_on(.Exec) && !sh.stops() { sh.run(p, false) } }
     !ended
 }
