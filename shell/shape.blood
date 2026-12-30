@@ -4,7 +4,7 @@ namespace shell
 
 fn Shell.text_env(sh: Shell) -> text.Env {
     let (bang, _, _) = sh.hist_chars()
-    text.Env.new(sh.char_classes(), if sh.params.get(b"IFS") is .None { base.tok.metafy(base.tok.DEFAULT_IFS) } else { sh.ifs() }, bang, sh.utf8_locale)
+    text.Env.new(sh.char_classes(), split_ifs(sh), bang, sh.utf8_locale)
 }
 
 /// The classes of characters for quoting. In a shell for typed commands the character of

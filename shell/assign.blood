@@ -67,6 +67,7 @@ fn Shell.store(mut sh: Shell, target: [u8], move new: New, adds: bool) needs { b
     }
     if name == b"HISTSIZE" || name == b"SAVEHIST" { take_history_sizes(mut sh) }
     if names_locale(name) { sh.find_locale() }
+    if name == b"TERM" && sh.options.is_on(.Interactive) { sh.check_terminal() }
 }
 
 /// With the `allexport` option, whatever gets a value goes into the environment.

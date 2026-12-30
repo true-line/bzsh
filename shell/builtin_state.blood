@@ -456,6 +456,15 @@ fn Shell.is_identifier(sh: Shell, s: [u8]) -> bool {
     name_end(s, 0, sh.wide_names()) == s.len()
 }
 
+/// Refuses to unset what the shell computes, such as `$ARGC`.
+priv fn keeps_computed(mut sh: Shell, var: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.params.find(var) is .Some(_) { return false }
+    let .Some(p) = computed_param(sh, var) else { return false }
+    if !p.attrs.readonly { return false }
+    sh.fail_with(joined("read-only variable: ", var))
+    true
+}
+
 priv fn forget(mut sh: Shell, name: [u8], var: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let was_live = sh.is_live(var)
     let problem = try { sh.params.unset(var)?; Option<Vec<u8>>.None } catch { Refused { message } => .Some(message.clone()) }
@@ -484,7 +493,12 @@ priv fn run_unset(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<
                 continue
             }
             for var in all_params(sh) {
-                if prog.matches(var, sh.env) { any = true; sh.modules.drop_stub('p', var); if !forget(mut sh, name, var) { bad = true } }
+                if prog.matches(var, sh.env) {
+                    any = true
+                    sh.modules.drop_stub('p', var)
+                    if keeps_computed(mut sh, var) { return }
+                    if !forget(mut sh, name, var) { bad = true }
+                }
             }
         }
         sh.status = if bad || !any { 1 } else { 0 }
@@ -502,7 +516,10 @@ priv fn run_unset(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<
             continue
         }
         if var == b"argv" && !has_index { sh.args = []; continue }
+        // Without its module there is nothing to refuse it.
+        if sh.params.find(var) is .None && !has_index && sh.modules.has_stub('p', var) { sh.modules.drop_stub('p', var); continue }
         if sh.params.find(var) is .None { let _ = sh.load_param(var) }
+        if !has_index && keeps_computed(mut sh, var) { return }
         if sh.params.get(var) is .None { continue }
         if !has_index { if !forget(mut sh, name, var) { bad = true }; continue }
         if !unset_part(mut sh, name, a, var, a[open + 1..a.len() - 1]) { bad = true }

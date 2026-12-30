@@ -525,7 +525,7 @@ priv fn run_print(mut sh: Shell, name: [u8], b: format.Builtin, move flags: form
     sh.refresh_env()
     let setting = format.Setting {
         options: sh.options.clone(), classes: sh.char_classes(), utf8: sh.utf8(), point: b".".to_vec(), separator: [],
-        columns: 80, into_array,
+        columns: if sh.number_of("COLUMNS") is .Some(n) { std.num.max(n, 0).to_u64() } else { 80 }, into_array,
     }
     let r = format.run(b, move flags, move args, setting, { ask => answer_print(mut sh, ask) })
     if r.message is .Some(m) {
