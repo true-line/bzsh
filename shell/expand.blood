@@ -239,7 +239,6 @@ pub fn Shell.expand_text(mut sh: Shell, word: [u8]) -> Option<Vec<u8>> needs { b
 /// The value of `name=word`: `~` counts after `=` and `:`.
 priv fn expand_assigned(mut sh: Shell, word: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !base.tok.has_token(word) { return .Some(word.to_vec()) }
-    if lone_param(sh, word) is .Some(value) { return .Some(move value) }
     match expand_assigned_word(mut sh, word) { .Some(w) => .Some(base.tok.untokenize(w)), .None => .None }
 }
 
