@@ -7,10 +7,10 @@ completion yet. What is missing says `not ported yet`.
 
 - `bzsh/`: the program. `shell/` is what it runs: parameters, expansion, execution and builtins.
 - `base/`: options, token bytes, character classes and the syntax tree, ported from zsh.
-- `syntax/`, `pattern/`, `glob/`, `math/`, `text/`, `format/`, `prompt/`, `history/`: parts of zsh that
-  work on their own.
-- `jobs/`: the job table. Every pipeline goes through it, and `time` reports from it. It does not control a
-  terminal in `bzsh` yet; `tools/jobcheck/` is a tiny shell that shows it doing so.
+- `syntax/`, `pattern/`, `glob/`, `math/`, `text/`, `format/`, `prompt/`, `history/`,
+  `term/`, `zle/`, `screen/`, `complete/`: parts of zsh that work on their own. `bzsh` does not use the
+  last three yet.
+- `jobs/`: the job table, for scripts and terminals. `tools/jobcheck/` is a tiny shell that tests it.
 - `sys/` (`bzsys`): processes, job control, signals, descriptors and terminals. The rest of the shell
   goes through it and never calls the OS for these directly. `bzsys.c` holds the parts that need C
   headers or run between `fork` and `exec`.
