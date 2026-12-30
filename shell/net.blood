@@ -2,7 +2,7 @@
 namespace shell
 
 @derive(Copy, Eq)
-priv enum SessionKind { Listener, Inbound, Outbound }
+priv enum SessionKind { Listener, Inbound, Outbound, Ftp }
 
 /// A socket of `ztcp`. (C: `tcp_session`)
 @derive(Copy)
@@ -151,6 +151,7 @@ priv fn run_ztcp(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u
         let n = int_prefix(args[0]).0.to_i32()
         if n == 0 { sh.warn_from(name, joined(args[0], " is an invalid argument to -c")); return }
         if !(sh.modules.sessions.any(|s| s.fd == n)) { sh.warn_from(name, about("fd ", args[0], " not found in tcp table", [], "")); return }
+        if !flags.has('f') && sh.modules.sessions.any(|s| s.fd == n && s.kind == .Ftp) { sh.warn_from(name, "use -f to force closure of a zftp control connection"); return }
         close_session(mut sh, n)
         sh.status = 0
         return
@@ -208,10 +209,20 @@ fn Shell.close_sessions(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.D
 priv fn list_sessions(mut sh: Shell, name: [u8], as_table: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out: Vec<u8> = []
     for s in sh.modules.sessions {
-        let here = std.text.from_utf8_lossy(bzsys.host_name_of(0))
-        let there = std.text.from_utf8_lossy(bzsys.host_name_of(s.peer))
-        let (letter, arrow) = match s.kind { .Listener => ("L", "-<"), .Inbound => ("I", "<-"), .Outbound => ("O", "->") }
-        out.push_bytes(if as_table { "${s.fd} $letter $here ${s.port} $there ${s.peer_port}\n" } else { "$here:${s.port} $arrow $there:${s.peer_port} is on fd ${s.fd}\n" })
+        let here = bzsys.host_name_of(0)
+        let there = bzsys.host_name_of(s.peer)
+        let (port, peer_port) = (s.port, s.peer_port)
+        if s.kind == .Ftp {
+            let _ = try { let (a, p) = bzsys.ftp_end(s.fd, false)?; let (b, q) = bzsys.ftp_end(s.fd, true)?; here = move a; port = p; there = move b; peer_port = q; true } catch { std.os.Errno { .. } => false }
+        }
+        let (letter, arrow) = match s.kind { .Listener => ("L", "-<"), .Inbound => ("I", "<-"), .Outbound => ("O", "->"), .Ftp => ("Z", "->") }
+        if as_table { out.push_bytes("${s.fd} $letter ") }
+        out.push_bytes(here)
+        out.push_bytes(if as_table { " $port " } else { ":$port $arrow " })
+        out.push_bytes(there)
+        out.push_bytes(if as_table { " $peer_port" } else { ":$peer_port is on fd ${s.fd}" })
+        if !as_table && s.kind == .Ftp { out.push_bytes(" ZFTP") }
+        out.push('\n')
     }
     sh.status = 0
     say(mut sh, name, 1, out)
