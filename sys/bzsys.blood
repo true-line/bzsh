@@ -47,6 +47,8 @@ pub extern service Posix {
     fn signals_take() -> u32 = "bzsys_signals_take";
     fn hangup_due() -> i32 = "bzsys_hangup_due";
     fn signal_ignored(tag: i32) -> i32 = "bzsys_signal_ignored";
+    fn number_ignored(signo: i32) -> i32 = "bzsys_number_ignored";
+    fn forget_ignored() = "bzsys_forget_ignored";
     fn trap_signal(signo: i32, action: i32) -> i32 fails { std.os.Errno } = "bzsys_trap_signal";
     fn traps_take() -> u64 = "bzsys_traps_take";
     fn signal_fd() -> i32 fails { std.os.Errno } = "bzsys_signal_fd";
@@ -371,6 +373,12 @@ pub fn hangup_due() -> bool needs { Posix } { Posix.hangup_due() != 0 }
 
 /// Whether the signal was ignored when this process started, as by `nohup`.
 pub fn was_ignored(s: Signal) -> bool needs { Posix } { Posix.signal_ignored(s.tag()) != 0 }
+
+/// The same for any signal by number. False once `trap_signal` changed it.
+pub fn number_ignored(signo: i32) -> bool needs { Posix } { Posix.number_ignored(signo) != 0 }
+
+/// Gives those signals their default action, here and in children.
+pub fn forget_ignored() needs { Posix } { Posix.forget_ignored() }
 
 pub fn take_signals() -> SignalSet needs { Posix } { SignalSet { bits: Posix.signals_take() } }
 

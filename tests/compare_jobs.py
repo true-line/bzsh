@@ -108,6 +108,7 @@ def session(argv, env, steps):
     """What the terminal showed."""
     t = Terminal(argv, env)
     out = []
+    step = "the start"
     try:
         t.prompt()
         for step in steps:
@@ -127,6 +128,12 @@ def session(argv, env, steps):
     except (TimeoutError, EOFError) as e:
         out.append(b"\nNO PROMPT AFTER: " + e.args[0])
         os.kill(t.pid, signal.SIGKILL)
+    except OSError as e:  # the shell left, and its terminal is gone
+        t.pause(0.5)
+        status = os.waitstatus_to_exitcode(os.waitpid(t.pid, 0)[1])
+        os.close(t.fd)
+        out.append(t.seen + f"\nTERMINAL GONE at {step}: {e}, exit status {status}\n".encode())
+        return tidy(b"".join(out))
     os.close(t.fd)
     os.waitpid(t.pid, 0)
     return tidy(b"".join(out))

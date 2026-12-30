@@ -177,6 +177,14 @@ priv fn remove_trap_at(mut sh: Shell, at: u64, level: u32) needs { bzsys.Posix, 
     drop_trap(mut sh, at)
 }
 
+/// Signals that were ignored when the shell started stay so for the programs of a script. An interactive
+/// shell starts afresh. (C: `init_signals`)
+fn Shell.take_entry_signals(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.options.is_on(.Interactive) { bzsys.forget_ignored(); return }
+    // zsh shows only this one as a trap.
+    if bzsys.was_ignored(.Quit) && trap_place(b"QUIT") is .Some(at) { let _ = set_trap(mut sh, at, Trap { kind: .Ignored, ..Trap.none() }) }
+}
+
 /// From here on `HUP` ends the shell in good order: its `EXIT` trap runs and its history is saved.
 fn Shell.catch_hangup(mut sh: Shell) needs { bzsys.Posix } {
     if bzsys.was_ignored(.Hup) || sh.trapped((bzsys.signal_number("HUP") ?? 1).to_u64()) { return }
@@ -200,7 +208,11 @@ priv fn hang_up(mut sh: Shell) needs { bzsys.Posix } {
 priv fn drop_trap(mut sh: Shell, at: u64) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let kind = sh.traps.all[at].kind
     if at == EXIT { sh.traps.exit_posix = false }
-    if kind == .None { return }
+    if kind == .None {
+        // It may have been ignored since before the shell started.
+        if at > EXIT && at < signal_places() && bzsys.number_ignored(at.to_i32()) { untrap_signal(sh, at) }
+        return
+    }
     sh.traps.count = sh.traps.count - 1
     sh.traps.all[at] = Trap.none()
     untrap_signal(sh, at)

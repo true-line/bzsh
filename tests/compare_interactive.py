@@ -6,7 +6,7 @@ usage: compare_interactive.py BZSH ZSH [NAME...]
 ZSH is a zsh 5.9 built with zle. Needs `pyte`, a terminal emulator. After each step both screens must
 show the same text with the cursor in the same place, and at the end both shells must have the same
 exit status. A step is keys to type, or a new `(rows, columns)` for the window."""
-import fcntl, os, pty, re, select, shutil, struct, sys, tempfile, termios, time
+import fcntl, os, pty, re, select, shutil, signal, struct, sys, tempfile, termios, time
 from concurrent.futures import ThreadPoolExecutor
 import pyte
 
@@ -189,6 +189,13 @@ a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=
     "stop and bg": ([b"sleep 1\r", Z, b"bg\r", *WAIT, b"echo $?\r"], ""),
     "stop a subshell": ([b"(sleep 9; echo x)\r", Z, b"jobs\r", b"kill %1\r", b"\r"], ""),
     "stop a function": ([b"f() { sleep 9; echo no }\r", b"f\r", Z, b"jobs\r", b"echo $?\r"], ""),
+    "fg a function": ([b"f() { sleep 1; echo end }\r", b"f\r", Z, b"jobs -l | wc -l\r", b"fg\r", *WAIT, b"echo $?\r", b"jobs\r"], ""),
+    "bg a loop": ([b"for i in 1 2; do sleep 1; echo $i; done\r", Z, b"bg\r", *WAIT * 2, b"jobs\r"], ""),
+    "fg a group": ([b"{ sleep 2; sleep 1; echo end }; echo rest\r", Z, b"fg\r", Z, b"echo $?\r", b"fg\r", *WAIT * 2, b"jobs\r"], ""),
+    "kill a group": ([b"{ sleep 9; echo end }\r", Z, b"kill %1\r", b"", b"jobs\r"], ""),
+    "stop a loop in a pipeline": ([b"print -l a b | while read x; do sleep 1; echo $x; done\r", Z, b"jobs\r", b"fg\r", *WAIT * 2, b"jobs\r"], ""),
+    "stop a condition": ([b"if sleep 1; then echo yes; fi\r", Z, b"fg\r", *WAIT, b"echo $?\r"], ""),
+    "jobs of a subshell": ([b"sleep 9 &\r", b"(sleep 8 & jobs; print ${#jobstates})\r", b"(jobs)\r"], ""),
     "news about jobs": ([b"sleep 1 &\r", b"echo ab", *WAIT, b"c\r"], ""),
     "news in a second line": ([b"sleep 1 &\r", b"echo 'ab\r", b"cd", *WAIT, b"c'\r"], ""),
     "news at the prompt": ([b"sleep 1 &\r", b"echo ab", *WAIT, b"c\r"], "unsetopt notify"),
@@ -197,6 +204,7 @@ a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=
     "exit in a function": ([b"sleep 9 &\r", b"f() { exit 2; echo in }; f; echo no\r", b"echo $?\r", b"f\r", b"f\r"], ""),
     "end of file with a job": ([b"sleep 9 &\r", D, D], ""),
     "interrupt a pipeline": ([b"sleep 9 | cat\r", C, b"echo $? $pipestatus\r"], ""),
+    "interrupts ignored before": ([b"sleep 9\r", C, b"echo $?\r", b"trap '' INT\r", b"sleep 1\r", C, *WAIT, b"echo $?\r"], "", {"IGNORE_INT": "1"}),
     "interrupt a loop": ([b"while true; do :; done\r", C, b"echo a\r"], ""),
     "interrupt a function": ([b"f() { sleep 9; echo no }\r", b"f\r", C, b"echo $?\r"], ""),
     "stty": ([b"stty -echo\r", b"echo a\r", b"cat\r", b"q\r", D, b"stty echo\r"], ""),
@@ -284,6 +292,7 @@ def run(shell, case, quiet):
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(home)
+        if env.pop("IGNORE_INT", None): signal.signal(signal.SIGINT, signal.SIG_IGN)
         # Not the system's own startup files.
         os.execve(shell, ["zsh", "-d"], env)
     size = lambda rows, cols: fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
