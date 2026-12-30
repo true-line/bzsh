@@ -46,7 +46,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     for o in [base.Opt.Zle, .Monitor] { sh.options.set(o, on_terminal) }
     if read_command_line(mut sh, typed) is .Some(start) {
         // The startup files may still change everything.
-        let restricted = sh.options.is_on(.Restricted)
+        let restricted = sh.options.is_on(.Restricted) || base.is_restricted_name(base_name)
         sh.options.set(.Restricted, false)
         if bzsys.in_installer() != .No { sh.options.set(.Privileged, true) }
         if on_terminal && start.command is .None && start.script is .None { sh.options.set(.Interactive, true) }

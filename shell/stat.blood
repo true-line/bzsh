@@ -172,6 +172,8 @@ priv fn run_stat(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Po
     }
 
     if look.text { sync_time(mut sh, false) }
+    // zsh shows names as they are on a terminal, too.
+    let shows = !stores && sh.says_to_terminal()
     let out: Vec<u8> = []
     let list: Vec<Vec<u8>> = []
     let bad = false
@@ -193,7 +195,7 @@ priv fn run_stat(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Po
         if look.file {
             if hash is .Some(_) { list.push(b"name".to_vec()) }
             if stores { list.push(files[f].clone()) } else {
-                out.push_bytes(path ?? [])
+                out.push_bytes(if shows { sh.shown(files[f]) } else { path ?? [] })
                 out.push_bytes(if only is .Some(_) { " " } else { ":\n" })
             }
         }
@@ -202,7 +204,7 @@ priv fn run_stat(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Po
             if stores {
                 if hash is .Some(_) { list.push(std.bytes.of_str(STAT_NAMES[k])) }
                 list.push(base.tok.metafy(text))
-            } else { out.push_bytes(text); out.push('\n') }
+            } else { out.push_bytes(if shows && k == STAT_LINK { sh.shown(base.tok.metafy(text)) } else { text }); out.push('\n') }
         }
         if !stores && f + 1 < count && only is .None { out.push('\n') }
     }

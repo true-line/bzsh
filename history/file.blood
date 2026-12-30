@@ -116,8 +116,9 @@ priv fn lock_link(f: File, patient: bool) -> Locked needs { bzsys.Files, bzsys.P
             bzsys.nap(wait)
             wait = std.num.min(wait * 2, 1000)
         } else {
-            // Its owner is gone.
-            bzsys.unlink(path) ?? {}
+            // Its owner is gone. If the link must stay, there is no point in waiting. zsh would try for ever.
+            let left: i32 = try { bzsys.unlink(path)?; 0 } catch { std.os.Errno { code } => code }
+            if left != 0 && left != std.os.ENOENT { return .Failed { errno: left } }
         }
     }
 }

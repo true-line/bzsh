@@ -159,13 +159,12 @@ priv fn wait_ftp(mut sh: Shell, fd: i32, end: Option<i64>, owed: bool) -> FtpWai
 priv enum Telnet { Text, Return, Command, Will, Do }
 
 /// One line from the server, without its end. Refuses whatever TELNET options it asks for. (C: `zfgetline`)
-priv fn read_ftp_line(mut sh: Shell, fd: i32) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn read_ftp_line(mut sh: Shell, fd: i32, end: Option<i64>) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.modules.ftp.ended = false
     sh.modules.ftp.late = false
     let line: Vec<u8> = []
     let state: Telnet = .Text
     let buf: Vec<u8> = Vec.filled(1024, 0)
-    let end = ftp_limit(mut sh)
     while true {
         if wait_ftp(mut sh, fd, end, true) != .Ready {
             sh.warn_from("zftp", "timeout getting response")
@@ -206,6 +205,23 @@ priv fn read_ftp_line(mut sh: Shell, fd: i32) -> Vec<u8> needs { bzsys.Posix, bz
 
 /// What a server says, fit for a terminal.
 priv fn shown_ftp(text: [u8]) -> Vec<u8> {
+    let out = tame_ftp(text)
+    out.push('\n')
+    out
+}
+
+/// The same for a listing, where the lines stay.
+priv fn shown_ftp_list(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text[i] == '\n' { out.push_bytes(shown_ftp(text[from..i])); from = i + 1 }
+    }
+    out.push_bytes(tame_ftp(text[from..]))
+    out
+}
+
+priv fn tame_ftp(text: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     for i in 0..text.len() {
         let c = text[i]
@@ -215,7 +231,6 @@ priv fn shown_ftp(text: [u8]) -> Vec<u8> {
         else if c >= 128 && c < 160 && i > 0 && text[i - 1] == 0xc2 { let _ = out.try_pop(); out.push('?') }
         else { out.push(c) }
     }
-    out.push('\n')
     out
 }
 
@@ -226,10 +241,12 @@ priv fn tell_ftp(text: [u8]) needs { bzsys.Posix } {
 /// Reads a reply of one or more lines. Gives its first digit, or 6 if there is no point in going on: the
 /// connection is closed or nobody is logged in. (C: `zfgetmsg`)
 priv fn ftp_reply(mut sh: Shell) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    // For all of the reply. zsh starts again for each line, so a server could go on for ever.
+    let end = ftp_limit(mut sh)
     while sh.modules.ftp.control() is .Some(fd) {
         sh.modules.ftp.text = []
         sh.modules.ftp.code = 0
-        let line = read_ftp_line(mut sh, fd)
+        let line = read_ftp_line(mut sh, fd, end)
         if sh.modules.ftp.late || line.len() < 3 || !is_digit(line[0]) || !is_digit(line[1]) || !is_digit(line[2]) {
             // It doesn't talk FTP.
             sh.modules.ftp.ended = true
@@ -249,7 +266,7 @@ priv fn ftp_reply(mut sh: Shell) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.
         let parts = !whole && !done && verbose.contains('0')
         if whole { tell_ftp(line) } else if parts { tell_ftp(line[from..]) }
         while !done && !sh.modules.ftp.ended {
-            line = read_ftp_line(mut sh, fd)
+            line = read_ftp_line(mut sh, fd, end)
             from = 0
             if sh.modules.ftp.late { line = []; break }
             if line.len() > 3 && line[..3] == digits {
@@ -593,6 +610,8 @@ priv fn move_ftp(mut sh: Shell, name: [u8], gets: bool, shows: bool, start: i64)
     // The end of what came was a CR, which may belong to a line break.
     let half = false
     sh.modules.ftp.late = false
+    // Only listings don't show how far they are.
+    let is_list = gets && !shows && sh.says_to_terminal()
     let buf: Vec<u8> = Vec.filled(if ascii && !gets { 16384 } else { 32768 }, 0)
     hold_pipe(sh, true)
     while end == .Fine && !is_last {
@@ -612,7 +631,7 @@ priv fn move_ftp(mut sh: Shell, name: [u8], gets: bool, shows: bool, start: i64)
             if part.len() == 0 { is_last = true }
             if ascii { part = if gets { from_ftp_lines(part, mut half, is_last) } else { to_ftp_lines(part) } }
             reads = false
-            if gets { deliver_here(mut sh, part)? } else if part.len() > 0 { deliver_ftp(mut sh, fd, part, blocks)? }
+            if gets { deliver_here(mut sh, if is_list { shown_ftp_list(part) } else { part })? } else if part.len() > 0 { deliver_ftp(mut sh, fd, part, blocks)? }
             0
         } catch { std.os.Errno { code } => code }
         done += part.len().to_i64()

@@ -68,6 +68,7 @@ pub extern service Posix {
     fn isatty(fd: i32) -> i32 = "isatty";
     fn tcgetpgrp(tty: i32) -> i32 fails { std.os.Errno } = "tcgetpgrp";
     fn set_foreground(tty: i32, pgid: i32) -> i32 fails { std.os.Errno } = "bzsys_set_foreground";
+    fn be_nice(more: i32) -> i32 fails { std.os.Errno } = "bzsys_be_nice";
     fn tty_save(tty: i32, mut buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_save";
     fn tty_make_usable(mut buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_make_usable";
     fn tty_restore(tty: i32, buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_restore";
@@ -189,6 +190,9 @@ pub fn exec(path: str, argv: Vec<str>, env: Option<Vec<str>>) needs { Posix } fa
 
 /// Ends the process at once, without running `defer`s.
 pub fn exit_now(code: i32) needs { Posix } { Posix.exit_now(code) }
+
+/// Lowers the priority of this process.
+pub fn be_nice(more: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.be_nice(more)? }
 
 /// `exec` for byte strings that need not be UTF-8. `argv` and `env` hold NUL-terminated strings back
 /// to back, and `path` ends in NUL.
@@ -427,6 +431,8 @@ pub enum Open {
     Append,
     /// Like `Append`, but the file must exist.
     AppendExisting,
+    /// Like `Fresh`, but an empty file counts as new.
+    FreshOrEmpty,
 }
 
 /// Opens a file on a close-on-exec descriptor numbered 10 or higher. `path` ends in NUL.

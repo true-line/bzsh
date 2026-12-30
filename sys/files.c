@@ -26,7 +26,25 @@ int bzsys_private_open(const char *path, int how) {
         errno = EINVAL;
         return -1;
     }
-    return open(path, flags[how] | O_NOCTTY | O_CLOEXEC, 0600);
+    if (how != 2 && how != 3) return open(path, flags[how] | O_NOCTTY | O_CLOEXEC, 0600);
+    /* Another user who put the file there first could read what is written. Root's are fine, such as
+     * /dev/null, and root itself often runs with the settings of someone else. */
+    struct stat st;
+    int fd = open(path, (flags[how] & ~O_TRUNC) | O_NOCTTY | O_CLOEXEC | O_NONBLOCK, 0600), saved;
+    if (fd < 0) return -1;
+    if (fstat(fd, &st) != 0) goto fail;
+    if (st.st_uid != 0 && st.st_uid != geteuid() && geteuid() != 0) {
+        errno = EPERM;
+        goto fail;
+    }
+    if (how == 3 && S_ISREG(st.st_mode) && ftruncate(fd, 0) != 0) goto fail;
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+    return fd;
+fail:
+    saved = errno;
+    close(fd);
+    errno = saved;
+    return -1;
 }
 
 /* Fills in size, mtime, uid, gid and mode. */

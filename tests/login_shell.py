@@ -77,7 +77,9 @@ def start(shell, how, home):
 def through_login(shell):
     user = getpass.getuser()
     run = lambda *a: subprocess.run(["sudo", "-n", *a], check=True)
-    if shell not in open("/etc/shells").read().split():
+    with open("/etc/shells") as f:
+        listed = f.read().split()
+    if shell not in listed:
         run("sh", "-c", 'printf "%s\\n" "$1" >> /etc/shells', "sh", shell)
     run("chsh", "-s", shell, user)
     s = Session("/usr/bin/sudo", ["sudo", "-n", "login", "-fp", user], {**os.environ, "TERM": "xterm-256color"}, "/")

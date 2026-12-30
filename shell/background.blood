@@ -14,6 +14,7 @@ priv struct Behind {
 
 /// Starts each command of the pipeline in a process of its own, all in one job.
 priv fn run_behind(mut sh: Shell, p: base.ast.Pipeline, how: Behind) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if resume_behind(mut sh, p, how) { return }
     // `time` counts for the job.
     if p.commands.len() == 1 && p.commands[0].kind is .Time { what: .Some(inner) } {
         start_behind(mut sh, inner.view(), how, true)
@@ -41,8 +42,9 @@ priv fn start_behind(mut sh: Shell, p: base.ast.Pipeline, how: Behind, timed: bo
                     if next is .Some(x) { close_quietly(x.r) }
                     for fd in how.spare { close_quietly(fd) }
                     if !monitor { leave_keyboard(mut sh) }
+                    if sh.options.is_on(.BgNice) { lower_priority(mut sh) }
                     let c = p.commands[i]
-                    sh.behind = c.kind is .Subshell { .. }
+                    sh.behind = true
                     run_command(mut sh, c, Ends { input, output }, true)
                     sh.leave_child(holds_lists(c) || c.kind is .Subshell { .. })
                 },
@@ -72,6 +74,42 @@ priv fn start_behind(mut sh: Shell, p: base.ast.Pipeline, how: Behind, timed: bo
     sh.editing = editing
     sh.jobs.this = outer
     sh.front_text = move outer_text
+}
+
+priv fn lower_priority(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let _ = try { bzsys.be_nice(5)?; true } catch { std.os.Errno { code } => { sh.warn(joined("nice(5) failed: ", error_text(code))); false } }
+}
+
+/// Whether a command names a job that is to go on: `%2`, or with `autoresume` a single word that a job
+/// starts with.
+priv fn means_job(mut sh: Shell, words: Vec<Vec<u8>>, rs: Vec<base.ast.Redirect>, ends: Ends, behind: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if words.len() == 0 { return false }
+    if at_or_0(words[0], 0) == '%' { return true }
+    if behind || words.len() > 1 || rs.len() > 0 || ends.input is .Some(_) || !sh.options.is_on(.AutoResume) { return false }
+    if !sh.options.is_on(.Notify) { sh.check_jobs() }
+    sh.jobs.has_name(words[0], sh.options)
+}
+
+priv fn with_first(word: str, words: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = [std.bytes.of_str(word)]
+    for w in words { all.push(w.clone()) }
+    all
+}
+
+/// `%2 &` and `%2 &|`: the shell itself runs `bg` or `disown`. False for other commands.
+priv fn resume_behind(mut sh: Shell, p: base.ast.Pipeline, how: Behind) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if p.commands.len() != 1 || p.coproc { return false }
+    let c = p.commands[0]
+    let .Simple { assigns, words } = c.kind else { return false }
+    if words.len() == 0 || at_or_0(words[0], 0) != '%' { return false }
+    let inner = base.ast.Command { kind: .Simple { assigns: assigns.clone(), words: with_first(if how.disown { "disown" } else { "bg" }, words) }, ..c.clone() }
+    let auto = sh.options.is_on(.AutoContinue)
+    // A stopped job that is let go goes on.
+    if how.disown { sh.options.set(.AutoContinue, true) }
+    run_pipeline(mut sh, base.ast.Pipeline { negate: p.negate, coproc: false, commands: [move inner] }, false)
+    if how.disown { sh.options.set(.AutoContinue, auto) }
+    if !sh.failed { sh.status = 0 }
+    true
 }
 
 /// Without job control, a background process ignores the keyboard's signals and does not read from it.
