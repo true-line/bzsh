@@ -341,7 +341,7 @@ priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, first: bool) ->
     d.screen.clear_list = false
     e.clear_list = false
     show_prompts(mut sh, mut d)
-    draw(mut sh, mut d, mut e, false)
+    draw(mut sh, mut d, e, false)
     e.init_hook("zle-line-init") { x, q => answer_editor(mut sh, mut d, mut x, q) }
     let paste = paste_codes(sh)
     send(d, paste.0)
@@ -358,7 +358,7 @@ priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, first: bool) ->
     }
     send(d, paste.1)
     if turn == .Done { e.run_hook("zle-line-finish") { x, q => answer_editor(mut sh, mut d, mut x, q) } }
-    draw(mut sh, mut d, mut e, true)
+    draw(mut sh, mut d, e, true)
     match turn {
         .Done => {
             let line = zle.encode(e.line)
