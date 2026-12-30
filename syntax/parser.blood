@@ -208,6 +208,8 @@ pub struct Parser {
     priv line_base: u64,
     priv messages: Vec<Message>,
     priv failed: bool,
+    /// What completion looks for on this line.
+    priv seek: Seek,
 
     /// Treat `#` as an ordinary character, as interactive shells do inside `$(...)`.
     pub no_comments: bool,
@@ -270,6 +272,7 @@ pub fn Parser.new(move text: Vec<u8>, source: Source, line: u64) -> Parser {
         line_base: 0,
         messages: [],
         failed: false,
+        seek: Seek {},
         no_comments: false,
         comment_char: '#',
         alias_space: false,

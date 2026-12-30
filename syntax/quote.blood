@@ -287,17 +287,35 @@ pub fn mark_word<N: Names>(text: [u8], names: N, o: base.Options, line: u64) -> 
     let c = p.get()
     let tok = p.word_from(names, c, true)
     if tok == .Bad || p.failed { fail SyntaxError { messages: p.take_messages() } }
+    let (out, ok) = decode_dollars(p.word, p.opts.posix_strings)
+    if !ok { fail SyntaxError { messages: [Message { text: b"character not in range".to_vec(), line }] } }
+    out
+}
+
+/// The same for text that somebody is still typing: braces may be open. Text that can't be read at all
+/// comes back without marks.
+pub fn mark_unfinished<N: Names>(text: [u8], names: N, o: base.Options) -> Vec<u8> {
+    if text.len() == 0 { return [] }
+    let p = Parser.new(base.tok.untokenize(text), .Text, 0)
+    p.opts = Flags.of(o, .Text)
+    let c = p.get()
+    if p.word_from(names, c, true) == .Bad { return base.tok.untokenize(text) }
+    decode_dollars(p.word, p.opts.posix_strings).0
+}
+
+/// Replaces each `$'...'` in a marked word. False if one has a character that doesn't exist.
+priv fn decode_dollars(word: [u8], posix: bool) -> (Vec<u8>, bool) {
     let out: Vec<u8> = []
     let i: u64 = 0
-    while i < p.word.len() {
-        if p.word[i] == base.tok.STRING && i + 1 < p.word.len() && p.word[i + 1] == base.tok.SNULL {
-            let (end, ok) = dollar_quoted(p.word, i + 2, p.opts.posix_strings, mut out)
-            if !ok { fail SyntaxError { messages: [Message { text: b"character not in range".to_vec(), line }] } }
+    while i < word.len() {
+        if word[i] == base.tok.STRING && i + 1 < word.len() && word[i + 1] == base.tok.SNULL {
+            let (end, ok) = dollar_quoted(word, i + 2, posix, mut out)
+            if !ok { return (move out, false) }
             i = end
         } else {
-            out.push(p.word[i])
+            out.push(word[i])
             i += 1
         }
     }
-    out
+    (move out, true)
 }
