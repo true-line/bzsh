@@ -748,22 +748,6 @@ pub fn Shell.assign(mut sh: Shell, name: [u8], move value: Vec<u8>) needs { bzsy
     sh.store(name, .Text { text: move value }, false)
 }
 
-priv fn Shell.assign_one(mut sh: Shell, a: base.ast.Assign) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    match a.value {
-        .Scalar { word } => {
-            let .Some(text) = expand_assigned(mut sh, word) else { return }
-            if sh.traces() { trace_assign(mut sh, a.name, a.append, .Text { text: text.clone() }) }
-            sh.store(a.name, .Text { text: move text }, a.append)
-        },
-        .Array { words } => {
-            let .Some(items) = expand_elements(mut sh, words) else { return }
-            if sh.traces() { trace_assign(mut sh, a.name, a.append, .Items { items: items.clone() }) }
-            sh.store(a.name, .Items { items: move items }, a.append)
-        },
-        .Absent => {},
-    }
-}
-
 /// What words such as `command` in front of a command change.
 priv struct How {
     builtin: bool = false,

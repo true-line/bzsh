@@ -68,7 +68,19 @@ priv fn trace_assign(mut sh: Shell, name: [u8], append: bool, value: New) needs 
         .Text { text } => { sh.trace_quoted(text) },
         .Items { items } => {
             sh.trace_text(b"( ")
-            for t in items { sh.trace_quoted(t); sh.trace_text(b" ") }
+            let i: u64 = 0
+            while i < items.len() {
+                if is_marker(items[i]) && i + 2 < items.len() {
+                    // zsh prints its marker here.
+                    sh.trace_text(b"[")
+                    sh.trace_quoted(items[i + 1])
+                    sh.trace_text(if items[i].len() > 1 { b"]+=".to_vec() } else { b"]=".to_vec() })
+                    i += 2
+                }
+                sh.trace_quoted(items[i])
+                sh.trace_text(b" ")
+                i += 1
+            }
             sh.trace_text(b")")
         },
     }
