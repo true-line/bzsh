@@ -37,9 +37,10 @@ typedef struct {
 #define KEY_CODE_YES 0400
 #define NCURSES_MOUSE_VERSION 2
 #define A_CHARTEXT 0xffu
-#define COLOR_PAIR(n) ((chtype)(n) << 8 & 0xff00u)
-#define PAIR_NUMBER(a) ((int)(((a) & 0xff00u) >> 8))
 #endif
+/* Without its other macros, curses.h has no COLOR_PAIR either. */
+#define PAIR_BITS(n) ((chtype)(n) << 8 & 0xff00u)
+#define PAIR_OF(a) ((int)(((a) & 0xff00u) >> 8))
 
 void bzsys_need_locale(void); /* in dirs.c */
 
@@ -192,7 +193,7 @@ int64_t bzsys_curses_do(int task, int64_t window, int a, int b, int c, int d) {
     case ATTR_ON: return nc.wattron(w, a);
     case ATTR_OFF: return nc.wattroff(w, a);
     /* `a` has the attributes and the character, `b` the color pair. */
-    case BACKGROUND: return nc.wbkgd(w, (chtype)a | COLOR_PAIR(b));
+    case BACKGROUND: return nc.wbkgd(w, (chtype)a | PAIR_BITS(b));
     case SCROLL_OK: return nc.scrollok(w, a != 0);
     case SCROLL: return nc.wscrl(w, a);
     case KEYPAD: return nc.keypad(w, a != 0);
@@ -303,7 +304,7 @@ int64_t bzsys_curses_look(int64_t window, uint8_t *out, size_t n, int64_t *facts
     int len = wctomb(text, c[0]);
     if (len < 0 || (size_t)len > n) return -1;
     memcpy(out, text, (size_t)len);
-    facts[0] = PAIR_NUMBER(nc.winch(w));
+    facts[0] = PAIR_OF(nc.winch(w));
     facts[1] = (int64_t)attrs;
     return len;
 }
