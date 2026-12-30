@@ -190,13 +190,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
                 sh.open = if e is .More { open } { open_constructs(open) } else { [] }
                 let again = true
                 while again {
-                    let line: Vec<u8> = if !lines.edits { lines.next() } else {
-                        match sh.edit_line(typed.text().len() == 0) {
-                            .Line(t) => t.clone(),
-                            .End => [],
-                            .Broken => { sh.failed = true; wrong = true; break },
-                        }
-                    }
+                    let line = lines.next()
                     if line.len() == 0 { ended = true; parser.close_input(); break }
                     // The list is out of the shell meanwhile, because the answers need the shell.
                     let list = std.mem.replace(mut sh.history, history.History.new(1, 0))
@@ -249,7 +243,6 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
         let shown = joined(entered.text, "\n")
         let _ = try { bzsys.write_all(2, base.tok.unmetafy(shown))?; true } catch { std.os.Errno { .. } => false }
     }
-    if entered.edit { sh.start_next_line(entered.text) }
     if !entered.run || wrong { return !ended }
     if sh.find_function("preexec") is .Some(_) || sh.params.get("preexec_functions") is .Some(_) {
         for p in programs {
