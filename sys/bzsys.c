@@ -1,0 +1,413 @@
+/* C half of bzsys: code that needs platform headers, or that runs between fork and exec and so
+ * must be async-signal-safe. Functions return 0 or a value on success, -1 with errno on failure. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#define BZ_ENVIRON (*_NSGetEnviron())
+#else
+extern char **environ;
+#define BZ_ENVIRON environ
+#endif
+
+/* ---- signals ---- */
+
+/* Index is the tag in `bzsys.Signal`; keep the two in the same order. */
+static const int SIGNALS[] = {
+    SIGHUP,  SIGINT,  SIGQUIT, SIGPIPE, SIGALRM, SIGTERM, SIGCHLD, SIGCONT,  SIGSTOP,
+    SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2, SIGWINCH, SIGKILL,
+};
+#define NSIGNALS ((int)(sizeof SIGNALS / sizeof SIGNALS[0]))
+
+static _Atomic uint32_t pending;
+static int wake_fds[2] = {-1, -1};
+/* Bit per tag: ignored when the process started, so children must keep ignoring it (POSIX 2.11). */
+static uint32_t ignored_on_entry;
+
+/* Runs before the Blood runtime touches any disposition. */
+__attribute__((constructor)) static void record_entry_signals(void) {
+    for (int i = 0; i < NSIGNALS; ++i) {
+        struct sigaction sa;
+        if (sigaction(SIGNALS[i], NULL, &sa) == 0 && sa.sa_handler == SIG_IGN) {
+            ignored_on_entry |= 1u << i;
+        }
+    }
+}
+
+static void on_signal(int signo) {
+    int saved = errno;
+    for (int i = 0; i < NSIGNALS; ++i) {
+        if (SIGNALS[i] == signo) atomic_fetch_or(&pending, 1u << i);
+    }
+    if (wake_fds[1] >= 0) {
+        ssize_t n = write(wake_fds[1], "", 1);
+        (void)n; /* a full pipe already means "wake up" */
+    }
+    errno = saved;
+}
+
+int bzsys_signo(int tag) {
+    if (tag < 0 || tag >= NSIGNALS) {
+        errno = EINVAL;
+        return -1;
+    }
+    return SIGNALS[tag];
+}
+
+/* action: 0 default, 1 ignore, 2 catch. No SA_RESTART: a caught signal interrupts reads. */
+int bzsys_signal(int tag, int action) {
+    int signo = bzsys_signo(tag);
+    if (signo < 0) return -1;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = action == 0 ? SIG_DFL : action == 1 ? SIG_IGN : on_signal;
+    return sigaction(signo, &sa, NULL);
+}
+
+uint32_t bzsys_signals_take(void) {
+    if (wake_fds[0] >= 0) {
+        char buf[64];
+        while (read(wake_fds[0], buf, sizeof buf) > 0) {
+        }
+    }
+    return atomic_exchange(&pending, 0);
+}
+
+/* ---- descriptors ---- */
+
+/* Both ends close on exec and sit at 10 or above, clear of descriptors a script can name. */
+int bzsys_pipe(int *r, int *w) {
+    int p[2];
+    if (pipe(p) != 0) return -1;
+    int hr = fcntl(p[0], F_DUPFD_CLOEXEC, 10);
+    int hw = hr < 0 ? -1 : fcntl(p[1], F_DUPFD_CLOEXEC, 10);
+    int saved = errno;
+    close(p[0]);
+    close(p[1]);
+    if (hw < 0) {
+        if (hr >= 0) close(hr);
+        errno = saved;
+        return -1;
+    }
+    *r = hr;
+    *w = hw;
+    return 0;
+}
+
+/* Readable whenever a caught signal is pending; for use with poll. */
+int bzsys_signal_fd(void) {
+    if (wake_fds[0] >= 0) return wake_fds[0];
+    int r, w;
+    if (bzsys_pipe(&r, &w) != 0) return -1;
+    if (fcntl(r, F_SETFL, O_NONBLOCK) != 0 || fcntl(w, F_SETFL, O_NONBLOCK) != 0) {
+        int saved = errno;
+        close(r);
+        close(w);
+        errno = saved;
+        return -1;
+    }
+    wake_fds[0] = r;
+    wake_fds[1] = w;
+    return r;
+}
+
+int bzsys_dup_high(int fd) {
+    return fcntl(fd, F_DUPFD_CLOEXEC, 10);
+}
+
+int bzsys_dup2(int from, int to) {
+    int rc;
+    do {
+        rc = dup2(from, to);
+    } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+int64_t bzsys_read(int fd, uint8_t *buf, size_t len) {
+    return read(fd, buf, len);
+}
+
+int64_t bzsys_write(int fd, const uint8_t *buf, size_t len) {
+    return write(fd, buf, len);
+}
+
+int bzsys_set_foreground(int tty, int pgid);
+
+/* ---- processes ---- */
+
+/* Splits a buffer of NUL-terminated strings into a NULL-terminated vector. Caller frees it. */
+static char **split_nul(const uint8_t *buf, size_t len) {
+    if (len > 0 && buf[len - 1] != 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < len; ++i) n += buf[i] == 0;
+    char **vec = calloc(n + 1, sizeof *vec);
+    if (vec == NULL) return NULL;
+    const char *at = (const char *)buf;
+    for (size_t i = 0; i < n; ++i) {
+        vec[i] = (char *)(uintptr_t)at;
+        at += strlen(at) + 1;
+    }
+    return vec;
+}
+
+static void reset_child_signals(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    for (int i = 0; i < NSIGNALS; ++i) {
+        sa.sa_handler = (ignored_on_entry >> i) & 1u ? SIG_IGN : SIG_DFL;
+        sigaction(SIGNALS[i], &sa, NULL); /* fails for KILL and STOP, which is fine */
+    }
+}
+
+/* Puts the calling child in its job. Every signal is blocked here, so tcsetpgrp cannot stop us. */
+static int enter_job(int pgid, int tty) {
+    if (pgid < 0) return 0;
+    if (setpgid(0, pgid) != 0) return -1;
+    if (tty >= 0 && tcsetpgrp(tty, pgid == 0 ? getpid() : pgid) != 0) return -1;
+    return 0;
+}
+
+/* Fork for a subshell: the child goes on running Blood code.
+ * pgid: -1 stay in the parent's group, 0 lead a new one, otherwise join that one. */
+int bzsys_fork(int pgid, int tty) {
+    sigset_t all, old;
+    sigfillset(&all);
+    if (sigprocmask(SIG_SETMASK, &all, &old) != 0) return -1;
+    int pid = fork();
+    int saved = errno;
+    if (pid == 0) {
+        reset_child_signals();
+        atomic_store(&pending, 0);
+        if (wake_fds[0] >= 0) {
+            /* Shared with the parent: draining it here would steal the parent's wakeups. */
+            close(wake_fds[0]);
+            close(wake_fds[1]);
+            wake_fds[0] = wake_fds[1] = -1;
+        }
+        if (enter_job(pgid, tty) != 0) _exit(126);
+    } else if (pid > 0 && pgid >= 0) {
+        setpgid(pid, pgid); /* the child does this too; whoever is first wins */
+    }
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    errno = saved;
+    return pid;
+}
+
+/* Replaces this process. Only returns on failure. */
+int bzsys_exec(const char *path, const uint8_t *argv, size_t argv_len, const uint8_t *env,
+               size_t env_len, int inherit_env) {
+    char **av = split_nul(argv, argv_len);
+    if (av == NULL) return -1;
+    char **ev = inherit_env ? BZ_ENVIRON : split_nul(env, env_len);
+    if (ev != NULL) execve(path, av, ev);
+    int saved = errno;
+    free(av);
+    if (!inherit_env) free(ev);
+    errno = saved;
+    return -1;
+}
+
+/* Fork and exec in one step. fds holds (from, to) pairs, applied as if all at once.
+ * An exec failure is reported here as errno, not as a child exit status. */
+int bzsys_spawn(const char *path, const uint8_t *argv, size_t argv_len, const uint8_t *env,
+                size_t env_len, int inherit_env, const int32_t *fds, size_t nfds, int pgid,
+                int tty) {
+    int pid = -1, saved = 0, er = -1, ew = -1;
+    char **av = NULL, **ev = NULL;
+    int32_t *high = NULL;
+    if (nfds % 2 != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    size_t pairs = nfds / 2;
+    int floor = 10;
+    for (size_t i = 0; i < pairs; ++i) {
+        if (fds[2 * i + 1] >= floor) floor = fds[2 * i + 1] + 1;
+    }
+    av = split_nul(argv, argv_len);
+    ev = inherit_env ? BZ_ENVIRON : split_nul(env, env_len);
+    high = calloc(pairs + 1, sizeof *high);
+    if (av == NULL || ev == NULL || high == NULL) goto fail;
+    if (bzsys_pipe(&er, &ew) != 0) goto fail;
+
+    sigset_t all, old;
+    sigfillset(&all);
+    if (sigprocmask(SIG_SETMASK, &all, &old) != 0) goto fail;
+    pid = fork();
+    if (pid == 0) {
+        int err = 0;
+        /* Lift everything above the targets first, so no dup2 clobbers a later source. */
+        int ew2 = fcntl(ew, F_DUPFD_CLOEXEC, floor);
+        if (ew2 < 0) _exit(126);
+        reset_child_signals();
+        if (enter_job(pgid, tty) != 0) err = errno;
+        for (size_t i = 0; err == 0 && i < pairs; ++i) {
+            high[i] = fcntl(fds[2 * i], F_DUPFD_CLOEXEC, floor);
+            if (high[i] < 0) err = errno;
+        }
+        for (size_t i = 0; err == 0 && i < pairs; ++i) {
+            if (bzsys_dup2(high[i], fds[2 * i + 1]) < 0) err = errno;
+        }
+        if (err == 0) {
+            sigprocmask(SIG_SETMASK, &old, NULL);
+            execve(path, av, ev);
+            err = errno;
+        }
+        ssize_t n = write(ew2, &err, sizeof err);
+        (void)n;
+        _exit(126);
+    }
+    saved = errno;
+    if (pid > 0 && pgid >= 0) setpgid(pid, pgid);
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    close(ew);
+    ew = -1;
+    if (pid < 0) {
+        errno = saved;
+        goto fail;
+    }
+    int err = 0;
+    ssize_t n;
+    do {
+        n = read(er, &err, sizeof err);
+    } while (n < 0 && errno == EINTR);
+    if (n == (ssize_t)sizeof err) {
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+        }
+        /* The dead child may have made its new group the foreground one. */
+        if (tty >= 0 && pgid == 0) bzsys_set_foreground(tty, getpgrp());
+        errno = err;
+        pid = -1;
+        goto fail;
+    }
+    close(er);
+    free(av);
+    free(high);
+    if (!inherit_env) free(ev);
+    return pid;
+
+fail:
+    saved = errno;
+    if (er >= 0) close(er);
+    if (ew >= 0) close(ew);
+    free(av);
+    free(high);
+    if (!inherit_env) free(ev);
+    errno = saved;
+    return -1;
+}
+
+/* Returns the pid, or 0 if `nohang` and nothing changed.
+ * kind: 0 exited, 1 killed, 2 stopped, 3 continued. value: exit status or signal number. */
+int bzsys_wait(int pid, int nohang, int *kind, int *value) {
+    int st = 0;
+    int got = waitpid(pid, &st, WUNTRACED | WCONTINUED | (nohang ? WNOHANG : 0));
+    if (got <= 0) return got;
+    if (WIFEXITED(st)) {
+        *kind = 0;
+        *value = WEXITSTATUS(st);
+    } else if (WIFSIGNALED(st)) {
+        *kind = 1;
+        *value = WTERMSIG(st);
+    } else if (WIFSTOPPED(st)) {
+        *kind = 2;
+        *value = WSTOPSIG(st);
+    } else {
+        *kind = 3;
+        *value = SIGCONT;
+    }
+    return got;
+}
+
+/* ---- terminal ---- */
+
+/* Works from a background group too: SIGTTOU is blocked for the call. */
+int bzsys_set_foreground(int tty, int pgid) {
+    sigset_t block, old;
+    sigemptyset(&block);
+    sigaddset(&block, SIGTTOU);
+    sigprocmask(SIG_BLOCK, &block, &old);
+    int rc = tcsetpgrp(tty, pgid);
+    int saved = errno;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    errno = saved;
+    return rc;
+}
+
+static int set_attrs(int tty, const struct termios *t) {
+    sigset_t block, old;
+    sigemptyset(&block);
+    sigaddset(&block, SIGTTOU);
+    sigprocmask(SIG_BLOCK, &block, &old);
+    int rc;
+    do {
+        rc = tcsetattr(tty, TCSADRAIN, t);
+    } while (rc != 0 && errno == EINTR);
+    int saved = errno;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    errno = saved;
+    return rc;
+}
+
+int bzsys_tty_save(int tty, uint8_t *buf, size_t len) {
+    struct termios t;
+    if (len < sizeof t) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (tcgetattr(tty, &t) != 0) return -1;
+    memcpy(buf, &t, sizeof t);
+    return 0;
+}
+
+int bzsys_tty_restore(int tty, const uint8_t *buf, size_t len) {
+    struct termios t;
+    if (len < sizeof t) {
+        errno = EINVAL;
+        return -1;
+    }
+    memcpy(&t, buf, sizeof t);
+    return set_attrs(tty, &t);
+}
+
+/* Line-editor mode: no echo, no line buffering, no keyboard signals. Output processing stays on. */
+int bzsys_tty_raw(int tty) {
+    struct termios t;
+    if (tcgetattr(tty, &t) != 0) return -1;
+    t.c_iflag &= (tcflag_t) ~(ICRNL | INLCR | IXON);
+    t.c_lflag &= (tcflag_t) ~(ECHO | ICANON | ISIG | IEXTEN);
+    t.c_cc[VMIN] = 1;
+    t.c_cc[VTIME] = 0;
+    return set_attrs(tty, &t);
+}
+
+int bzsys_tty_size(int tty, int *rows, int *cols) {
+    struct winsize ws;
+    if (ioctl(tty, TIOCGWINSZ, &ws) != 0) return -1;
+    *rows = ws.ws_row;
+    *cols = ws.ws_col;
+    return 0;
+}

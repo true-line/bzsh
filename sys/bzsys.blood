@@ -1,0 +1,372 @@
+namespace bzsys
+
+/// The raw operations. Shell code should call the functions below instead; `main` provides this.
+pub extern service Posix {
+    fn fork(pgid: i32, tty: i32) -> i32 fails { std.os.Errno } = "bzsys_fork";
+    fn spawn(
+        @ptr path: [u8],
+        argv: [u8],
+        env: [u8],
+        inherit_env: i32,
+        fds: [i32],
+        pgid: i32,
+        tty: i32,
+    ) -> i32 fails { std.os.Errno } = "bzsys_spawn";
+    fn exec(@ptr path: [u8], argv: [u8], env: [u8], inherit_env: i32) -> i32 fails { std.os.Errno } = "bzsys_exec";
+    fn wait(pid: i32, nohang: i32, mut kind: i32, mut value: i32) -> i32 fails { std.os.Errno } = "bzsys_wait";
+    fn exit_now(code: i32) = "_exit";
+    fn getpid() -> i32 = "getpid";
+    fn getpgrp() -> i32 = "getpgrp";
+    fn setpgid(pid: i32, pgid: i32) -> i32 fails { std.os.Errno } = "setpgid";
+    fn kill(pid: i32, signo: i32) -> i32 fails { std.os.Errno } = "kill";
+    fn access(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "access";
+
+    fn signo(tag: i32) -> i32 fails { std.os.Errno } = "bzsys_signo";
+    fn signal(tag: i32, action: i32) -> i32 fails { std.os.Errno } = "bzsys_signal";
+    fn signals_take() -> u32 = "bzsys_signals_take";
+    fn signal_fd() -> i32 fails { std.os.Errno } = "bzsys_signal_fd";
+
+    fn pipe(mut r: i32, mut w: i32) -> i32 fails { std.os.Errno } = "bzsys_pipe";
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "bzsys_dup2";
+    fn dup_high(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_dup_high";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "bzsys_read";
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "bzsys_write";
+
+    fn isatty(fd: i32) -> i32 = "isatty";
+    fn tcgetpgrp(tty: i32) -> i32 fails { std.os.Errno } = "tcgetpgrp";
+    fn set_foreground(tty: i32, pgid: i32) -> i32 fails { std.os.Errno } = "bzsys_set_foreground";
+    fn tty_save(tty: i32, mut buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_save";
+    fn tty_restore(tty: i32, buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_restore";
+    fn tty_raw(tty: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_raw";
+    fn tty_size(tty: i32, mut rows: i32, mut cols: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_size";
+}
+
+// ---- processes ----
+
+/// Which process group a new child belongs to.
+@derive(Copy, Eq, Show)
+pub enum Group {
+    /// Stay in the caller's group: no job control.
+    Same,
+    /// Lead a new group, whose id is the child's pid.
+    New,
+    /// Join the group with this id.
+    Join { pgid: i32 },
+}
+
+priv fn Group.raw(g: Group) -> i32 {
+    match g {
+        .Same => -1,
+        .New => 0,
+        .Join { pgid } => pgid,
+    }
+}
+
+/// `to` in the child becomes a copy of the caller's `from`.
+@derive(Copy, Eq, Show)
+pub struct Redirect {
+    from: i32
+    to: i32
+}
+
+pub struct Spawn {
+    /// Resolved path; no `PATH` search happens here.
+    path: str
+    /// Includes `argv[0]`. No string may contain a NUL byte.
+    argv: Vec<str>
+    /// `NAME=value` strings, or `.None` to pass on this process's environment.
+    env: Option<Vec<str>> = .None
+    /// Applied as if all at once, so `0 <-> 1` swaps work.
+    redirects: Vec<Redirect> = []
+    group: Group = .Same
+    /// Hand this terminal to the child's group before it runs.
+    foreground: Option<i32> = .None
+}
+
+priv fn nul_joined(xs: Vec<str>) -> std.bytes.Bytes fails { std.os.Errno } {
+    let out = std.bytes.Bytes.new()
+    for x in xs {
+        if x.contains("\0") { fail std.os.Errno { code: std.os.EINVAL } }
+        out.push_str(x)
+        out.push_byte(0)
+    }
+    out
+}
+
+/// `path` with the NUL that C expects.
+priv fn c_path(path: str) -> std.bytes.Bytes fails { std.os.Errno } { nul_joined([path.clone()])? }
+
+/// Starts a program. A failed `exec` (such as `ENOENT` or `EACCES`) fails here, with the child reaped
+/// and the terminal back with the caller's group if the child led a new one.
+/// Caught and ignored signals go back to what they were when this process started.
+pub fn spawn(s: Spawn) -> i32 needs { Posix } fails { std.os.Errno } {
+    let argv = nul_joined(s.argv)?
+    let env = std.bytes.Bytes.new()
+    let inherit: i32 = 1
+    if s.env is .Some(vars) {
+        env = nul_joined(vars)?
+        inherit = 0
+    }
+    let fds: Vec<i32> = []
+    for r in s.redirects {
+        fds.push(r.from)
+        fds.push(r.to)
+    }
+    Posix.spawn(c_path(s.path)?, argv, env, inherit, fds, s.group.raw(), s.foreground ?? -1)?
+}
+
+/// Which side of a `fork` is running.
+@derive(Copy, Eq, Show)
+pub enum Forked {
+    Child,
+    Parent { pid: i32 },
+}
+
+/// Splits this process for a subshell. The child keeps running Blood code and must finish with
+/// `exit_now`, so that it never unwinds into the parent's cleanup.
+pub fn fork(group: Group, foreground: Option<i32>) -> Forked needs { Posix } fails { std.os.Errno } {
+    let pid = Posix.fork(group.raw(), foreground ?? -1)?
+    if pid == 0 { .Child } else { .Parent { pid } }
+}
+
+/// Replaces this process with a program; comes back only by failing.
+pub fn exec(path: str, argv: Vec<str>, env: Option<Vec<str>>) needs { Posix } fails { std.os.Errno } {
+    let args = nul_joined(argv)?
+    let vars = std.bytes.Bytes.new()
+    let inherit: i32 = 1
+    if env is .Some(list) {
+        vars = nul_joined(list)?
+        inherit = 0
+    }
+    let _ = Posix.exec(c_path(path)?, args, vars, inherit)?
+}
+
+/// Ends the process at once, without running `defer`s.
+pub fn exit_now(code: i32) needs { Posix } { Posix.exit_now(code) }
+
+pub fn pid() -> i32 needs { Posix } { Posix.getpid() }
+
+/// Signal numbers here are the platform's own, as `$?` and `kill -l` need them.
+@derive(Copy, Eq, Show)
+pub enum Change {
+    Exited { status: i32 },
+    Killed { signo: i32 },
+    Stopped { signo: i32 },
+    Continued,
+}
+
+/// The `$?` value: the exit status, or 128 plus the signal number.
+pub fn Change.status(c: Change) -> i32 {
+    match c {
+        .Exited { status } => status,
+        .Killed { signo } => 128 + signo,
+        .Stopped { signo } => 128 + signo,
+        .Continued => 0,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Waited {
+    pid: i32
+    change: Change
+}
+
+priv fn wait_raw(pid: i32, nohang: i32) -> Option<Waited> needs { Posix } fails { std.os.Errno } {
+    let kind: i32 = 0
+    let value: i32 = 0
+    let got = Posix.wait(pid, nohang, mut kind, mut value)?
+    if got == 0 { return .None }
+    let change: Change = match kind {
+        0 => .Exited { status: value },
+        1 => .Killed { signo: value },
+        2 => .Stopped { signo: value },
+        _ => .Continued,
+    }
+    .Some(Waited { pid: got, change })
+}
+
+/// Blocks until a child changes state. `target` is `waitpid`'s: a pid, `-1` for any child, or
+/// `-pgid` for any child in that group. Fails with `EINTR` when a caught signal arrives and
+/// `ECHILD` when no child matches.
+pub fn wait(target: i32) -> Waited needs { Posix } fails { std.os.Errno } {
+    let .Some(w) = wait_raw(target, 0)? else { fail std.os.Errno { code: std.os.ECHILD } }
+    w
+}
+
+/// Like `wait`, but returns `.None` when nothing has changed.
+pub fn poll_child(target: i32) -> Option<Waited> needs { Posix } fails { std.os.Errno } {
+    wait_raw(target, 1)?
+}
+
+pub fn is_executable(path: str) -> bool needs { Posix } {
+    try { let _ = Posix.access(c_path(path)?, 1)?; true } catch { std.os.Errno { .. } => false }
+}
+
+// ---- signals ----
+
+/// Same order as `SIGNALS` in `bzsys.c`.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Signal {
+    Hup,
+    Int,
+    Quit,
+    Pipe,
+    Alrm,
+    Term,
+    Chld,
+    Cont,
+    Stop,
+    Tstp,
+    Ttin,
+    Ttou,
+    Usr1,
+    Usr2,
+    Winch,
+    Kill,
+}
+
+priv fn Signal.tag(s: Signal) -> i32 { std.arena.Ordinal.index(s).to_i32() }
+
+/// In the order `bzsys_signal` in `bzsys.c` numbers them.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Action {
+    Default,
+    Ignore,
+    /// Record it for `take_signals` and interrupt a blocking `read` or `wait`.
+    Catch,
+}
+
+pub fn on_signal(s: Signal, a: Action) needs { Posix } fails { std.os.Errno } {
+    let _ = Posix.signal(s.tag(), std.arena.Ordinal.index(a).to_i32())?
+}
+
+/// This platform's number for a signal.
+pub fn Signal.number(s: Signal) -> i32 needs { Posix } fails { std.os.Errno } {
+    Posix.signo(s.tag())?
+}
+
+/// Sends `s` to a pid, or to a whole group when `target` is `-pgid`.
+pub fn kill(target: i32, s: Signal) needs { Posix } fails { std.os.Errno } {
+    let _ = Posix.kill(target, s.number()?)?
+}
+
+/// The signals caught since the last call.
+@derive(Copy, Eq, Show)
+pub struct SignalSet {
+    bits: u32
+}
+
+pub fn SignalSet.has(set: SignalSet, s: Signal) -> bool {
+    ((set.bits >> s.tag().to_u32()) & 1) == 1
+}
+
+pub fn take_signals() -> SignalSet needs { Posix } { SignalSet { bits: Posix.signals_take() } }
+
+/// A descriptor that turns readable when a caught signal arrives, for `poll`.
+pub fn signal_fd() -> i32 needs { Posix } fails { std.os.Errno } { Posix.signal_fd()? }
+
+// ---- descriptors ----
+
+@derive(Copy, Eq, Show)
+pub struct Pipe {
+    r: i32
+    w: i32
+}
+
+/// Both ends close on exec and are numbered 10 or higher.
+pub fn pipe() -> Pipe needs { Posix } fails { std.os.Errno } {
+    let r: i32 = -1
+    let w: i32 = -1
+    let _ = Posix.pipe(mut r, mut w)?
+    Pipe { r, w }
+}
+
+/// Makes `to` a copy of `from` in this process.
+pub fn dup2(from: i32, to: i32) needs { Posix } fails { std.os.Errno } {
+    let _ = Posix.dup2(from, to)?
+}
+
+/// Copies `fd` to a close-on-exec descriptor numbered 10 or higher, to restore it later.
+pub fn dup_high(fd: i32) -> i32 needs { Posix } fails { std.os.Errno } { Posix.dup_high(fd)? }
+
+pub fn close(fd: i32) needs { Posix } fails { std.os.Errno } {
+    let _ = Posix.close(fd)?
+}
+
+/// One `read(2)`; 0 means end of file. Fails with `EINTR` when a caught signal arrives.
+pub fn read(fd: i32, mut buf: [u8]) -> u64 needs { Posix } fails { std.os.Errno } {
+    Posix.read(fd, mut buf)?.to_u64()
+}
+
+pub fn write_all(fd: i32, bytes: [u8]) needs { Posix } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let n: i64 = Posix.write(fd, bytes[at..bytes.len]) catch {
+            std.os.Errno { code } if code == std.os.EINTR => 0,
+            _ => ?,
+        }
+        at += n.to_u64()
+    }
+}
+
+// ---- terminal ----
+
+pub fn is_tty(fd: i32) -> bool needs { Posix } { Posix.isatty(fd) == 1 }
+
+pub fn foreground(tty: i32) -> i32 needs { Posix } fails { std.os.Errno } { Posix.tcgetpgrp(tty)? }
+
+/// Gives the terminal to a group. Safe to call from a background group.
+pub fn set_foreground(tty: i32, pgid: i32) needs { Posix } fails { std.os.Errno } {
+    let _ = Posix.set_foreground(tty, pgid)?
+}
+
+/// Makes this process a job-control shell on `tty`: waits until it is in the foreground, leads its
+/// own group and owns the terminal. Keyboard stop signals are ignored and Ctrl-C is caught.
+pub fn take_terminal(tty: i32) -> i32 needs { Posix } fails { std.os.Errno } {
+    while foreground(tty)? != Posix.getpgrp() {
+        kill(-Posix.getpgrp(), .Ttin)?
+    }
+    on_signal(.Int, .Catch)?
+    on_signal(.Quit, .Ignore)?
+    on_signal(.Tstp, .Ignore)?
+    on_signal(.Ttin, .Ignore)?
+    on_signal(.Ttou, .Ignore)?
+    let me = Posix.getpid()
+    if Posix.getpgrp() != me { let _ = Posix.setpgid(0, me)? }
+    set_foreground(tty, me)?
+    me
+}
+
+/// Saved terminal settings, in the platform's own layout.
+pub struct TtyMode {
+    priv raw: Vec<u8>
+}
+
+pub fn save_mode(tty: i32) -> TtyMode needs { Posix } fails { std.os.Errno } {
+    let raw: Vec<u8> = Vec.filled(256, 0)
+    let _ = Posix.tty_save(tty, mut raw)?
+    TtyMode { raw }
+}
+
+pub fn restore_mode(tty: i32, m: TtyMode) needs { Posix } fails { std.os.Errno } {
+    let _ = Posix.tty_restore(tty, m.raw)?
+}
+
+/// Line-editor mode: no echo, input byte by byte, Ctrl-C and Ctrl-Z as ordinary bytes.
+pub fn raw_mode(tty: i32) needs { Posix } fails { std.os.Errno } {
+    let _ = Posix.tty_raw(tty)?
+}
+
+@derive(Copy, Eq, Show)
+pub struct TtySize {
+    rows: i32
+    cols: i32
+}
+
+pub fn tty_size(tty: i32) -> TtySize needs { Posix } fails { std.os.Errno } {
+    let rows: i32 = 0
+    let cols: i32 = 0
+    let _ = Posix.tty_size(tty, mut rows, mut cols)?
+    TtySize { rows, cols }
+}
