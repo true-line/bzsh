@@ -81,6 +81,7 @@ pub fn find_word<N: syntax.Names>(line: Line, before: [u8], prefix_only: bool, n
         text: at.text.clone(), at: 0, from: 0, to: 0, is_command: at.is_command, command: at.command.clone(),
         redirect: if at.is_redirect { .Some(at.redirect.clone() ?? []) } else { .None }, redirections: at.redirections.clone(),
         name: at.name.clone(), in_subscript: at.in_subscript, in_array: at.in_array, words: at.words.clone(),
+        in_expression: at.place is .Math && !at.in_subscript,
         word_at: at.word_at, backtick: is_in_backticks(all[..cursor]),
         place: match at.place {
             .Nothing => .Nothing, .Math => .Math, .Condition => .Condition, .Assignment => .Assignment, .Parameter => .Parameters,
