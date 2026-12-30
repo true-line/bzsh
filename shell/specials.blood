@@ -55,6 +55,7 @@ priv fn add_numbers(mut params: Params) {
     declare_quietly(mut params, "TRY_BLOCK_INTERRUPT", -1, plain, true)
     let _ = try {
         params.declare("OPTARG", .Scalar { text: [] }, Attrs { special: true }, true)?
+        params.declare("_", .Scalar { text: [] }, Attrs { special: true, live: true }, true)?
         params.declare("USERNAME", .Scalar { text: [] }, Attrs { special: true, live: true, restricted: true }, true)?
         true
     } catch { Refused { .. } => false }
@@ -141,6 +142,7 @@ priv fn special_value(sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Posix
         "GID" => .Some(.Int { value: bzsys.id(.Group) }),
         "EGID" => .Some(.Int { value: bzsys.id(.EffectiveGroup) }),
         "USERNAME" => .Some(.Scalar { text: base.tok.metafy(bzsys.user_name()) }),
+        "_" => .Some(.Scalar { text: sh.last_word.clone() }),
         _ => .None,
     }
 }

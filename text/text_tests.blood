@@ -79,7 +79,7 @@ test "making characters visible" {
     assert one(visible(base.tok.metafy([0xc3, 'a', 0xe4, 0xb8]), plain(), zsh())) == "\\M-Ca\\M-d\\M-8"
 }
 
-priv fn cased(s: str, to: Case) -> str { one(change_case(base.tok.metafy(s), to, plain(), zsh())) }
+priv fn cased(s: str, to: Case) -> str { one(change_case(base.tok.metafy(s), to, true, zsh())) }
 
 test "case" {
     assert cased("straße Élan", .Upper) == "STRAßE ÉLAN"

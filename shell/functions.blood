@@ -166,6 +166,7 @@ priv fn run_function_def(mut sh: Shell, def: base.ast.Function, redirects: Vec<b
             for a in args { sh.trace_text(b" "); sh.trace_quoted(a) }
             sh.trace_end(2)
         }
+        sh.last_word = if args.len() > 0 { args[args.len() - 1].clone() } else { [] }
         let body = Shared.new(def.clone())
         let f = FuncEntry { body: 0, redirects: [], traced_local: def.traced, file: sh.file.clone(), sticky: sh.sticky.clone() }
         call(mut sh, b"(anon)", move args, body, f)
@@ -173,6 +174,7 @@ priv fn run_function_def(mut sh: Shell, def: base.ast.Function, redirects: Vec<b
         if sh.options.is_on(.PrintExitValue) && sh.options.is_on(.ShinStdin) && sh.status != 0 { say_status(mut sh) }
         return
     }
+    sh.last_word.clear()
     let .Some(names) = expand_words(mut sh, def.names, false) else { sh.status = 1; return }
     for name in names {
         define_function(mut sh, name, FuncEntry { body: 0, redirects: redirects.clone(), traced_local: def.traced, file: sh.file.clone(), sticky: sh.sticky.clone() }, def.clone())
@@ -197,6 +199,7 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
         file: if f.in_dir { slashed(f.file, name) } else { f.file.clone() },
         file_line: body.with { b => b.line },
     })
+    let old_word = sh.last_word.clone()
     let old_args = std.mem.replace(mut sh.args, move args)
     let old_name = std.mem.replace(mut sh.name, name.to_vec())
     let old_arg0 = sh.arg0.clone()
@@ -296,6 +299,7 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
     sh.name = move old_name
     sh.arg0 = move old_arg0
     let _ = sh.calls.try_pop()
+    sh.last_word = move old_word
     sh.end_trap_scope()
     if sh.traps.state == .Primed { sh.traps.result = sh.traps.result + 1 }
 }

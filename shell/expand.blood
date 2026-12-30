@@ -216,9 +216,7 @@ pub fn Shell.expand_single(mut sh: Shell, word: [u8]) -> Option<Vec<u8>> needs {
         drop_nulls(mut same)
         return .Some(same)
     }
-    let found = Found {}
-    let .Some(list) = expand_list(mut sh, [word.to_vec()], Mode { single: true }, mut found) else { return .None }
-    .Some(list.pop() ?? [])
+    expand_one(mut sh, word.to_vec(), Mode { single: true })
 }
 
 /// Whether there is nothing to expand, though there may be quotes and wildcards.
@@ -233,20 +231,20 @@ priv fn is_fixed(w: [u8]) -> bool {
 
 /// The same as plain text, as for `x=word`.
 pub fn Shell.expand_text(mut sh: Shell, word: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    match sh.expand_single(word) { .Some(w) => .Some(base.tok.untokenize(w)), .None => .None }
+    let .Some(w) = sh.expand_single(word) else { return .None }
+    .Some(if is_plain(w) { w } else { base.tok.untokenize(w) })
 }
 
 /// The value of `name=word`: `~` counts after `=` and `:`.
 priv fn expand_assigned(mut sh: Shell, word: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !base.tok.has_token(word) { return .Some(word.to_vec()) }
-    match expand_assigned_word(mut sh, word) { .Some(w) => .Some(base.tok.untokenize(w)), .None => .None }
+    let .Some(one) = expand_assigned_word(mut sh, word) else { return .None }
+    .Some(if is_plain(one) { one } else { base.tok.untokenize(one) })
 }
 
 /// The same with its tokens left in, for `globassign`.
 priv fn expand_assigned_word(mut sh: Shell, word: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let found = Found {}
-    let .Some(list) = expand_list(mut sh, [word.to_vec()], Mode { single: true, assign: true }, mut found) else { return .None }
-    .Some(list.pop() ?? [])
+    expand_one(mut sh, word.to_vec(), Mode { single: true, assign: true })
 }
 
 // ---- words ----
@@ -280,6 +278,21 @@ priv fn expand_list(mut sh: Shell, move words: Vec<Vec<u8>>, mode: Mode, mut fou
         }
     }
     .Some(out)
+}
+
+/// `expand_list` for one word that stays one word.
+priv fn expand_one(mut sh: Shell, move word: Vec<u8>, mode: Mode) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let early = sh.options.is_on(.ShFileExpansion)
+    let found = Found {}
+    if early && !expand_tilde(mut sh, mut word, mode) { return .None }
+    let .Some(got) = expand_node(mut sh, move word, 0, Mode { assign: false, ..mode }, mut found) else { return .None }
+    let last: Vec<u8> = []
+    for w in move got {
+        drop_nulls(mut w)
+        if !early && !expand_tilde(mut sh, mut w, mode) { return .None }
+        last = move w
+    }
+    .Some(last)
 }
 
 /// Where the `]` of a word like `[key]=value` or `[key]+=value` is.

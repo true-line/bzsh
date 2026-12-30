@@ -15,6 +15,8 @@ pub linear struct Shell {
     priv env_chars: Vec<u8>,
     /// Patterns that may come back.
     priv patterns: pattern.Cache,
+    /// The working memory of the last search, for the next one.
+    priv matcher: Option<pattern.Matcher>,
     /// The status of the last command substitution.
     pub output_status: i32,
     /// `$PWD` and `$OLDPWD`, whatever happens to the parameters, and the directory stack.
@@ -32,6 +34,8 @@ pub linear struct Shell {
     pub args: Vec<Vec<u8>>,
     /// `$?`
     pub status: i32,
+    /// `$_`: the last word of the command before.
+    priv last_word: Vec<u8>,
     /// `$pipestatus`
     pub pipe_status: Vec<i32>,
     /// `$!`
@@ -143,7 +147,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
     Shell {
         params: move params, utf8_locale: false,
         buffer: [],
-        env: pattern.Env.new(base.tok.DEFAULT_IFS, base.tok.DEFAULT_WORDCHARS, options), env_ifs: move ifs, env_chars: std.bytes.of_str(base.tok.DEFAULT_WORDCHARS), patterns: pattern.Cache.new(), pwd: [], old_pwd: [], dirs: [], last_from: .None, last_to: [], options: options.clone(), pid: bzsys.pid(),
+        env: pattern.Env.new(base.tok.DEFAULT_IFS, base.tok.DEFAULT_WORDCHARS, options), env_ifs: move ifs, env_chars: std.bytes.of_str(base.tok.DEFAULT_WORDCHARS), patterns: pattern.Cache.new(), matcher: .None, last_word: [], pwd: [], old_pwd: [], dirs: [], last_from: .None, last_to: [], options: options.clone(), pid: bzsys.pid(),
         quiet_return: false, keeps_line: false, nested_here: false, trace_to: -1, warned_off: false, math: math.State.new(), name: name.to_vec(), arg0: name.to_vec(), args: [],
         status: 0, output_status: 0, pipe_status: [], last_background: 0, line: 0, subshell: 0, fork_level: 0,
         breaks: 0, continuing: false, loops: 0, returning: false, sourcing: 0, evals: 0, file: name.to_vec(), specials: Specials.new(), look: .{}, screen: Screen.new(), exiting: false, failed: false,
@@ -545,6 +549,12 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, ends: Ends, last: bool) 
         end_substs(mut sh, first_subst)
         return
     }
+    match c.kind {
+        .Simple { .. } | .Function { .. } => {},
+        .Cond { .. } | .Arith { .. } => { if c.redirects.len() > 0 { sh.last_word.clear() } },
+        .Typeset { words, .. } => { sh.last_word = if words.len() > 0 { base.tok.untokenize(words[words.len() - 1]) } else { [] } },
+        _ => { sh.last_word.clear() },
+    }
     let keep = false
     let depth = sh.around.len()
     match c.kind {
@@ -921,6 +931,10 @@ priv fn run_simple(mut sh: Shell, assigns: Vec<base.ast.Assign>, typed: Vec<Vec<
         let .Some(more) = move got else { drop_ends(ends); sh.status = 1; return false }
         argv.append_move(move more)
     }
+    if argv.len() > 0 {
+        sh.last_word.clear()
+        sh.last_word.push_bytes(argv[argv.len() - 1])
+    }
     if argv.len() > 0 || how.tell {
         if !redirect(mut sh, ends, rs, mut io) {
             sh.status = 1
@@ -947,6 +961,7 @@ priv fn run_simple(mut sh: Shell, assigns: Vec<base.ast.Assign>, typed: Vec<Vec<
         }
         if how.exec {
             sh.status = 0
+            sh.last_word.clear()
             if sh.options.is_on(.PosixBuiltins) { for a in assigns { sh.assign_one(a) } }
             else if assigns.len() > 0 { undo_assigns(mut sh, assign_for_now(mut sh, assigns)) }
             sh.trace_end(trace_fd(io))
@@ -960,6 +975,7 @@ priv fn run_simple(mut sh: Shell, assigns: Vec<base.ast.Assign>, typed: Vec<Vec<
             sh.assign_one(a)
             if sh.failed { sh.trace_end(2); sh.status = 1; return false }
         }
+        sh.last_word.clear()
         sh.trace_end(trace_fd(io))
         // Substitutions decide the status, if there were any. Until here `$?` is the previous one.
         sh.status = sh.output_status
