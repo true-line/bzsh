@@ -1,0 +1,208 @@
+// Ported from `convfloat` and `convfloat_underscore` in zsh 5.9 `Src/params.c`. See LICENSE-zsh.
+namespace math
+
+/// How to write a float; `digits` as given to `typeset`, 0 for the default.
+@derive(Copy, Eq, Show)
+pub enum Style {
+    /// `%g` with 17 digits, for a result that isn't stored in a float parameter.
+    Plain,
+    /// `typeset -E`: that many significant digits.
+    Exponent { digits: u32 },
+    /// `typeset -F`: that many decimals.
+    Fixed { digits: u32 },
+}
+
+/// Always shows that it is a float: a whole number gets a point at the end.
+pub fn float_text(f: f64, style: Style) -> Vec<u8> {
+    if f.is_nan() { return b"NaN" }
+    if f.is_infinite() { return if f < 0.0 { b"-Inf" } else { b"Inf" } }
+    let out: Vec<u8> = []
+    if f.to_bits() >> 63 == 1 { out.push('-') }
+    let d = Decimal.of(f)
+    match style {
+        .Plain => {
+            let _ = d.round(17)
+            while d.digits.len() > 1 && d.digits[d.digits.len() - 1] == 0 {
+                d.digits.truncate(d.digits.len() - 1)
+            }
+            if d.point < -3 || d.point > 17 {
+                d.push_exponent(mut out, d.digits.len() - 1)
+            } else {
+                let after = std.num.max(d.digits.len().to_i64() - d.point, 0)
+                d.push_fixed(mut out, after.to_u64())
+            }
+        }
+        .Exponent(n) => {
+            let n: u64 = if n == 0 { 10 } else { n.to_u64() }
+            d.round(n.to_i64())
+            d.push_exponent(mut out, n - 1)
+        }
+        .Fixed(n) => {
+            let n: u64 = if n == 0 { 10 } else { n.to_u64() }
+            d.round(d.point + n.to_i64())
+            d.push_fixed(mut out, n)
+        }
+    }
+    if !out.contains('e') && !out.contains('.') { out.push('.') }
+    out
+}
+
+/// Puts `_` between groups of `group` digits, counting from the point both ways; 0 for none.
+pub fn group_float(text: Vec<u8>, group: i32) -> Vec<u8> {
+    if group <= 0 { return text.clone() }
+    let g = group.to_u64()
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    if text[0] == '-' {
+        out.push('-')
+        i = 1
+    }
+    let end = i
+    while is_digit(peek(text, end)) { end += 1 }
+    while i < end {
+        out.push(text[i])
+        i += 1
+        if i < end && (end - i) % g == 0 { out.push('_') }
+    }
+    if peek(text, i) == '.' {
+        out.push('.')
+        i += 1
+        let from = i
+        while is_digit(peek(text, i)) {
+            if i > from && (i - from) % g == 0 { out.push('_') }
+            out.push(text[i])
+            i += 1
+        }
+    }
+    out.push_bytes(text[i..])
+    out
+}
+
+/// 0.d1d2d3... times ten to the `point`, exactly. Zero is one digit 0 with `point` 1.
+priv struct Decimal { digits: Vec<u8>, point: i64 }
+
+priv const BILLION: u64 = 1_000_000_000
+
+/// The sign is dropped, and `f` must be finite.
+priv fn Decimal.of(f: f64) -> Decimal {
+    let bits = f.to_bits()
+    let exponent = ((bits >> 52) & 0x7ff).to_i64()
+    let mantissa = bits & 0xf_ffff_ffff_ffff
+    if exponent == 0 && mantissa == 0 { return Decimal { digits: [0], point: 1 } }
+    if exponent == 0 { exponent = 1 } else { mantissa = mantissa | (1 << 52) }
+    exponent -= 1075
+    while exponent < 0 && mantissa & 1 == 0 {
+        mantissa = mantissa >> 1
+        exponent += 1
+    }
+    // Least significant first, nine digits each.
+    let parts: Vec<u64> = []
+    while mantissa > 0 {
+        parts.push(mantissa % BILLION)
+        mantissa = mantissa / BILLION
+    }
+    // m / 2^k is m * 5^k / 10^k.
+    let point: i64 = 0
+    if exponent < 0 {
+        point = exponent
+        times_power(mut parts, 5, 1_220_703_125, 13, exponent.wrapping_neg().to_u64())
+    } else {
+        times_power(mut parts, 2, 1 << 30, 30, exponent.to_u64())
+    }
+    let digits: Vec<u8> = []
+    for k in 0..parts.len() {
+        let x = parts[parts.len() - 1 - k]
+        let unit: u64 = 100_000_000
+        while unit > 0 {
+            let d = (x / unit % 10).to_u8()
+            if d != 0 || digits.len() > 0 { digits.push(d) }
+            unit = unit / 10
+        }
+    }
+    Decimal { point: point + digits.len().to_i64(), digits: move digits }
+}
+
+/// Multiplies by `small` to the `n`, given `big`, which is `small` to the `step`.
+priv fn times_power(mut parts: Vec<u64>, small: u64, big: u64, step: u64, n: u64) {
+    let left = n
+    while left > 0 {
+        let by = if left >= step { big } else { small }
+        left -= if left >= step { step } else { 1 }
+        let carry: u64 = 0
+        for i in 0..parts.len() {
+            let x = parts[i] * by + carry
+            parts[i] = x % BILLION
+            carry = x / BILLION
+        }
+        while carry > 0 {
+            parts.push(carry % BILLION)
+            carry = carry / BILLION
+        }
+    }
+}
+
+/// Keeps `n` digits, half to even.
+priv fn Decimal.round(mut d: Decimal, n: i64) {
+    let zero = d.digits.len() == 1 && d.digits[0] == 0
+    if zero || n >= d.digits.len().to_i64() { return }
+    if n < 0 {
+        d.digits = [0]
+        d.point = 1
+        return
+    }
+    let keep = n.to_u64()
+    let next = d.digits[keep]
+    let up = next > 5
+    if next == 5 {
+        up = keep > 0 && d.digits[keep - 1] % 2 == 1
+        for i in keep + 1..d.digits.len() { if d.digits[i] != 0 { up = true } }
+    }
+    d.digits.truncate(keep)
+    let i = keep
+    while up && i > 0 {
+        i -= 1
+        if d.digits[i] == 9 {
+            d.digits[i] = 0
+        } else {
+            d.digits[i] += 1
+            up = false
+        }
+    }
+    if up {
+        // What is left is all zeros.
+        if keep == 0 { d.digits.push(1) } else { d.digits[0] = 1 }
+        d.point += 1
+    }
+    if d.digits.len() == 0 {
+        d.digits.push(0)
+        d.point = 1
+    }
+}
+
+/// The digit in the place worth ten to the `place`.
+priv fn Decimal.at(d: Decimal, place: i64) -> u8 {
+    let i = d.point - 1 - place
+    if i >= 0 && i < d.digits.len().to_i64() { d.digits[i.to_u64()] + '0' } else { '0' }
+}
+
+priv fn Decimal.push_fixed(d: Decimal, mut out: Vec<u8>, decimals: u64) {
+    let place = std.num.max(d.point - 1, 0)
+    let last = decimals.to_i64().wrapping_neg()
+    while place >= last {
+        if place == -1 { out.push('.') }
+        out.push(d.at(place))
+        place -= 1
+    }
+}
+
+priv fn Decimal.push_exponent(d: Decimal, mut out: Vec<u8>, decimals: u64) {
+    let top = d.point - 1
+    out.push(d.at(top))
+    if decimals > 0 { out.push('.') }
+    for i in 0..decimals { out.push(d.at(top - 1 - i.to_i64())) }
+    out.push('e')
+    out.push(if top < 0 { '-' } else { '+' })
+    let e = (if top < 0 { top.wrapping_neg() } else { top }).to_u64()
+    if e < 10 { out.push('0') }
+    out.push_str("$e")
+}

@@ -1,0 +1,638 @@
+// Ported from `mathparse`, `op` and their helpers in zsh 5.9 `Src/math.c`. See LICENSE-zsh.
+namespace math
+
+/// Evaluations that may be in progress at once.
+priv const MAX_LEVEL: u32 = 256
+/// Nested parentheses and operators, over all of them. C has no such limit and crashes.
+priv const MAX_DEPTH: u32 = 1000
+priv const MAX_STACK: u64 = 100
+
+/// Where a token may stand.
+@derive(Copy, Eq)
+priv enum Place {
+    /// A whole operand, so an operator is due next.
+    Operand,
+    /// Before an operand.
+    Before,
+    /// Between two.
+    Between,
+    /// After an operand, with an operator due next.
+    After,
+}
+
+@derive(Copy, Eq)
+priv enum Side {
+    Left,
+    Right,
+    /// Left, and what follows may be skipped.
+    Short,
+}
+
+/// What an operator with two operands does with their types.
+@derive(Copy, Eq)
+priv enum Types {
+    /// Not such an operator.
+    None,
+    /// A float makes both floats, and the result too.
+    Mixed,
+    /// The same, but the result is 0 or 1.
+    Test,
+    /// Both become integers.
+    Whole,
+}
+
+@derive(Copy)
+priv struct Row {
+    /// Precedence with the `cprecedences` option and without; a lower number binds tighter.
+    c: u8,
+    z: u8,
+    place: Place,
+    side: Side,
+    types: Types,
+    assigns: bool = false,
+}
+
+priv fn row(c: u8, z: u8, place: Place, side: Side, types: Types) -> Row {
+    Row { c, z, place, side, types }
+}
+
+priv fn setter(side: Side, types: Types) -> Row {
+    Row { c: 17, z: 16, place: .Between, side, types, assigns: true }
+}
+
+priv const COMMA_C: u8 = 18
+priv const COMMA_Z: u8 = 17
+
+/// In the order of `Token`.
+priv const ROWS: [Row; 53] = [
+    row(1, 1, .Before, .Left, .None), // Open
+    row(137, 137, .After, .Left, .None), // Close
+    row(2, 2, .Before, .Right, .None), // Not
+    row(2, 2, .Before, .Right, .None), // Complement
+    row(2, 2, .After, .Right, .None), // PostInc
+    row(2, 2, .After, .Right, .None), // PostDec
+    row(2, 2, .Before, .Right, .None), // Plus
+    row(2, 2, .Before, .Right, .None), // Negate
+    row(9, 4, .Between, .Left, .Whole), // And
+    row(10, 5, .Between, .Left, .Whole), // Xor
+    row(11, 6, .Between, .Left, .Whole), // Or
+    row(4, 8, .Between, .Left, .Mixed), // Mul
+    row(4, 8, .Between, .Left, .Mixed), // Div
+    row(4, 8, .Between, .Left, .Mixed), // Mod
+    row(5, 9, .Between, .Left, .Mixed), // Add
+    row(5, 9, .Between, .Left, .Mixed), // Sub
+    row(6, 3, .Between, .Left, .Whole), // Shl
+    row(6, 3, .Between, .Left, .Whole), // Shr
+    row(7, 10, .Between, .Left, .Test), // Lt
+    row(7, 10, .Between, .Left, .Test), // Le
+    row(7, 10, .Between, .Left, .Test), // Gt
+    row(7, 10, .Between, .Left, .Test), // Ge
+    row(8, 11, .Between, .Left, .Test), // Eq
+    row(8, 11, .Between, .Left, .Test), // Ne
+    row(12, 12, .Between, .Short, .Whole), // AndAnd
+    row(14, 13, .Between, .Short, .Whole), // OrOr
+    row(13, 13, .Between, .Left, .Whole), // XorXor
+    row(15, 14, .Between, .Right, .None), // Quest
+    row(16, 15, .Between, .Right, .None), // Colon
+    setter(.Right, .Mixed), // Set
+    setter(.Right, .Mixed), // AddSet
+    setter(.Right, .Mixed), // SubSet
+    setter(.Right, .Mixed), // MulSet
+    setter(.Right, .Mixed), // DivSet
+    setter(.Right, .Mixed), // ModSet
+    setter(.Right, .Whole), // AndSet
+    setter(.Right, .Whole), // XorSet
+    setter(.Right, .Whole), // OrSet
+    setter(.Right, .Whole), // ShlSet
+    setter(.Right, .Whole), // ShrSet
+    setter(.Short, .Whole), // AndAndSet
+    setter(.Short, .Whole), // OrOrSet
+    // C computes `^^=` but forgets to assign, against its own manual.
+    setter(.Right, .Whole), // XorXorSet
+    row(COMMA_C, COMMA_Z, .Between, .Right, .Mixed), // Comma
+    row(200, 200, .Between, .Right, .None), // End
+    row(2, 2, .Before, .Right, .None), // PreInc
+    row(2, 2, .Before, .Right, .None), // PreDec
+    row(0, 0, .Operand, .Left, .None), // Num
+    row(0, 0, .Operand, .Left, .None), // Name
+    row(3, 7, .Between, .Right, .Mixed), // Pow
+    row(0, 0, .Operand, .Left, .None), // CharOf
+    setter(.Right, .Mixed), // PowSet
+    row(0, 0, .Operand, .Left, .None), // Call
+]
+
+@inline
+priv fn row_of(t: Token) -> Row { ROWS[std.arena.Ordinal.index(t)] }
+
+/// Something on the stack.
+priv struct Slot<P> {
+    value: Number,
+    /// `value` is still to be read from the parameter `name`. It waits because `=` doesn't want it.
+    unread: bool = false,
+    /// What to assign to.
+    name: Option<Span> = .None,
+    place: Option<P> = .None,
+}
+
+priv struct Eval<P> {
+    lx: Lexer,
+    /// The last token read.
+    token: Token,
+    stack: Vec<Slot<P>>,
+    /// Above 0, only the syntax counts.
+    skip: u32,
+    depth: u32,
+    c_order: bool,
+}
+
+@derive(Copy, Eq)
+priv enum Extent { Whole, Argument }
+
+@derive(Copy)
+priv struct Outcome {
+    value: Number,
+    end: u64,
+    /// Stopped after a comma.
+    comma: bool,
+}
+
+/// One evaluation, inside another or not. (C: `mathevall`)
+priv fn run<P: std.Storable, S: Shell + std.Storable>(
+    mut sh: S, src: [u8], extent: Extent,
+    ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
+) -> Outcome fails { Error, E } {
+    let before = sh.state()
+    if before.level >= MAX_LEVEL { fail too_deep(src) }
+    sh.set_state(State { level: before.level + 1, base: -1, ..before })
+    errdefer finish(mut sh, before, .Int(0))
+    let r = whole_run(mut sh, src, extent, before.depth, ask)?
+    finish(mut sh, before, r.value)
+    r
+}
+
+priv fn finish<S: Shell>(mut sh: S, before: State, last: Number) {
+    let st = sh.state()
+    st.level = before.level
+    st.depth = before.depth
+    if before.level > 0 { st.base = before.base }
+    st.last = last
+    sh.set_state(st)
+}
+
+priv fn too_deep(src: [u8]) -> Error { error_with(b"math recursion limit exceeded: ", src) }
+
+priv fn whole_run<P: std.Storable, S: Shell + std.Storable>(
+    mut sh: S, src: [u8], extent: Extent, depth: u32,
+    ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
+) -> Outcome fails { Error, E } {
+    let e: Eval<P> = Eval {
+        lx: Lexer { at: 0, operand: true, num: .Int(0), name: Span { from: 0, to: 0 } },
+        token: .End,
+        stack: [],
+        skip: 0,
+        depth,
+        c_order: sh.options().is_on(.CPrecedences),
+    }
+    let comma = if e.c_order { COMMA_C } else { COMMA_Z }
+    e.parse(mut sh, src, if extent == .Whole { comma + 1 } else { comma - 1 }, ask)?
+    if e.token == .Close { fail Error { message: b"bad math expression: unexpected ')'" } }
+    let value: Number = .Int(0)
+    if e.stack.len() > 0 {
+        e.load(mut sh, src, 0, ask)?
+        value = e.stack[0].value
+    }
+    Outcome { value, end: e.lx.at, comma: e.token == .Comma }
+}
+
+@inline
+priv fn Eval.order<P>(e: Eval<P>, t: Token) -> u8 {
+    if e.c_order { row_of(t).c } else { row_of(t).z }
+}
+
+/// Reads the next token and checks that it may stand here.
+priv fn Eval.advance<P: std.Storable, S: Shell + std.Storable>(
+    mut e: Eval<P>, mut sh: S, src: [u8],
+    ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
+) fails { Error, E } {
+    let from = e.lx.at
+    e.read_token(mut sh, src, ask)?
+    e.place_token(src, from)?
+}
+
+priv fn Eval.read_token<P: std.Storable, S: Shell + std.Storable>(
+    mut e: Eval<P>, mut sh: S, src: [u8],
+    ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
+) fails { Error, E } {
+    e.token = next_token(mut e.lx, mut sh, src)?
+    if e.lx.warning is .Some(m) {
+        let _ = ask(mut sh, .Warn, m)?
+        e.lx.warning = .None
+    }
+}
+
+priv fn Eval.place_token<P>(mut e: Eval<P>, src: [u8], from: u64) fails { Error } {
+    let place = row_of(e.token).place
+    let wants_operand = place == .Before || place == .Operand
+    if wants_operand != e.lx.operand { fail misplaced(src, from, e.lx.operand) }
+    e.lx.operand = place == .Before || place == .Between
+}
+
+/// (C: `checkunary`)
+@cold
+priv fn misplaced(src: [u8], from: u64, operand: bool) -> Error {
+    let m: Vec<u8> = b"bad math expression: "
+    m.push_bytes(if operand { b"operand"[..] } else { b"operator"[..] })
+    let i = from
+    while is_blank(peek(src, i)) { i += 1 }
+    if i >= src.len() {
+        m.push_bytes(b" expected at end of string")
+        return Error { message: move m }
+    }
+    m.push_bytes(b" expected at `")
+    let count: u64 = 0
+    while i < src.len() && count < 10 {
+        let len: u64 = if src[i] == base.tok.META && i + 1 < src.len() { 2 } else { 1 }
+        m.push_bytes(src[i..i + len])
+        i += len
+        count += 1
+    }
+    if i < src.len() { m.push_bytes(b"...") }
+    m.push('\'')
+    Error { message: move m }
+}
+
+/// Reads and computes until an operator that binds more loosely than `limit`. (C: `mathparse`)
+priv fn Eval.parse<P: std.Storable, S: Shell + std.Storable>(
+    mut e: Eval<P>, mut sh: S, src: [u8], limit: u8,
+    ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
+) fails { Error, E } {
+    if e.depth >= MAX_DEPTH { fail too_deep(src) }
+    e.depth += 1
+    let from = e.lx.at
+    e.read_token(mut sh, src, ask)?
+    // Nothing at all, or nothing after a parenthesis, which the caller will complain about.
+    if e.token != .End || limit != (if e.c_order { COMMA_C } else { COMMA_Z }) + 1 {
+        e.place_token(src, from)?
+        e.climb(mut sh, src, limit, ask)?
+    }
+    e.depth -= 1
+}
+
+priv fn Eval.climb<P: std.Storable, S: Shell + std.Storable>(
+    mut e: Eval<P>, mut sh: S, src: [u8], limit: u8,
+    ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
+) fails { Error, E } {
+    while e.order(e.token) <= limit {
+        let t = e.token
+        match t {
+            .Num => e.push(Slot { value: e.lx.num })?,
+            .Name => e.push(Slot { value: .Int(0), unread: e.skip == 0, name: .Some(e.lx.name) })?,
+            .CharOf => {
+                let name = e.lx.name
+                let value: Number = .Int(0)
+                if e.skip == 0 { value = .Int(e.char_of(mut sh, src, name, ask)?) }
+                e.push(Slot { value, name: .Some(name) })?
+            }
+            .Call => {
+                let name = e.lx.name
+                let value: Number = .Int(0)
+                if e.skip == 0 { value = e.call(mut sh, src, name, ask)? }
+                e.push(Slot { value, name: .Some(name) })?
+            }
+            .Open => {
+                e.parse(mut sh, src, (if e.c_order { COMMA_C } else { COMMA_Z }) + 1, ask)?
+                if e.token != .Close { fail Error { message: b"bad math expression: ')' expected" } }
+            }
+            .Quest => {
+                e.choose(mut sh, src, ask)?
+                continue
+            }
+            _ => {
+                let side = row_of(t).side
+                let skip = e.skip
+                if side == .Short {
+                    let top = e.stack.len() - 1
+                    e.load(mut sh, src, top, ask)?
+                    let yes = e.stack[top].value.to_int() != 0
+                    if yes == (t == .OrOr || t == .OrOrSet) { e.skip += 1 }
+                }
+                e.parse(mut sh, src, if side == .Right { e.order(t) } else { e.order(t) - 1 }, ask)?
+                e.skip = skip
+                if row_of(t).types == .None {
+                    e.one(mut sh, src, t, ask)?
+                } else {
+                    e.two(mut sh, src, t, ask)?
+                }
+                continue
+            }
+        }
+        e.advance(mut sh, src, ask)?
+    }
+}
+
+/// `?` and `:`, with the condition on the stack.
+priv fn Eval.choose<P: std.Storable, S: Shell + std.Storable>(
+    mut e: Eval<P>, mut sh: S, src: [u8],
+    ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
+) fails { Error, E } {
+    let at = e.stack.len() - 1
+    e.load(mut sh, src, at, ask)?
+    let yes = !e.stack[at].value.is_zero()
+    let skip = e.skip
+    if !yes { e.skip = skip + 1 }
+    e.parse(mut sh, src, e.order(.Colon) - 1, ask)?
+    if e.token != .Colon { fail Error { message: b"bad math expression: ':' expected" } }
+    e.skip = if yes { skip + 1 } else { skip }
+    e.parse(mut sh, src, e.order(.Quest), ask)?
+    e.skip = skip
+    // C reads both, though it only wants one; a parameter that was skipped is already 0.
+    e.load(mut sh, src, at + 2, ask)?
+    e.load(mut sh, src, at + 1, ask)?
+    let value = e.stack[if yes { at + 1 } else { at + 2 }].value
+    e.stack.truncate(at)
+    e.push(Slot { value })?
+}
+
+priv fn Eval.push<P>(mut e: Eval<P>, move s: Slot<P>) fails { Error } {
+    if e.stack.len() >= MAX_STACK { fail Error { message: b"stack overflow" } }
+    e.stack.push(move s)
+}
+
+priv fn Eval.pop<P>(mut e: Eval<P>) -> Slot<P> fails { Error } {
+    e.stack.pop() catch { _ => fail Error { message: b"bad math expression: stack empty" } }
+}
+
+/// Lets an evaluation that the shell starts know how deep this one is.
+priv fn Eval.lend<P: std.Storable, S: Shell + std.Storable>(e: Eval<P>, mut sh: S) {
+    let st = sh.state()
+    st.depth = e.depth
+    sh.set_state(st)
+}
+
+/// Makes sure that the value of slot `i` has been read. (C: `getmathparam`)
+priv fn Eval.load<P: std.Storable, S: Shell + std.Storable>(
+    mut e: Eval<P>, mut sh: S, src: [u8], i: u64,
+    ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
+) fails { Error, E } {
+    if !e.stack[i].unread { return }
+    let .Some(name) = e.stack[i].name else { return }
+    e.lend(mut sh)
+    let n: Number = .Int(0)
+    match move ask(mut sh, .Read, src[name.from..name.to])? {
+        .Found { place, value } => {
+            n = value
+            e.stack[i].place = .Some(place)
+        }
+        .Missing => {
+            if !sh.options().is_on(.Unset) {
+                let m = src[name.from..name.to].to_vec()
+                m.push_bytes(b": parameter not set")
+                fail Error { message: move m }
+            }
+        }
+        _ => fail confused(),
+    }
+    if sh.options().is_on(.ForceFloat) { n = .Float(n.to_float()) }
+    e.stack[i].value = n
+    e.stack[i].unread = false
+}
+
+/// The shell answered something else than it was asked.
+@cold
+priv fn confused() -> Error { Error { message: b"bad math expression: confused answer" } }
+
+/// `#name` (C: `getcvar`)
+priv fn Eval.char_of<P: std.Storable, S: Shell + std.Storable>(
+    mut e: Eval<P>, mut sh: S, src: [u8], name: Span,
+    ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
+) -> i64 fails { Error, E } {
+    e.lend(mut sh)
+    let s: Vec<u8> = match move ask(mut sh, .Text, src[name.from..name.to])? {
+        .Text(text) => text,
+        .Missing => return 0,
+        _ => fail confused(),
+    }
+    if s.len() == 0 { return 0 }
+    if sh.options().is_on(.Multibyte) && decode(s, 0) is .Some((code, _)) { return code.to_i64() }
+    if s[0] == base.tok.META && s.len() > 1 { (s[1] ^ 32).to_i64() } else { s[0].to_i64() }
+}
+
+/// (C: `callmathfunc`)
+priv fn Eval.call<P: std.Storable, S: Shell + std.Storable>(
+    mut e: Eval<P>, mut sh: S, src: [u8], span: Span,
+    ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
+) -> Number fails { Error, E } {
+    let all = src[span.from..span.to]
+    let open: u64 = 0
+    while all[open] != '(' { open += 1 }
+    let name = all[..open]
+    // The last byte goes even when the parenthesis was never closed, as in C.
+    let args = all[open + 1..std.num.max(open + 1, all.len() - 1)]
+    e.lend(mut sh)
+    let f = match ask(mut sh, .Function, name)? {
+        .Takes(f) => f,
+        .Missing => fail error_with(b"unknown function: ", name),
+        _ => fail confused(),
+    }
+    let values: Vec<Number> = []
+    let count: u64 = 1
+    if !f.text {
+        let i: u64 = 0
+        while peek(args, i) == ' ' || peek(args, i) == '\t' { i += 1 }
+        while i < args.len() {
+            let r = run(mut sh, args[i..], .Argument, ask)?
+            values.push(r.value)
+            i += r.end
+            if !r.comma { break }
+        }
+        if i < args.len() { fail illegal(args, i) }
+        count = values.len()
+    }
+    let most: u64 = if f.max is .Some(m) { m.to_u64() } else { count }
+    if count < f.min || count > most { fail error_with(b"wrong number of arguments: ", all) }
+    let what: Ask<P> = .CallText { arg: args.to_vec() }
+    if !f.text { what = .Call { args: move values } }
+    match ask(mut sh, move what, name)? {
+        .Value(n) => n,
+        _ => fail confused(),
+    }
+}
+
+/// Assigns `n` to what `s` came from and returns the value of the assignment. (C: `setmathvar`)
+priv fn Eval.store<P: std.Storable, S: Shell + std.Storable>(
+    mut e: Eval<P>, mut sh: S, src: [u8], move s: Slot<P>, n: Number,
+    ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
+) -> Number fails { Error, E } {
+    let .Some(span) = s.name else { fail Error { message: b"bad math expression: lvalue required" } }
+    if e.skip > 0 { return n }
+    e.lend(mut sh)
+    let name = src[span.from..span.to]
+    match move s.place {
+        .Some(place) => {
+            if ask(mut sh, .Write { place: move place, value: n }, name)? is .Done { return n }
+        }
+        .None => {}
+    }
+    let done = if base.tok.has_token(name) {
+        ask(mut sh, .Assign { value: n }, base.tok.untokenize(name))?
+    } else {
+        ask(mut sh, .Assign { value: n }, name)?
+    }
+    match done {
+        .Assigned(.Integer) => .Int(n.to_int()),
+        .Assigned(.Float) => .Float(n.to_float()),
+        .Assigned(.Other) => n,
+        _ => fail confused(),
+    }
+}
+
+/// An operator with one operand. (C: the second half of `op`)
+priv fn Eval.one<P: std.Storable, S: Shell + std.Storable>(
+    mut e: Eval<P>, mut sh: S, src: [u8], t: Token,
+    ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
+) fails { Error, E } {
+    if e.stack.len() == 0 { fail Error { message: b"bad math expression: stack empty" } }
+    let top = e.stack.len() - 1
+    e.load(mut sh, src, top, ask)?
+    let s = e.pop()?
+    let old = s.value
+    let value: Number = match t {
+        .Not => .Int(if old.is_zero() { 1 } else { 0 }),
+        .Complement => .Int(~old.to_int()),
+        .Plus => old,
+        .Negate => match old {
+            .Int(i) => .Int(i.wrapping_neg()),
+            .Float(f) => .Float(-f),
+        },
+        .PreInc | .PreDec | .PostInc | .PostDec => {
+            let up = t == .PreInc || t == .PostInc
+            let new: Number = match old {
+                .Int(i) => .Int(if up { i.wrapping_add(1) } else { i.wrapping_sub(1) }),
+                .Float(f) => .Float(if up { f + 1.0 } else { f - 1.0 }),
+            }
+            let _ = e.store(mut sh, src, move s, new, ask)?
+            if t == .PreInc || t == .PreDec { new } else { old }
+        }
+        .Colon => fail Error { message: b"bad math expression: ':' without '?'" },
+        _ => fail Error { message: b"bad math expression: out of integers" },
+    }
+    e.push(Slot { value })?
+}
+
+/// An operator with two operands. (C: the first half of `op`)
+priv fn Eval.two<P: std.Storable, S: Shell + std.Storable>(
+    mut e: Eval<P>, mut sh: S, src: [u8], t: Token,
+    ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
+) fails { Error, E } {
+    let row = row_of(t)
+    let n = e.stack.len()
+    if n < 2 { fail Error { message: b"bad math expression: stack empty" } }
+    // The right one first, as in C: it shows when a subscript has side effects.
+    e.load(mut sh, src, n - 1, ask)?
+    if t != .Set { e.load(mut sh, src, n - 2, ask)? }
+    let right = e.pop()?
+    let left = e.pop()?
+    let value: Number = .Int(0)
+    if e.skip == 0 {
+        let a = left.value
+        let b = right.value
+        value = match t {
+            .Comma => b,
+            // An integer assigned to the result of a float assignment, as in `(a = 1.5) = 2`.
+            .Set => if !left.unread && a is .Float(_) { .Float(b.to_float()) } else { b },
+            _ => {
+                if row.types == .Whole { whole_op(t, a.to_int(), b.to_int()) } else { mixed_op(t, a, b)? }
+            }
+        }
+    }
+    if !row.assigns { return e.push(Slot { value })? }
+    let name = left.name
+    let stored = e.store(mut sh, src, move left, value, ask)?
+    e.push(Slot { value: stored, name })?
+}
+
+priv fn bit(b: bool) -> i64 { if b { 1 } else { 0 } }
+
+/// Shift counts wrap at 64, as the hardware does for C.
+@overflow(wrap)
+priv fn whole_op(t: Token, a: i64, b: i64) -> Number {
+    .Int(match t {
+        .And | .AndSet => a & b,
+        .Xor | .XorSet => a ^ b,
+        .Or | .OrSet => a | b,
+        .Shl | .ShlSet => a << (b & 63),
+        .Shr | .ShrSet => a >> (b & 63),
+        .AndAnd | .AndAndSet => bit(a != 0 && b != 0),
+        .OrOr | .OrOrSet => bit(a != 0 || b != 0),
+        _ => bit((a != 0) != (b != 0)),
+    })
+}
+
+priv fn mixed_op(t: Token, a: Number, b: Number) -> Number fails { Error } {
+    if a is .Int(x) && b is .Int(y) { int_op(t, x, y)? } else { float_op(t, a.to_float(), b.to_float())? }
+}
+
+@overflow(wrap)
+priv fn int_op(t: Token, a: i64, b: i64) -> Number fails { Error } {
+    .Int(match t {
+        .Add | .AddSet => a + b,
+        .Sub | .SubSet => a - b,
+        .Mul | .MulSet => a * b,
+        .Div | .DivSet => {
+            if b == 0 { fail Error { message: b"division by zero" } }
+            // The smallest integer has no opposite, so dividing it by -1 would trap.
+            if b == -1 { -a } else { a / b }
+        }
+        .Mod | .ModSet => {
+            if b == 0 { fail Error { message: b"division by zero" } }
+            if b == -1 { 0 } else { a % b }
+        }
+        .Pow | .PowSet => {
+            if b < 0 { return float_op(t, a.to_f64(), b.to_f64())? }
+            power(a, b)
+        }
+        .Lt => bit(a < b),
+        .Le => bit(a <= b),
+        .Gt => bit(a > b),
+        .Ge => bit(a >= b),
+        .Eq => bit(a == b),
+        _ => bit(a != b),
+    })
+}
+
+/// By squaring, where C multiplies `n` times and so never finishes on a large one.
+@overflow(wrap)
+priv fn power(a: i64, n: i64) -> i64 {
+    let r: i64 = 1
+    let square = a
+    let left = n
+    while left > 0 {
+        if left & 1 == 1 { r = r * square }
+        square = square * square
+        left = left >> 1
+    }
+    r
+}
+
+priv fn float_op(t: Token, a: f64, b: f64) -> Number fails { Error } {
+    let r: f64 = match t {
+        .Add | .AddSet => a + b,
+        .Sub | .SubSet => a - b,
+        .Mul | .MulSet => a * b,
+        .Div | .DivSet => a / b,
+        .Mod | .ModSet => a % b,
+        .Pow | .PowSet => {
+            if a < 0.0 && b.to_i64().to_f64() != b {
+                fail Error { message: b"bad math expression: imaginary power" }
+            }
+            std.f64.pow(a, b)
+        }
+        .Lt => return .Int(bit(a < b)),
+        .Le => return .Int(bit(a <= b)),
+        .Gt => return .Int(bit(a > b)),
+        .Ge => return .Int(bit(a >= b)),
+        .Eq => return .Int(bit(a == b)),
+        _ => return .Int(bit(a != b)),
+    }
+    .Float(r)
+}
