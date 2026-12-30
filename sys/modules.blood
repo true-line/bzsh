@@ -23,10 +23,10 @@ pub fn time_fields(seconds: i64, gmt: bool) -> Vec<i64> needs { Files } fails { 
     out
 }
 
-/// `strftime`. The format ends in NUL. Empty if the result has more than `most` bytes.
+/// `strftime`. Empty if the result has more than `most` bytes.
 pub fn time_text_in(seconds: i64, gmt: bool, format: [u8], most: u64) -> Vec<u8> needs { Files } {
     let buf: Vec<u8> = Vec.filled(most + 1, 0)
-    let n = Files.time_text_in(seconds, if gmt { 1 } else { 0 }, format, mut buf)
+    let n = Files.time_text_in(seconds, if gmt { 1 } else { 0 }, until_nul(format), mut buf)
     buf.truncate(n.to_u64())
     buf
 }
@@ -40,23 +40,25 @@ pub fn parse_time(text: [u8], format: [u8]) -> (i64, u64) needs { Files } fails 
 
 /// Seconds since 1970 and nanoseconds.
 pub fn time_now() -> (i64, i64) needs { Files } fails { std.os.Errno } {
-    let out: Vec<i64> = [0, 0]
-    let _ = Files.time_now(0, mut out)?
-    (out[0], out[1])
+    let t = std.os.Timespec { sec: 0, nsec: 0 }
+    let _ = Files.clock_gettime(0, mut t)?
+    (t.sec, t.nsec)
 }
 
 /// Microseconds on a clock that never goes back.
 pub fn steady_us() -> i64 needs { Files } fails { std.os.Errno } {
-    let out: Vec<i64> = [0, 0]
-    let _ = Files.time_now(1, mut out)?
-    out[0] * 1000000 + out[1] / 1000
+    let t = std.os.Timespec { sec: 0, nsec: 0 }
+    let _ = Files.clock_gettime(std.os.CLOCK_MONOTONIC, mut t)?
+    t.sec * 1000000 + t.nsec / 1000
 }
 
-pub fn sleep_us(us: i64) needs { Files } fails { std.os.Errno } { let _ = Files.sleep_us(us)? }
+pub fn sleep_us(us: i64) needs { Files } fails { std.os.Errno } {
+    let _ = Files.nanosleep(std.os.Timespec { sec: us / 1000000, nsec: us % 1000000 * 1000 }, 0)?
+}
 
 // ---- files ----
 
-/// All that `stat` tells, in the order `bzsys_stat_full` in `modules.c` has it.
+/// All that `stat` tells.
 @derive(Copy, Eq, Show, std.arena.Ordinal)
 pub enum StatField { Dev, Ino, Mode, Links, Uid, Gid, Rdev, Size, Atime, AtimeNs, Mtime, MtimeNs, Ctime, CtimeNs, BlockSize, Blocks }
 
@@ -64,17 +66,24 @@ pub struct FullStatus { priv raw: Vec<u64> }
 
 pub fn FullStatus.get(s: FullStatus, f: StatField) -> u64 { s.raw[std.arena.Ordinal.index(f)] }
 
-pub fn stat_full(path: [u8], follow: bool) -> FullStatus needs { Files } fails { std.os.Errno } {
-    let raw: Vec<u64> = Vec.filled(16, 0)
-    let _ = Files.stat_full(c_bytes(path)?, -1, if follow { 1 } else { 0 }, mut raw)?
+/// The numbers of `Status` in the order of `StatField`, bit for bit as C's `unsigned long` has them.
+priv fn full_of(st: std.sys.CStat) -> FullStatus {
+    let s = status_of(st)
+    // `std.sys` has no function for the block size. It is 32 bits, or 64 with a small number in them.
+    let block = st.words[if std.os.linux() { 7 } else { 14 }] & 0xffffffff
+    let all = [s.dev, s.ino, s.mode, s.links, s.uid, s.gid, device(std.sys.stat_rdev(st)), s.size, s.atime, s.atime_ns, s.mtime, s.mtime_ns, s.ctime, s.ctime_ns, block, std.sys.stat_blocks(st)]
+    let raw = Vec.with_capacity<u64>(16)
+    for n in all { raw.push(n.to_u64()) }
     FullStatus { raw }
+}
+
+pub fn stat_full(path: [u8], follow: bool) -> FullStatus needs { Files } fails { std.os.Errno } {
+    full_of(raw_status(path, follow)?)
 }
 
 pub fn stat_fd(fd: i32) -> FullStatus needs { Files } fails { std.os.Errno } {
     if fd < 0 { fail std.os.Errno { code: std.os.EBADF } }
-    let raw: Vec<u64> = Vec.filled(16, 0)
-    let _ = Files.stat_full(b"\0", fd, 1, mut raw)?
-    FullStatus { raw }
+    full_of(raw_fd_status(fd)?)
 }
 
 /// Where a symbolic link points.
@@ -129,15 +138,28 @@ pub fn login_name() -> Vec<u8> needs { Files } {
 
 pub fn ppid() -> i32 needs { Files } { Files.ppid() }
 
-/// In the order `modules.c` numbers them.
-@derive(Copy, Eq, Show, std.arena.Ordinal)
+@derive(Copy, Eq, Show)
 pub enum Id { User, EffectiveUser, Group, EffectiveGroup }
 
-pub fn id(which: Id) -> i64 needs { Files } { Files.id(std.arena.Ordinal.index(which).to_i32()) }
+pub fn id(which: Id) -> i64 needs { Files } {
+    match which {
+        .User => Files.getuid().to_i64(),
+        .EffectiveUser => Files.geteuid().to_i64(),
+        .Group => Files.getgid().to_i64(),
+        .EffectiveGroup => Files.getegid().to_i64(),
+    }
+}
 
 /// Fails with `EINVAL` for a number no id can have, where C would cut it down, perhaps to root's.
 pub fn set_id(which: Id, id: i64) needs { Files } fails { std.os.Errno } {
-    let _ = Files.set_id(std.arena.Ordinal.index(which).to_i32(), id)?
+    if id < 0 || id >= 0xffffffff { fail std.os.Errno { code: std.os.EINVAL } }
+    let n = id.to_u32()
+    let _ = match which {
+        .User => Files.setuid(n)?,
+        .EffectiveUser => Files.seteuid(n)?,
+        .Group => Files.setgid(n)?,
+        .EffectiveGroup => Files.setegid(n)?,
+    }
 }
 
 /// Where `become_user` stopped.
@@ -158,7 +180,7 @@ pub fn seed_random(seed: Option<i64>) needs { Files } {
 }
 
 /// The C library's own sequence, 0 to 32767, so that scripts get what zsh gives them for a seed.
-pub fn next_random() -> i64 needs { Files } { Files.next_random() }
+pub fn next_random() -> i64 needs { Files } { (Files.rand() & 0x7fff).to_i64() }
 
 /// What `$CPUTYPE`, `$MACHTYPE`, `$OSTYPE` and `$VENDOR` say, in the order `modules.c` numbers them.
 @derive(Copy, Eq, Show, std.arena.Ordinal)
@@ -191,9 +213,15 @@ pub fn sys_open(path: [u8], bits: [OpenBit], mode: i32) -> i32 needs { Files } f
 }
 
 /// Moves to `to` from the start (0), the current place (1) or the end (2). Returns the new place.
-pub fn seek_to(fd: i32, to: i64, whence: i32) -> i64 needs { Files } fails { std.os.Errno } { Files.seek_to(fd, to, whence)? }
+pub fn seek_to(fd: i32, to: i64, whence: i32) -> i64 needs { Files } fails { std.os.Errno } {
+    if whence < 0 || whence > 2 { fail std.os.Errno { code: std.os.EINVAL } }
+    Files.lseek(fd, to, whence)?
+}
 
-pub fn close_on_exec(fd: i32, on: bool) needs { Files } fails { std.os.Errno } { let _ = Files.close_on_exec(fd, if on { 1 } else { 0 })? }
+pub fn close_on_exec(fd: i32, on: bool) needs { Files } fails { std.os.Errno } {
+    let flags = Files.fcntl(fd, F_GETFD, 0)?
+    let _ = Files.fcntl(fd, std.os.F_SETFD, if on { flags | std.os.FD_CLOEXEC } else { flags & ~std.os.FD_CLOEXEC })?
+}
 
 @derive(Copy, Eq)
 pub enum Lock { Shared, Exclusive }
@@ -299,16 +327,69 @@ pub fn error_names() -> Vec<Vec<u8>> needs { Files } {
 
 // ---- arithmetic ----
 
-/// One of the C library's functions, by the number that `bzsys_math` in `modules.c` gives it.
-pub fn math_call(which: i32, a: f64, b: f64, n: i64) -> f64 needs { Files } { Files.math(which, a, b, n) }
+/// One of the C library's functions, by its place in `MATH` in `shell/mathfunc.blood`.
+pub fn math_call(which: i32, a: f64, b: f64, n: i64) -> f64 needs { Files } {
+    let whole = n.to_i32()
+    match which {
+        1 => Files.acos(a),
+        2 => Files.acosh(a),
+        3 => Files.asin(a),
+        4 => Files.asinh(a),
+        5 => Files.atan(a),
+        6 => Files.atanh(a),
+        7 => Files.cbrt(a),
+        8 => Files.ceil(a),
+        9 => Files.copysign(a, b),
+        10 => Files.cos(a),
+        11 => Files.cosh(a),
+        12 => Files.erf(a),
+        13 => Files.erfc(a),
+        14 => Files.exp(a),
+        15 => Files.expm1(a),
+        16 => Files.fabs(a),
+        17 => a,
+        18 => Files.floor(a),
+        19 => Files.fmod(a, b),
+        20 => Files.tgamma(a),
+        21 => Files.hypot(a, b),
+        24 => Files.j0(a),
+        25 => Files.j1(a),
+        26 => Files.jn(whole, b),
+        27 => Files.ldexp(a, whole),
+        28 => Files.lgamma(a),
+        29 => Files.log(a),
+        30 => Files.log10(a),
+        31 => Files.log1p(a),
+        32 => Files.log2(a),
+        33 => Files.logb(a),
+        34 => Files.nextafter(a, b),
+        36 => Files.rint(a),
+        37 => Files.scalbn(a, whole),
+        39 => Files.sin(a),
+        40 => Files.sinh(a),
+        41 => Files.sqrt(a),
+        42 => Files.tan(a),
+        43 => Files.tanh(a),
+        44 => Files.y0(a),
+        45 => Files.y1(a),
+        46 => Files.yn(whole, b),
+        47 => Files.atan2(a, b),
+        _ => 0.0,
+    }
+}
 
-pub fn ilogb(a: f64) -> i64 needs { Files } { Files.ilogb(a) }
+pub fn ilogb(a: f64) -> i64 needs { Files } { Files.ilogb(a).to_i64() }
 
 /// The sign of the last gamma function's result.
 pub fn signgam() -> i64 needs { Files } { Files.signgam() }
 
 /// `erand48`: a number from 0 up to 1. `seed` is three 16-bit numbers, which step on.
-pub fn rand48(mut seed: [i64]) -> f64 needs { Files } { Files.rand48(mut seed) }
+pub fn rand48(mut seed: [i64]) -> f64 needs { Files } {
+    let s: [u16; 3] = [seed[0].to_u16(), seed[1].to_u16(), seed[2].to_u16()]
+    let r = Files.erand48(mut s)
+    for i in 0..3 { seed[i] = s[i].to_i64() }
+    r
+}
 
 /// A seed for `rand48` that nobody can guess.
 pub fn fresh_seed() -> Vec<i64> needs { Files } {

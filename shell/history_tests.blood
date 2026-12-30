@@ -5,8 +5,8 @@ test "times of events agree with the C library in any time zone" {
     provide { bzsys.Posix } {
         let at: i64 = 951782401
         for (ours, theirs) in [
-            ("%f.%-m.%Y %H:%M", "%-d.%-m.%Y %H:%M\0"), ("%-m/%f/%Y %H:%M", "%-m/%-d/%Y %H:%M\0"),
-            ("%K|%L|%e|%S|%a", "%-H|%-I|%e|%S|%a\0"),
+            ("%f.%-m.%Y %H:%M", "%-d.%-m.%Y %H:%M"), ("%-m/%f/%Y %H:%M", "%-m/%-d/%Y %H:%M"),
+            ("%K|%L|%e|%S|%a", "%-H|%-I|%e|%S|%a"),
         ] {
             let expected = bzsys.time_text(at, std.bytes.of_str(theirs))
             assert(expected.len() > 0)

@@ -116,8 +116,6 @@ priv struct FileInfo { mode: u32, size: i64, device: u64, inode: u64, user: u32,
 priv fn stat_with(path: [u8], follow: bool) -> Option<FileInfo> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let p = base.tok.unmetafy(path)
     if p.len() == 0 { return .None }
-    for c in p { if c == 0 { return .None } }
-    p.push(0)
     let raw: Vec<i64> = Vec.filled(8, 0)
     if !bzsys.look_at(p, follow, mut raw) { return .None }
     .Some(FileInfo {
@@ -128,8 +126,7 @@ priv fn stat_with(path: [u8], follow: bool) -> Option<FileInfo> needs { bzsys.Po
 
 /// `access`, with its own numbers for the modes.
 priv fn may(path: [u8], mode: i32) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let p = c_string(path) catch { std.os.Errno { .. } => return false }
-    bzsys.may_access(p, mode)
+    bzsys.may_access(base.tok.unmetafy(path), mode)
 }
 
 priv fn stat(path: [u8]) -> Option<FileInfo> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } { stat_with(path, true) }

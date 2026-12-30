@@ -83,8 +83,8 @@ priv fn fix_dir(sh: Shell, path: [u8]) -> (Vec<u8>, bool) needs { bzsys.Posix, b
 
 /// Changes to `path`. With `strict` (`cd -s`), no part of it may be a link. Gives the error, or 0.
 priv fn go(path: [u8], strict: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    if strict { return try { bzsys.chdir_strict(c_string(path)?)?; 0 } catch { std.os.Errno { code } => code } }
-    try { bzsys.chdir(c_string(path)?)?; 0 } catch { std.os.Errno { code } => code }
+    if strict { return try { bzsys.chdir_strict(base.tok.unmetafy(path))?; 0 } catch { std.os.Errno { code } => code } }
+    try { bzsys.chdir(base.tok.unmetafy(path))?; 0 } catch { std.os.Errno { code } => code }
 }
 
 /// Tries `dest` under `under`. Returns where that led. (C: `cd_try_chdir`)

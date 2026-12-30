@@ -1,4 +1,4 @@
-// What zsh/files, zsh/langinfo and zsh/mapfile need; `fileops.c` has the C side. Paths don't end in NUL.
+// What zsh/files, zsh/langinfo and zsh/mapfile need; `fileops.c` has the C side.
 namespace bzsys
 
 /// Opens a directory to start paths from, unless it is a symbolic link. With `strict` no part of the
@@ -8,31 +8,42 @@ pub fn At.enter_real(at: At, path: [u8], strict: bool) -> At needs { Files } fai
 }
 
 pub fn remove_at(at: At, path: [u8], is_dir: bool) needs { Files } fails { std.os.Errno } {
-    let _ = Files.remove_at(at.fd, c_bytes(path)?, if is_dir { 1 } else { 0 })?
+    let _ = Files.unlinkat(base_of(at), c_bytes(path)?, if is_dir { std.os.AT_REMOVEDIR } else { 0 })?
 }
 
 pub fn chmod_at(at: At, path: [u8], mode: i64, follow: bool) needs { Files } fails { std.os.Errno } {
-    let _ = Files.chmod_at(at.fd, c_bytes(path)?, mode, if follow { 1 } else { 0 })?
+    let _ = Files.fchmodat(base_of(at), c_bytes(path)?, c_mode(mode), if follow { 0 } else { std.os.AT_SYMLINK_NOFOLLOW })?
 }
 
 /// -1 for the user or the group leaves it.
 pub fn chown_at(at: At, path: [u8], uid: i64, gid: i64, follow: bool) needs { Files } fails { std.os.Errno } {
-    let _ = Files.chown_at(at.fd, c_bytes(path)?, uid, gid, if follow { 1 } else { 0 })?
+    let _ = Files.fchownat(base_of(at), c_bytes(path)?, c_id(uid), c_id(gid), if follow { 0 } else { std.os.AT_SYMLINK_NOFOLLOW })?
 }
 
 pub fn may_write_at(at: At, path: [u8]) -> bool needs { Files } {
-    try { let _ = Files.may_write_at(at.fd, c_bytes(path)?)?; true } catch { std.os.Errno { .. } => false }
+    try { let _ = Files.faccessat(base_of(at), c_bytes(path)?, 2, 0)?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// Makes a directory with this mode, whatever the umask is.
-pub fn make_dir(path: [u8], mode: i64) needs { Files } fails { std.os.Errno } { let _ = Files.make_dir(c_bytes(path)?, mode)? }
+pub fn make_dir(path: [u8], mode: i64) needs { Files } fails { std.os.Errno } {
+    let p = c_bytes(path)?
+    let old = Files.umask(0)
+    let code = try { Files.mkdir(p, c_mode(mode))? } catch { std.os.Errno { code } => code }
+    let _ = Files.umask(old)
+    if code != 0 { fail std.os.Errno { code } }
+}
 
-/// In the order `bzsys_link_or_move` in `fileops.c` numbers them.
-@derive(Copy, Eq, std.arena.Ordinal)
+@derive(Copy, Eq)
 pub enum Transfer { Rename, Link, Symlink }
 
 pub fn transfer(how: Transfer, old: [u8], to: [u8]) needs { Files } fails { std.os.Errno } {
-    let _ = Files.link_or_move(std.arena.Ordinal.index(how).to_i32(), c_bytes(old)?, c_bytes(to)?)?
+    let a = c_bytes(old)?
+    let b = c_bytes(to)?
+    let _ = match how {
+        .Rename => Files.rename(a, b)?,
+        .Link => Files.link(a, b)?,
+        .Symlink => Files.symlink(a, b)?,
+    }
 }
 
 pub fn sync() needs { Files } { Files.sync() }

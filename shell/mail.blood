@@ -53,10 +53,8 @@ priv fn mail_at(path: [u8]) -> Mail needs { bzsys.Files } fails { std.os.Errno }
 
 /// Every name in a directory. Empty if it can't be read.
 priv fn mail_names(path: [u8]) -> Vec<Vec<u8>> needs { bzsys.Dirs } {
-    let real = path.to_vec()
-    real.push(0)
     let out: Vec<Vec<u8>> = []
-    let d = bzsys.Dir.open(bzsys.At.here(), real) catch { std.os.Errno { .. } => return out }
+    let d = bzsys.Dir.open(bzsys.At.here(), path) catch { std.os.Errno { .. } => return out }
     let buf: Vec<u8> = Vec.filled(65536, 0)
     loop {
         let used = d.read(mut buf) catch { std.os.Errno { .. } => 0 }

@@ -154,42 +154,6 @@ int bzsys_dir_enter(int at, const char *path) {
     return openat(base_fd(at), path, how | O_DIRECTORY | O_CLOEXEC);
 }
 
-/* ---- file status ---- */
-
-/* Laid out as `Status` in dirs.blood. */
-struct bz_status {
-    int64_t dev, ino, mode, links, uid, gid, size;
-    int64_t atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns;
-};
-
-int bzsys_status(int at, const char *path, int follow, struct bz_status *out) {
-    struct stat st;
-    if (fstatat(base_fd(at), path, &st, follow ? 0 : AT_SYMLINK_NOFOLLOW) != 0) return -1;
-    out->dev = (int64_t)st.st_dev;
-    out->ino = (int64_t)st.st_ino;
-    out->mode = (int64_t)st.st_mode;
-    out->links = (int64_t)st.st_nlink;
-    out->uid = (int64_t)st.st_uid;
-    out->gid = (int64_t)st.st_gid;
-    out->size = (int64_t)st.st_size;
-#ifdef __APPLE__
-    const struct timespec a = st.st_atimespec, m = st.st_mtimespec, c = st.st_ctimespec;
-#else
-    const struct timespec a = st.st_atim, m = st.st_mtim, c = st.st_ctim;
-#endif
-    out->atime = (int64_t)a.tv_sec;
-    out->atime_ns = (int64_t)a.tv_nsec;
-    out->mtime = (int64_t)m.tv_sec;
-    out->mtime_ns = (int64_t)m.tv_nsec;
-    out->ctime = (int64_t)c.tv_sec;
-    out->ctime_ns = (int64_t)c.tv_nsec;
-    return 0;
-}
-
-int64_t bzsys_clock(void) {
-    return (int64_t)time(NULL);
-}
-
 /* ---- users ---- */
 
 /* The id of a user, or of a group; -1 if there is none. */
@@ -200,10 +164,6 @@ int64_t bzsys_id_of(const char *name, int group) {
     }
     const struct passwd *p = getpwnam(name);
     return p == NULL ? -1 : (int64_t)p->pw_uid;
-}
-
-int64_t bzsys_own_id(int group) {
-    return group ? (int64_t)getegid() : (int64_t)geteuid();
 }
 
 /* ---- sorting ---- */

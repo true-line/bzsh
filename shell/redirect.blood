@@ -333,7 +333,7 @@ priv fn redirect_into(mut sh: Shell, r: base.ast.Redirect, var: [u8]) -> bool ne
     !sh.failed
 }
 
-/// NUL-terminated real bytes, for the system. The shell's own strings can hold a NUL; C's cannot.
+/// A NUL-terminated argument for a program, in real bytes. The shell's own strings can hold a NUL; C's cannot.
 priv fn c_string(s: [u8]) -> Vec<u8> fails { std.os.Errno } {
     let out = base.tok.unmetafy(s)
     for c in out { if c == 0 { fail std.os.Errno { code: std.os.EINVAL } } }
@@ -342,7 +342,7 @@ priv fn c_string(s: [u8]) -> Vec<u8> fails { std.os.Errno } {
 }
 
 priv fn open(path: [u8], how: bzsys.Open) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
-    bzsys.open(c_string(path)?, how)?
+    bzsys.open(base.tok.unmetafy(path), how)?
 }
 
 /// For `>`. Without `clobber` an empty file may still count as new. (C: `clobber_open`)

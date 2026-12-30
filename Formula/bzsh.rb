@@ -16,6 +16,12 @@ class Bzsh < Formula
   end
 
   def install
+    # `brew upgrade` can build new source with a formula that is a day old.
+    pinned = (buildpath/"workspace.blood").read[/toolchain: "([^"]+)"/, 1]
+    if resource("blood").url.exclude?("/v#{pinned}/")
+      odie "This formula is out of date. Run: brew update && brew upgrade --fetch-HEAD bzsh; brew link bzsh"
+    end
+
     resource("blood").stage do
       blood = Pathname.pwd/"blood"
       # Homebrew's home is in the build folder, where Blood refuses to put its cache.
@@ -31,8 +37,10 @@ class Bzsh < Formula
       To make bzsh your login shell:
         echo #{opt_bin}/bzsh | sudo tee -a /etc/shells
         chsh -s #{opt_bin}/bzsh
-      Use that path, not one with "Cellar" in it: an upgrade removes those, and
-      then new terminals can't start.
+      Use that path. An upgrade removes #{HOMEBREW_PREFIX}/bin/bzsh while it builds,
+      and any path with "Cellar" in it for good, and then new terminals can't start.
+      Update with this, not with `brew reinstall`:
+        brew update && brew upgrade --fetch-HEAD bzsh
 
       Before you uninstall bzsh, switch back:
         chsh -s /bin/zsh

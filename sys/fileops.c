@@ -65,37 +65,6 @@ int bzsys_enter_real(int at, const char *path, int strict) {
     return fd;
 }
 
-int bzsys_remove_at(int at, const char *path, int dir) {
-    return unlinkat(from(at), path, dir ? AT_REMOVEDIR : 0);
-}
-
-int bzsys_chmod_at(int at, const char *path, int64_t mode, int follow) {
-    return fchmodat(from(at), path, (mode_t)mode, follow ? 0 : AT_SYMLINK_NOFOLLOW);
-}
-
-/* An id of -1 stays as it is. */
-int bzsys_chown_at(int at, const char *path, int64_t uid, int64_t gid, int follow) {
-    return fchownat(from(at), path, (uid_t)uid, (gid_t)gid, follow ? 0 : AT_SYMLINK_NOFOLLOW);
-}
-
-int bzsys_may_write_at(int at, const char *path) { return faccessat(from(at), path, W_OK, 0); }
-
-/* Exactly this mode, whatever the umask is. */
-int bzsys_make_dir(const char *path, int64_t mode) {
-    mode_t old = umask(0);
-    int r = mkdir(path, (mode_t)mode), e = errno;
-    umask(old);
-    errno = e;
-    return r;
-}
-
-/* 0 renames, 1 makes a hard link and 2 a symbolic one. */
-int bzsys_link_or_move(int what, const char *old, const char *to) {
-    return what == 0 ? rename(old, to) : what == 1 ? link(old, to) : symlink(old, to);
-}
-
-void bzsys_sync(void) { sync(); }
-
 /* The main group of a user, or -1. */
 int64_t bzsys_main_group(int64_t uid) {
     const struct passwd *p = getpwuid((uid_t)uid);
@@ -121,8 +90,6 @@ int bzsys_open_regular(const char *path, int write, int64_t *size, size_t n) {
     size[0] = (int64_t)st.st_size;
     return fd;
 }
-
-int bzsys_cut_file(int fd, int64_t size) { return ftruncate(fd, (off_t)size); }
 
 /* ---- langinfo ---- */
 

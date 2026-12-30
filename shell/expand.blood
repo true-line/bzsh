@@ -44,8 +44,6 @@ pub fn Shell.utf8(sh: Shell) -> bool { sh.utf8_locale && sh.options.is_on(.Multi
 fn Shell.find_locale(mut sh: Shell) needs { bzsys.Dirs } {
     let sorting = sh.locale_for("LC_COLLATE")
     let letters = sh.locale_for("LC_CTYPE")
-    sorting.push(0)
-    letters.push(0)
     // With a name that the system doesn't know, the locale stays what it was.
     if bzsys.set_locale(sorting, letters) { sh.find_encoding() }
 }

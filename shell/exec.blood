@@ -1298,7 +1298,7 @@ priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, la
         let env: Vec<u8> = if how.clear_env { Vec.new<u8>() } else { environment(sh, own) }
         let shared = env.len()
         for path in candidates(sh, name, how.usual_path, own.get_cloned(b"PATH".to_vec())) {
-            let p = c_string(path)?
+            let p = base.tok.unmetafy(path)
             env.truncate(shared)
             if !how.clear_env { push_place(sh, mut env, name, path) }
             let by_reader = false
@@ -1368,7 +1368,7 @@ priv fn start_program(mut sh: Shell, path: [u8], args: [u8], env: [u8], replaces
 /// What can run a file that the system would not.
 priv enum Launch { Runs { program: Vec<u8>, args: Vec<u8> }, Bad { name: Vec<u8> }, Nothing }
 
-/// Looks at the start of a script. All text here is real bytes, and `path` and `args` end in a NUL.
+/// Looks at the start of a script. All text here is real bytes, and every one of `args` ends in a NUL.
 /// (C: `zexecve`)
 priv fn reader_of(mut sh: Shell, path: [u8], args: [u8], code: i32) -> Launch needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let buf: Vec<u8> = Vec.filled(1024, 0)
@@ -1382,6 +1382,7 @@ priv fn reader_of(mut sh: Shell, path: [u8], args: [u8], code: i32) -> Launch ne
     // The file takes the place of the first argument.
     let rest = std.bytes.find_byte(args, 0, args.len(), 0)
     let after = path.to_vec()
+    after.push(0)
     after.push_bytes(args[std.num.min(rest + 1, args.len())..])
     if n >= 2 && start[..2] == b"#!" {
         let end = std.bytes.find_byte(start, 0, n, '\n')
@@ -1397,11 +1398,10 @@ priv fn reader_of(mut sh: Shell, path: [u8], args: [u8], code: i32) -> Launch ne
             if at_or_0(name, 0) == '/' { return .Bad { name } }
             let found = false
             for place in in_path(sh, base.tok.metafy(name), false, .None) {
-                if !found && bzsys.may_access(c_string(place) catch { std.os.Errno { .. } => { continue } }, 1) { program = base.tok.unmetafy(place); found = true }
+                if !found && bzsys.may_access(base.tok.unmetafy(place), 1) { program = base.tok.unmetafy(place); found = true }
             }
             if !found { return .Bad { name } }
         }
-        program.push(0)
         let all = name
         all.push(0)
         if to < end { all.push_bytes(start[to + 1..end]); all.push(0) }
@@ -1422,7 +1422,7 @@ priv fn reader_of(mut sh: Shell, path: [u8], args: [u8], code: i32) -> Launch ne
     }
     let all = b"sh\0".to_vec()
     all.push_bytes(after)
-    .Runs { program: b"/bin/sh\0".to_vec(), args: all }
+    .Runs { program: b"/bin/sh".to_vec(), args: all }
 }
 
 /// For `printexitvalue`.

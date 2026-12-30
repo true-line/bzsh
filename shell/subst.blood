@@ -120,7 +120,7 @@ priv fn program_output(mut sh: Shell, argv: Vec<Vec<u8>>) -> Option<Vec<u8>> nee
             env.truncate(shared)
             push_place(sh, mut env, argv[0], path)
             // A script whose interpreter is missing is also "not found", but no reason to look further.
-            try { pid = .Some(bzsys.spawn_output(c_string(path)?, args, env, pipe.w)?); break } catch { std.os.Errno { code } => {
+            try { pid = .Some(bzsys.spawn_output(base.tok.unmetafy(path), args, env, pipe.w)?); break } catch { std.os.Errno { code } => {
                 if (code != std.os.ENOENT && code != std.os.ENOTDIR) || file_is_there(path) { break }
             } }
         }

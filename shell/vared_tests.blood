@@ -11,7 +11,7 @@ priv fn vared_on_pty(script: str, mark: str, keys: str) -> str needs { bzsys.Pos
     let side = bzsys.fork(.Same, .None)?
     if side is .Parent { pid } {
         let sh = Shell.new("zsh", base.Options.new(.Zsh))
-        sh.assign("tty", pty.name[..pty.name.len() - 1].to_vec())
+        sh.assign("tty", pty.name.clone())
         sh.assign("TERM", b"dumb".to_vec())
         sh.run(program, false)
         let out = std.text.from_utf8_lossy(text_of(sh, "result"))

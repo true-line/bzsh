@@ -122,7 +122,6 @@ priv fn run_zsocket(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Ve
         if args.len() == 0 { sh.warn_from(name, if flags.has('l') { "-l requires an argument" } else { "zsocket requires an argument" }); return }
         let path = base.tok.unmetafy(args[0])
         done = path.clone()
-        path.push(0)
         let at = bzsys.Address.Path { path }
         if flags.has('l') {
             let .Some(fd) = open_listener(mut sh, name, at, args[0], "socket error: ", wanted) else { return }

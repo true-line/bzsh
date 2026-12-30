@@ -1,27 +1,28 @@
 // Directories, file status, users and sorting order.
 namespace bzsys
 
-/// The raw operations; `dirs.c` has the C side. Paths end in NUL.
+/// The raw operations; `dirs.c` has the C side. Text for `@ptr` ends in NUL.
 pub extern service Dirs {
-    fn dir_open(at: i32, @ptr path: [u8]) -> i64 fails { std.os.Errno } = "bzsys_dir_open";
-    fn dir_read(dir: i64, mut buf: [u8]) -> i64 fails { std.os.Errno } = "bzsys_dir_read";
-    fn dir_close(dir: i64) -> i32 = "bzsys_dir_close";
-    fn dir_enter(at: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_dir_enter";
-    fn chdir_strict(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_chdir_strict";
-    fn dir_leave(fd: i32) -> i32 = "close";
-    fn stat(at: i32, @ptr path: [u8], follow: i32, mut out: Status) -> i32 fails { std.os.Errno } = "bzsys_status";
-    fn clock() -> i64 = "bzsys_clock";
-    fn id_of(@ptr name: [u8], group: i32) -> i64 = "bzsys_id_of";
-    fn own_id(group: i32) -> i64 = "bzsys_own_id";
-    fn collate(@ptr a: [u8], @ptr b: [u8]) -> i32 = "bzsys_collate";
-    fn collate_text(a: [u8], b: [u8]) -> i32 = "bzsys_collate_text";
-    fn collates_bytes() -> i32 = "bzsys_collates_bytes";
-    fn use_locale() -> i32 = "bzsys_use_locale";
-    fn set_locale(@ptr sorting: [u8], @ptr letters: [u8]) -> i32 = "bzsys_set_locale";
+    priv fn dir_open(at: i32, @ptr path: [u8]) -> i64 fails { std.os.Errno } = "bzsys_dir_open";
+    priv fn dir_read(dir: i64, mut buf: [u8]) -> i64 fails { std.os.Errno } = "bzsys_dir_read";
+    priv fn dir_close(dir: i64) -> i32 = "bzsys_dir_close";
+    priv fn dir_enter(at: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_dir_enter";
+    priv fn chdir_strict(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_chdir_strict";
+    priv fn dir_leave(fd: i32) -> i32 = "close";
+    priv fn fstatat(at: i32, @ptr path: [u8], mut out: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
+    priv fn time(out: u64) -> i64 = "time";
+    priv fn id_of(@ptr name: [u8], group: i32) -> i64 = "bzsys_id_of";
+    priv fn geteuid() -> u32 = "geteuid";
+    priv fn getegid() -> u32 = "getegid";
+    priv fn collate(@ptr a: [u8], @ptr b: [u8]) -> i32 = "bzsys_collate";
+    priv fn collate_text(a: [u8], b: [u8]) -> i32 = "bzsys_collate_text";
+    priv fn collates_bytes() -> i32 = "bzsys_collates_bytes";
+    priv fn use_locale() -> i32 = "bzsys_use_locale";
+    priv fn set_locale(@ptr sorting: [u8], @ptr letters: [u8]) -> i32 = "bzsys_set_locale";
 }
 
-/// Changes the current directory, unless a part of `path` is a symbolic link. The path ends in NUL.
-pub fn chdir_strict(path: [u8]) needs { Dirs } fails { std.os.Errno } { let _ = Dirs.chdir_strict(path)? }
+/// Changes the current directory, unless a part of `path` is a symbolic link.
+pub fn chdir_strict(path: [u8]) needs { Dirs } fails { std.os.Errno } { let _ = Dirs.chdir_strict(c_bytes(path)?)? }
 
 /// Where relative paths start: the current directory, or one from `enter`.
 @derive(Copy, Eq, Show)
@@ -29,9 +30,11 @@ pub struct At { priv fd: i32 = -1 }
 
 pub fn At.here() -> At { At {} }
 
+priv fn base_of(at: At) -> i32 { if at.fd < 0 { std.os.AT_FDCWD } else { at.fd } }
+
 /// Opens a directory to start paths from. The caller must `leave` it.
 pub fn At.enter(at: At, path: [u8]) -> At needs { Dirs } fails { std.os.Errno } {
-    At { fd: Dirs.dir_enter(at.fd, path)? }
+    At { fd: Dirs.dir_enter(at.fd, c_bytes(path)?)? }
 }
 
 pub fn At.leave(at: At) needs { Dirs } {
@@ -51,7 +54,6 @@ pub enum Kind {
 }
 
 /// A file's status. Times are seconds since 1970, with nanoseconds apart.
-@repr(C)
 @derive(Eq, Show)
 pub struct Status {
     pub dev: i64 = 0
@@ -67,6 +69,32 @@ pub struct Status {
     pub mtime_ns: i64 = 0
     pub ctime: i64 = 0
     pub ctime_ns: i64 = 0
+}
+
+/// macOS has 32-bit device numbers with a sign.
+priv fn device(n: u64) -> i64 {
+    if std.os.macos() && n >= 0x80000000 { n.to_i64() - 0x100000000 } else { n.to_i64() }
+}
+
+priv fn status_of(st: std.sys.CStat) -> Status {
+    let a = std.sys.stat_atime(st)
+    let m = std.sys.stat_mtime(st)
+    let c = std.sys.stat_ctime(st)
+    Status {
+        dev: device(std.sys.stat_dev(st)),
+        ino: std.sys.stat_ino(st).to_i64(),
+        mode: std.sys.stat_mode(st).to_i64(),
+        links: std.sys.stat_nlink(st).to_i64(),
+        uid: std.sys.stat_uid(st).to_i64(),
+        gid: std.sys.stat_gid(st).to_i64(),
+        size: std.sys.stat_size(st),
+        atime: a.sec,
+        atime_ns: a.nsec,
+        mtime: m.sec,
+        mtime_ns: m.nsec,
+        ctime: c.sec,
+        ctime_ns: c.nsec,
+    }
 }
 
 /// The file type bits have the same values on macOS and Linux.
@@ -86,19 +114,19 @@ pub fn Status.kind(s: Status) -> Kind {
 /// The lower twelve bits of the mode: set-id, sticky and the permissions.
 pub fn Status.perms(s: Status) -> i64 { s.mode & 0xfff }
 
-/// `path` ends in NUL. With `follow`, a link gives what it points to.
+/// With `follow`, a link gives what it points to.
 pub fn status(at: At, path: [u8], follow: bool) -> Status needs { Dirs } fails { std.os.Errno } {
-    let out = Status {}
-    let _ = Dirs.stat(at.fd, path, if follow { 1 } else { 0 }, mut out)?
-    out
+    let st = std.sys.zero_stat()
+    let _ = Dirs.fstatat(base_of(at), c_bytes(path)?, mut st, if follow { 0 } else { std.os.AT_SYMLINK_NOFOLLOW })?
+    status_of(st)
 }
 
 @derive(Copy, Eq, Show)
 pub struct Dir { priv handle: i64 }
 
-/// The caller must `close` it. `path` ends in NUL.
+/// The caller must `close` it.
 pub fn Dir.open(at: At, path: [u8]) -> Dir needs { Dirs } fails { std.os.Errno } {
-    Dir { handle: Dirs.dir_open(at.fd, path)? }
+    Dir { handle: Dirs.dir_open(at.fd, c_bytes(path)?)? }
 }
 
 pub fn Dir.close(d: Dir) needs { Dirs } { let _ = Dirs.dir_close(d.handle) }
@@ -140,22 +168,25 @@ pub fn Entries.next(mut e: Entries, buf: [u8], used: u64) -> Option<Entry> {
 }
 
 /// Seconds since 1970.
-pub fn clock() -> i64 needs { Dirs } { Dirs.clock() }
+pub fn clock() -> i64 needs { Dirs } { Dirs.time(0) }
 
-/// `name` ends in NUL.
-pub fn user_id(name: [u8]) -> Option<i64> needs { Dirs } { found(Dirs.id_of(name, 0)) }
+pub fn user_id(name: [u8]) -> Option<i64> needs { Dirs } { found(Dirs.id_of(until_nul(name), 0)) }
 
-pub fn group_id(name: [u8]) -> Option<i64> needs { Dirs } { found(Dirs.id_of(name, 1)) }
+pub fn group_id(name: [u8]) -> Option<i64> needs { Dirs } { found(Dirs.id_of(until_nul(name), 1)) }
 
 priv fn found(id: i64) -> Option<i64> { if id < 0 { .None } else { .Some(id) } }
 
 /// The effective user of this process.
-pub fn own_user() -> i64 needs { Dirs } { Dirs.own_id(0) }
+pub fn own_user() -> i64 needs { Dirs } { Dirs.geteuid().to_i64() }
 
-pub fn own_group() -> i64 needs { Dirs } { Dirs.own_id(1) }
+pub fn own_group() -> i64 needs { Dirs } { Dirs.getegid().to_i64() }
 
-/// Compares two strings in the locale's order. Both end in NUL.
-pub fn collate(a: [u8], b: [u8]) -> std.Ordering needs { Dirs } { Dirs.collate(a, b).cmp(0) }
+/// Compares two strings in the locale's order. It is quicker if both end in NUL, because C can take
+/// them as they are.
+pub fn collate(a: [u8], b: [u8]) -> std.Ordering needs { Dirs } {
+    if a.len() == 0 || b.len() == 0 || a[a.len() - 1] != 0 || b[b.len() - 1] != 0 { return collate_text(a, b) }
+    Dirs.collate(a, b).cmp(0)
+}
 
 /// The same for text that has no NUL at its end.
 pub fn collate_text(a: [u8], b: [u8]) -> std.Ordering needs { Dirs } { Dirs.collate_text(a, b).cmp(0) }
@@ -166,6 +197,6 @@ pub fn collates_bytes() -> bool needs { Dirs } { Dirs.collates_bytes() == 1 }
 /// Takes the locale from the environment. Until then the order is that of the bytes.
 pub fn use_locale() needs { Dirs } { let _ = Dirs.use_locale() }
 
-/// Changes the order of strings and what counts as a letter. Both names end in NUL. False if the
+/// Changes the order of strings and what counts as a letter. False if the
 /// system doesn't know the second one.
-pub fn set_locale(sorting: [u8], letters: [u8]) -> bool needs { Dirs } { Dirs.set_locale(sorting, letters) == 0 }
+pub fn set_locale(sorting: [u8], letters: [u8]) -> bool needs { Dirs } { Dirs.set_locale(until_nul(sorting), until_nul(letters)) == 0 }

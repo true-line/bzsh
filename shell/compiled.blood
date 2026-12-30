@@ -87,7 +87,7 @@ priv fn open_compiled(path: [u8]) -> (i32, Header) needs { bzsys.Posix, bzsys.Fi
     let .Some(info) = stat(path) else { return (-1, .CannotOpen) }
     // Opening a pipe would wait for a writer.
     if info.mode & KIND != 0x8000 { return (-1, .Invalid) }
-    let fd = try { bzsys.open(c_string(path)?, .Read)? } catch { std.os.Errno { .. } => return (-1, .CannotOpen) }
+    let fd = try { bzsys.open(base.tok.unmetafy(path), .Read)? } catch { std.os.Errno { .. } => return (-1, .CannotOpen) }
     let h = read_header(fd, std.num.max(info.size, 0).to_u64())
     if h is .Good { .. } { return (fd, move h) }
     close_quietly(fd)
@@ -134,7 +134,7 @@ priv fn from_compiled(mut sh: Shell, path: [u8], name: [u8], load: bool) -> Opti
     let out: Option<Compiled> = .None
     if place is .Some((start, size, style)) {
         if !load { out = .Some(Compiled { program: .None, style }) } else {
-            if fd < 0 { fd = try { bzsys.open(c_string(path)?, .Read)? } catch { std.os.Errno { .. } => return .None } }
+            if fd < 0 { fd = try { bzsys.open(base.tok.unmetafy(path), .Read)? } catch { std.os.Errno { .. } => return .None } }
             let bytes: Vec<u8> = []
             let there = try { bzsys.seek(fd, start.to_i64())?; true } catch { std.os.Errno { .. } => false }
             if there && read_up_to(fd, mut bytes, size) {

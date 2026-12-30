@@ -928,7 +928,7 @@ priv fn list_ftp_facts(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>, remote: bo
             try {
                 let s = if args.len() == 0 { bzsys.stat_fd(0)? } else { bzsys.stat_full(base.tok.unmetafy(args[i]), true)? }
                 size = s.get(.Size).to_i64()
-                time = bzsys.time_text_in(s.get(.Mtime).to_i64(), true, b"%Y%m%d%H%M%S\0", 30)
+                time = bzsys.time_text_in(s.get(.Mtime).to_i64(), true, b"%Y%m%d%H%M%S", 30)
             } catch { std.os.Errno { .. } => { problem = 1 } }
         }
         if problem == 2 { result = 2; break }
