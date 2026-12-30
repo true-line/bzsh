@@ -21,14 +21,14 @@ priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' }
 @inline
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
-/// Copies characters to `word` up to the next that is not in `plain`, and says how many.
+/// Copies characters to `word` up to `end` or the next that is not in `plain`, and says how many.
 @inline
-priv fn Parser.copy_run(mut p: Parser, plain: [bool; 256]) -> u64 {
+priv fn Parser.copy_run(mut p: Parser, plain: [bool; 256], end: u8) -> u64 {
     if p.m.stop { return 0 }
     let from = p.pos
     let at = from
     let n = p.buf.len()
-    while at < n && plain[p.buf[at].to_u64()] { at += 1 }
+    while at < n && plain[p.buf[at].to_u64()] && p.buf[at] != end { at += 1 }
     if at == from { return 0 }
     p.word.push_bytes(p.buf.view_of()[from..at])
     if p.m.raw > 0 { p.raw.push_bytes(p.buf.view_of()[from..at]) }
@@ -672,7 +672,7 @@ fn Parser.word_from<N: Names>(mut p: Parser, names: N, first: u8, sub: bool) -> 
         }
         p.word.push(c)
         if start > 0 { start -= 1 }
-        let n = p.copy_run(PLAIN)
+        let n = p.copy_run(PLAIN, 0)
         if n > 0 {
             only_blanks = false
             start = if start > n { start - n } else { 0 }
@@ -776,7 +776,7 @@ priv fn Parser.single_quoted(mut p: Parser, sub: bool) -> u8 {
     p.word.push(base.tok.SNULL)
     p.open.push(.Quote)
     while true {
-        let _ = p.copy_run(QUOTED_PLAIN)
+        let _ = p.copy_run(QUOTED_PLAIN, 0)
         let c = p.get()
         while c != '\'' && !p.m.stop {
             if dollar && c == '\\' {
@@ -789,7 +789,7 @@ priv fn Parser.single_quoted(mut p: Parser, sub: bool) -> u8 {
                 p.word.truncate(last)
             }
             p.word.push(c)
-            let _ = p.copy_run(QUOTED_PLAIN)
+            let _ = p.copy_run(QUOTED_PLAIN, 0)
             c = p.get()
         }
         if c != '\'' || p.m.stop {
@@ -821,7 +821,7 @@ priv fn Parser.backquoted(mut p: Parser, sub: bool) -> u8 {
             if !sub && p.opts.csh_quotes && c == '\n' { break }
             p.word.push(c)
         }
-        let _ = p.copy_run(QUOTED_PLAIN)
+        let _ = p.copy_run(QUOTED_PLAIN, 0)
         c = p.get()
     }
     p.close()
@@ -846,7 +846,7 @@ priv fn Parser.quoted_inner<N: Names>(mut p: Parser, names: N, end: u8, sub: boo
     let bad: u8 = 0
     let math = end == ')' || end == ']' || p.m.in_for > 0
     let depth = p.open.len()
-    let _ = p.copy_run(QUOTED_PLAIN)
+    let _ = p.copy_run(QUOTED_PLAIN, end)
     let c = p.get()
     while (c != end || braces > 0 || (math && (parens > 0 || bracks > 0)) || tick > 0) && !p.m.stop {
         let counts = !math || braces == 0
@@ -866,7 +866,7 @@ priv fn Parser.quoted_inner<N: Names>(mut p: Parser, names: N, end: u8, sub: boo
                         continue
                     }
                 } else if sub || !p.opts.csh_quotes || end != '"' {
-                    let _ = p.copy_run(QUOTED_PLAIN)
+                    let _ = p.copy_run(QUOTED_PLAIN, end)
                     c = p.get()
                     continue
                 }
@@ -952,7 +952,7 @@ priv fn Parser.quoted_inner<N: Names>(mut p: Parser, names: N, end: u8, sub: boo
         }
         if bad != 0 || p.m.stop { break }
         p.word.push(c)
-        let _ = p.copy_run(QUOTED_PLAIN)
+        let _ = p.copy_run(QUOTED_PLAIN, end)
         c = p.get()
     }
     p.open.truncate(depth)

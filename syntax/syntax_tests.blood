@@ -161,3 +161,18 @@ test "arguments of test" {
     assert asked(["a", "b"]) == "parse error: condition expected: a"
     assert asked(["a", "b", "c"]) == "condition expected: b"
 }
+
+/// The part of `s` before `end`, or `-` if it isn't there.
+priv fn before(s: str, end: u8) -> str {
+    let found = subscript(std.bytes.of_str(s), false, end, NoNames {}, zsh())
+    if found is .Some(x) { std.text.from_utf8_lossy(base.tok.untokenize(x.text)) } else { "-" }
+}
+
+test "a subscript may end at any character" {
+    assert before("1:3", ':') == "1"
+    assert before("ab,c", ',') == "ab"
+    assert before("a[b:c]", ':') == "a[b"
+    assert before("$${x:-1}:3", ':') == "$${x:-1}"
+    assert before("a[1]]", ']') == "a[1]"
+    assert before("123", ':') == "-"
+}
