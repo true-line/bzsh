@@ -28,7 +28,8 @@ brew tap true-line/bzsh https://github.com/true-line/bzsh
 brew install --HEAD true-line/bzsh/bzsh
 ```
 
-This builds from source. `brew upgrade --fetch-HEAD bzsh` updates it; open sessions go on working.
+This builds from source. `brew update && brew upgrade --fetch-HEAD bzsh` updates it; open sessions go
+on working. If a build fails, `brew link bzsh` puts `/opt/homebrew/bin/bzsh` back.
 CI also keeps the program of each run as `bzsh-macos-arm64`.
 
 To make it your login shell, use the path that works during an upgrade. Homebrew removes
@@ -39,7 +40,7 @@ echo /opt/homebrew/opt/bzsh/bin/bzsh | sudo tee -a /etc/shells
 chsh -s /opt/homebrew/opt/bzsh/bin/bzsh
 ```
 
-Update with `brew upgrade`, not `brew reinstall`, which removes both paths while it builds.
+Don't update it with `brew reinstall`, which removes both paths while it builds.
 
 Before you uninstall it, switch back with `chsh -s /bin/zsh`.
 
