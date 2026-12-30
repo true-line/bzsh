@@ -466,7 +466,21 @@ priv fn run_coproc(mut sh: Shell, p: base.ast.Pipeline) needs { bzsys.Posix, bzs
     try {
         let from = bzsys.pipe()?
         let to = bzsys.pipe()?
-        match sh.fork(false)? {
+        let outer = sh.jobs.this
+        let monitor = sh.options.is_on(.Monitor)
+        let .Some(n) = sh.jobs.begin() else {
+            for fd in [from.r, from.w, to.r, to.w] { close_quietly(fd) }
+            sh.fail_with(jobs.TABLE_FULL)
+            return
+        }
+        let began = bzsys.clock_us()
+        let side = sh.fork_into(if monitor { .New } else { .Same }, false) catch { std.os.Errno { code } => {
+            for fd in [from.r, from.w, to.r, to.w] { close_quietly(fd) }
+            sh.drop_job(n, outer)
+            sh.fork_failed(code)
+            return
+        } }
+        match side {
             .Child => {
                 close_quietly(from.r)
                 close_quietly(to.w)
@@ -481,8 +495,7 @@ priv fn run_coproc(mut sh: Shell, p: base.ast.Pipeline) needs { bzsys.Posix, bzs
                 close_quietly(to.r)
                 close_quietly(from.w)
                 sh.coproc = .Some(Coproc { r: from.r, w: to.w })
-                sh.last_background = pid
-                sh.status = 0
+                sh.join_background(n, pid, base.ast.Chain { first: move plain, rest: [] }, began, outer)
             },
         }
     } catch { std.os.Errno { code } => { sh.fork_failed(code) } }

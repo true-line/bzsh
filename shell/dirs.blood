@@ -247,6 +247,8 @@ priv fn run_cd(mut sh: Shell, b: Builtin, name: [u8], flags: format.Flags, args:
         }
     }
     sh.dirs = move stack
+    // `jobs -d` and `fg` tell where a job was started.
+    sh.jobs.note_dir(sh.pwd)
     sh.old_pwd = std.mem.replace(mut sh.pwd, move next)
     show_pwd(mut sh)
     let interactive = sh.options.is_on(.Interactive)

@@ -1,0 +1,257 @@
+/// Words split on spaces, `|` separates commands, and `&` at the end starts a background job.
+namespace jobcheck
+
+priv const TTY: i32 = 0
+
+priv struct Shell {
+    jobs: jobs.Table
+    options: base.Options
+    mode: bzsys.TtyMode
+    status: i32
+    last: i32
+    pipe: Vec<i32>
+}
+
+priv fn say(s: [u8]) needs { bzsys.Posix } { let _ = try { bzsys.write_all(1, s)?; true } catch { std.os.Errno { .. } => false } }
+
+priv fn complain(s: [u8]) needs { bzsys.Posix } {
+    say(b"zsh: ")
+    say(s)
+    say(b"\n")
+}
+
+/// Does what the table asks for.
+priv fn apply(mut sh: Shell, move out: jobs.Outcome) needs { bzsys.Posix, bzsys.Files } {
+    for piece in out.out {
+        match piece {
+            .Text { text } => { say(text) },
+            .Dir { path } => { say(path) },
+            .Ended { .. } => {},
+        }
+    }
+    for w in out.warnings { complain(w) }
+    if out.status is .Some(s) { sh.status = s }
+    if out.last is .Some(s) { sh.last = s }
+    if out.pipe is .Some(p) { sh.pipe = p.each.clone() }
+    if out.adopt_mode { sh.mode = bzsys.save_mode(TTY) catch { std.os.Errno { .. } => sh.mode.clone() } }
+    if out.stop is .Signal { signo } { sh.status = 128 + signo }
+}
+
+/// Takes in what happened to children. With `block`, waits for something to happen first.
+priv fn reap(mut sh: Shell, block: bool) -> bool needs { bzsys.Posix, bzsys.Files } {
+    let got = bzsys.reap(-1, block) catch { std.os.Errno { code } => { return code == std.os.EINTR } }
+    let .Some(c) = got else { return false }
+    let out = jobs.Outcome {}
+    sh.jobs.take(c, sh.options, b"/", mut out)
+    apply(mut sh, move out)
+    true
+}
+
+priv fn wait_for(mut sh: Shell, n: u64) needs { bzsys.Posix, bzsys.Files } {
+    let out = jobs.Outcome {}
+    sh.jobs.start_wait(n, sh.options, b"/", mut out)
+    apply(mut sh, move out)
+    while sh.jobs.is_busy(n, sh.options) {
+        if !reap(mut sh, true) { break }
+        let next = jobs.Outcome {}
+        let over = sh.jobs.waited(n, sh.options, b"/", mut next)
+        apply(mut sh, move next)
+        if over { break }
+    }
+}
+
+priv fn words(s: str) -> Vec<str> { [w.clone() for w in s.split(" ") if w.len() > 0] }
+
+priv fn path_of(name: str) -> str needs { bzsys.Posix } {
+    for dir in ["/bin", "/usr/bin"] { if bzsys.is_executable("$dir/$name") { return "$dir/$name" } }
+    name.clone()
+}
+
+priv fn launch(mut sh: Shell, line: str) needs { bzsys.Posix, bzsys.Files } fails { std.os.Errno } {
+    let back = line.ends_with(" &")
+    let command = line[0..line.len() - (if back { 2 } else { 0 })].clone()
+    let parts = command.split(" | ")
+    let .Some(n) = sh.jobs.begin() else { complain(std.bytes.of_str(jobs.TABLE_FULL)); return }
+    let input: Option<i32> = .None
+    let leader: i32 = 0
+    for i in 0..parts.len() {
+        let argv = words(parts[i])
+        let redirects: Vec<bzsys.Redirect> = []
+        if input is .Some(fd) { redirects.push(bzsys.Redirect { from: fd, to: 0 }) }
+        let next: Option<bzsys.Pipe> = if i + 1 < parts.len() { .Some(bzsys.pipe()?) } else { .None }
+        if next is .Some(p) { redirects.push(bzsys.Redirect { from: p.w, to: 1 }) }
+        let group: bzsys.Group = if leader == 0 { .New } else { .Join { pgid: leader } }
+        let began = bzsys.clock_us()
+        let foreground: Option<i32> = if back { .None } else { .Some(TTY) }
+        let pid = bzsys.spawn(bzsys.Spawn { path: path_of(argv[0]), argv, redirects, group, foreground })?
+        if leader == 0 { leader = pid }
+        sh.jobs.add(n, pid, std.bytes.of_str(parts[i]), began, if back { .None } else { .Some(leader) })
+        if input is .Some(fd) { bzsys.close(fd)? }
+        input = .None
+        if next is .Some(p) {
+            bzsys.close(p.w)?
+            input = .Some(p.r)
+        }
+    }
+    if back {
+        let out = jobs.Outcome {}
+        sh.jobs.send_back(sh.options, mut out)
+        apply(mut sh, move out)
+        sh.status = 0
+        return
+    }
+    wait_for(mut sh, n)
+    sh.jobs.this = .None
+}
+
+/// Runs `jobs`, `fg`, `bg`, `disown`, `wait` or `kill` on one job, or on the usual ones.
+priv fn job_command(mut sh: Shell, argv: Vec<str>) needs { bzsys.Posix, bzsys.Files } {
+    while reap(mut sh, false) {}
+    let name = argv[0]
+    if !sh.options.is_on(.Notify) { report(mut sh) }
+    sh.jobs.settle_current()
+    let how = jobs.How { when: .Listing }
+    let at: u64 = 1
+    let signo: i32 = 15
+    let keep: [bool; 2] = [false, false]
+    while at < argv.len() && argv[at].starts_with("-") {
+        let o = argv[at]
+        if name == "kill" { signo = bzsys.signal_number(std.bytes.of_str(o[1..])) ?? 0 }
+        else if o == "-l" { how.format = .Long }
+        else if o == "-p" { how.format = .Group }
+        else if o == "-d" { how.dirs = true }
+        else if o == "-r" { keep[0] = true }
+        else if o == "-s" { keep[1] = true }
+        at += 1
+    }
+    let numbers: Vec<u64> = []
+    if at < argv.len() {
+        while at < argv.len() {
+            let found: Option<u64> = try { .Some(sh.jobs.find(std.bytes.of_str(argv[at]), sh.options)?) } catch {
+                jobs.NoJob { message } => {
+                    complain_as(name, message)
+                    sh.status = if name == "kill" { 1 } else { 127 }
+                    .None
+                },
+            }
+            let .Some(n) = found else { return }
+            numbers.push(n)
+            at += 1
+        }
+    } else if name == "jobs" || name == "wait" {
+        for n in sh.jobs.listed(sh.options) {
+            let .Some(j) = sh.jobs.look(n) else { continue }
+            if keep[0] == keep[1] || keep[1] == j.stopped { numbers.push(n) }
+        }
+    } else {
+        let .Some(n) = sh.jobs.current_job() else {
+            complain_as(name, b"no current job")
+            sh.status = 1
+            return
+        }
+        numbers.push(n)
+    }
+    sh.status = 0
+    for n in numbers {
+        let out = jobs.Outcome {}
+        match name {
+            "jobs" => { let _ = sh.jobs.print(n, how, sh.options, b"/", mut out) },
+            "disown" => {
+                sh.jobs.disown(n, sh.options, mut out)
+                for w in move std.mem.take(mut out.warnings) { complain_as(name, w) }
+            },
+            "kill" => {
+                let stopped = if sh.jobs.look(n) is .Some(j) { j.stopped } else { false }
+                let _ = sh.jobs.signal(n, signo, sh.options)
+                if stopped && signo != 9 && signo != (bzsys.signal_number(b"CONT") ?? 0) {
+                    let _ = sh.jobs.signal(n, bzsys.signal_number(b"CONT") ?? 0, sh.options)
+                }
+            },
+            "wait" => { wait_for(mut sh, n) },
+            _ => {
+                let front = name == "fg"
+                let ok = try { let _ = sh.jobs.resume(n, front, sh.options, b"/", mut out)?; true } catch { jobs.AlreadyRunning {} => false }
+                apply(mut sh, move out)
+                if !ok {
+                    complain_as(name, b"job already in background")
+                    sh.status = 1
+                    return
+                }
+                if front {
+                    wait_for(mut sh, n)
+                    sh.jobs.this = .None
+                    sh.status = sh.last
+                }
+                continue
+            },
+        }
+        apply(mut sh, move out)
+    }
+}
+
+priv fn complain_as(name: str, message: [u8]) needs { bzsys.Posix } {
+    if message.len == 0 { return }
+    let m = std.bytes.of_str("$name: ")
+    m.push_bytes(message)
+    complain(m)
+}
+
+priv fn report(mut sh: Shell) needs { bzsys.Posix, bzsys.Files } {
+    let out = jobs.Outcome {}
+    sh.jobs.report(sh.options, b"/", mut out)
+    apply(mut sh, move out)
+}
+
+priv fn run(mut sh: Shell, line: str) needs { bzsys.Posix, bzsys.Files } fails { std.os.Errno } {
+    let argv = words(line)
+    match argv[0] {
+        "jobs" | "fg" | "bg" | "disown" | "wait" | "kill" => { job_command(mut sh, argv) },
+        "pipestatus" => { say(std.bytes.of_str("${std.text.join([std.text.show(s) for s in sh.pipe], " ")}\n")) },
+        "setopt" => {
+            for a in argv {
+                if base.Setting.from_name(std.bytes.of_str(a)) is .Some(s) { sh.options.set(s.opt, s.on) }
+            }
+            sh.status = 0
+        },
+        _ => { launch(mut sh, line)? },
+    }
+}
+
+priv fn shell() -> u8 needs { bzsys.Posix, bzsys.Files } fails { std.os.Errno } {
+    let me = bzsys.take_terminal(TTY)?
+    let o = base.Options.new(.Zsh)
+    for x in [base.Opt.Monitor, .Interactive, .ShinStdin] { o.set(x, true) }
+    let sh = Shell { jobs: jobs.Table.new(me, .Some(TTY)), options: move o, mode: bzsys.save_mode(TTY)?, status: 0, last: 0, pipe: [] }
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    while true {
+        while reap(mut sh, false) {}
+        report(mut sh)
+        bzsys.restore_mode(TTY, sh.mode)?
+        say(std.bytes.of_str("[${sh.status}]> "))
+        let n = bzsys.read(TTY, mut buf) catch { std.os.Errno { code } => {
+            if code != std.os.EINTR { return 1 }
+            say(b"\n")
+            continue
+        } }
+        if n == 0 { return 0 }
+        let line = std.text.from_utf8_slice(buf.view_of()[0..n]) catch { std.Malformed { .. } => { say(b"not UTF-8\n"); continue } }
+        if words(line.trim()).len() == 0 { continue }
+        if line.trim() == "exit" {
+            let out = jobs.Outcome {}
+            sh.jobs.hang_up(false, sh.options, mut out)
+            apply(mut sh, move out)
+            return 0
+        }
+        run(mut sh, line.trim())?
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bzsys.Posix, bzsys.Files } {
+        try { shell()? } catch { std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("jobcheck: errno $code")
+            1
+        } }
+    }
+}
