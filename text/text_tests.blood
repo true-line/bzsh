@@ -73,6 +73,9 @@ priv fn seen(s: str) -> str { one(visible(base.tok.metafy(s), plain(), zsh())) }
 test "making characters visible" {
     assert seen("a\tb\n\u{1}\u{7f}\u{0}") == "a\\tb\\n^A^?^@"
     assert seen("é\u{200b}\u{85}中") == "é\\u200b\\M-^E中"
+    // Whether a character can be shown depends on the locale, not on `multibyte`.
+    assert one(visible("é", plain(), with(.Multibyte, false))) == "é"
+    assert one(quote_value("é", plain(), with(.Multibyte, false))) == "é"
     assert one(visible(base.tok.metafy([0xc3, 'a', 0xe4, 0xb8]), plain(), zsh())) == "\\M-Ca\\M-d\\M-8"
 }
 
