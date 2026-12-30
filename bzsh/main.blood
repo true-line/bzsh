@@ -1,0 +1,20 @@
+namespace bzshmain
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let args: Vec<Vec<u8>> = [std.sys.Env.arg0_bytes().map({ move b => b.view_of().to_vec() }) ?? b"zsh".to_vec()]
+        let i: u64 = 0
+        while std.sys.Env.arg_bytes(i) is .Some(a) {
+            args.push(a.view_of().to_vec())
+            i += 1
+        }
+        let env: Vec<Vec<u8>> = []
+        for v in std.sys.Env.vars_bytes() {
+            let entry = v.key.view_of().to_vec()
+            entry.push('=')
+            entry.push_bytes(v.value.view_of())
+            env.push(move entry)
+        }
+        (shell.main(args, env) & 255).to_u8()
+    }
+}

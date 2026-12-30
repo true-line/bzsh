@@ -20,6 +20,12 @@ pub extern service Posix {
     fn setpgid(pid: i32, pgid: i32) -> i32 fails { std.os.Errno } = "setpgid";
     fn kill(pid: i32, signo: i32) -> i32 fails { std.os.Errno } = "kill";
     fn access(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "access";
+    fn look_at(@ptr path: [u8], follow: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_look_at";
+    fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_chdir";
+    fn ready(fd: i32, ms: i64) -> i32 = "bzsys_ready";
+    fn umask(mask: i32) -> i32 = "bzsys_umask";
+    fn euid() -> u32 = "bzsys_euid";
+    fn egid() -> u32 = "bzsys_egid";
 
     fn signo(tag: i32) -> i32 fails { std.os.Errno } = "bzsys_signo";
     fn signal(tag: i32, action: i32) -> i32 fails { std.os.Errno } = "bzsys_signal";
@@ -42,6 +48,11 @@ pub extern service Posix {
     fn tty_save(tty: i32, mut buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_save";
     fn tty_restore(tty: i32, buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_restore";
     fn tty_raw(tty: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_raw";
+    fn local_now(mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_local_now";
+    fn time_text(seconds: i64, @ptr format: [u8], mut buf: [u8]) -> i64 = "bzsys_time_text";
+    fn host_name(mut buf: [u8]) -> i64 = "bzsys_host_name";
+    fn user_name(mut buf: [u8]) -> i64 = "bzsys_user_name";
+    fn tty_name(mut buf: [u8]) -> i64 = "bzsys_tty_name";
     fn tty_size(tty: i32, mut rows: i32, mut cols: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_size";
 }
 
@@ -216,6 +227,31 @@ pub fn poll_child(target: i32) -> Option<Waited> needs { Posix } fails { std.os.
 pub fn is_executable(path: str) -> bool needs { Posix } {
     try { let _ = Posix.access(c_path(path)?, 1)?; true } catch { std.os.Errno { .. } => false }
 }
+
+/// `access` on a path that ends in NUL.
+pub fn may_access(path: [u8], mode: i32) -> bool needs { Posix } {
+    try { let _ = Posix.access(path, mode)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Fills in mode, size, device, inode, user, group, and the times of the last change and the last use
+/// in nanoseconds. The path ends in NUL.
+pub fn look_at(path: [u8], follow: bool, mut out: [i64]) -> bool needs { Posix } {
+    try { let _ = Posix.look_at(path, if follow { 1 } else { 0 }, mut out)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// The path ends in NUL.
+pub fn chdir(path: [u8]) needs { Posix } fails { std.os.Errno } { let _ = Posix.chdir(path)? }
+
+/// Waits until `fd` has something to read or is at its end, for at most `ms` milliseconds; -1 waits
+/// for ever. False if the time ran out.
+pub fn ready(fd: i32, ms: i64) -> bool needs { Posix } { Posix.ready(fd, ms) > 0 }
+
+/// Sets the mask for new files and returns the old one.
+pub fn umask(mask: i32) -> i32 needs { Posix } { Posix.umask(mask) }
+
+/// The effective user and group.
+pub fn user() -> u32 needs { Posix } { Posix.euid() }
+pub fn group() -> u32 needs { Posix } { Posix.egid() }
 
 // ---- signals ----
 
@@ -413,4 +449,43 @@ pub fn tty_size(tty: i32) -> TtySize needs { Posix } fails { std.os.Errno } {
     let cols: i32 = 0
     let _ = Posix.tty_size(tty, mut rows, mut cols)?
     TtySize { rows, cols }
+}
+
+// ---- what prompts show ----
+
+/// The local time: seconds since 1970, nanoseconds, year, month from 0, day, hour, minute, second,
+/// and weekday from 0 for Sunday.
+pub fn local_now(mut out: [i64]) -> bool needs { Posix } {
+    try { let _ = Posix.local_now(mut out)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// `strftime` for a local time. The format ends in NUL.
+pub fn time_text(seconds: i64, format: [u8]) -> Vec<u8> needs { Posix } {
+    let buf: Vec<u8> = Vec.filled(1024, 0)
+    let n = Posix.time_text(seconds, format, mut buf)
+    buf.truncate(n.to_u64())
+    buf
+}
+
+pub fn host_name() -> Vec<u8> needs { Posix } {
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let n = Posix.host_name(mut buf)
+    buf.truncate(n.to_u64())
+    buf
+}
+
+/// The name of the real user, or nothing.
+pub fn user_name() -> Vec<u8> needs { Posix } {
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let n = Posix.user_name(mut buf)
+    buf.truncate(n.to_u64())
+    buf
+}
+
+/// The path of the terminal on standard input, output or error, or nothing.
+pub fn tty_name() -> Vec<u8> needs { Posix } {
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let n = Posix.tty_name(mut buf)
+    buf.truncate(n.to_u64())
+    buf
 }

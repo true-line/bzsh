@@ -19,13 +19,22 @@ priv fn is_printable(c: u32) -> bool {
     c >= 0xa0 && c != 0x2028 && c != 0x2029 && c & 0xfffe != 0xfffe && !(c >= 0xfdd0 && c <= 0xfdef)
 }
 
+/// Which bytes `push_nice` may leave as they are.
+@derive(Copy)
+pub struct Visible {
+    /// Whole characters, in a UTF-8 locale.
+    pub utf8: bool,
+    /// `printeightbit`
+    pub eight_bit: bool,
+}
+
 /// Appends `s` as it looks in an error message, with control characters made visible.
-priv fn push_nice(mut out: Vec<u8>, s: [u8], utf8: bool, eight_bit: bool) {
+pub fn push_nice(mut out: Vec<u8>, s: [u8], plain: Visible) {
     let i: u64 = 0
     while i < s.len() {
-        let ch = char_at(s, i, utf8)
+        let ch = char_at(s, i, plain.utf8)
         let shown = if ch.code is .Some(c) { is_printable(c) } else { false }
-        if shown || (eight_bit && s[i] >= 128) {
+        if shown || (plain.eight_bit && s[i] >= 128) {
             out.push_bytes(s[i..i + ch.len])
         } else if ch.code is .Some(c) && c >= 0x10000 {
             out.push_bytes("\\U")

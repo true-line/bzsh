@@ -9,6 +9,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -21,6 +23,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <crt_externs.h>
@@ -487,5 +490,99 @@ int bzsys_tty_size(int tty, int *rows, int *cols) {
     if (ioctl(tty, TIOCGWINSZ, &ws) != 0) return -1;
     *rows = ws.ws_row;
     *cols = ws.ws_col;
+    return 0;
+}
+
+#ifdef __APPLE__
+#define MTIME(sb) ((sb).st_mtimespec)
+#define ATIME(sb) ((sb).st_atimespec)
+#else
+#define MTIME(sb) ((sb).st_mtim)
+#define ATIME(sb) ((sb).st_atim)
+#endif
+
+/* See `look_at` in bzsys.blood for the order. */
+int bzsys_look_at(const char *path, int follow, int64_t *out, size_t n) {
+    struct stat sb;
+    if (n < 8) {
+        errno = EINVAL;
+        return -1;
+    }
+    if ((follow ? stat(path, &sb) : lstat(path, &sb)) != 0) return -1;
+    out[0] = (int64_t)sb.st_mode;
+    out[1] = (int64_t)sb.st_size;
+    out[2] = (int64_t)sb.st_dev;
+    out[3] = (int64_t)sb.st_ino;
+    out[4] = (int64_t)sb.st_uid;
+    out[5] = (int64_t)sb.st_gid;
+    out[6] = (int64_t)MTIME(sb).tv_sec * 1000000000 + MTIME(sb).tv_nsec;
+    out[7] = (int64_t)ATIME(sb).tv_sec * 1000000000 + ATIME(sb).tv_nsec;
+    return 0;
+}
+
+uint32_t bzsys_euid(void) { return (uint32_t)geteuid(); }
+uint32_t bzsys_egid(void) { return (uint32_t)getegid(); }
+
+int bzsys_chdir(const char *path) { return chdir(path); }
+int bzsys_umask(int mask) { return (int)umask((mode_t)mask); }
+
+int bzsys_ready(int fd, int64_t ms) {
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    return poll(&p, 1, ms < 0 ? -1 : ms > INT32_MAX ? INT32_MAX : (int)ms);
+}
+
+int bzsys_local_now(int64_t *out, size_t n) {
+    struct timespec ts;
+    struct tm tm;
+    if (n < 9) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return -1;
+    tzset();
+    if (!localtime_r(&ts.tv_sec, &tm)) return -1;
+    out[0] = (int64_t)ts.tv_sec;
+    out[1] = (int64_t)ts.tv_nsec;
+    out[2] = (int64_t)tm.tm_year + 1900;
+    out[3] = tm.tm_mon;
+    out[4] = tm.tm_mday;
+    out[5] = tm.tm_hour;
+    out[6] = tm.tm_min;
+    out[7] = tm.tm_sec;
+    out[8] = tm.tm_wday;
+    return 0;
+}
+
+int64_t bzsys_time_text(int64_t seconds, const char *format, char *buf, size_t len) {
+    time_t t = (time_t)seconds;
+    struct tm tm;
+    if (len == 0 || !localtime_r(&t, &tm)) return 0;
+    return (int64_t)strftime(buf, len, format, &tm);
+}
+
+/* The next three give the length, 0 if there is no answer. */
+static int64_t bz_copy(char *buf, size_t len, const char *s) {
+    size_t n = s ? strlen(s) : 0;
+    if (n > len) n = 0;
+    if (n) memcpy(buf, s, n);
+    return (int64_t)n;
+}
+
+int64_t bzsys_host_name(char *buf, size_t len) {
+    if (len == 0 || gethostname(buf, len) != 0) return 0;
+    buf[len - 1] = 0;
+    return (int64_t)strlen(buf);
+}
+
+int64_t bzsys_user_name(char *buf, size_t len) {
+    struct passwd *p = getpwuid(getuid());
+    return bz_copy(buf, len, p ? p->pw_name : NULL);
+}
+
+int64_t bzsys_tty_name(char *buf, size_t len) {
+    for (int fd = 0; fd < 3; fd++) {
+        const char *name = isatty(fd) ? ttyname(fd) : NULL;
+        if (name) return bz_copy(buf, len, name);
+    }
     return 0;
 }

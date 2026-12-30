@@ -110,8 +110,7 @@ priv fn refusal(setting: Setting, before: str, what: [u8], after: str) -> Refuse
     let m = std.bytes.of_str(before)
     // C stops at a NUL.
     let end = what.find_byte(0, what.len(), 0)
-    push_nice(mut m, what[..end], setting.utf8 && setting.options.is_on(.Multibyte),
-        setting.options.is_on(.PrintEightBit))
+    push_nice(mut m, what[..end], .{ utf8: setting.utf8 && setting.options.is_on(.Multibyte), eight_bit: setting.options.is_on(.PrintEightBit) })
     m.push_bytes(after)
     Refused { message: base.tok.metafy(m) }
 }
