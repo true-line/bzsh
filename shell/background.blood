@@ -60,6 +60,8 @@ priv fn start_behind(mut sh: Shell, p: base.ast.Pipeline, how: Behind, timed: bo
             break
         } }
     }
+    // From now on a subshell shows its own jobs.
+    sh.jobs.forget_saved()
     let out = jobs.Outcome {}
     if how.disown { let _ = sh.jobs.delete(job, true, sh.options, mut out) } else { sh.jobs.send_back(sh.options, mut out) }
     if !sh.failed { sh.status = 0 }

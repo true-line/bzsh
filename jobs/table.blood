@@ -416,10 +416,10 @@ pub fn Table.delete(mut t: Table, n: u64, disown: bool, o: base.Options, mut out
 }
 
 /// In a new subshell: the jobs belong to the shell outside. With `monitor` they can still be listed.
-pub fn Table.enter_subshell(mut t: Table, o: base.Options) {
+pub fn Table.enter_subshell(mut t: Table, o: base.Options, in_place: bool) {
     // The subshell itself takes the first number, so its own background jobs start at 2.
     let jobs = std.mem.replace(mut t.jobs, [Job {}, Job { used: true }])
-    t.in_subshell = true
+    if !in_place { t.in_subshell = true }
     if o.is_on(.PosixJobs) {
         t.saved = .None
     } else if o.is_on(.Monitor) && jobs.len() > 1 {

@@ -163,6 +163,9 @@ pub fn Table.adopt(mut t: Table, n: u64, shell: i32, move text: Vec<u8>, began: 
     let _ = t.print(n, How { when: .Now, format: Format.usual(o) }, o, dir, mut out)
     // `print` only did this for the sub-job.
     t.jobs[n].changed = false
+    // The forked shell stopped itself. Only a subshell, which has no sub-jobs, shows this.
+    let last = t.jobs[n].procs.len() - 1
+    t.jobs[n].procs[last].state = .Stopped { signo: number(.Stop) }
 }
 
 /// Moves on a job whose sub-job changed. True if it is stopped. (`handle_sub`)

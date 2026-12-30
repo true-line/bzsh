@@ -348,7 +348,7 @@ fn Shell.fork_into(mut sh: Shell, group: bzsys.Group, tty: Option<i32>, keep_tra
         sh.inherit_traps(keep_traps)
         sh.subshell = sh.subshell + 1
         sh.fork_level = sh.params.level()
-        sh.jobs.enter_subshell(sh.options)
+        sh.jobs.enter_subshell(sh.options, false)
         sh.options.set(.Monitor, false)
     }
     side
@@ -570,6 +570,7 @@ priv fn run_subshell(mut sh: Shell, body: base.ast.List, last: bool) needs { bzs
     if last && sh.subshell > 0 && sh.traps.count == 0 {
         sh.subshell = sh.subshell + 1
         if in_tail { sh.specials.tail = sh.subshell }
+        sh.jobs.enter_subshell(sh.options, true)
         run_list(mut sh, body, true)
         sh.exiting = true
         return
@@ -581,6 +582,8 @@ priv fn run_subshell(mut sh: Shell, body: base.ast.List, last: bool) needs { bzs
     match side {
         .Child => {
             sh.loops = 0
+            // zsh runs it without a fork, so its jobs are marked as current and previous.
+            if last { sh.jobs.in_subshell = false }
             if in_tail { sh.specials.tail = sh.subshell }
             run_list(mut sh, body, true)
             sh.leave_child(true)
