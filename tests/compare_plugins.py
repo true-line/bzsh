@@ -96,7 +96,7 @@ def picture(screen):
 
 
 def session(shell, top, plugins, steps, more):
-    home = tempfile.mkdtemp(prefix="plugins.")
+    home = os.path.realpath(tempfile.mkdtemp(prefix="plugins."))
     install_nodes(home)
     with open(home + "/.zshrc", "w") as rc:
         rc.write("PS1='%% '\nHISTFILE=~/.h HISTSIZE=100 SAVEHIST=100\n")
