@@ -116,7 +116,7 @@ priv fn add_specials(mut params: Params, o: base.Options) {
         } catch { Refused { .. } => false }
     }
     let _ = try { params.set_scalar("PATH", b"/bin:/usr/bin:/usr/ucb:/usr/local/bin".to_vec())?; true } catch { Refused { .. } => false }
-    for (name, value) in [("HISTSIZE", DEFAULT_HISTSIZE), ("SAVEHIST", 0i64)] {
+    for (name, value) in [("HISTSIZE", DEFAULT_HISTSIZE), ("SAVEHIST", 0i64), ("FUNCNEST", MAX_DEPTH)] {
         let attrs = Attrs { special: true, restricted: true }
         let _ = try { params.declare(std.bytes.of_str(name), .Int { value }, attrs, true)?; true } catch { Refused { .. } => false }
     }
@@ -728,7 +728,7 @@ priv fn run_repeat(mut sh: Shell, count: [u8], body: base.ast.List) needs { bzsy
 // ---- functions ----
 
 /// The default `FUNCNEST`: 500 in zsh's own build, 700 in Apple's.
-pub const MAX_DEPTH: u32 = 700
+pub const MAX_DEPTH: i64 = 700
 
 priv fn run_function_def(mut sh: Shell, def: base.ast.Function) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if def.names.len() == 0 {
@@ -767,7 +767,9 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
     let old_loops = sh.loops
     let old_options = sh.options.clone()
     sh.params.enter()
-    if sh.params.level() > MAX_DEPTH {
+    let most: i64 = if sh.params.get("FUNCNEST") is .Some(p) && p.data is .Int { value } { value } else { MAX_DEPTH }
+    // Where C would crash, running out of stack gives the same message.
+    if (most >= 0 && sh.params.level().to_i64() > most) || bzsys.stack_is_low() {
         sh.fail_with("maximum nested function level reached; increase FUNCNEST?")
         sh.status = 1
     } else {

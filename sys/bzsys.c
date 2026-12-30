@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -518,6 +519,27 @@ int bzsys_look_at(const char *path, int follow, int64_t *out, size_t n) {
     out[6] = (int64_t)MTIME(sb).tv_sec * 1000000000 + MTIME(sb).tv_nsec;
     out[7] = (int64_t)ATIME(sb).tv_sec * 1000000000 + ATIME(sb).tv_nsec;
     return 0;
+}
+
+/* How many bytes of stack this thread has left, or -1 if the system doesn't say. */
+int64_t bzsys_stack_left(void) {
+    static _Thread_local uintptr_t lowest;
+    if (lowest == 0) {
+#ifdef __APPLE__
+        pthread_t self = pthread_self();
+        lowest = (uintptr_t)pthread_get_stackaddr_np(self) - pthread_get_stacksize_np(self);
+#else
+        pthread_attr_t attr;
+        void *addr = NULL;
+        size_t size = 0;
+        if (pthread_getattr_np(pthread_self(), &attr) != 0) return -1;
+        if (pthread_attr_getstack(&attr, &addr, &size) == 0) lowest = (uintptr_t)addr;
+        pthread_attr_destroy(&attr);
+#endif
+        if (lowest == 0) return -1;
+    }
+    uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+    return here > lowest ? (int64_t)(here - lowest) : 0;
 }
 
 uint32_t bzsys_euid(void) { return (uint32_t)geteuid(); }
