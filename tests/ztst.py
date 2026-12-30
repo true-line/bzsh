@@ -221,7 +221,7 @@ def run_file(path, args):
             try:  # leftovers from a test, or everything after a timeout
                 os.killpg(p.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
-                pass
+                pass  # nothing was left; macOS reports a zombie-only group as EPERM
             p.wait()
         io = work / "io"
         if (io / "skip").exists():
