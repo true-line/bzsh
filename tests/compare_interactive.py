@@ -61,6 +61,8 @@ CASES = {
     "status after typing": ([b"(exit 3)\r", b"ls \t\t", b"d", C, b"\x15echo $?\r"], FILES + MENU + "MENUMODE=interactive\n"),
     "status after a stopped list": ([(9, 50), b"(exit 3)\r", b"ls \t\t", C, b"\x15echo $?\r", b"(exit 3)\r", b"ls \t\t", b" ", C, b"\x15echo $?\r"], MANY + "zmodload zsh/complist; LISTPROMPT='%l'\n"),
     "status after a question": ([b"(exit 3)\r", b"ls \t\t", C, b"\x15echo $?\r"], MANY + "LISTMAX=3\n"),
+    # The second compinit reads what the first one wrote. Without its list of functions Tab does nothing.
+    "compinit from its dump": ([b"whence -w _main_complete\r", b"ls d\t"], FILES + COMPINIT + "compdump; unfunction -m '_*'; autoload -Uz compinit; compinit -u"),
     "select in color": ([b"ls \t\t", RIGHT, DOWN, b"\r"], FILES + MENU + "ZLS_COLORS='di=34:ma=41;33:fi=32'\n"),
     "select with functions": ([b"ls \t\t", RIGHT, DOWN, b"\r", b"\r", b"kill -\t\t", DOWN, b"\r", C, (8, 40), b"kill -\t", b"y", b"\t", DOWN, b"\x07", C], FILES + COMPINIT + "zmodload zsh/complist; zstyle ':completion:*' menu select; zstyle ':completion:*' group-name ''; zstyle ':completion:*:descriptions' format '%B%d%b'\n" + MENU),
     "select and change group": ([b"typeset -\t\t", b"\x19", b"\x11", b"\r", C, b"wh\t\t", b"\x19", b"\x19", b"\x11", b"\r"], COMPINIT + "zstyle ':completion:*' menu select; zstyle ':completion:*' group-name ''; zstyle ':completion:*:descriptions' format '%d'\n" + MENU),
