@@ -339,6 +339,11 @@ priv fn store_part(mut sh: Shell, target: [u8], name: [u8], move new: New, appen
     let got = fetch(mut sh, target, mut at, 1, Want { assigning: true }, false)
     if sh.failed { fail quietly() }
     let .Some(v) = move got else { fail refuse("not an identifier: ", target, "") }
+    store_at(mut sh, name, move kind, v, move new, append)?
+}
+
+/// Stores into the part of `name` that `v` covers.
+priv fn store_at(mut sh: Shell, name: [u8], move kind: Old, v: Lookup, move new: New, append: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { Refused } {
     let ksh = sh.options.is_on(.KshArrays)
     let adding = append
     match move new {

@@ -22,7 +22,32 @@ impl math.Shell for Shell {
 
 /// Which part of a parameter an expression names: all of it, or one element. The name isn't kept,
 /// because `math` gives it again with every request.
-priv struct Place { at: Option<Index> }
+priv struct Place {
+    at: Option<Index>,
+    /// Set instead when the subscript needs more than a number or a key: flags, a range, part of a
+    /// string, or `ksharrays`.
+    look: Option<Lookup> = .None,
+}
+
+/// Whether the bare `name` stands for the first element of a list.
+priv fn is_ksh_list(sh: Shell, name: [u8]) -> bool {
+    sh.options.is_on(.KshArrays) && sh.params.find(name) is .Some(p) && p.data is .Array { .. } | .Hash { .. }
+}
+
+/// Whether the subscript of `name` is more than an index of an array or a key.
+priv fn is_involved(sh: Shell, base_name: [u8], inside: [u8]) -> bool {
+    if sh.options.is_on(.KshArrays) || inside.len() == 0 || inside[0] == '(' { return true }
+    if inside.len() == 1 && (inside[0] == '@' || inside[0] == '*') { return true }
+    match sh.params.find(base_name) {
+        .Some(p) => match p.data {
+            .Hash { .. } => return false,
+            .Array { .. } => {},
+            _ => return p.is_set,
+        },
+        .None => if sh.modules.stubs.len() > 0 || base_name == b"argv" || base_name == b"@" || base_name == b"*" { return true },
+    }
+    std.bytes.find_byte(inside, 0, inside.len(), ',') < inside.len()
+}
 
 /// `name[subscript]` without the subscript.
 priv fn base_of(name: [u8]) -> [u8] from { name } {
@@ -65,22 +90,40 @@ priv fn resolve(mut sh: Shell, name: [u8]) -> Place needs { bzsys.Posix, bzsys.F
         .Some(p) => { if p.attrs.live { sh.freshen(base_name) } },
         .None => { if sh.load_param(base_name) { sh.freshen(base_name) } },
     }
-    if open == name.len() { return Place { at: .None } }
+    if open == name.len() {
+        if !is_ksh_list(sh, name) { return Place { at: .None } }
+        let from: u64 = 0
+        return Place { at: .None, look: fetch(mut sh, name, mut from, 0, .{}, false) }
+    }
     let inside = name[open + 1..name.len() - 1]
+    if is_involved(sh, base_name, inside) {
+        let from: u64 = 0
+        let look = fetch(mut sh, name, mut from, 1, .{}, false)
+        if sh.failed { fail math.Error { message: [] } }
+        return Place { at: .None, look: move look }
+    }
     let is_hash = match sh.params.find(base_name) {
         .Some(p) => p.data is .Hash { .. },
         .None => false,
     }
     if is_hash { return Place { at: .Some(.Key { key: inside.to_vec() }) } }
-    if inside.len() > 0 && inside[0] == '(' { fail bad("not ported yet: subscript flags") }
-    if sh.options.is_on(.KshArrays) { fail bad("not ported yet: ksharrays") }
     let (n, end) = math.eval_arg<Place, Shell>(mut sh, inside, { mut sh, move ask, name => answer(mut sh, move ask, name)? })?
-    if end != inside.len() { fail bad("not ported yet: subscript ranges") }
+    if end != inside.len() { fail bad("bad subscript") }
     Place { at: .Some(.At { n }) }
 }
 
 /// The number a parameter holds. Text is an expression of its own.
 priv fn read_place(mut sh: Shell, name: [u8], p: Place) -> Option<math.Number> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { math.Error } {
+    if p.look is .Some(v) {
+        if v.unset && !v.element && !v.inverse { return .None }
+        // A number has no characters to pick from here.
+        if sh.params.get(v.name) is .Some(q) && !v.element && !v.args {
+            if q.data is .Int { value } { return .Some(.Int { value }) }
+            if q.data is .Float { value, .. } { return .Some(.Float { value }) }
+        }
+        return .Some(evaluate(mut sh, look_text(sh, v))?)
+    }
+    if base_of(name).len() < name.len() && p.at is .None { return .None }
     let text: Vec<u8> = match sh.params.get(base_of(name)) {
         .None => {
             if p.at is .Some(_) { return .None }
@@ -106,6 +149,14 @@ priv fn read_place(mut sh: Shell, name: [u8], p: Place) -> Option<math.Number> n
     .Some(evaluate(mut sh, text)?)
 }
 
+/// The text an involved place holds; a list gives its elements with spaces between.
+priv fn look_text(sh: Shell, v: Lookup) -> Vec<u8> {
+    if !v.list { return str_value(sh, v) }
+    let out: Vec<u8> = []
+    for item in arr_value(sh, v) { if out.len() > 0 { out.push(' ') }; out.push_bytes(item) }
+    out
+}
+
 /// How integers print under the options now.
 fn Shell.int_style(sh: Shell, group: i32) -> IntStyle {
     IntStyle { c_bases: sh.options.is_on(.CBases), octal_zeroes: sh.options.is_on(.OctalZeroes), group: std.num.max(group, 0).to_u32() }
@@ -117,6 +168,12 @@ priv fn write_place(mut sh: Shell, name: [u8], p: Place, n: math.Number) -> math
     let posix = sh.options.is_on(.PosixIdentifiers)
     let last_base = sh.math.base
     let is_new = p.at is .None && sh.params.get(name) is .None
+    if p.look is .Some(v) {
+        let old = old_kind(sh, base_of(name))
+        let _ = try { store_at(mut sh, base_of(name), move old, v, .Text { text: number_text(n, radix, style) }, false)?; true }
+            catch { Refused { message } => { fail math.Error { message: message.clone() } } }
+        return .Other
+    }
     let kind = try {
         match p.at {
             .Some(at) => { sh.params.set_element(base_of(name), at, number_text(n, radix, style))?; .Other },
@@ -143,6 +200,14 @@ priv fn answer(mut sh: Shell, move ask: math.Ask<Place>, name: [u8]) -> math.Ans
             .Done
         },
         .Assign { value } => {
+            let open = base_of(name).len()
+            // Storing works out the subscript itself.
+            if if open < name.len() { is_involved(sh, name[..open], name[open + 1..name.len() - 1]) } else { is_ksh_list(sh, name) } {
+                let text = number_text(value, sh.math.radix, sh.int_style(sh.math.group))
+                sh.store(name, .Text { text: move text }, false)
+                if sh.failed { fail math.Error { message: [] } }
+                return .Assigned { kind: .Other }
+            }
             let place = resolve(mut sh, name)?
             let kind = write_place(mut sh, name, place, value)?
             sh.wrote(base_of(name))
@@ -150,6 +215,7 @@ priv fn answer(mut sh: Shell, move ask: math.Ask<Place>, name: [u8]) -> math.Ans
         },
         .Text => {
             let place = resolve(mut sh, name)?
+            if place.look is .Some(v) { return .Text { text: look_text(sh, v) } }
             match sh.params.get(base_of(name)) {
                 .Some(q) => match place.at {
                     .Some(at) => .Text { text: q.element(at) ?? [] },

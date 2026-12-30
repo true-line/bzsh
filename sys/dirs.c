@@ -249,3 +249,10 @@ int bzsys_collates_bytes(void) {
 int bzsys_use_locale(void) {
     return setlocale(LC_ALL, "") == NULL ? -1 : 0;
 }
+
+/* Changes how strings sort and what counts as a letter. A name the system doesn't know changes nothing. */
+int bzsys_set_locale(const char *sorting, const char *letters) {
+    const char *a = setlocale(LC_COLLATE, sorting);
+    const char *b = setlocale(LC_CTYPE, letters);
+    return a == NULL || b == NULL ? -1 : 0;
+}

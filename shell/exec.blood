@@ -1103,7 +1103,7 @@ priv fn assign_for_now(mut sh: Shell, assigns: Vec<base.ast.Assign>) -> Vec<Befo
     out
 }
 
-priv fn undo_assigns(mut sh: Shell, move saved: Vec<Before>) {
+priv fn undo_assigns(mut sh: Shell, move saved: Vec<Before>) needs { bzsys.Dirs } {
     for b in move saved {
         let Before { name, old } = move b
         sh.params.put_back(name, move old)
@@ -1155,10 +1155,36 @@ priv fn push_env(mut out: Vec<u8>, name: [u8], text: [u8]) {
 /// Runs an external program, or becomes it when `last`.
 priv fn run_program(mut sh: Shell, assigns: Vec<base.ast.Assign>, argv: Vec<Vec<u8>>, last: bool, how: How, trace_to: i32)
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let name = argv[0]
     check_hash(mut sh)
     let own = own_values(mut sh, assigns)
     if sh.failed { sh.trace_end(trace_to); sh.status = 1; return }
+    let changes_user = false
+    for a in assigns { if is_identity(a.name) { changes_user = true } }
+    if !changes_user { launch(mut sh, own, argv, last, how, trace_to); return }
+    // `UID=1 program`: only the program runs as that user, and if that fails it doesn't run at all.
+    if !last {
+        let .Some(job) = sh.need_job() else { return }
+        let place = sh.front_place(job)
+        let began = bzsys.clock_us()
+        match sh.fork_into(place.group, place.tty, false) catch { std.os.Errno { code } => { sh.fork_failed(code); return } } {
+            .Child => {},
+            .Parent { pid } => { sh.run_front(job, pid, began, place); return },
+        }
+    }
+    for a in assigns { if is_identity(a.name) && !sh.failed { sh.assign(a.name.clone(), own.get_cloned(a.name.clone()) ?? []) } }
+    if sh.failed { sh.status = 1; sh.exiting = true } else { launch(mut sh, own, argv, true, how, trace_to) }
+    if !last { sh.leave_child(true) }
+}
+
+/// Assigning to one of these changes who the shell runs as.
+priv fn is_identity(name: [u8]) -> bool {
+    name == b"UID" || name == b"EUID" || name == b"GID" || name == b"EGID" || name == b"USERNAME"
+}
+
+/// The rest of `run_program`: finds the program and starts it.
+priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, last: bool, how: How, trace_to: i32)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let name = argv[0]
     if sh.traces() {
         sh.trace_start()
         for i in 0..argv.len() { if i > 0 { sh.trace_text(b" ") }; sh.trace_quoted(argv[i]) }

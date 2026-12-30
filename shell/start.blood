@@ -27,7 +27,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     sh.options.set(.ShinStdin, true)
     add_defaults(mut sh)
     for e in env { import(mut sh, e) }
-    sh.find_locale()
+    sh.find_encoding()
     bzsys.use_locale()
     sh.options.set(.HashDirs, false)
     start_pwd(mut sh)
