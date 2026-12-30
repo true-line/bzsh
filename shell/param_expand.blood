@@ -244,6 +244,7 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
         place = .None
         args_hack = v.args && !(v.name.len() > 0 && is_digit(v.name[0]))
         w.list = if !v.list { 0 } else if v.at { -1 } else { 1 }
+        v.dressed = true
         if v.index_only { w.text = v.name.clone(); w.list = 0 } else if v.list { w.items = arr_value(sh, v) } else {
             if is_array(sh, v) && !v.inverse && !has_item(sh, v) { unset = 1 }
             if unset == 0 { w.text = str_value(sh, v) }

@@ -8,6 +8,8 @@ priv struct Start {
     script: Option<Vec<u8>>,
     /// Standard input was asked for with `-s`, or there was nothing else to run.
     stdin: bool,
+    /// What this program was called as.
+    program: Vec<u8>,
 }
 
 /// Runs the shell as a program: `args` is the command line, with the program's name first, and
@@ -163,7 +165,7 @@ priv fn read_command_line(mut sh: Shell, args: Vec<Vec<u8>>) -> Option<Start> ne
         }
         at += 1
     }
-    let start = Start { command: .None, script: .None, stdin }
+    let start = Start { command: .None, script: .None, stdin, program: if args.len() > 0 { args[0].clone() } else { b"zsh".to_vec() } }
     if wants_command {
         if at >= args.len() { return bad_start(mut sh, "string expected after -c", [], "") }
         start.command = .Some(args[at].clone())
@@ -238,7 +240,7 @@ priv fn run_start(mut sh: Shell, start: Start) needs { bzsys.Posix, bzsys.Files,
         sh.options.set(.ShinStdin, false)
         let text = read_script(mut sh, mut path) catch { std.os.Errno { .. } => {
             // This message starts with the program's own path.
-            let shown = std.mem.replace(mut sh.name, sh.arg0.clone())
+            let shown = std.mem.replace(mut sh.name, start.program.clone())
             sh.warn(joined("can't open input file: ", path))
             sh.name = move shown
             sh.status = 127

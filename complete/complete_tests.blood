@@ -86,17 +86,11 @@ priv fn Shell.reply(mut w: Shell, ask: Ask) -> Answer {
 
 /// Sets up the function for the word at the cursor.
 priv fn Typing.enter(mut t: Typing, e: Env) {
-    let s = t.line.text.view_of()
-    let from = t.line.cursor
-    let to = from
-    while from > 0 && s[from - 1] != ' ' { from -= 1 }
-    while to < s.len() && s[to] != ' ' { to += 1 }
-    let all = words(std.text.from_utf8_lossy(s))
-    let at: u64 = 0
-    for w in words(std.text.from_utf8_lossy(s[..from])) { let _ = w; at += 1 }
-    let w = Word { text: s[from..to].to_vec(), at: t.line.cursor - from, from, to, words: move all, word_at: at }
-    let line = t.line.clone()
-    t.c.begin(w, .Complete, line, line, 100, e)
+    let old = t.line.clone()
+    if find_word(old, b"", false, syntax.NoNames {}, e) is .Some(f) {
+        t.line = f.line.clone()
+        t.c.begin(f.word, .Complete, f.line, old, 100, e)
+    }
 }
 
 priv fn call(mut c: Completion, mut w: Shell, argv: [Vec<u8>], e: Env) {
@@ -298,4 +292,118 @@ test "files get a slash or a space" {
     assert completed("ls d", .None, ["compadd -f - dir"]) == "ls dir/^"
     assert completed("ls f", .None, ["compadd -f - file"]) == "ls file ^"
     assert completed("ls n", .None, ["compadd -f - none"]) == "ls none^"
+}
+
+/// The word at the `|`: what is before and after the cursor, the words, and where it is.
+priv fn found(line: str) -> str {
+    let l = std.bytes.of_str(line)
+    let at = std.bytes.find_byte(l, 0, l.len(), '|')
+    let all = l[..at].to_vec()
+    all.push_bytes(l[at + 1..])
+    let set = settings()
+    let .Some(f) = find_word(Line { text: move all, cursor: at }, b"", false, syntax.NoNames {}, set.env()) else { return "nothing" }
+    let w: view Word = f.word
+    let out: Vec<u8> = b"[".to_vec()
+    out.push_bytes(base.tok.untokenize(w.text[..w.at]))
+    out.push('|')
+    out.push_bytes(base.tok.untokenize(w.text[w.at..]))
+    out.push(']')
+    for x in w.words {
+        out.push(' ')
+        out.push_bytes(base.tok.untokenize(x))
+    }
+    out.push_str(match w.place {
+        .Nothing => "", .Command => " command", .Math => " math", .Condition => " condition", .Assignment => " value",
+        .Parameters => " name",
+    })
+    if w.in_subscript { out.push_str(" subscript") }
+    if w.redirect is .Some(r) {
+        out.push(' ')
+        out.push_bytes(r)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+test "finding the word at the cursor" {
+    assert found("ls fo|o") == "[fo|o] ls foo"
+    assert found("ls |") == "[|] ls "
+    assert found("a; l|") == "[l|] l command"
+    assert found("ls $$(cat fo| >x") == "[fo|] cat fo"
+    assert found("ls >a| b") == "[a|] ls a b >"
+    assert found("ls 2>fo|") == "[fo|] ls fo 2>"
+    assert found("[[ a = b|") == "[b|] [[ a = b condition"
+    assert found("for x in a b|") == "[b|] for x in a b"
+    assert found("typeset a=foo|") == "[foo|] typeset a=foo value"
+    assert found("a=fo|o") == "[fo|o] a=foo value"
+    assert found("a=(x yy|") == "[yy|] x yy value"
+    assert found("ls a[fo|") == "[fo|] ls a[fo math subscript"
+    assert found("ls $$((a+b|") == "[a+b|] ls $$((a+b math"
+    assert found("repeat 3 ls|") == "[ls|] ls command"
+}
+
+priv fn find(line: str, e: Env) -> Option<Found> {
+    find_word(Line { text: std.bytes.of_str(line), cursor: line.len() }, b"", false, syntax.NoNames {}, e)
+}
+
+test "quotes and braces around the word" {
+    let set = settings()
+    let e = set.env()
+    let .Some(f) = find("ls 'a b", e) else { fail std.NotFound {} }
+    assert f.word.quote == .Some(.Single) && f.word.text == b"a b" && f.word.open_quote == b"'"
+    assert f.line.text == b"ls a b"
+    let .Some(g) = find("ls x{a,b", e) else { fail std.NotFound {} }
+    assert g.word.text == b"xb" && g.word.before.len() == 1 && g.word.before[0].at == 1
+    assert g.word.before[0].text == b"{a,"
+    // A backslash and newline aren't part of the word. zsh is wrong about the cursor here.
+    let .Some(h) = find("ls a\\\nbc", e) else { fail std.NotFound {} }
+    assert h.word.text == b"abc" && h.word.at == 3 && h.line.cursor == 6
+}
+
+test "commas in a brace are quoted" {
+    assert completed("ls {x,f", .None, ["compadd - foo,bar"]) == "ls {x,foo\\,bar,^"
+    assert completed("ls f", .None, ["compadd - foo,bar"]) == "ls foo,bar ^"
+}
+
+/// The parameters after `compset -q`.
+priv fn split(line: str) -> str {
+    let t = typing(line, .None, [])
+    let set = settings()
+    let e = set.env()
+    t.enter(e)
+    t.run("compset -q", e)
+    let v: view Vars = t.c.vars
+    let out: Vec<u8> = []
+    for x in v.words {
+        out.push_bytes(x)
+        out.push('|')
+    }
+    out.push_str("${v.current}|")
+    out.push_bytes(v.prefix)
+    out.push('|')
+    out.push_bytes(v.qiprefix)
+    out.push('|')
+    out.push_bytes(v.qisuffix)
+    std.text.from_utf8_lossy(out)
+}
+
+test "compset -q splits the word" {
+    assert split("ssh h 'ls -l fo") == "ls|-l|fo|3|fo|'ls -l |"
+    assert split("ssh h 'ls \"a b") == "ls|\"a b|2|a b|'ls \"|"
+    assert split("ssh h ls\\ fo") == "ls|fo|2|fo|ls\\ |"
+}
+
+priv fn expands(line: str) -> bool {
+    let set = settings()
+    let e = set.env()
+    let .Some(f) = find(line, e) else { return false }
+    Completion.new().should_expand(f, e) { a => match a {
+        .IsOnlyParameter { name } => if name == b"HOME" { .Yes } else if name == b"PATH" { .No } else { .None },
+        .IsOnlyCommand { name } => if name == b"ls" { .Yes } else { .None },
+        _ => .None,
+    } }
+}
+
+test "expanding or completing" {
+    for s in ["ls *.c", "ls $$HOME", "ls $${x}", "ls $$(a)", "ls =ls"] { assert expands(s) }
+    for s in ["ls foo", "ls $$PATH", "ls $$HOM", "ls =l", "ls $$HOME/x"] { assert !expands(s) }
 }

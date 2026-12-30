@@ -161,7 +161,9 @@ priv fn find_name(s: [u8], at: u64, globbing: bool, e: Env) -> InName {
 
 /// The word as `$PREFIX` shows it.
 priv fn as_parameter(s: [u8], in_math: bool, quote: Quoting, e: Env) -> Vec<u8> {
-    base.tok.untokenize(if in_math { s.to_vec() } else { quote_levels(s, [quote], false, e.no_history, e.options) })
+    let quiet = e
+    quiet.text = e.no_history
+    base.tok.untokenize(if in_math { s.to_vec() } else { quote_levels(s, [quote], false, quiet) })
 }
 
 priv fn yes_or(on: bool, yes: [u8], no: [u8]) -> Vec<u8> { if on { yes.to_vec() } else { no.to_vec() } }
@@ -169,7 +171,10 @@ priv fn yes_or(on: bool, yes: [u8], no: [u8]) -> Vec<u8> { if on { yes.to_vec() 
 /// Sets the parameters for the function that makes the matches. `original` is the line as it was, `line`
 /// the one that `w` has places in, and `list_max` the value of `$LISTMAX`. After this the shell runs that
 /// function, and then calls `finish`.
-pub fn Completion.begin(mut c: Completion, w: Word, task: Task, line: Line, original: Line, list_max: i64, e: Env) {
+pub fn Completion.begin(mut c: Completion, w: Word, task: Task, line: Line, original: Line, list_max: i64, given: Env) {
+    let e = given
+    c.in_braces = w.in_braces
+    e.commas = w.in_braces
     let o: view base.Options = e.options
     let list_ambiguous = o.is_on(.AutoList) && !o.is_on(.BashAutoList)
     c.insert = if c.would_insert_tab { .Tab } else if task == .List { .Nothing } else { .Common }

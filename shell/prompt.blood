@@ -66,7 +66,10 @@ priv fn answer_prompt(mut sh: Shell, ask: prompt.Ask) -> prompt.Answer needs { b
         .User => param_text(mut sh, "USERNAME"),
         .Tty => .Text(base.tok.metafy(bzsys.tty_name())),
         .Script => .Text(sh.name.clone()),
-        .File => .Text(sh.file.clone()),
+        .File => {
+            let n = sh.calls.len()
+            .Text(if n > 0 && sh.calls[n - 1].kind != .Source && !sh.in_code_trap() { sh.calls[n - 1].file.clone() } else { sh.file.clone() })
+        },
         .Level => match sh.params.get("SHLVL") { .Some(p) => .Number(as_level(p.text())), .None => .Number(0) },
         .Status => .Number(sh.status.to_i64()),
         .Privileged => .Number(if bzsys.user() == 0 { 1 } else { 0 }),
@@ -90,8 +93,9 @@ priv fn answer_prompt(mut sh: Shell, ask: prompt.Ask) -> prompt.Answer needs { b
             let s = sh.screen.caps.color(index, foreground)
             if s.len() > 0 { .Text(base.tok.metafy(s)) } else { .None }
         },
-        // These wait for history, jobs, spelling correction and `%_`.
-        .History | .Jobs => .Number(0),
+        .History => .Number(sh.history.current()),
+        // These wait for jobs, spelling correction and `%_`.
+        .Jobs => .Number(0),
         .Suggestion | .Typed | .Constructs | .NearColor { .. } => .None,
     }
 }

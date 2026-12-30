@@ -245,11 +245,50 @@ priv fn file_line(mut sh: Shell, mut out: Vec<u8>, name: [u8], path: [u8], look:
         out.push_bytes(" is ")
         out.push_bytes(sh.quoted(path))
     } else { out.push_bytes(base.tok.unmetafy(path)) }
-    if (flags.has('s') || flags.has('S')) && at_or_0(path, 0) == '/' {
+    if flags.has('S') && at_or_0(path, 0) == '/' {
+        let at = base.tok.unmetafy(path)
+        // Links in a circle would never end.
+        for _ in 0..64u32 {
+            let .Some(next) = follow_link(at) else { break }
+            out.push_bytes(" -> ")
+            out.push_bytes(next)
+            at = move next
+        }
+    } else if flags.has('s') && at_or_0(path, 0) == '/' {
         let real = try { bzsys.real_path(base.tok.unmetafy(path))? } catch { std.os.Errno { .. } => base.tok.unmetafy(path) }
         if real != base.tok.unmetafy(path) { out.push_bytes(" -> "); out.push_bytes(real) }
     }
     out.push('\n')
+}
+
+/// `path` with its first link followed, or `.None` if it has none. Real bytes. (C: `xsymlinks`)
+priv fn follow_link(path: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let done: Vec<u8> = []
+    let i: u64 = 0
+    while i < path.len() {
+        while i < path.len() && path[i] == '/' { i += 1 }
+        let end = std.bytes.find_byte(path, i, path.len(), '/')
+        let part = path[i..end].to_vec()
+        i = end
+        if part.len() == 0 || part == b"." { continue }
+        if part == b".." {
+            while done.len() > 0 && (done.try_pop() ?? '/') != '/' {}
+            continue
+        }
+        let full = done.clone()
+        full.push('/')
+        full.push_bytes(part)
+        let to: Option<Vec<u8>> = try { .Some(bzsys.read_link(full)?) } catch { std.os.Errno { .. } => .None }
+        if move to is .Some(target) {
+            let out: Vec<u8> = []
+            if at_or_0(target, 0) != '/' { out = move done; out.push('/') }
+            out.push_bytes(target)
+            out.push_bytes(path[i..])
+            return .Some(move out)
+        }
+        done = move full
+    }
+    .None
 }
 
 /// A file that can be run.
