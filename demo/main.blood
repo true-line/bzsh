@@ -1,0 +1,209 @@
+/// Enough of a shell to prove `bzsys`: pipelines, subshells and job control on a real terminal.
+/// Words split on spaces; `|` separates commands. Builtins: jobs, fg, sub, key, exit.
+namespace bzdemo
+
+priv const TTY: i32 = 0
+
+priv struct Job {
+    pgid: i32
+    text: str
+    /// Processes not yet reaped.
+    left: u64
+    last_pid: i32
+    status: i32
+    stopped: bool
+    mode: Option<bzsys.TtyMode>
+}
+
+priv fn say(s: str) needs { bzsys.Posix } fails { std.os.Errno } { bzsys.write_all(1, "$s\n")? }
+
+priv fn find(name: str) -> str needs { bzsys.Posix, std.sys.Env } {
+    if name.contains("/") { return name.clone() }
+    for dir in (std.sys.Env.var("PATH") ?? "/usr/bin:/bin").split(":") {
+        let p = "$dir/$name"
+        if bzsys.is_executable(p) { return p }
+    }
+    name.clone()
+}
+
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.split(" ") {
+        let t = w.trim()
+        if t.len() > 0 { out.push(t) }
+    }
+    out
+}
+
+/// Runs `a | b | c`: in one new group that owns `tty`, or in this process's group without one.
+priv fn launch(line: str, tty: Option<i32>) -> Job needs { bzsys.Posix, std.sys.Env } fails { std.os.Errno } {
+    let job = Job { pgid: 0, text: line.clone(), left: 0, last_pid: 0, status: 0, stopped: false, mode: .None }
+    let parts = line.split("|")
+    let input: Option<i32> = .None
+    for i in 0u64..parts.len() {
+        let argv = words(parts[i])
+        let next: Option<bzsys.Pipe> = if i + 1 < parts.len() { .Some(bzsys.pipe()?) } else { .None }
+        let redirects: Vec<bzsys.Redirect> = []
+        if input is .Some(fd) { redirects.push(bzsys.Redirect { from: fd, to: 0 }) }
+        if next is .Some(p) { redirects.push(bzsys.Redirect { from: p.w, to: 1 }) }
+        let group: bzsys.Group = if tty is .None { .Same } else if job.pgid == 0 { .New } else { .Join { pgid: job.pgid } }
+        if argv.len() > 0 {
+            let path = find(argv[0])
+            let name = argv[0].clone()
+            try {
+                let pid = bzsys.spawn(bzsys.Spawn { path, argv, redirects, group, foreground: tty })?
+                if job.pgid == 0 { job.pgid = pid }
+                job.last_pid = pid
+                job.left += 1
+            } catch {
+                std.os.Errno { code } => {
+                    job.last_pid = 0
+                    job.status = if code == std.os.ENOENT { 127 } else { 126 }
+                    say("bzdemo: $name: errno $code")?
+                },
+            }
+        }
+        if input is .Some(fd) { bzsys.close(fd)? }
+        input = .None
+        if next is .Some(p) {
+            bzsys.close(p.w)?
+            input = .Some(p.r)
+        }
+    }
+    job
+}
+
+/// Waits for the job to finish or stop, then takes the terminal back.
+priv fn wait_job(mut job: Job, shell: i32, mode: bzsys.TtyMode) needs { bzsys.Posix } fails { std.os.Errno } {
+    while job.left > 0 && !job.stopped {
+        let w: Option<bzsys.Waited> = try { .Some(bzsys.wait(-job.pgid)?) } catch {
+            std.os.Errno { code } if code == std.os.EINTR => .None,
+            _ => ?,
+        }
+        if w is .Some(got) {
+            match got.change {
+                .Stopped { .. } => {
+                    job.stopped = true
+                    job.status = got.change.status()
+                },
+                .Continued => {},
+                _ => {
+                    job.left -= 1
+                    if got.pid == job.last_pid { job.status = got.change.status() }
+                },
+            }
+        }
+    }
+    bzsys.set_foreground(TTY, shell)?
+    if job.stopped { job.mode = .Some(bzsys.save_mode(TTY)?) }
+    bzsys.restore_mode(TTY, mode)?
+}
+
+priv fn resume(mut job: Job, shell: i32, mode: bzsys.TtyMode) needs { bzsys.Posix } fails { std.os.Errno } {
+    if job.mode is .Some(m) { bzsys.restore_mode(TTY, m)? }
+    bzsys.set_foreground(TTY, job.pgid)?
+    job.stopped = false
+    bzsys.kill(-job.pgid, .Cont)?
+    wait_job(mut job, shell, mode)?
+}
+
+/// `sub LINE`: runs LINE in a forked copy of this shell, as `( ... )` will.
+priv fn subshell(line: str) -> i32 needs { bzsys.Posix, std.sys.Env } fails { std.os.Errno } {
+    let job = launch(line, .None)?
+    while job.left > 0 {
+        let w = bzsys.wait(-1)?
+        if !(w.change is .Stopped { .. } | .Continued) {
+            job.left -= 1
+            if w.pid == job.last_pid { job.status = w.change.status() }
+        }
+    }
+    job.status
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bzsys.Posix } {
+        try { shell()? } catch { std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("bzdemo: errno $code")
+            1
+        } }
+    }
+}
+
+priv fn shell() -> u8 needs { bzsys.Posix, std.sys.Env } fails { std.os.Errno } {
+    if !bzsys.is_tty(TTY) {
+        say("bzdemo: needs a terminal on standard input")?
+        return 2
+    }
+    let me = bzsys.take_terminal(TTY)?
+    let mode = bzsys.save_mode(TTY)?
+    let jobs: Vec<Job> = []
+    let status: i32 = 0
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    while true {
+        bzsys.write_all(1, "[$status]> ")?
+        let n: Option<u64> = try { .Some(bzsys.read(TTY, mut buf)?) } catch {
+            std.os.Errno { code } if code == std.os.EINTR => .None,
+            _ => ?,
+        }
+        if bzsys.take_signals().has(.Int) {
+            say("")?
+            status = 130
+        }
+        let .Some(count) = n else { continue }
+        if count == 0 { return status.to_u8() }
+        let decoded = try std.text.from_utf8_slice(buf.view_of()[0..count])
+        let .Ok(text) = decoded else {
+            say("bzdemo: input is not UTF-8")?
+            status = 1
+            continue
+        }
+        let line = text.trim()
+        let args = words(line)
+        if args.len() == 0 { continue }
+        match args[0] {
+            "exit" => { return status.to_u8() },
+            "jobs" => { for j in jobs { say("${j.pgid} stopped ${j.text}")? } },
+            "key" => {
+                bzsys.raw_mode(TTY)?
+                let got = bzsys.read(TTY, mut buf)?
+                bzsys.restore_mode(TTY, mode)?
+                say("read $got byte(s), first ${buf[0]}")?
+            },
+            "fg" => {
+                let .Some(job) = (try jobs.pop()).ok() else {
+                    say("fg: no job")?
+                    status = 1
+                    continue
+                }
+                resume(mut job, me, mode)?
+                status = job.status
+                if job.stopped { jobs.push(move job) }
+            },
+            "sub" => {
+                let rest = line[3..line.len()]
+                match bzsys.fork(.New, .Some(TTY))? {
+                    .Child => {
+                        let rc: i32 = try { subshell(rest)? } catch { std.os.Errno { .. } => 125 }
+                        bzsys.exit_now(rc)
+                    },
+                    .Parent { pid } => {
+                        let job = Job { pgid: pid, text: line.clone(), left: 1, last_pid: pid, status: 0, stopped: false, mode: .None }
+                        wait_job(mut job, me, mode)?
+                        status = job.status
+                        if job.stopped { jobs.push(move job) }
+                    },
+                }
+            },
+            _ => {
+                let job = launch(line, .Some(TTY))?
+                if job.left > 0 { wait_job(mut job, me, mode)? }
+                status = job.status
+                if job.stopped {
+                    say("stopped ${job.text}")?
+                    jobs.push(move job)
+                }
+            },
+        }
+    }
+    0
+}

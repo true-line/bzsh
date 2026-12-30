@@ -1,0 +1,167 @@
+namespace bzsys
+
+priv fn sh(script: str) -> Spawn { Spawn { path: "/bin/sh", argv: ["sh", "-c", script.clone()] } }
+
+priv fn drain(fd: i32) -> str needs { Posix } fails { std.os.Errno, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    loop {
+        let n = read(fd, mut buf)?
+        if n == 0 { break }
+        out.push_bytes(buf.view_of()[0..n])
+    }
+    out.to_str()?
+}
+
+test "exit status and signals decode" {
+    provide { Posix } {
+        let a = spawn(sh("exit 42"))?
+        assert wait(a)? == Waited { pid: a, change: .Exited { status: 42 } }
+        let b = spawn(sh("kill -TERM $$$$"))?
+        let w = wait(b)?
+        assert w.change == Change.Killed { signo: 15 }
+        assert w.change.status() == 143
+    }
+}
+
+test "a missing program fails in the caller and leaves no child" {
+    provide { Posix } {
+        let code: i32 = try {
+            let _ = spawn(Spawn { path: "/nonexistent/x", argv: ["x"] })?
+            0
+        } catch { std.os.Errno { code } => code }
+        assert code == std.os.ENOENT
+        let left: i32 = try { let _ = wait(-1)?; 0 } catch { std.os.Errno { code } => code }
+        assert left == std.os.ECHILD
+    }
+}
+
+test "a NUL in an argument is refused" {
+    provide { Posix } {
+        let code: i32 = try {
+            let _ = spawn(Spawn { path: "/bin/echo", argv: ["echo", "a\0b"] })?
+            0
+        } catch { std.os.Errno { code } => code }
+        assert code == std.os.EINVAL
+    }
+}
+
+test "a pipeline shares a group and passes data along" {
+    provide { Posix } {
+        let first = pipe()?
+        let last = pipe()?
+        let a = spawn(Spawn {
+            path: "/bin/echo", argv: ["echo", "one two"],
+            redirects: [Redirect { from: first.w, to: 1 }], group: .New,
+        })?
+        let b = spawn(Spawn {
+            path: "/usr/bin/tr", argv: ["tr", "a-z", "A-Z"],
+            redirects: [Redirect { from: first.r, to: 0 }, Redirect { from: last.w, to: 1 }],
+            group: .Join { pgid: a },
+        })?
+        close(first.r)?
+        close(first.w)?
+        close(last.w)?
+        assert drain(last.r)? == "ONE TWO\n"
+        close(last.r)?
+        let x = wait(-a)?
+        let y = wait(-a)?
+        assert x.pid != y.pid
+        assert (x.pid == a || x.pid == b) && (y.pid == a || y.pid == b)
+        assert x.change.status() == 0 && y.change.status() == 0
+    }
+}
+
+test "redirects apply as if at once" {
+    provide { Posix } {
+        let out = pipe()?
+        let err = pipe()?
+        // 3 -> out, 4 -> err, then swap them inside one spawn by crossing sources and targets.
+        dup2(out.w, 3)?
+        dup2(err.w, 4)?
+        let s = sh("echo to3 >&3; echo to4 >&4")
+        s.redirects = [Redirect { from: 3, to: 4 }, Redirect { from: 4, to: 3 }]
+        let p = spawn(s)?
+        close(3)?
+        close(4)?
+        close(out.w)?
+        close(err.w)?
+        assert drain(out.r)? == "to4\n"
+        assert drain(err.r)? == "to3\n"
+        close(out.r)?
+        close(err.r)?
+        assert wait(p)?.change.status() == 0
+    }
+}
+
+test "the environment can be replaced" {
+    provide { Posix } {
+        let out = pipe()?
+        let s = Spawn {
+            path: "/usr/bin/env", argv: ["env"], env: .Some(["A=1", "B=two"]),
+            redirects: [Redirect { from: out.w, to: 1 }],
+        }
+        let p = spawn(s)?
+        close(out.w)?
+        assert drain(out.r)? == "A=1\nB=two\n"
+        close(out.r)?
+        assert wait(p)?.change.status() == 0
+    }
+}
+
+test "stop and continue are reported" {
+    provide { Posix } {
+        let s = sh("kill -STOP $$$$; exit 5")
+        s.group = .New
+        let p = spawn(s)?
+        assert wait(p)?.change is .Stopped { .. }
+        kill(-p, .Cont)?
+        let w = wait(p)?
+        if w.change == Change.Continued { w = wait(p)? }
+        assert w.change == Change.Exited { status: 5 }
+    }
+}
+
+test "caught signals are recorded, wake the descriptor and reset in children" {
+    provide { Posix } {
+        let _ = signal_fd()?
+        on_signal(.Usr1, .Catch)?
+        on_signal(.Usr2, .Ignore)?
+        kill(pid(), .Usr1)?
+        let set = take_signals()
+        assert set.has(.Usr1) && !set.has(.Usr2)
+        assert !take_signals().has(.Usr1)
+        // Ignored here, but not when this process started, so the child must die from it.
+        let p = spawn(sh("kill -USR2 $$$$; exit 0"))?
+        assert wait(p)?.change is .Killed { .. }
+        on_signal(.Usr1, .Default)?
+        on_signal(.Usr2, .Default)?
+    }
+}
+
+test "a forked child keeps running Blood code, nested" {
+    provide { Posix } {
+        for round in 0u64..50 {
+            match fork(.Same, .None)? {
+                .Child => {
+                    let m: Map<str, u64> = Map.new()
+                    for i in 0u64..2000 { m.insert("k$i", i + round) }
+                    let status: i32 = try {
+                        match fork(.Same, .None)? {
+                            .Child => {
+                                let ok = m.lookup("k1999") == Option.Some(1999 + round)
+                                exit_now(if ok { 7 } else { 1 })
+                                1
+                            },
+                            .Parent { pid } => wait(pid)?.change.status(),
+                        }
+                    } catch { std.os.Errno { .. } => 2 }
+                    exit_now(status)
+                },
+                .Parent { pid } => {
+                    assert wait(pid)?.change == Change.Exited { status: 7 }
+                },
+            }
+        }
+    }
+}
