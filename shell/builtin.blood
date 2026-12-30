@@ -7,7 +7,7 @@ priv enum Builtin {
     Set, Shift, Typeset, Setopt, Unsetopt, Emulate, Unset, Cd, Pushd, Popd, Dirs, Pwd, Read, Umask,
     Fc, Again, Alias, Unalias, Unfunction, Functions, Whence, Getopts, Zmodload, Strftime, Stat, Sysread, Syswrite,
     Sysopen, Sysseek, Syserror, Zsystem, Zselect, Zstyle, Zformat, Zparseopts, Zregexparse, Enable, Disable, Hash, Rehash, Unhash, Trap, Times,
-    Echotc, Echoti,
+    Echotc, Echoti, Compadd, Compset,
     Jobs, Fg, Bg, Disown, Wait, Kill, Suspend,
 }
 
@@ -34,7 +34,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 86] = [
+priv const TABLE: [(str, Builtin, Style); 88] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -109,6 +109,8 @@ priv const TABLE: [(str, Builtin, Style); 86] = [
     ("sysopen", .Sysopen, Style { letters: "rwau:o:m:", least: 1, most: 1, in_module: true }),
     ("sysseek", .Sysseek, Style { letters: "u:w:", least: 1, most: 1, in_module: true }),
     ("zsystem", .Zsystem, Style { least: 1, in_module: true }),
+    ("compadd", .Compadd, Style { own: true, in_module: true }),
+    ("compset", .Compset, Style { least: 1, most: 3, in_module: true }),
     ("zselect", .Zselect, Style { own: true, in_module: true }),
     ("zstyle", .Zstyle, Style { in_module: true }),
     ("zformat", .Zformat, Style { least: 3, in_module: true }),
@@ -303,6 +305,8 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Unset => { run_unset(mut sh, name, flags, args) },
         .Getopts => { run_getopts(mut sh, args) },
         .Zmodload => { run_zmodload(mut sh, name, flags, move args) },
+        .Compadd => { run_completion_builtin(mut sh, name, args, true) },
+        .Compset => { run_completion_builtin(mut sh, name, args, false) },
         .Strftime => { run_strftime(mut sh, name, flags, args) },
         .Stat => { run_stat(mut sh, name, args) },
         .Sysread => { run_sysread(mut sh, name, flags, args) },
