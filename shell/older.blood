@@ -565,6 +565,8 @@ priv fn Older.offer_word(mut r: Older, mut sh: Shell, mut c: complete.Completion
         r.from = r.cursor - std.num.min(r.at, r.cursor)
         r.to = r.from + (to - from)
         s = s[from..to].to_vec()
+        // The `]` after a key of a hash doesn't go after a parameter. Rules that were read offer something.
+        if r.hash is .Some(_) && x.offers == 0 { b.suffix = .None }
         x = Rule { offers: OF_PARAMETERS | OF_EXPORTED, retry: Retry {} }
     }
     let at_all = r.at

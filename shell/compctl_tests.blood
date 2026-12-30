@@ -39,6 +39,13 @@ test "without definitions, commands, parameters and options" {
     }
 }
 
+test "parameters in the subscript of a hash" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "typeset -A hsh; hsh=(one 1 only 2); zzint=1 zzple=2"
+        assert older_keys(script, [(.Complete, "(( hsh[$$zz|"), (.Menu, ""), (.Menu, ""), (.Menu, "")])? == "(( hsh[$$zz|\n(( hsh[$$zzint|\n(( hsh[$$zzple|\n(( hsh[$$zzint|\n"
+    }
+}
+
 test "words, conditions and other commands" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         let script = "compctl -k '(rest)' -x 's[--]' -k '(help)' - 'p[1]' -k '(sub other)' - 'c[-1,-o]' -k '(opt)' -- cmd; compctl -l '' sudo; compctl -h '' eval"
