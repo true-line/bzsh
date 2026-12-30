@@ -1,0 +1,9 @@
+// Every expected value here is what zsh 5.9 prints for the script.
+namespace shell
+
+test "zsh/zpty" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("zmodload zsh/zpty; zpty -w nope a; zpty -rw a; zpty cat cat; zpty -w cat a line; zpty -r cat v; print -r -- $${(q)v}; zpty -w cat 'b*c' d; zpty -r cat v '*c'; print $$? $$v; zpty -r cat v a b; zpty -L; zpty cat cat; zpty -d cat; zpty -L")? ==
+            "zsh:zpty:1: no such pty command: nope\nzsh:zpty:1: illegal option combination\na\\ line$'\\r'$'\\n'\n0 b*c\nzsh:zpty:1: too many arguments\nzpty cat cat\nzsh:zpty:1: pty command name already used: cat\n=0"
+    }
+}

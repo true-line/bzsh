@@ -70,6 +70,17 @@ pub extern service Files {
     fn pty_open(mut name: [u8]) -> i32 fails { std.os.Errno } = "bzsys_pty_open";
     fn pty_enter(@ptr name: [u8], rows: i32, cols: i32, echo: i32) -> i32 fails { std.os.Errno } = "bzsys_pty_enter";
     fn no_wait(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_no_wait";
+    fn socket(local: i32) -> i32 fails { std.os.Errno } = "bzsys_socket";
+    fn bind_unix(fd: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_bind_unix";
+    fn bind_inet(fd: i32, addr: i64, port: i32) -> i32 fails { std.os.Errno } = "bzsys_bind_inet";
+    fn listen(fd: i32, most: i32) -> i32 fails { std.os.Errno } = "listen";
+    fn connect_unix(fd: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_connect_unix";
+    fn connect_inet(fd: i32, addr: i64, port: i32) -> i32 fails { std.os.Errno } = "bzsys_connect_inet";
+    fn connect_end(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_connect_end";
+    fn accept(fd: i32, mut from: [i64], mut path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_accept";
+    fn service_port(@ptr name: [u8]) -> i32 = "bzsys_service_port";
+    fn host_addresses(@ptr name: [u8], mut out: [i64]) -> i64 = "bzsys_host_addresses";
+    fn host_name_of(addr: i64, mut out: [u8]) = "bzsys_host_name_of";
     // See fileops.blood.
     fn enter_real(at: i32, @ptr path: [u8], strict: i32) -> i32 fails { std.os.Errno } = "bzsys_enter_real";
     fn remove_at(at: i32, @ptr path: [u8], dir: i32) -> i32 fails { std.os.Errno } = "bzsys_remove_at";
