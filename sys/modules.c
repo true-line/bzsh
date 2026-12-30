@@ -44,49 +44,7 @@ static int64_t give(const char *s, char *out, size_t n) {
 
 /* ---- time ---- */
 
-/* The C library takes the time zone from the environment. */
-int bzsys_set_zone(const char *zone, int set) {
-    int rc = set ? setenv("TZ", zone, 1) : unsetenv("TZ");
-    tzset();
-    return rc;
-}
-
 void bzsys_need_locale(void); /* in dirs.c */
-
-int bzsys_set_time_locale(const char *name) {
-    bzsys_need_locale();
-    if (!setlocale(LC_TIME, name)) return invalid();
-    return 0;
-}
-
-static struct tm *split(int64_t seconds, int gmt, struct tm *tm) {
-    time_t t = (time_t)seconds;
-    return gmt ? gmtime_r(&t, tm) : localtime_r(&t, tm);
-}
-
-/* The fields of `bzsys.local_now`, for any time. */
-int bzsys_time_fields(int64_t seconds, int gmt, int64_t *out, size_t n) {
-    struct tm tm;
-    if (n < 9) return invalid();
-    if (!split(seconds, gmt, &tm)) return -1;
-    out[0] = seconds;
-    out[1] = 0;
-    out[2] = (int64_t)tm.tm_year + 1900;
-    out[3] = tm.tm_mon;
-    out[4] = tm.tm_mday;
-    out[5] = tm.tm_hour;
-    out[6] = tm.tm_min;
-    out[7] = tm.tm_sec;
-    out[8] = tm.tm_wday;
-    return 0;
-}
-
-int64_t bzsys_time_text_in(int64_t seconds, int gmt, const char *format, char *buf, size_t len) {
-    struct tm tm;
-    if (len == 0 || !split(seconds, gmt, &tm)) return 0;
-    bzsys_need_locale();
-    return (int64_t)strftime(buf, len, format, &tm);
-}
 
 /* `out` gets the seconds and how much of `text` was used. */
 int bzsys_parse_time(const char *text, const char *format, int64_t *out, size_t n) {
@@ -139,9 +97,7 @@ int64_t bzsys_groups(uint32_t *out, size_t n) {
     return (int64_t)at;
 }
 
-/* Steps through the users: `name:directory`, or -1 with errno 0 after the last. */
-void bzsys_users_start(void) { setpwent(); }
-void bzsys_users_end(void) { endpwent(); }
+/* The next user between `setpwent` and `endpwent`: `name:directory`, or -1 with errno 0 after the last. */
 int64_t bzsys_users_next(char *out, size_t n) {
     errno = 0;
     struct passwd *p = getpwent();
@@ -153,16 +109,6 @@ int64_t bzsys_users_next(char *out, size_t n) {
     out[a] = ':';
     memcpy(out + a + 1, p->pw_dir, b);
     return (int64_t)(a + b + 1);
-}
-
-/* Who logged in on this terminal, or 0 for no answer. Unlike `getpwuid`, this doesn't ask a server on
- * macOS, which takes over a millisecond. */
-int64_t bzsys_login_name(char *out, size_t n) {
-    const char *name = getlogin();
-    size_t len = name ? strlen(name) : 0;
-    if (len > n) return 0;
-    if (len) memcpy(out, name, len);
-    return (int64_t)len;
 }
 
 /* ---- error names ---- */
@@ -226,16 +172,6 @@ int bzsys_error_count(void) {
 /* `which` counts through `FUNCTIONS` in shell/mathfunc.blood. */
 int64_t bzsys_signgam(void) { return signgam; }
 
-void bzsys_fresh_seed(int64_t *seed, size_t n) {
-    unsigned short s[3] = {0};
-    if (getentropy(s, sizeof s)) {
-        struct timespec now;
-        clock_gettime(CLOCK_REALTIME, &now);
-        memcpy(s, &now.tv_nsec, sizeof s);
-    }
-    for (size_t i = 0; i < n && i < 3; i++) seed[i] = s[i];
-}
-
 /* ---- who runs the shell ---- */
 
 /* 0, the errno of the group that couldn't be set, or that of the user, negative. */
@@ -253,10 +189,7 @@ int bzsys_become_user(const char *name) {
     return 0;
 }
 
-/* Whether this process has rights that the user who started it lacks. */
-int bzsys_is_elevated(void) { return getuid() != geteuid() || getgid() != getegid(); }
-
-/* Gives those rights up for good. The group goes first: without the user's rights it couldn't. */
+/* Gives up for good the rights that the user who started this lacks. The group goes first: without the user's rights it couldn't. */
 int bzsys_drop_privileges(void) {
     const uid_t uid = getuid(), old_uid = geteuid();
     const gid_t gid = getgid(), old_gid = getegid();
@@ -286,52 +219,7 @@ int bzsys_in_installer(void) {
     return getenv("APPLE_PKGKIT_ESCALATING_ROOT") ? 1 : 0;
 }
 
-/* ---- $RANDOM and $TTYIDLE ---- */
-
-void bzsys_seed_random(int64_t seed, int fresh) {
-    unsigned int s = (unsigned int)seed;
-    if (fresh && getentropy(&s, sizeof s)) {
-        struct timespec now;
-        clock_gettime(CLOCK_REALTIME, &now);
-        s = (unsigned int)(now.tv_sec + now.tv_nsec);
-    }
-    srand(s);
-}
-
-/* zsh has all but the first from when it was built. */
-int64_t bzsys_fact(int which, char *out, size_t n) {
-    struct utsname u;
-    if (uname(&u) < 0) return -1;
-#ifdef __APPLE__
-    if (which == 2) {
-        char os[sizeof u.release + 8] = "darwin";
-        /* Apple's zsh was built on the first release of each system, and says so. */
-        u.release[strcspn(u.release, ".")] = 0;
-        strlcat(os, u.release, sizeof os);
-        strlcat(os, ".0", sizeof os);
-        return give(os, out, n);
-    }
-    return give(which == 3 ? "apple" : u.machine, out, n);
-#else
-    return give(which == 2 ? "linux-gnu" : which == 3 ? "pc" : u.machine, out, n);
-#endif
-}
-
 /* ---- resource limits ---- */
-
-/* What `limits.blood` calls these, by place. macOS has one number for resident size and address space. */
-static const int limit_kinds[] = {
-    RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_DATA, RLIMIT_STACK, RLIMIT_CORE, RLIMIT_NOFILE, RLIMIT_AS,
-#ifdef __APPLE__
-    -1,
-#else
-    RLIMIT_RSS,
-#endif
-    RLIMIT_NPROC, RLIMIT_MEMLOCK,
-#ifdef __linux__
-    RLIMIT_LOCKS, RLIMIT_SIGPENDING, RLIMIT_MSGQUEUE, RLIMIT_NICE, RLIMIT_RTPRIO, RLIMIT_RTTIME,
-#endif
-};
 
 #ifdef __APPLE__
 #define LIMIT_COUNT RLIM_NLIMITS
@@ -355,15 +243,6 @@ void bzsys_apply_limits(void) {
 }
 
 int bzsys_limits_wait(void) { return any_limit_waits; }
-
-int bzsys_limit_count(void) { return LIMIT_COUNT; }
-
-int bzsys_limit_kind(int which) {
-    for (size_t i = 0; i < sizeof limit_kinds / sizeof *limit_kinds; ++i) {
-        if (limit_kinds[i] == which) return (int)i;
-    }
-    return -1;
-}
 
 static uint64_t limit_out(rlim_t v) { return v == RLIM_INFINITY ? UINT64_MAX : (uint64_t)v; }
 static rlim_t limit_in(uint64_t v) { return v == UINT64_MAX ? RLIM_INFINITY : (rlim_t)v; }
@@ -397,15 +276,6 @@ int bzsys_limit_set(int which, uint64_t soft, uint64_t hard) {
 }
 
 /* ---- who is logged in ---- */
-
-#ifndef _PATH_UTMPX
-#define _PATH_UTMPX "/var/run/utmpx"
-#endif
-
-int64_t bzsys_logins_changed(void) {
-    struct stat st;
-    return stat(_PATH_UTMPX, &st) != 0 ? -1 : (int64_t)st.st_mtime;
-}
 
 /* Time, name, line and host of everyone, each with a NUL. Gives the size of it all, even if `out` is
  * too small and has only some. */

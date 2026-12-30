@@ -1,9 +1,11 @@
 /* Nothing here runs. It stops the build if a system's headers disagree with the numbers that
- * terminal.blood, waiting.blood, children.blood and net.blood give it. */
+ * terminal.blood, waiting.blood, children.blood, modules.blood and net.blood give it. */
 
 #define _GNU_SOURCE
 #define _DARWIN_C_SOURCE
 
+#include <errno.h>
+#include <locale.h>
 #include <poll.h>
 #include <signal.h>
 #include <stddef.h>
@@ -14,8 +16,10 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #define SAME(name, value) _Static_assert((name) == (value), #name)
@@ -126,3 +130,34 @@ _Static_assert(offsetof(struct sockaddr_un, sun_path) == 2, "sun_path");
 _Static_assert(sizeof((struct sockaddr_un *)0)->sun_path == EITHER(108, 104), "sun_path");
 _Static_assert(sizeof(struct sockaddr_in) == 16 && offsetof(struct sockaddr_in, sin_port) == 2, "sockaddr_in");
 _Static_assert(offsetof(struct sockaddr_in, sin_addr) == 4, "sockaddr_in");
+
+/* `struct tm`, as bzsys.blood takes it apart. */
+#define TIME(field, value) _Static_assert(offsetof(struct tm, field) == (value), #field)
+TIME(tm_sec, 0);
+TIME(tm_min, 4);
+TIME(tm_hour, 8);
+TIME(tm_mday, 12);
+TIME(tm_mon, 16);
+TIME(tm_year, 20);
+TIME(tm_wday, 24);
+_Static_assert(sizeof(struct tm) == 56 && sizeof(time_t) == 8, "tm");
+SAME(LC_TIME, EITHER(2, 5));
+SAME(EOVERFLOW, EITHER(75, 84));
+_Static_assert(offsetof(struct utsname, release) == 2 * EITHER(65, 256), "release");
+_Static_assert(offsetof(struct utsname, machine) == 4 * EITHER(65, 256), "machine");
+_Static_assert(sizeof(struct utsname) <= 6 * EITHER(65, 256), "utsname");
+
+/* Limits, in the order of `LIMIT_KINDS` in modules.blood. */
+SAME(RLIMIT_CPU, 0);
+ORDER(RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_DATA, RLIMIT_STACK);
+SAME(RLIMIT_CORE, 4);
+#ifdef __APPLE__
+ORDER(RLIMIT_CORE, RLIMIT_AS, RLIMIT_MEMLOCK, RLIMIT_NPROC);
+SAME(RLIMIT_NOFILE, 8);
+SAME(RLIM_NLIMITS, 9);
+#else
+ORDER(RLIMIT_CORE, RLIMIT_RSS, RLIMIT_NPROC, RLIMIT_NOFILE);
+ORDER(RLIMIT_NOFILE, RLIMIT_MEMLOCK, RLIMIT_AS, RLIMIT_LOCKS);
+ORDER(RLIMIT_LOCKS, RLIMIT_SIGPENDING, RLIMIT_MSGQUEUE, RLIMIT_NICE);
+ORDER(RLIMIT_NICE, RLIMIT_RTPRIO, RLIMIT_RTTIME, 16);
+#endif

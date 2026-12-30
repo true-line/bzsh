@@ -95,7 +95,7 @@ priv fn show_events(mut sh: Shell, name: [u8]) -> i32 needs { bzsys.Posix, bzsys
 }
 
 /// `[+]hh:mm[:ss]` with `a` or `p` after a time of day, `+seconds`, or seconds since 1970.
-priv fn due_time(s: [u8], now: i64) -> Option<i64> needs { bzsys.Files } {
+priv fn due_time(s: [u8], now: i64) -> Option<i64> needs { bzsys.Posix } {
     let ahead = at_or_0(s, 0) == '+'
     let rest = if ahead { s[1..] } else { s }
     let (first, used) = int_prefix(rest)
