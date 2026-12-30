@@ -7,7 +7,7 @@ priv enum Builtin {
     Set, Shift, Typeset, Setopt, Unsetopt, Emulate, Unset, Cd, Pushd, Popd, Dirs, Pwd, Read, Umask,
     Fc, Again, Alias, Unalias, Unfunction, Functions, Whence, Getopts, Zmodload, Strftime, Stat, Sysread, Syswrite,
     Sysopen, Sysseek, Syserror, Zsystem, Zselect, Zstyle, Zformat, Zparseopts, Zregexparse, Enable, Disable, Hash, Rehash, Unhash, Trap, Times,
-    Echotc, Echoti, Compadd, Compset,
+    Echotc, Echoti, Compadd, Compset, Zcompile,
     Jobs, Fg, Bg, Disown, Wait, Kill, Suspend,
 }
 
@@ -34,7 +34,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 89] = [
+priv const TABLE: [(str, Builtin, Style); 90] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -88,6 +88,7 @@ priv const TABLE: [(str, Builtin, Style); 89] = [
     ("alias", .Alias, Style { letters: "Lgmrs", plus: true }),
     ("unalias", .Unalias, Style { letters: "ams" }),
     ("functions", .Functions, Style { letters: "ckmMstTuUWx:z", plus: true }),
+    ("zcompile", .Zcompile, Style { letters: "tUMRcmzka" }),
     ("autoload", .Functions, Style { letters: "dkmrRtTUwWXz", plus: true, always: "u" }),
     ("unfunction", .Unfunction, Style { letters: "m", least: 1 }),
     ("whence", .Whence, Style { letters: "acmpvfsSwx:" }),
@@ -302,6 +303,7 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Set => { run_set(mut sh, name, move args) },
         .Shift => { run_shift(mut sh, name, flags, move args) },
         .Setopt | .Unsetopt => { run_setopt(mut sh, name, move args, b == .Setopt) },
+        .Zcompile => { run_zcompile(mut sh, name, flags, args) },
         .Emulate => { run_emulate(mut sh, name, flags, move args) },
         .Unset => { run_unset(mut sh, name, flags, args) },
         .Getopts => { run_getopts(mut sh, args) },

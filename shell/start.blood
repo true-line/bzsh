@@ -414,14 +414,14 @@ priv fn run_source(mut sh: Shell, command: [u8], args: [Vec<u8>]) needs { bzsys.
     let path = args[0].clone()
     let has_slash = std.bytes.find_byte(path, 0, path.len(), '/') < path.len()
     // `source` looks here first, `.` only in `$path` unless the name has a slash.
-    let text: Option<Vec<u8>> = .None
+    let text: Option<Sourced> = .None
     let error: i32 = std.os.ENOENT
     let places: Vec<Vec<u8>> = []
     if has_slash || command == b"source" { places.push(path.clone()) }
     if !has_slash { for c in move in_path(sh, path, false, .None) { places.push(move c) } }
     for place in places {
         if text is .None {
-            text = try { .Some(read_file(place)?) } catch { std.os.Errno { code } => {
+            text = try { .Some(read_source(mut sh, place)?) } catch { std.os.Errno { code } => {
                 if has_slash { error = code }
                 .None
             } }
@@ -445,8 +445,8 @@ priv fn run_source(mut sh: Shell, command: [u8], args: [Vec<u8>]) needs { bzsys.
     sh.arg0 = move arg0
 }
 
-/// Runs the text of the file `path` in this shell. False if a syntax error ended it. (C: `source`)
-priv fn source_text(mut sh: Shell, path: Vec<u8>, move text: Vec<u8>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+/// Runs what is in the file `path` in this shell. False if a syntax error ended it. (C: `source`)
+priv fn source_text(mut sh: Shell, path: Vec<u8>, move from: Sourced) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let name = std.mem.replace(mut sh.name, path.clone())
     let file = std.mem.replace(mut sh.file, path.clone())
     let line = std.mem.replace(mut sh.line, 1)
@@ -459,7 +459,11 @@ priv fn source_text(mut sh: Shell, path: Vec<u8>, move text: Vec<u8>) -> bool ne
     sh.sourcing = sh.sourcing + 1
     sh.calls.push(Frame { name: sh.name.clone(), caller: name.clone(), line, file: sh.file.clone(), file_line: 0, kind: .Source })
     let keeps_line = std.mem.replace(mut sh.keeps_line, false)
-    let ran = run_file(mut sh, move text)
+    let ran: Option<bool> = .Some(true)
+    match move from {
+        .Text { text } => { ran = run_file(mut sh, move text) },
+        .Compiled { program } => { if sh.options.is_on(.Exec) { sh.run(program, false) } },
+    }
     let parsed = ran is .Some(_)
     // A file with nothing in it succeeds.
     if ran == .Some(false) { sh.status = 0 }
@@ -492,7 +496,7 @@ priv fn source_system(mut sh: Shell, path: str) needs { bzsys.Posix, bzsys.Files
 /// Runs a file if it is there.
 priv fn source_if_there(mut sh: Shell, path: Vec<u8>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if sh.exiting { return }
-    let text = read_file(path) catch { std.os.Errno { .. } => { return } }
+    let text = read_source(mut sh, path) catch { std.os.Errno { .. } => { return } }
     if !source_text(mut sh, path, move text) { sh.status = 0 }
     // An error in one file does not keep the shell from starting.
     sh.failed = false

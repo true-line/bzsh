@@ -1,0 +1,376 @@
+// `zcompile` and the files it writes. Ported from `bin_zcompile`, `try_dump_file`, `try_source_file`
+// and `dump_autoload` in zsh 5.9 `Src/parse.c`. See LICENSE-zsh.
+namespace shell
+
+// A file starts with MAGIC, then in 32 bits each, lowest byte first: the version of the packed
+// programs, the flags, the size of everything before the programs, and the size of the shell's
+// version, which follows. Then for each program: where it starts after that first part, its size, how
+// a function of that name loads, the size of its name, and the name as it was given, metafied.
+//
+// The first bytes differ from those of zsh's own files. Each shell takes the other's files for damaged
+// ones and reads the text instead.
+
+priv const MAGIC: [u8; 8] = b"bzsh zwc"
+priv const FIRST_PART: u64 = 24
+/// Only shown by `zcompile -t`: files are always read, not mapped.
+priv const MAPPED: u32 = 1
+/// From this size on `zcompile` marks a file as one to map.
+priv const LEAST_MAPPED: u64 = 4096
+
+/// How a compiled function loads: as `kshautoload` says, or always one way.
+priv const LOAD_AS_SET: u32 = 0
+priv const LOAD_AS_KSH: u32 = 1
+priv const LOAD_AS_ZSH: u32 = 2
+
+/// One program in a compiled file.
+priv struct Packed { name: Vec<u8>, start: u64, size: u64, style: u32 }
+
+/// The first part of a compiled file, or why it is none.
+priv enum Header {
+    Good { mapped: bool, version: Vec<u8>, all: Vec<Packed> },
+    CannotOpen,
+    Invalid,
+    WrongVersion { version: Vec<u8> },
+}
+
+priv fn is_compiled_name(path: [u8]) -> bool { path.len() >= 4 && path[path.len() - 4..] == b".zwc" }
+
+priv fn compiled_name(path: [u8]) -> Vec<u8> { if is_compiled_name(path) { path.to_vec() } else { joined(path, ".zwc") } }
+
+/// What follows the last slash.
+priv fn last_part(path: [u8]) -> [u8] {
+    let at = path.len()
+    while at > 0 && path[at - 1] != '/' { at -= 1 }
+    path[at..]
+}
+
+priv fn u32_at(s: [u8], at: u64) -> u32 {
+    if at + 4 > s.len() { return 0 }
+    s[at].to_u32() + s[at + 1].to_u32() * 0x100 + s[at + 2].to_u32() * 0x10000 + s[at + 3].to_u32() * 0x1000000
+}
+
+/// Reads until `out` has `n` bytes. False if the file ends before that.
+priv fn read_up_to(fd: i32, mut out: Vec<u8>, n: u64) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let buf: Vec<u8> = Vec.filled(std.num.min(std.num.max(n, 1), 65536), 0)
+    while out.len() < n {
+        let got = bzsys.read(fd, mut buf) catch { std.os.Errno { code } => { if code == std.os.EINTR { continue }; return false } }
+        if got == 0 { return false }
+        out.push_bytes(buf[..got])
+    }
+    true
+}
+
+/// Reads the first part of a compiled file. (C: `load_dump_header`)
+priv fn read_header(fd: i32, size: u64) -> Header needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let s: Vec<u8> = []
+    if !read_up_to(fd, mut s, FIRST_PART) || s[..8] != MAGIC { return .Invalid }
+    let whole = u32_at(s, 16).to_u64()
+    let at = FIRST_PART + u32_at(s, 20).to_u64()
+    // The size may be anything in a damaged file, so it is checked before that much is read.
+    if whole > size || at > whole || !read_up_to(fd, mut s, whole) { return .Invalid }
+    let version = s[FIRST_PART..at].to_vec()
+    if u32_at(s, 8) != syntax.PACK_VERSION || version != b"5.9" { return .WrongVersion { version: move version } }
+    let all: Vec<Packed> = []
+    while at < whole {
+        let end = at + 16 + u32_at(s, at + 12).to_u64()
+        let start = whole + u32_at(s, at).to_u64()
+        let n = u32_at(s, at + 4).to_u64()
+        if end > whole || start + n > size { return .Invalid }
+        all.push(Packed { name: s[at + 16..end].to_vec(), start, size: n, style: u32_at(s, at + 8) })
+        at = end
+    }
+    .Good { mapped: u32_at(s, 12) & MAPPED != 0, version: move version, all: move all }
+}
+
+/// Opens a compiled file. The descriptor is -1 unless the header is good.
+priv fn open_compiled(path: [u8]) -> (i32, Header) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(info) = stat(path) else { return (-1, .CannotOpen) }
+    // Opening a pipe would wait for a writer.
+    if info.mode & KIND != 0x8000 { return (-1, .Invalid) }
+    let fd = try { bzsys.open(c_string(path)?, .Read)? } catch { std.os.Errno { .. } => return (-1, .CannotOpen) }
+    let h = read_header(fd, std.num.max(info.size, 0).to_u64())
+    if h is .Good { .. } { return (fd, move h) }
+    close_quietly(fd)
+    (-1, move h)
+}
+
+/// A program from a compiled file, if it was asked for, and how a function made of it loads.
+priv struct Compiled { program: Option<base.ast.Program>, style: u32 }
+
+/// Which functions a digest has, so that loading one doesn't read the names of all the others again.
+/// zsh keeps such files mapped for that.
+priv struct Contents { info: FileInfo, all: Map<Vec<u8>, (u64, u64, u32)> }
+
+priv fn is_same_file(a: FileInfo, b: FileInfo) -> bool {
+    a.device == b.device && a.inode == b.inode && a.size == b.size && a.modified == b.modified
+}
+
+/// The program called `name` in a compiled file. `.None` if it has none or is damaged.
+/// (C: `check_dump_file`)
+priv fn from_compiled(mut sh: Shell, path: [u8], name: [u8], load: bool) -> Option<Compiled> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(info) = stat(path) else { return .None }
+    let fd: i32 = -1
+    let place: Option<(u64, u64, u32)> = .None
+    let known = false
+    for c in sh.contents {
+        if is_same_file(c.info, info) { known = true; place = c.all.get_cloned(name.to_vec()) }
+    }
+    if !known {
+        let (opened, header) = open_compiled(path)
+        fd = opened
+        let .Good { all, .. } = header else { return .None }
+        for p in all { if place is .None && last_part(p.name) == name { place = .Some((p.start, p.size, p.style)) } }
+        if all.len() > 1 {
+            let table = Map.with_capacity<Vec<u8>, (u64, u64, u32)>(all.len())
+            for p in all {
+                let k = last_part(p.name).to_vec()
+                // The first of a name counts.
+                if table.get_cloned(k) is .None { table.insert(move k, (p.start, p.size, p.style)) }
+            }
+            sh.contents.retain(|c| c.info.device != info.device || c.info.inode != info.inode)
+            sh.contents.push(Contents { info, all: move table })
+        }
+    }
+    let out: Option<Compiled> = .None
+    if place is .Some((start, size, style)) {
+        if !load { out = .Some(Compiled { program: .None, style }) } else {
+            if fd < 0 { fd = try { bzsys.open(c_string(path)?, .Read)? } catch { std.os.Errno { .. } => return .None } }
+            let bytes: Vec<u8> = []
+            let there = try { bzsys.seek(fd, start.to_i64())?; true } catch { std.os.Errno { .. } => false }
+            if there && read_up_to(fd, mut bytes, size) {
+                bytes.truncate(size)
+                let program: Option<base.ast.Program> = try { .Some(syntax.unpack_program(move bytes)?) } catch { syntax.BadPack { .. } => .None }
+                if program is .Some(_) { out = .Some(Compiled { program: move program, style }) }
+            }
+        }
+    }
+    if fd >= 0 { close_quietly(fd) }
+    out
+}
+
+/// When a file changed, or `.None` if it is not there.
+priv fn changed(path: [u8]) -> Option<i64> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if stat(path) is .Some(s) { .Some(s.modified) } else { .None }
+}
+
+/// Whether a file from `a` is no older than one from `b`, or the only one.
+priv fn is_newer(a: i64, b: Option<i64>) -> bool { if b is .Some(t) { a >= t } else { true } }
+
+/// The compiled form of the function `name` of the `$fpath` element `dir`, whose own file would be
+/// `file`: from the digest of the directory, or else its own compiled file. (C: `try_dump_file`)
+priv fn compiled_function(mut sh: Shell, dir: [u8], name: [u8], file: [u8], load: bool) -> Option<Compiled> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if is_compiled_name(dir) { return from_compiled(mut sh, dir, name, load) }
+    let digest = joined(dir, ".zwc")
+    let own = joined(file, ".zwc")
+    let digest_time = changed(digest)
+    let own_time = changed(own)
+    if digest_time is .None && own_time is .None { return .None }
+    let text_time = changed(file)
+    if digest_time is .Some(t) && is_newer(t, own_time) && is_newer(t, text_time) {
+        if from_compiled(mut sh, digest, name, load) is .Some(c) { return .Some(c) }
+    }
+    if own_time is .Some(t) && is_newer(t, text_time) { return from_compiled(mut sh, own, name, load) }
+    .None
+}
+
+/// What `source` runs.
+priv enum Sourced {
+    Text { text: Vec<u8> },
+    Compiled { program: base.ast.Program },
+}
+
+/// A file to source: its compiled form if that is up to date. (C: `try_source_file`)
+priv fn read_source(mut sh: Shell, path: [u8]) -> Sourced needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let own = if is_compiled_name(path) { path.to_vec() } else { joined(path, ".zwc") }
+    if changed(own) is .Some(t) && (is_compiled_name(path) || is_newer(t, changed(path))) {
+        if from_compiled(mut sh, own, last_part(path), true) is .Some(c) && c.program is .Some(p) { return .Compiled { program: p } }
+    }
+    .Text { text: read_file(path)? }
+}
+
+// ---- zcompile ----
+
+/// A program to write.
+priv struct ToPack { name: Vec<u8>, bytes: Vec<u8>, style: u32 }
+
+/// The bytes of a compiled file. `map` is what `-M` or `-R` said.
+priv fn compiled_bytes(all: Vec<ToPack>, map: Option<bool>) -> Vec<u8> {
+    let version = b"5.9"
+    let first = FIRST_PART + version.len()
+    let total: u64 = 0
+    for p in all { first += 16 + p.name.len(); total += p.bytes.len() }
+    let out = Vec.with_capacity<u8>(first + total)
+    out.push_bytes(MAGIC)
+    out.push_u32_le(syntax.PACK_VERSION)
+    out.push_u32_le(if map ?? (first + total >= LEAST_MAPPED) { MAPPED } else { 0 })
+    out.push_u32_le(first.to_u32())
+    out.push_u32_le(version.len().to_u32())
+    out.push_bytes(version)
+    let start: u64 = 0
+    for p in all {
+        out.push_u32_le(start.to_u32())
+        out.push_u32_le(p.bytes.len().to_u32())
+        out.push_u32_le(p.style)
+        out.push_u32_le(p.name.len().to_u32())
+        out.push_bytes(p.name)
+        start += p.bytes.len()
+    }
+    for p in all { out.push_bytes(p.bytes) }
+    out
+}
+
+/// A compiled file on its way: it takes its place under `path` once it is whole, so that no other
+/// shell reads half of it.
+priv struct Unfinished { fd: i32, part: Vec<u8>, path: Vec<u8> }
+
+/// Removes what is at `path` and starts a new file, which can't be written to later, as in zsh.
+/// `.None` after a message.
+priv fn start_compiled(mut sh: Shell, command: [u8], path: [u8]) -> Option<Unfinished> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let real = base.tok.unmetafy(path)
+    let part = joined(real, std.bytes.of_str(".${sh.pid}.new"))
+    for old in [real.clone(), part.clone()] { let _ = try { bzsys.unlink(old)?; true } catch { std.os.Errno { .. } => false } }
+    let fd = bzsys.sys_open(part, [.Write, .Create, .Exclusive, .NoFollow, .CloseOnExec], 0x124) catch { std.os.Errno { .. } => {
+        sh.warn_from(command, joined("can't write zwc file: ", path))
+        sh.status = 1
+        return .None
+    } }
+    .Some(Unfinished { fd, part: move part, path: path.to_vec() })
+}
+
+/// Fills in a compiled file, or removes it when there is nothing to write after a message.
+priv fn finish_compiled(mut sh: Shell, command: [u8], u: Unfinished, all: Option<Vec<ToPack>>, map: Option<bool>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let good = false
+    if all is .Some(list) { good = try { bzsys.write_all(u.fd, compiled_bytes(list, map))?; true } catch { std.os.Errno { .. } => false } }
+    close_quietly(u.fd)
+    if good { good = try { bzsys.rename(u.part, base.tok.unmetafy(u.path))?; true } catch { std.os.Errno { .. } => false } }
+    if good { sh.status = 0; return }
+    let _ = try { bzsys.unlink(u.part)?; true } catch { std.os.Errno { .. } => false }
+    if all is .Some(_) { sh.warn_from(command, joined("can't write zwc file: ", u.path)) }
+    sh.status = 1
+}
+
+/// `zcompile file ...`. `.None` after a message. (C: `build_dump`)
+priv fn pack_files(mut sh: Shell, command: [u8], files: [Vec<u8>], unaliased: bool, style: u32) -> Option<Vec<ToPack>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let how = style
+    let out: Vec<ToPack> = []
+    for f in files {
+        if f == b"-k" { how = LOAD_AS_KSH; continue }
+        if f == b"-z" { how = LOAD_AS_ZSH; continue }
+        let text: Option<Vec<u8>> = .None
+        if stat(f) is .Some(s) && s.mode & KIND == 0x8000 { text = try { .Some(read_file(f)?) } catch { std.os.Errno { .. } => .None } }
+        let .Some(t) = move text else { sh.warn_from(command, joined("can't open file: ", f)); return .None }
+        let old = std.mem.replace(mut sh.names.no_aliases, unaliased)
+        let parsed: Option<base.ast.Program> = try { .Some(syntax.parse(t, sh.names, sh.options, 1)?) } catch {
+            syntax.SyntaxError { messages } => { sh.bad_syntax(messages); .None },
+        }
+        sh.names.no_aliases = old
+        sh.failed = false
+        let .Some(p) = move parsed else { sh.warn_from(command, joined("can't read file: ", f)); return .None }
+        out.push(ToPack { name: f.clone(), bytes: syntax.pack_program(p), style: how })
+    }
+    .Some(out)
+}
+
+/// The function `name` for `zcompile -c` and `-a`. `.None` after a message. (C: `cur_add_func`)
+priv fn pack_function(mut sh: Shell, command: [u8], name: [u8], defined: bool, marked: bool) -> Option<ToPack> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(f) = sh.functions.get_cloned(name.to_vec()) else { sh.warn_from(command, joined("unknown function: ", name)); return .None }
+    if f.undefined {
+        if !marked { sh.warn_from(command, joined("function is not loaded: ", name)); return .None }
+        let read = read_function(mut sh, name, fpath(sh), f.unaliased)
+        sh.failed = false
+        if read is .Some(r) && r.program is .Some(p) { return .Some(ToPack { name: name.to_vec(), bytes: syntax.pack_program(p), style: LOAD_AS_ZSH }) }
+        sh.warn_from(command, joined("can't load function: ", name))
+        return .None
+    }
+    if !defined { sh.warn_from(command, joined("function is already loaded: ", name)); return .None }
+    let p = sh.bodies[f.body].with { b => base.ast.Program { body: b.body.clone(), patterns: b.patterns } }
+    if f.redirects.len() > 0 {
+        // zsh loses redirections that follow the body. Around the body they do the same.
+        let inner = base.ast.Command { line: base.ast.NO_LINE, redirects: f.redirects.clone(), kind: .Group { body: p.body.clone(), always: .None } }
+        let pipe = base.ast.Pipeline { negate: false, coproc: false, commands: [move inner] }
+        p.body = base.ast.List { items: [base.ast.Item { run: .Wait, chain: base.ast.Chain { first: move pipe, rest: [] } }] }
+    }
+    .Some(ToPack { name: name.to_vec(), bytes: syntax.pack_program(p), style: LOAD_AS_ZSH })
+}
+
+/// `zcompile -c` and `-a`. (C: `build_cur_dump`)
+priv fn pack_functions(mut sh: Shell, command: [u8], names: [Vec<u8>], g: format.Flags) -> Option<Vec<ToPack>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let wanted: Vec<Vec<u8>> = []
+    if names.len() == 0 { wanted = sorted_names(sh.functions) }
+    else if g.has('m') {
+        for n in names {
+            let pat = n.clone()
+            sh.make_pattern(mut pat)
+            let .Some(prog) = quiet_compile(mut sh, pat) else { sh.warn_from(command, joined("bad pattern: ", n)); return .None }
+            for k in sorted_names(sh.functions) { if prog.matches(k, sh.env) && !wanted.any(|w| w == k) { wanted.push(k.clone()) } }
+        }
+    } else { wanted = names.to_vec() }
+    let out: Vec<ToPack> = []
+    for n in wanted {
+        let .Some(p) = pack_function(mut sh, command, n, g.has('c'), g.has('a')) else { return .None }
+        out.push(p)
+    }
+    if out.len() == 0 { sh.warn_from(command, "no functions"); return .None }
+    .Some(out)
+}
+
+/// The header of a compiled file for a command, or `.None` after a message.
+priv fn told_header(mut sh: Shell, command: [u8], path: [u8]) -> Option<Header> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let (fd, h) = open_compiled(path)
+    if fd >= 0 { close_quietly(fd) }
+    let message = match h {
+        .Good { .. } => { return .Some(h) },
+        .CannotOpen => b"can't open zwc file: ".to_vec(),
+        .Invalid => b"invalid zwc file: ".to_vec(),
+        .WrongVersion { version } => joined("zwc file has wrong version (zsh-", joined(version, "): ")),
+    }
+    sh.warn_from(command, joined(message, path))
+    .None
+}
+
+/// `zcompile` (C: `bin_zcompile`)
+priv fn run_zcompile(mut sh: Shell, name: [u8], g: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let current = g.has('c') || g.has('a')
+    if (g.has('k') && g.has('z')) || (g.has('R') && g.has('M')) || (g.has('c') && (g.has('U') || g.has('k') || g.has('z'))) || (!current && g.has('m')) {
+        sh.warn_from(name, "illegal combination of options")
+        sh.status = 1
+        return
+    }
+    if current && sh.options.is_on(.KshAutoload) { sh.warn_from(name, "functions will use zsh style autoloading") }
+    if args.len() == 0 { sh.warn_from(name, "too few arguments"); sh.status = 1; return }
+    if g.has('t') {
+        let .Some(.Good { mapped, version, all }) = told_header(mut sh, name, compiled_name(args[0])) else { sh.status = 1; return }
+        if args.len() > 1 {
+            sh.status = if args[1..].all(|a| all.any(|p| last_part(p.name) == a)) { 0 } else { 1 }
+            return
+        }
+        let out = joined(if mapped { b"zwc file (mapped) for zsh-".to_vec() } else { b"zwc file (read) for zsh-".to_vec() }, version)
+        out.push('\n')
+        for p in all { out.push_bytes(base.tok.unmetafy(p.name)); out.push('\n') }
+        say(mut sh, name, 1, out)
+        return
+    }
+    let map: Option<bool> = if g.has('M') { .Some(true) } else if g.has('R') { .Some(false) } else { .None }
+    let style = if g.has('k') { LOAD_AS_KSH } else if g.has('z') { LOAD_AS_ZSH } else { LOAD_AS_SET }
+    let single = !current && args.len() == 1
+    let path = if single { joined(args[0], ".zwc") } else { compiled_name(args[0]) }
+    let .Some(u) = start_compiled(mut sh, name, path) else { return }
+    let all = if current { pack_functions(mut sh, name, args[1..], g) }
+        else { pack_files(mut sh, name, if single { args[..] } else { args[1..] }, g.has('U'), style) }
+    finish_compiled(mut sh, name, u, all, map)
+}
+
+/// `autoload -w file`: marks every function in a compiled file. False after a message.
+/// (C: `dump_autoload`)
+priv fn autoload_compiled(mut sh: Shell, command: [u8], file: [u8], on: u32, given: Given) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(.Good { all, .. }) = told_header(mut sh, command, compiled_name(file)) else { return false }
+    let good = true
+    for p in all {
+        let name = last_part(p.name).to_vec()
+        let entry = FuncEntry { body: 0, redirects: [], file: [] }
+        entry.set_bits(on)
+        put_function(mut sh, name, move entry, no_body(0))
+        if given_either(given, 'X') && !check_autoload(mut sh, name, given) { good = false }
+    }
+    good
+}
