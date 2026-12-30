@@ -13,8 +13,7 @@ priv fn reshape(mut w: Work, f: |[u8]| -> Vec<u8>) {
 
 priv fn apply_case(sh: Shell, f: Flags, mut w: Work) {
     let to: text.Case = if f.capital { .Capital } else if f.case == .Lower { .Lower } else { .Upper }
-    let e = sh.text_env()
-    reshape(mut w, { s => text.change_case(s, to, e, sh.options) })
+    reshape(mut w, { s => text.change_case(s, to, sh.utf8_locale, sh.options) })
 }
 
 priv fn apply_quotes(sh: Shell, f: Flags, mut w: Work) {
@@ -57,7 +56,6 @@ priv fn sort_items(sh: Shell, f: Flags, mut items: Vec<Vec<u8>>) {
 
 /// What `typeset -L`, `-R`, `-Z`, `-l` and `-u` do to a value that is substituted.
 priv fn dress(sh: Shell, a: Attrs, is_number: bool, is_int: bool, s: [u8]) -> Vec<u8> {
-    let e = sh.text_env()
     let out = s.to_vec()
     let utf8 = sh.utf8()
     if a.pad != .None {
@@ -93,7 +91,7 @@ priv fn dress(sh: Shell, a: Attrs, is_number: bool, is_int: bool, s: [u8]) -> Ve
         }
     }
     if a.case == .Asis { return out }
-    text.change_case(out, if a.case == .Lower { .Lower } else { .Upper }, e, sh.options)
+    text.change_case(out, if a.case == .Lower { .Lower } else { .Upper }, sh.utf8_locale, sh.options)
 }
 
 /// Where the text after a delimiter at `at` ends: its start, its end and what follows. A missing last
@@ -228,8 +226,8 @@ priv fn modify_text(mut sh: Shell, s: [u8], c: u8, count: u64, all: bool, in_wor
         't' => .Some(text.tail(s, count).to_vec()),
         'r' => .Some(text.root(s).to_vec()),
         'e' => .Some(text.extension(s).to_vec()),
-        'l' => .Some(text.change_case(s, .Lower, sh.text_env(), sh.options)),
-        'u' => .Some(text.change_case(s, .Upper, sh.text_env(), sh.options)),
+        'l' => .Some(text.change_case(s, .Lower, sh.utf8_locale, sh.options)),
+        'u' => .Some(text.change_case(s, .Upper, sh.utf8_locale, sh.options)),
         'q' => .Some(text.quote(s, if in_word { .BackslashShown } else { .Backslash }, sh.text_env(), sh.options)),
         'Q' => {
             let v = s.to_vec()

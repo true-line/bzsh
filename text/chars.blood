@@ -44,8 +44,10 @@ priv enum Mode {
     Ascii,
 }
 
-priv fn mode_of(e: Env, o: base.Options) -> Mode {
-    if !o.is_on(.Multibyte) { .Bytes } else if e.utf8 { .Utf8 } else { .Ascii }
+priv fn mode_of(e: Env, o: base.Options) -> Mode { mode_for(e.utf8, o) }
+
+priv fn mode_for(utf8: bool, o: base.Options) -> Mode {
+    if !o.is_on(.Multibyte) { .Bytes } else if utf8 { .Utf8 } else { .Ascii }
 }
 
 /// `len` counts metafied bytes.
