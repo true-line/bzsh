@@ -89,7 +89,7 @@ priv fn live_list(mut sh: Shell, name: [u8]) -> Vec<Vec<u8>> needs { bzsys.Posix
 
 priv fn reserved_words(sh: Shell, off: bool) -> Vec<Vec<u8>> {
     let all = [std.bytes.of_str(w) for (w, _) in syntax.RESERVED]
-    all.retain { w => sh.names.off_words.contains(w) == off }
+    all.retain { w => sh.names.off_words.contains(w) == off && (sh.names.has_private || w != b"private") }
     all
 }
 

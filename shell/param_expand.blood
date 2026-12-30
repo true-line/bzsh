@@ -660,9 +660,9 @@ priv fn add_attr_words(mut out: Vec<u8>, a: Attrs, level: u32, tied: bool) {
     if tied { out.push_bytes("-tied") }
     if a.exported { out.push_bytes("-export") }
     if a.unique { out.push_bytes("-unique") }
-    if a.hide { out.push_bytes("-hide") }
+    if a.hide || a.private { out.push_bytes("-hide") }
     if a.hide_value { out.push_bytes("-hideval") }
-    if a.special { out.push_bytes("-special") }
+    if a.special || a.private { out.push_bytes("-special") }
 }
 
 /// Reads `(...)`, with `i` at its parenthesis.

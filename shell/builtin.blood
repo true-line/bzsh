@@ -35,7 +35,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 129] = [
+priv const TABLE: [(str, Builtin, Style); 130] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -63,7 +63,7 @@ priv const TABLE: [(str, Builtin, Style); 129] = [
     ("unset", .Unset, Style { letters: "fmv", least: 1 }),
     ("typeset", .Typeset, Style { letters: "AE:%F:%HL:%R:%TUZ:%afghi:%klp:%rtuxmz", plus: true }),
     ("declare", .Typeset, Style { letters: "AE:%F:%HL:%R:%TUZ:%afghi:%klmp:%rtuxz", plus: true }),
-    ("local", .Typeset, Style { letters: "AE:%F:%HL:%R:%TUZ:%ahi:%lp:%rtux", plus: true }),
+    ("local", .Typeset, Style { letters: "AE:%F:%HL:%PR:%TUZ:%ahi:%lp:%rtux", plus: true }),
     ("export", .Typeset, Style { letters: "E:%F:%HL:%R:%TUZ:%afhi:%lp:%rtu", plus: true, always: "xg" }),
     ("readonly", .Typeset, Style { letters: "AE:%F:%HL:%R:%TUZ:%afghi:%lptux", plus: true, always: "r" }),
     ("integer", .Typeset, Style { letters: "HL:%R:%Z:%ghi:%lp:%rtux", plus: true, always: "i" }),
@@ -133,6 +133,7 @@ priv const TABLE: [(str, Builtin, Style); 129] = [
     ("ulimit", .Ulimit, Style { own: true, in_module: true }),
     ("sched", .Sched, Style { own: true, in_module: true }),
     ("zsocket", .Zsocket, Style { letters: "ad:ltv", most: 3, in_module: true }),
+    ("private", .Typeset, Style { letters: "AE:%F:%HL:%PR:%TUZ:%ahi:%lmp:%rtux", plus: true, always: "P", in_module: true }),
     ("ztcp", .Ztcp, Style { letters: "acd:flLtv", most: 3, in_module: true }),
     ("zpty", .Zpty, Style { letters: "ebdmrwLnt", in_module: true }),
     ("log", .Log, Style { most: 0, in_module: true }),
