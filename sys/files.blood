@@ -95,6 +95,16 @@ pub extern service Files {
     fn ftp_tune(fd: i32, data: i32) = "bzsys_ftp_tune";
     fn ftp_send(fd: i32, bytes: [u8], ms: i64, urgent: i32) -> i64 fails { std.os.Errno } = "bzsys_ftp_send";
     fn ftp_line(fd: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_ftp_line";
+    // See curses.blood.
+    fn curses_open() -> i32 = "bzsys_curses_open";
+    fn curses_env(@ptr name: [u8], @ptr value: [u8], set: i32) = "bzsys_curses_env";
+    fn curses_start(mut colors: [i64]) -> i64 = "bzsys_curses_start";
+    fn curses_do(task: i32, window: i64, a: i32, b: i32, c: i32, d: i32) -> i64 = "bzsys_curses_do";
+    fn curses_add(window: i64, text: [u8], one: i32) -> i32 = "bzsys_curses_add";
+    fn curses_key(window: i64, mut out: [u8], mut key: [i64]) -> i64 = "bzsys_curses_key";
+    fn curses_mouse(mut out: [i64]) -> i32 = "bzsys_curses_mouse";
+    fn curses_place(window: i64, mut out: [i64]) -> i32 = "bzsys_curses_place";
+    fn curses_look(window: i64, mut out: [u8], mut facts: [i64]) -> i64 = "bzsys_curses_look";
     // See fileops.blood.
     fn enter_real(at: i32, @ptr path: [u8], strict: i32) -> i32 fails { std.os.Errno } = "bzsys_enter_real";
     fn remove_at(at: i32, @ptr path: [u8], dir: i32) -> i32 fails { std.os.Errno } = "bzsys_remove_at";

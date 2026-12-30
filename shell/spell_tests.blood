@@ -1,0 +1,23 @@
+namespace shell
+
+test "how far apart two names are" {
+    let pairs: Vec<(str, str, i64)> = [("echo", "ehco", 1), ("LS", "ls", 1), ("cat", "ct", 2), ("two1", "twoo1", 2), ("grep", "greo", 2), ("grep", "gre.", 200), ("echo", "", 200)]
+    for (a, b, n) in pairs {
+        assert distance(std.bytes.of_str(a), std.bytes.of_str(b), 2, false) == n
+    }
+}
+
+test "a typed line stops at words to check" {
+    let p = syntax.Parser.new([], .Lines, 1)
+    p.checks = .Commands
+    p.feed(b"ehco a; nocorrect lss | wc\n")
+    let e = p.event(syntax.NoNames {}, base.Options.new(.Zsh))?
+    let .Check { suspect } = e else { fail std.NotFound {} }
+    assert suspect.word == b"ehco" && suspect.is_command && suspect.from_end == 27 && suspect.to_end == 23
+    p.answer(suspect, .Some(b"echo".to_vec()))
+    let .Check { suspect: next } = p.event(syntax.NoNames {}, base.Options.new(.Zsh))? else { fail std.NotFound {} }
+    assert next.word == b"nocorrect"
+    p.answer(next, .None)
+    let .Program { program } = p.event(syntax.NoNames {}, base.Options.new(.Zsh))? else { fail std.NotFound {} }
+    assert syntax.job_text(program.body) == b"echo a; lss | wc"
+}

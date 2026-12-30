@@ -1,0 +1,1263 @@
+// What Tab offers when no completion function does it: what `compctl` defines, or else commands, files,
+// parameters and options. Ported from zsh 5.9 `Src/Zle/compctl.c` (`makecomplist*`, `sep_comp_string`,
+// `gen_matches_files`, `compctlread`). See LICENSE-zsh.
+namespace shell
+
+/// The place of a rule that isn't in `CompctlRules.all`. `cc_dummy` in C.
+priv const NO_RULE: u64 = 0xffffffffffffffff
+
+/// One completion with the rules of `compctl`. These are global variables in C.
+priv struct Older {
+    /// The line, and the word in it.
+    line: Vec<u8>,
+    cursor: u64,
+    from: u64,
+    to: u64,
+    /// The cursor in the word. `offs`
+    at: u64,
+    /// The words of the command. They have tokens. `clwords` and `clwpos`
+    words: Vec<Vec<u8>>,
+    current: i64,
+    command: Option<Vec<u8>>,
+    quote: Option<complete.Quoting>,
+    backtick: bool,
+    open_quote: Vec<u8>,
+    close_quote: Vec<u8>,
+    auto_quote: Option<Vec<u8>>,
+    ignored_suffix: Vec<u8> = [],
+    before: Vec<complete.Brace>,
+    after: Vec<complete.Brace>,
+    /// Whether to go on with other rules. `ccont`
+    more: Retry = Retry {},
+    /// The words that `-l` takes. `brange` and `erange`
+    first: i64 = 0,
+    last: i64 = 0,
+    /// The rules in use, and those that were used already in each group.
+    stack: Vec<u64> = [],
+    seen: Vec<(u64, u64)> = [],
+    /// The specifications of matchers, the innermost first.
+    matchers: Vec<Vec<u8>> = [],
+    /// `compcall` runs this. (C: `incompfunc`)
+    nested: bool = false,
+    menu: bool = false,
+    /// The hash whose keys count. `keypm`
+    hash: Option<Vec<u8>> = .None,
+}
+
+/// What `read -l` and `read -c` give to a function of `-K` or `-y`.
+priv struct TypedLine { line: Vec<u8>, cursor: u64, words: Vec<Vec<u8>>, current: i64 }
+
+/// A key press that no completion function handles. `ccmakehookfn` in C.
+priv fn complete_older(mut sh: Shell, mut c: complete.Completion, f: complete.Found) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let w: view complete.Word = f.word
+    let global = sh.compctls.matchers.clone()
+    let i: u64 = 0
+    loop {
+        let r = Older {
+            line: f.line.text.clone(), cursor: f.line.cursor, from: w.from, to: w.to, at: w.at, words: w.words.clone(), current: w.word_at.to_i64(),
+            command: w.command.clone(), quote: w.quote, backtick: w.backtick, open_quote: w.open_quote.clone(), close_quote: w.close_quote.clone(),
+            auto_quote: w.auto_quote.clone(), before: w.before.clone(), after: w.after.clone(),
+        }
+        if i < global.len() { r.matchers = [global[i].clone()] }
+        let s = completion_setting(mut sh)
+        if i > 0 { c.start_over() }
+        if r.matchers.len() > 0 { c.match_with(r.matchers, true, view_setting(s)) }
+        let _ = r.for_place(mut sh, mut c, w, w.text, w.is_command, false, false)
+        sh.failed = false
+        i += 1
+        if c.has_any() || i >= global.len() { return }
+    }
+}
+
+/// `compcall`
+priv fn run_compcall(mut sh: Shell, name: [u8], flags: format.Flags) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    if !sh.assist.running || sh.assist.system is .None {
+        sh.warn_from(name, "can only be called from completion function")
+        return
+    }
+    let .Some(f) = sh.assist.found.clone() else { return }
+    let c = take_system(mut sh)
+    load_vars(sh, mut c)
+    let w: view complete.Word = f.word
+    let v: view complete.Vars = c.vars
+    let mark = c.quote_mark()
+    let quote: Option<complete.Quoting> = match at_or_0(mark, 0) { '\'' => .Some(.Single), '"' => .Some(.Double), '$' => .Some(.Dollars), _ => .None }
+    let end = if quote == .Some(.Dollars) { b"'".to_vec() } else if quote is .Some(_) { mark } else { [] }
+    let r = Older {
+        line: f.line.text.clone(), cursor: f.line.cursor, from: w.from, to: w.to, at: 0, words: [with_tokens(x) for x in v.words], current: v.current - 1,
+        command: .Some(if v.words.len() > 0 { v.words[0].clone() } else { [] }), quote, backtick: false,
+        open_quote: v.qiprefix.clone(), close_quote: v.qisuffix.clone(), auto_quote: .Some(move end), ignored_suffix: v.isuffix.clone(),
+        before: w.before.clone(), after: w.after.clone(), nested: true,
+    }
+    let word = v.iprefix.clone()
+    word.push_bytes(with_dollars(v.prefix))
+    r.at = word.len()
+    word.push_bytes(with_dollars(v.suffix))
+    let status = r.for_place(mut sh, mut c, w, word, r.current == 0, !flags.has('T'), !flags.has('D'))
+    sh.failed = false
+    put_system(mut sh, move c)
+    sh.status = status
+}
+
+priv fn with_tokens(s: [u8]) -> Vec<u8> {
+    let t = s.to_vec()
+    pattern.tokenize(mut t, pattern.Tokenize {})
+    base.tok.remove_nulls(mut t)
+    t
+}
+
+/// The same, and marks parameters and braces. `ctokenize` in C.
+priv fn with_dollars(s: [u8]) -> Vec<u8> {
+    let t = s.to_vec()
+    pattern.tokenize(mut t, pattern.Tokenize {})
+    let slash = false
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if c == base.tok.META { i += 2; slash = false; continue }
+        if c == '\\' { slash = true; i += 1; continue }
+        if c == '$' || c == '{' || c == '}' {
+            if slash { t[i - 1] = base.tok.BNULL } else { t[i] = if c == '$' { base.tok.STRING } else if c == '{' { base.tok.INBRACE } else { base.tok.OUTBRACE } }
+        }
+        slash = false
+        i += 1
+    }
+    base.tok.remove_nulls(mut t)
+    t
+}
+
+priv fn is_space_or_tab(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// Whether a word has a certain token. A byte after `META` is none.
+priv fn has_one_of(s: [u8], a: u8, b: u8) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == base.tok.META { i += 2; continue }
+        if s[i] == a || s[i] == b { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn dashes_plain(s: [u8]) -> Vec<u8> {
+    let out = s.to_vec()
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i] == base.tok.META { i += 2; continue }
+        if out[i] == base.tok.DASH { out[i] = '-' }
+        i += 1
+    }
+    out
+}
+
+priv fn first_slash(s: [u8]) -> u64 { std.bytes.find_byte(s, 0, s.len(), '/') }
+
+/// The place after the last slash, or 0.
+priv fn after_slash(s: [u8]) -> u64 {
+    let i = s.len()
+    while i > 0 && s[i - 1] != '/' { i -= 1 }
+    i
+}
+
+/// Removes the tokens of `s` in place, and keeps `$...` and a first `~` or `=`. After an expansion that
+/// didn't change anything, wildcards are ordinary characters.
+priv fn plain_wildcards(mut s: Vec<u8>) {
+    let i: u64 = if at_or_0(s, 0) == base.tok.TILDE || at_or_0(s, 0) == base.tok.EQUALS { 1 } else { 0 }
+    while i < s.len() {
+        let c = s[i]
+        if c == base.tok.META { i += 2; continue }
+        if base.tok.is_token(c) {
+            if c != base.tok.STRING && c != base.tok.QSTRING {
+                let plain = base.tok.untokenize([c])
+                if plain.len() > 0 { s[i] = plain[0] }
+            } else if at_or_0(s, i + 1) == base.tok.INBRACE {
+                let level: u64 = 0
+                i += 1
+                while i < s.len() {
+                    if s[i] == base.tok.INBRACE { level += 1 } else if s[i] == base.tok.OUTBRACE { level -= 1 }
+                    i += 1
+                    if level == 0 { break }
+                }
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+/// In an expression, only the name at the cursor counts, unless it is the key of a hash. In `((hash[$name`,
+/// that is a parameter as elsewhere in an expression. The second
+/// half of `get_comp_string` in C.
+priv fn narrow_word(sh: Shell, mut f: complete.Found) {
+    if f.word.place != .Math { return }
+    let key = is_hash_key(sh, f.word)
+    if key && !f.word.in_expression { return }
+    let line = f.line.text.clone()
+    let at = f.line.cursor
+    let from: u64 = 0
+    let i: u64 = 0
+    loop {
+        let end = i
+        while end < line.len() && is_ident_at(sh, line, end) { end += char_size(sh, line, end) }
+        if end == i { i += if i < line.len() { char_size(sh, line, i) } else { 1 }; end = i }
+        if end >= at { from = std.num.min(i, at); break }
+        i = end
+    }
+    if key {
+        if !(line[..from].ends_with(b"$") || line[..from].ends_with(b"${")) { return }
+        f.word.in_subscript = false
+    }
+    let to = at
+    while to < line.len() && is_ident_at(sh, line, to) { to += char_size(sh, line, to) }
+    f.word.from = from
+    f.word.to = to
+    f.word.at = at - from
+    f.word.text = line[from..to].to_vec()
+}
+
+priv fn is_hash_key(sh: Shell, w: complete.Word) -> bool {
+    w.in_subscript && w.name is .Some(n) && sh.params.get(base.tok.untokenize(n)) is .Some(p) && (p.data is .Hash { .. })
+}
+
+priv fn char_size(sh: Shell, s: [u8], at: u64) -> u64 { std.num.max(text.read_char(s, at, sh.text_env(), sh.options).len, 1) }
+priv fn is_ident_at(sh: Shell, s: [u8], at: u64) -> bool {
+    let ch = text.read_char(s, at, sh.text_env(), sh.options)
+    if ch.code < 128 { return sh.text_env().classes.is(ch.code.to_u8(), .Ident) }
+    !sh.options.is_on(.PosixIdentifiers) && std.text.Char.check(ch.code) is .Some(x) && std.text.is_alphanumeric(x)
+}
+
+/// `makecomplistglobal` in C. Gives the status of `compcall`.
+priv fn Older.for_place(mut r: Older, mut sh: Shell, mut c: complete.Completion, w: complete.Word, word: [u8], is_command: bool, no_first: bool, no_rest: bool) -> i32
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    r.more = Retry { general: true }
+    let rule: Option<Rule> = .None
+    let id = NO_RULE
+    if w.place == .Assignment || w.place == .Parameters || w.redirect is .Some(_) && !(w.place is .Math | .Condition) {
+        rule = .Some(sh.compctls.all[FOR_REST].clone())
+        id = FOR_REST
+    } else if w.place == .Math {
+        if is_hash_key(sh, w) {
+            r.hash = .Some(base.tok.untokenize(w.name.clone() ?? []))
+            rule = .Some(Rule { suffix: .Some(if at_or_0(r.line, r.to) == ']' { [] } else { b"]".to_vec() }), retry: Retry {} })
+        } else { rule = .Some(Rule { offers: OF_PARAMETERS, retry: Retry {} }) }
+    } else if w.place == .Condition {
+        let before: Vec<u8> = if r.current > 0 { base.tok.untokenize(r.word(r.current - 1)) } else { [] }
+        let offers = if before == b"-o" { OF_OPTIONS }
+            else if (before.len() == 2 && before[0] == '-') || before == b"-nt" || before == b"-ot" || before == b"-ef" { OF_FILES }
+            else { OF_FILES | OF_PARAMETERS }
+        rule = .Some(Rule { offers, retry: Retry {} })
+    }
+    let .Some(x) = move rule else { return r.for_command(mut sh, mut c, word, is_command, no_first, no_rest) }
+    if no_rest { return 0 }
+    if !no_first {
+        r.use_rule(mut sh, mut c, sh.compctls.all[FOR_ALL].clone(), FOR_ALL, word, is_command)
+        if !r.more.general { return 0 }
+    }
+    r.use_rule(mut sh, mut c, move x, id, word, is_command)
+    1
+}
+
+priv fn Older.word(r: Older, i: i64) -> Vec<u8> { if i < 0 || i.to_u64() >= r.words.len() { [] } else { r.words[i.to_u64()].clone() } }
+
+/// `makecomplistcmd` in C.
+priv fn Older.for_command(mut r: Older, mut sh: Shell, mut c: complete.Completion, word: [u8], is_command: bool, no_first: bool, no_rest: bool) -> i32
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let status: i32 = 0
+    if !no_first {
+        r.use_rule(mut sh, mut c, sh.compctls.all[FOR_ALL].clone(), FOR_ALL, word, is_command)
+        if !r.more.general { return 0 }
+    }
+    if r.command.clone() is .Some(name) {
+        if sh.compctls.patterns.len() > 0 {
+            status = r.for_patterns(mut sh, mut c, name, word, is_command)
+            if !r.more.general { return status }
+        }
+        if at_or_0(name, 0) == base.tok.EQUALS {
+            check_hash(mut sh)
+            if find_command(sh, name[1..]) is .Some(path) { r.command = .Some(move path) }
+        }
+    }
+    if is_command {
+        r.use_rule(mut sh, mut c, sh.compctls.all[FOR_COMMANDS].clone(), FOR_COMMANDS, word, true)
+        return status
+    }
+    let id: Option<u64> = .None
+    if r.command is .Some(name) {
+        id = sh.compctls.names.get_cloned(name.clone())
+        if id is .None { id = sh.compctls.names.get_cloned(name[after_slash(name)..].to_vec()) }
+    }
+    if id is .Some(_) { status = status | 1 } else if no_rest { return status }
+    let i = id ?? FOR_REST
+    r.use_rule(mut sh, mut c, sh.compctls.all[i].clone(), i, word, false)
+    status
+}
+
+/// `makecomplistpc` in C.
+priv fn Older.for_patterns(mut r: Older, mut sh: Shell, mut c: complete.Completion, name: [u8], word: [u8], is_command: bool) -> i32
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let status: i32 = 0
+    let path: Option<Vec<u8>> = .None
+    if sh.find_function(name) is .None && !is_builtin_name(sh, name) { check_hash(mut sh); path = find_command(sh, name) }
+    for (p, id) in sh.compctls.patterns.clone() {
+        let .Some(prog) = compiled(sh, p) else { continue }
+        if !prog.matches(name, sh.env) && !(path is .Some(full) && prog.matches(full, sh.env)) { continue }
+        r.use_rule(mut sh, mut c, sh.compctls.all[id].clone(), id, word, is_command)
+        status = status | 2
+        if !r.more.general { return status }
+    }
+    status
+}
+
+priv fn is_builtin_name(sh: Shell, name: [u8]) -> bool {
+    for (n, _) in builtin_names(sh, false) { if n == name { return true } }
+    false
+}
+
+priv fn compiled(sh: Shell, p: [u8]) -> Option<pattern.Prog> {
+    try { .Some(pattern.compile(p, pattern.Rules.new(sh.options, sh.off_patterns, sh.utf8()), pattern.Mode {})?) } catch { pattern.BadPattern { .. } => .None }
+}
+
+/// `makecomplistcc` in C.
+priv fn Older.use_rule(mut r: Older, mut sh: Shell, mut c: complete.Completion, move x: Rule, id: u64, word: [u8], is_command: bool)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    r.more = Retry {}
+    r.any_of(mut sh, mut c, move x, id, word, is_command, 0, false)
+}
+
+priv fn Older.all_words(mut r: Older) { r.first = 0; r.last = r.words.len().to_i64() - 1 }
+
+/// A rule, and those after its `+` as long as there is nothing. `makecomplistor` in C.
+priv fn Older.any_of(mut r: Older, mut sh: Shell, mut c: complete.Completion, move x: Rule, id: u64, word: [u8], is_command: bool, skip: u64, inner: bool)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let menu = r.menu
+    let rule = move x
+    let at = id
+    loop {
+        let before = c.count_added()
+        let more = true
+        loop {
+            if !inner { r.all_words() }
+            r.menu = false
+            // The word, and the cursor in it, are the same for each rule.
+            let (offset, from, to, cursor) = (r.at, r.from, r.to, r.cursor)
+            if rule.special.len() > 0 { r.with_conditions(mut sh, mut c, rule, at, word, is_command) }
+                else { r.offer(mut sh, mut c, rule, at, word, is_command, skip) }
+            sh.failed = false
+            r.at = offset
+            r.from = from
+            r.to = to
+            r.cursor = cursor
+            menu = menu || r.menu
+            let both = rule.retry.next
+            if rule.next is .Some(n) { rule = sh.compctls.all[n].clone(); at = n } else { more = false }
+            if !more || !both { break }
+        }
+        if c.count_added() != before || !more { break }
+        r.more.conditions = false
+        r.more.plain = false
+        if !inner { r.more.general = false }
+    }
+    r.menu = menu
+}
+
+/// `-x`. `makecomplistext` in C.
+priv fn Older.with_conditions(mut r: Older, mut sh: Shell, mut c: complete.Completion, x: Rule, id: u64, word: [u8], is_command: bool)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let any = false
+    let plain_done = false
+    for (when, target) in x.special {
+        let skip: u64 = 0
+        r.all_words()
+        let fits = false
+        for all in when {
+            fits = true
+            for one in all {
+                fits = r.check(sh, one, word, mut skip)
+                if !fits { break }
+            }
+            if fits { break }
+        }
+        if !fits { continue }
+        any = true
+        r.more.conditions = false
+        r.more.plain = false
+        r.any_of(mut sh, mut c, sh.compctls.all[target].clone(), target, word, is_command, skip, true)
+        if !plain_done && r.more.plain {
+            plain_done = true
+            r.all_words()
+            r.offer(mut sh, mut c, x, id, word, is_command, 0)
+        }
+        if !r.more.conditions { break }
+    }
+    if !any {
+        r.all_words()
+        r.offer(mut sh, mut c, x, id, word, is_command, 0)
+    }
+}
+
+/// One condition. `skip` is how much of the word it takes away.
+priv fn Older.check(mut r: Older, sh: Shell, w: When, word: [u8], mut skip: u64) -> bool {
+    let count = r.words.len().to_i64()
+    let in_word = sh.options.is_on(.CompleteInWord)
+    let shown = base.tok.untokenize(if in_word { word[..std.num.min(r.at, word.len())] } else { word })
+    for a in w.any {
+        r.all_words()
+        let fits = match w.kind {
+            'q' => match at_or_0(a.first, 0) { 's' => r.quote == .Some(.Single), 'd' => r.quote == .Some(.Double), 'b' => r.quote is .None && r.backtick, _ => false },
+            'p' | 'm' => {
+                let from = if a.a < 0 { a.a + count } else { a.a }
+                let to = if a.b < 0 { a.b + count } else { a.b }
+                if w.kind == 'p' { r.first = from; r.last = to }
+                let n = if w.kind == 'p' { r.current } else { count }
+                n >= from && n <= to
+            },
+            's' | 'S' => {
+                let start = without_backslashes(a.first)
+                if (r.current < count || start.len() == 0) && std.bytes.starts_with(shown, start) { skip = if w.kind == 's' { start.len() } else { 0 }; true } else { false }
+            },
+            'n' | 'N' => {
+                if r.current < 0 || r.current >= count { false }
+                else if find_nth(shown, a.a, without_backslashes(a.first), w.kind == 'N') is .Some(n) { skip = n; true } else { false }
+            },
+            'c' | 'C' | 'w' | 'W' => {
+                let at = a.a + (if w.kind is 'c' | 'C' { r.current } else { 0 })
+                if at < 0 { at += count }
+                let text = base.tok.untokenize(r.word(at))
+                if w.kind is 'C' | 'W' { fits_pattern(sh, a.first, text) } else { text == without_backslashes(a.first) }
+            },
+            'r' | 'R' => {
+                let is_pattern = w.kind == 'R'
+                let hit = false
+                let j = r.current - 1
+                while j > 0 && !hit {
+                    if is_start(sh, a.first, r.word(j), is_pattern) { r.first = j + 1; hit = true } else { j -= 1 }
+                }
+                if hit && a.second is .Some(end) {
+                    j += 1
+                    while j < count {
+                        if is_start(sh, end, r.word(j), is_pattern) { r.last = j - 1; hit = r.current <= r.last; break }
+                        j += 1
+                    }
+                }
+                hit
+            },
+            _ => false,
+        }
+        if fits { return true }
+    }
+    false
+}
+
+priv fn fits_pattern(sh: Shell, p: [u8], text: [u8]) -> bool {
+    if compiled(sh, with_tokens(p)) is .Some(prog) { prog.matches(text, sh.env) } else { false }
+}
+
+priv fn is_start(sh: Shell, p: [u8], word: [u8], is_pattern: bool) -> bool {
+    let text = base.tok.untokenize(word)
+    if is_pattern { fits_pattern(sh, p, text) } else { std.bytes.starts_with(text, without_backslashes(p)) }
+}
+
+/// Where the `n`th `what` in `s` ends, from the end if `n` is negative. With `any`, one of its characters.
+/// `getcpat` in C.
+priv fn find_nth(s: [u8], n: i64, what: [u8], any: bool) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let back = n < 0
+    let left: i64 = if n == 0 { 1 } else if back { -n } else { n }
+    for k in 0..s.len() {
+        let i = if back { s.len() - 1 - k } else { k }
+        if any {
+            for x in what { if x == s[i] { left -= 1; if left == 0 { return .Some(i + 1) } } }
+            continue
+        }
+        if !std.bytes.starts_with(s[i..], what) { continue }
+        left -= 1
+        if left == 0 { return .Some(i + what.len()) }
+    }
+    .None
+}
+
+/// How the words of a rule are compared with the word on the line.
+priv struct Sides {
+    /// Everything that is the same for all batches.
+    batch: complete.Batch,
+    /// For names of the shell's own things, and for other words.
+    names: Vec<complete.Way>,
+    words: Vec<complete.Way>,
+}
+
+/// Everything that one rule offers. `makecomplistflags` in C.
+priv fn Older.offer(mut r: Older, mut sh: Shell, mut c: complete.Completion, given: Rule, id: u64, given_word: [u8], is_command: bool, skip: u64)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let x = given.clone()
+    if x.retry.general { r.more.general = true }
+    if x.retry.conditions { r.more.conditions = true }
+    if x.retry.plain { r.more.plain = true }
+    let (group, _) = c.current_group()
+    if id != NO_RULE {
+        if r.stack.contains(id) { return }
+        for (other, g) in r.seen { if other == id && g == group { return } }
+        r.seen.push((id, group))
+    }
+    r.stack.push(id)
+    let setting = completion_setting(mut sh)
+    let (count, had_pattern) = (c.count_added(), c.had_pattern())
+    r.offer_all(mut sh, mut c, move x, given_word, is_command, skip, setting)
+    if c.count_added() == count { c.set_pattern(had_pattern) }
+    r.stack.truncate(r.stack.len() - 1)
+}
+
+priv fn Older.offer_all(mut r: Older, mut sh: Shell, mut c: complete.Completion, move x: Rule, given_word: [u8], is_command: bool, skip: u64, setting: Setting)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let e = view_setting(setting)
+    let s = given_word.to_vec()
+    if !sh.options.is_on(.CompleteInWord) && r.cursor != r.to {
+        r.cursor = r.to
+        r.at = s.len()
+    }
+    r.at = std.num.min(r.at, s.len())
+    let order = complete.Order { unsorted: x.unsorted, keep_all: x.keep_all, drop_next: x.drop_next }
+    if x.group is .Some(name) { c.start_group(.Some(name.clone()), order) }
+    if x.lines is .Some(_) { c.start_group(.None, order) }
+    let b = complete.Batch { ways: [], remove: x.offers & OF_REMOVE != 0, prefix: x.prefix.clone(), suffix: x.suffix.clone() }
+    c.count_for_explanation(x.explain is .Some(_))
+    if skip > 0 {
+        let n = std.num.min(skip, s.len())
+        b.ignored_prefix = base.tok.untokenize(s[..n])
+        r.from += n
+        s = s[n..].to_vec()
+        if r.at < n { return }
+        r.at -= n
+    }
+    let had_matchers = r.matchers.clone()
+    if x.matcher is .Some(m) {
+        let all: Vec<Vec<u8>> = [m.clone()]
+        all.append_move(move r.matchers)
+        r.matchers = move all
+    }
+    c.match_with(r.matchers, x.matcher is .Some(_), e)
+    r.offer_word(mut sh, mut c, move x, move s, is_command, move b, order, setting)
+    r.matchers = move had_matchers
+}
+
+priv fn Older.offer_word(mut r: Older, mut sh: Shell, mut c: complete.Completion, move x: Rule, move s: Vec<u8>, is_command: bool, move b: complete.Batch, order: complete.Order, setting: Setting)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let e = view_setting(setting)
+    let all = s.clone()
+    if x.prefix is .Some(p) && s.len() > 0 {
+        let have = base.tok.untokenize(s)
+        let want = without_backslashes(p)
+        let n: u64 = 0
+        while n < have.len() && n < want.len() && have[n] == want[n] { n += if have[n] == base.tok.META { 2 } else { 1 } }
+        n = std.num.min(n, s.len())
+        s = s[n..].to_vec()
+        r.at -= std.num.min(n, r.at)
+    }
+    if x.suffix is .Some(t) {
+        let end = without_backslashes(t)
+        while end.len() > 0 && end[end.len() - 1] == ' ' { end.truncate(end.len() - 1) }
+        let have = base.tok.untokenize(s)
+        if have.len() > 0 && have.len() == s.len() && std.bytes.ends_with(have, end) && r.at + end.len() <= have.len() { s.truncate(have.len() - end.len()) }
+    }
+    let first = at_or_0(s, 0)
+    let sign: u8 = if !r.nested && (first == base.tok.TILDE || first == base.tok.EQUALS) { first } else { 0 }
+    b.ignored_suffix = r.ignored_suffix.clone()
+    let in_name = false
+    if !r.nested && c.parameter_at(s, r.at, e) is .Some((from, to)) {
+        in_name = true
+        b.parameter = .Some(base.tok.untokenize(s[..from]))
+        b.ignored_prefix.push_bytes(base.tok.untokenize(s[..from]))
+        b.ignored_suffix = base.tok.untokenize(s[to..])
+        r.at -= from
+        r.from = r.cursor - std.num.min(r.at, r.cursor)
+        r.to = r.from + (to - from)
+        s = s[from..to].to_vec()
+        // The `]` after a key of a hash doesn't go after a parameter. Rules that were read offer something.
+        if r.hash is .Some(_) && x.offers == 0 { b.suffix = .None }
+        x = Rule { offers: OF_PARAMETERS | OF_EXPORTED, retry: Retry {} }
+    }
+    let at_all = r.at
+    b.whole = x.offers & OF_WHOLE != 0
+    if b.whole {
+        s = []
+        r.at = 0
+        if sh.options.is_on(.AutoMenu) {
+            r.menu = true
+            if !r.nested { c.force_menu() }
+        }
+    }
+    b.open_quote = r.open_quote.clone()
+    b.close_quote = r.close_quote.clone()
+    b.auto_quote = if r.auto_quote is .None && r.backtick { .Some(b"`".to_vec()) } else { r.auto_quote.clone() }
+    // The word as it is, and as it is once parameters in it are expanded.
+    let left = dashes_plain(s[..r.at])
+    let right = s[r.at..].to_vec()
+    let quoted_left = c.quote_name(left, r.quote, e)
+    let quoted_right = c.quote_name(right, r.quote, e)
+    if sign == base.tok.TILDE && first_slash(left) < left.len() { sign = 0 }
+    let bare: Vec<u8> = if sign != 0 && !in_name && left.len() > 0 { left[1..].to_vec() } else { left.clone() }
+    let begin = at_or_0(left, 0)
+    let real_left = if has_one_of(left, base.tok.STRING, base.tok.TICK) || begin == base.tok.TILDE || begin == base.tok.EQUALS { expand_quietly(mut sh, bare) } else { bare.clone() }
+    let real_right = if has_one_of(right, base.tok.STRING, base.tok.TICK) { expand_quietly(mut sh, right) } else { right.clone() }
+    let quoted_real_left = c.quote_name(real_left, r.quote, e)
+    let quoted_real_right = c.quote_name(real_right, r.quote, e)
+    // Wildcards in the name, and in the directories before it and after it.
+    let (in_file, in_dirs) = (false, false)
+    let slashes: u64 = 0
+    let i = real_left.len()
+    while i > 0 && !(in_file && in_dirs && slashes > 0) {
+        i -= 1
+        let ch = real_left[i]
+        if i > 0 && real_left[i - 1] == base.tok.META { i -= 1; continue }
+        if base.tok.is_token(ch) && ch != base.tok.DASH && (i > 0 || (ch != base.tok.EQUALS && ch != base.tok.TILDE)) {
+            if slashes > 0 { in_dirs = true } else { in_file = true }
+        } else if ch == '/' { slashes += 1 }
+    }
+    let slash_after = first_slash(real_right)
+    if base.tok.has_token(dashes_plain(real_right[..slash_after])) { in_file = true }
+    if base.tok.has_token(dashes_plain(real_right[slash_after..])) { in_dirs = true }
+    let glob = match c.get(.PatternMatch, e) { .Text(t) => t, _ => [] }
+    if glob.len() == 0 { in_file = false; in_dirs = false }
+    let adds_star = at_or_0(glob, 0) == '*'
+    let prog: Option<pattern.Prog> = .None
+    if in_file || in_dirs {
+        let p = real_left.clone()
+        if p.len() > 0 && p[p.len() - 1] != base.tok.STAR && adds_star { p.push(base.tok.STAR) }
+        p.push_bytes(real_right)
+        prog = compiled(sh, p)
+        c.set_pattern(true)
+    }
+    if prog is .None {
+        real_left = base.tok.untokenize(real_left)
+        real_right = base.tok.untokenize(real_right)
+    } else {
+        real_left = dashes_plain(real_left)
+        real_right = dashes_plain(real_right)
+    }
+    let plain_left = base.tok.untokenize(left)
+    let plain_right = base.tok.untokenize(right)
+    let has_dir = first_slash(real_left) < real_left.len() || first_slash(real_right) < real_right.len()
+    let has_files = x.offers & (OF_FILES | OF_DIRS | OF_COMMANDS) != 0 || x.glob is .Some(_)
+    if has_files {
+        let way = FileWord {
+            left: real_left.clone(), right: real_right.clone(), sign, glob: if in_file { .Some(adds_star) } else { .None }, dirs_glob: in_dirs,
+            keeps_slash: at_or_0(s, 0) != '/' || r.cursor == r.from,
+        }
+        r.offer_files(mut sh, mut c, x, b, way, setting)
+    }
+    if sign != 0 {
+        let mark: u8 = if sign == base.tok.TILDE { '~' } else { '=' }
+        for one in [0u64, 1] {
+            let more: Vec<u8> = [mark]
+            more.push_bytes(if one == 0 { real_left } else { quoted_real_left })
+            if one == 0 { real_left = move more } else { quoted_real_left = move more }
+        }
+    }
+    let names = Sides {
+        batch: b.clone(),
+        names: [
+            complete.Way { prefix: quoted_left.clone(), suffix: quoted_right.clone(), pattern: prog.clone(), kind: .Quoted, before: quoted_left.len(), after: quoted_right.len() },
+            complete.Way { prefix: plain_left.clone(), suffix: plain_right.clone(), kind: .Quoted, before: plain_left.len(), after: plain_right.len() },
+        ],
+        words: [],
+    }
+    names.words = if x.offers & OF_QUOTED != 0 { names.names.clone() } else { [
+        complete.Way { prefix: quoted_real_left.clone(), suffix: quoted_real_right.clone(), pattern: prog.clone(), kind: .Plain, before: quoted_real_left.len(), after: quoted_real_right.len() },
+        complete.Way { prefix: real_left.clone(), suffix: real_right.clone(), kind: .Plain, before: real_left.len(), after: real_right.len() },
+    ] }
+    let args: Vec<Vec<u8>> = if b.whole { [base.tok.untokenize(all[..std.num.min(at_all, all.len())]), base.tok.untokenize(all[std.num.min(at_all, all.len())..])] } else { [plain_left.clone(), plain_right.clone()] }
+    if sign == base.tok.EQUALS && has_files {
+        // The word begins with `=`, so without `-U` or a matcher these don't fit.
+        let more = Sides { batch: b.clone(), names: names.names.clone(), words: [] }
+        more.batch.ignored_prefix = joined(b"=", b.ignored_prefix)
+        more.add(mut c, true, sorted_names(sh.names.aliases), e)
+    }
+    if sign == 0 && x.offers & OF_COMMANDS != 0 && !has_dir { names.add(mut c, true, command_words(mut sh), e) }
+    r.offer_names(mut sh, mut c, x, names, args, setting)
+    r.offer_shell(mut sh, mut c, x, names, e)
+    r.show_lines(mut sh, mut c, x, order)
+    if x.command is .Some(name) { r.as_command(mut sh, mut c, name, s) }
+    if x.before is .Some(text) { r.inside(mut sh, mut c, text, s, setting) }
+}
+
+priv fn Sides.add(s: Sides, mut c: complete.Completion, own: bool, words: [Vec<u8>], e: complete.Env) {
+    if words.len() == 0 { return }
+    let b = s.batch.clone()
+    b.ways = if own { s.names.clone() } else { s.words.clone() }
+    c.add_batch(b, words, e, { _ => .None })
+}
+
+/// Expands parameters, commands and `~` in part of a word. `getreal` in C.
+priv fn expand_quietly(mut sh: Shell, word: [u8]) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if word.len() == 0 { return [] }
+    let failed = std.mem.replace(mut sh.failed, false)
+    let muted = std.mem.replace(mut sh.assist.muted, true)
+    let tally = Found {}
+    let got = expand_list(mut sh, [word.to_vec()], Mode {}, mut tally)
+    let fine = !sh.failed
+    sh.failed = failed
+    sh.assist.muted = muted
+    if fine && got is .Some(list) && list.len() > 0 && list[0].len() > 0 { list[0].clone() } else { word.to_vec() }
+}
+
+priv fn glob_quietly(mut sh: Shell, move words: Vec<Vec<u8>>) -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let failed = std.mem.replace(mut sh.failed, false)
+    let muted = std.mem.replace(mut sh.assist.muted, true)
+    let null_glob = sh.options.is_on(.NullGlob)
+    let mark = sh.options.is_on(.MarkDirs)
+    sh.options.set(.NullGlob, true)
+    sh.options.set(.MarkDirs, false)
+    let got = glob_words(mut sh, move words)
+    sh.options.set(.NullGlob, null_glob)
+    sh.options.set(.MarkDirs, mark)
+    let fine = !sh.failed
+    sh.failed = failed
+    sh.assist.muted = muted
+    if fine { got ?? [] } else { [] }
+}
+
+// ---- files ----
+
+/// The word as the name of a file.
+priv struct FileWord {
+    left: Vec<u8>,
+    right: Vec<u8>,
+    /// The token for `~` or `=` that the word begins with.
+    sign: u8,
+    /// The name has wildcards. True if one more `*` goes to the cursor.
+    glob: Option<bool>,
+    /// The directories have.
+    dirs_glob: bool,
+    keeps_slash: bool,
+}
+
+/// What a directory has to offer.
+@derive(Copy, Eq)
+priv enum FileKind { Any, Dirs, Commands }
+
+priv fn Older.offer_files(mut r: Older, mut sh: Shell, mut c: complete.Completion, x: Rule, given: complete.Batch, w: FileWord, setting: Setting)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let e = view_setting(setting)
+    let b = given.clone()
+    b.file = true
+    let cut = after_slash(w.left)
+    let slash = first_slash(w.right)
+    let dir = w.left[..cut].to_vec()
+    let rest = w.right[slash..].to_vec()
+    // The same parts as they are on the line.
+    if r.cursor != r.from {
+        let shown = r.line[r.from..std.num.max(r.cursor, r.from)].to_vec()
+        let q = r.open_quote.len()
+        if q > 0 && (r.open_quote[0] == '\'' || r.open_quote[0] == '"') { q -= 1 }
+        shown = shown[std.num.min(q, shown.len())..].to_vec()
+        for y in r.before { take_out(mut shown, y.quoted_at, y.text.len()) }
+        let n = after_slash(shown)
+        b.path = if n > 0 { shown[..n].to_vec() } else if cut > 0 { dir.clone() } else { [] }
+    }
+    if r.cursor != r.to {
+        let end = r.to
+        let q = r.close_quote.len()
+        if q > 0 { end -= std.num.min(q - (if r.close_quote[q - 1] == '\'' || r.close_quote[q - 1] == '"' { 1 } else { 0 }), end) }
+        let shown = r.line[r.cursor..std.num.max(end, r.cursor)].to_vec()
+        for y in r.after { take_out(mut shown, (r.to - r.cursor).to_i64() - y.quoted_at - y.text.len().to_i64(), y.text.len()) }
+        let n = first_slash(shown)
+        b.path_end = if n < shown.len() { shown[n..].to_vec() } else if rest.len() > 0 { rest.clone() } else { [] }
+    }
+    let start = if w.sign != 0 { 0 } else { cut }
+    if cut == 1 && w.left[0] == '/' && w.keeps_slash { start = 0 }
+    let name = w.left[start..].to_vec()
+    let end = w.right[..slash].to_vec()
+    let quoted_name = c.quote_name(name, r.quote, e)
+    let quoted_end = c.quote_name(end, r.quote, e)
+    let prog: Option<pattern.Prog> = .None
+    if w.glob is .Some(adds_star) {
+        let p = name.clone()
+        if (p.len() == 0 || p[p.len() - 1] != base.tok.STAR) && at_or_0(end, 0) != base.tok.STAR && adds_star { p.push(base.tok.STAR) }
+        p.push_bytes(end)
+        prog = compiled(sh, p)
+    }
+    if prog is .None { name = base.tok.untokenize(name); end = base.tok.untokenize(end) }
+    let way = complete.Way { prefix: quoted_name.clone(), suffix: quoted_end.clone(), pattern: prog.clone(), kind: .Quoted, before: dir.len(), after: rest.len() }
+    if w.sign != 0 {
+        let more = b.clone()
+        let mark: Vec<u8> = [if w.sign == base.tok.TILDE { '~' } else { '=' }]
+        more.ignored_prefix = joined(mark, b.ignored_prefix)
+        more.ways = [way.clone()]
+        let words: Vec<Vec<u8>> = []
+        if w.sign == base.tok.TILDE { words = tilde_names(sh, false) } else {
+            check_hash(mut sh)
+            for (n, _) in all_commands(sh) { words.push(n.clone()) }
+        }
+        c.add_batch(more, words, e, { _ => .None })
+        return
+    }
+    if w.dirs_glob { return }
+    way.kind = if dir.len() > 0 { .Plain } else { .Path }
+    b.ways = [way.clone()]
+    let dirs: Vec<Vec<u8>> = []
+    if x.dir is .Some(d) {
+        let later: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
+        for one in complete.words_of(d, { a => answer_completion(mut sh, a, mut later) }) ?? [d.clone()] { dirs.push(slashed(one, dir)) }
+    } else { dirs = [dir.clone()] }
+    let ends: Vec<Vec<u8>> = if rest.len() == 0 { list_value(sh, "fignore") } else { [] }
+    let look = FileTest { name: name.clone(), end: end.clone(), prog: prog.clone(), any: r.matchers.len() > 0, rest: rest.clone(), adds_star: w.glob is .Some(true) }
+    for d in dirs {
+        b.real_path = d.clone()
+        b.spare_ends = ends.clone()
+        if rest.len() > 0 {
+            c.add_batch(b, dir_files(mut sh, d, .Dirs, look), e, { _ => .None })
+            continue
+        }
+        if x.offers & OF_FILES != 0 { c.add_batch(b, dir_files(mut sh, d, .Any, look), e, { _ => .None }) } else if x.offers & OF_COMMANDS != 0 {
+            b.spare_ends = []
+            if cut > 0 || x.dir is .Some(_) { c.add_batch(b, dir_files(mut sh, d, .Commands, look), e, { _ => .None }) } else {
+                let here = false
+                for p in list_value(sh, "path") { here = here || p.len() == 0 || p == b"." }
+                if here {
+                    b.real_path = b"./".to_vec()
+                    c.add_batch(b, dir_files(mut sh, b"./", .Commands, look), e, { _ => .None })
+                    b.real_path = d.clone()
+                }
+            }
+        } else if x.offers & OF_DIRS != 0 { c.add_batch(b, dir_files(mut sh, d, .Dirs, look), e, { _ => .None }) }
+        if x.glob is .Some(g) {
+            b.spare_ends = []
+            c.add_batch(b, globbed(mut sh, g, d, w.left, x.dir is .Some(_)), e, { _ => .None })
+        }
+    }
+}
+
+priv fn take_out(mut s: Vec<u8>, at: i64, n: u64) {
+    if at < 0 || at.to_u64() + n > s.len() { return }
+    let from = at.to_u64()
+    let rest = s[from + n..].to_vec()
+    s.truncate(from)
+    s.push_bytes(rest)
+}
+
+priv fn slashed_path(dir: [u8], name: [u8]) -> Vec<u8> { let p = dir.to_vec(); p.push_bytes(name); p }
+
+priv fn list_value(sh: Shell, name: str) -> Vec<Vec<u8>> {
+    match sh.params.get(name) { .Some(p) => if p.data is .Array { items } { items.clone() } else { split_tied(p.text(), ':') }, .None => [] }
+}
+
+/// Users, and with `users_only` false also named directories.
+priv fn tilde_names(sh: Shell, users_only: bool) -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<Vec<u8>> = []
+    let seen: Set<Vec<u8>> = Set.new()
+    if !users_only { sh.named_dirs.for_each { k, _ => { let _ = seen.insert(k.clone()); out.push(k.clone()) } } }
+    for one in bzsys.users() {
+        let name = base.tok.metafy(one[..std.bytes.find_byte(one, 0, one.len(), ':')])
+        if seen.insert(name.clone()) { out.push(move name) }
+    }
+    out
+}
+
+/// Which names in a directory to look at.
+priv struct FileTest {
+    name: Vec<u8>,
+    end: Vec<u8>,
+    prog: Option<pattern.Prog>,
+    /// Matchers may make any name fit.
+    any: bool,
+    /// What follows the name on the line. It has to be there, too.
+    rest: Vec<u8>,
+    adds_star: bool,
+}
+
+/// `gen_matches_files` in C.
+priv fn dir_files(mut sh: Shell, dir: [u8], kind: FileKind, look: FileTest) -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<Vec<u8>> = []
+    let path = base.tok.unmetafy(if dir.len() > 0 { dir } else { b"."[..] })
+    path.push(0)
+    let hidden = at_or_0(look.name, 0) == '.' || sh.options.is_on(.GlobDots)
+    let d = bzsys.Dir.open(bzsys.At.here(), path) catch { std.os.Errno { .. } => return out }
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    loop {
+        let used = d.read(mut buf) catch { std.os.Errno { .. } => 0 }
+        if used == 0 { break }
+        let all = bzsys.Entries.new()
+        while all.next(buf, used) is .Some(entry) {
+            let raw = buf[entry.from..entry.to]
+            if raw == b"." || raw == b".." || (raw[0] == '.' && !hidden) { continue }
+            let name = base.tok.metafy(raw)
+            let fits = if look.prog is .Some(p) { p.matches(name, sh.env) } else {
+                look.any || (std.bytes.starts_with(name, look.name) && std.bytes.ends_with(name, look.end))
+            }
+            if fits { out.push(move name) }
+        }
+    }
+    d.close()
+    if kind != .Any {
+        out.retain { name =>
+            let .Some(f) = stat_with(slashed_path(dir, name), true) else { return false }
+            f.mode & KIND == 0x4000 || (kind == .Commands && f.mode & KIND == 0x8000 && f.mode & 0x49 != 0)
+        }
+    }
+    if look.rest.len() == 0 { return out }
+    let found: Vec<Vec<u8>> = []
+    for name in out {
+        let full = slashed_path(dir, name)
+        let star = look.adds_star && !(look.rest[look.rest.len() - 1] == base.tok.STAR || look.rest[look.rest.len() - 1] == base.tok.OUTPAR)
+        full.push_bytes(look.rest)
+        if star { full.push(base.tok.STAR) }
+        if if star || base.tok.has_token(look.rest) { glob_quietly(mut sh, [move full]).len() > 0 } else { stat_with(full, true) is .Some(_) } { found.push(name.clone()) }
+    }
+    found
+}
+
+/// `-g`: the patterns in `patterns`, for what is in `dir`. `word` is what is before the cursor.
+priv fn globbed(mut sh: Shell, patterns: [u8], dir: [u8], word: [u8], has_own_dir: bool) -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<Vec<u8>> = []
+    let slashes: u64 = 0
+    for ch in word { if ch == '/' { slashes += 1 } }
+    let i: u64 = 0
+    while i < patterns.len() {
+        if is_space_or_tab(patterns[i]) { i += 1; continue }
+        let from = i
+        i += 1
+        while i < patterns.len() && !is_space_or_tab(patterns[i]) { i += if patterns[i] == '\\' { 2 } else { 1 } }
+        i = std.num.min(i, patterns.len())
+        let g = with_tokens(patterns[from..i])
+        if at_or_0(g, 0) == '=' && sh.options.is_on(.Equals) { g[0] = base.tok.EQUALS }
+        if at_or_0(g, 0) == '~' { g[0] = base.tok.TILDE }
+        let named = at_or_0(g, 0) == base.tok.EQUALS || at_or_0(g, 0) == base.tok.TILDE
+        let absolute = named || at_or_0(g, 0) == '/'
+        if named && !has_own_dir { let _ = expand_tilde(mut sh, mut g, Mode {}) } else if !absolute || has_own_dir { g = slashed_path(dir, g) }
+        for f in glob_quietly(mut sh, [move g]) {
+            if base.tok.has_token(f) { continue }
+            if absolute || has_own_dir {
+                if std.bytes.starts_with(f, dir) { out.push(f[dir.len()..].to_vec()) }
+                continue
+            }
+            let at: u64 = 0
+            let left = slashes
+            while at < f.len() && left > 0 { if f[at] == '/' { left -= 1 }; at += 1 }
+            out.push(f[at..].to_vec())
+        }
+    }
+    out
+}
+
+// ---- names of the shell's own things ----
+
+/// What can be a command.
+priv fn command_words(mut sh: Shell) -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<Vec<u8>> = []
+    for t in [Table.Aliases, .Words, .Functions, .Builtins] { for (n, off) in table_names(sh, t) { if !off { out.push(n.clone()) } } }
+    check_hash(mut sh)
+    for (n, _) in all_commands(sh) { out.push(n.clone()) }
+    if sh.options.is_on(.AutoCd) && sh.options.is_on(.CdableVars) {
+        for n in sh.params.names() {
+            if sh.params.find(n) is .Some(p) && p.is_set && p.level == 0 && p.data is .Scalar { .. } && at_or_0(p.text(), 0) == '/' { out.push(n.clone()) }
+        }
+    }
+    out
+}
+
+/// Words that count as they are, or with `-Q` are quoted already.
+priv fn Older.offer_names(mut r: Older, mut sh: Shell, mut c: complete.Completion, x: Rule, side: Sides, args: Vec<Vec<u8>>, setting: Setting)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let e = view_setting(setting)
+    let later: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
+    if x.offers & OF_NAMED_DIRS != 0 { side.add(mut c, false, sorted_names(sh.named_dirs), e) }
+    if x.offers & OF_OPTIONS != 0 {
+        let all = [std.bytes.of_str(o.name()) for o in all_options()]
+        for o in OTHER_OPTIONS { all.push(std.bytes.of_str(o)) }
+        side.add(mut c, false, all, e)
+    }
+    if x.offers & OF_VARIABLES != 0 { side.add(mut c, true, r.parameters(mut sh, OF_VARIABLES), e) }
+    if x.offers & OF_WIDGETS != 0 { side.add(mut c, true, sh.assist.widgets, e) }
+    if x.words is .Some(name) { side.add(mut c, false, complete.words_of(name, { a => answer_completion(mut sh, a, mut later) }) ?? [], e) }
+    if x.offers & OF_USERS != 0 { side.add(mut c, false, tilde_names(sh, true), e) }
+    if x.function is .Some(name) && r.call(mut sh, mut c, name, args) { side.add(mut c, false, reply(mut sh), e) }
+    if x.offers & (OF_JOBS | OF_RUNNING | OF_STOPPED) != 0 {
+        let all: Vec<Vec<u8>> = []
+        for i in 0..sh.jobs.highest() + 1 {
+            let .Some(j) = sh.jobs.look(i) else { continue }
+            if j.procs.len() == 0 || j.procs[0].text.len() == 0 { continue }
+            if x.offers & OF_JOBS != 0 || x.offers & (if j.stopped { OF_STOPPED } else { OF_RUNNING }) != 0 { all.push(j.procs[0].text.clone()) }
+        }
+        side.add(mut c, false, all, e)
+    }
+    if x.text is .Some(text) {
+        let line = joined("foo ", text)
+        if syntax.split_at_cursor(line, 0, sh.options) is .Some(split) {
+            let muted = std.mem.replace(mut sh.assist.muted, true)
+            let null_glob = sh.options.is_on(.NullGlob)
+            sh.options.set(.NullGlob, true)
+            let tally = Found {}
+            if expand_list(mut sh, split.words[1..].to_vec(), Mode {}, mut tally) is .Some(words) && glob_words(mut sh, move words) is .Some(files) {
+                side.add(mut c, false, files, e)
+            }
+            sh.failed = false
+            sh.options.set(.NullGlob, null_glob)
+            sh.assist.muted = muted
+        }
+    }
+    if x.history is .Some(p) { side.add(mut c, false, past_words(sh, p, x.events), e) }
+}
+
+/// `-H`: words of the last `n` commands, or of all.
+priv fn past_words(sh: Shell, p: [u8], n: i64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let prog: Option<pattern.Prog> = if p.len() > 0 { compiled(sh, with_tokens(p)) } else { .None }
+    let left = if n == 0 { -1 } else { n }
+    let at = sh.history.newest()
+    if at == .Some(.Typing) { at = sh.history.older(.Typing) }
+    let begun = false
+    while left != 0 && at is .Some(here) {
+        let .Past { slot } = here else { break }
+        let v: view history.Event = sh.history.event(slot)
+        at = sh.history.older(here)
+        if !begun && v.foreign { continue }
+        begun = true
+        left -= 1
+        for k in 0..v.words.len() {
+            let w = v.words[v.words.len() - 1 - k]
+            let word = v.text[w.from.to_u64()..w.to.to_u64()]
+            if at_or_0(word, 0) is '\'' | '"' | '`' | '$' { continue }
+            if prog is .Some(q) && !q.matches(word, sh.env) { continue }
+            out.push(word.to_vec())
+        }
+    }
+    out
+}
+
+/// Parameters with one of these properties. Local ones don't count.
+priv fn Older.parameters(r: Older, mut sh: Shell, offers: u32) -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let all = sh.params.names()
+    for n in COMPUTED { if !all.contains(std.bytes.of_str(n)) { all.push(std.bytes.of_str(n)) } }
+    for (n, _) in sh.modules.stubs_of('p') { if !all.contains(n) { all.push(n.clone()) } }
+    let out: Vec<Vec<u8>> = []
+    for n in all {
+        let .Some(t) = param_type(mut sh, n) else { continue }
+        if has_part(t, "local") { continue }
+        let exported = has_part(t, "export")
+        if offers & OF_VARIABLES != 0 || (offers & OF_ARRAYS != 0 && has_part(t, "array")) || (offers & OF_INTEGERS != 0 && has_part(t, "integer")) || (offers & OF_EXPORTED != 0 && exported)
+            || (offers & OF_READONLY != 0 && has_part(t, "readonly")) || (offers & OF_SPECIAL != 0 && has_part(t, "special")) || (offers & OF_PARAMETERS != 0 && !exported) { out.push(n.clone()) }
+    }
+    out
+}
+
+/// Whether a type such as `array-export` has this part.
+priv fn has_part(t: [u8], part: str) -> bool {
+    let want = std.bytes.of_str(part)
+    let from: u64 = 0
+    while from <= t.len() {
+        let to = std.bytes.find_byte(t, from, t.len(), '-')
+        if t[from..to] == want[..] { return true }
+        from = to + 1
+    }
+    false
+}
+
+/// Whether things that are turned off count, or those that aren't. `-d` and `-e`
+priv fn counts_state(x: Rule, off: bool) -> bool { x.offers & (if off { OF_DISABLED } else { OF_ENABLED }) != 0 }
+
+/// Parameters, functions, builtins and so on.
+priv fn Older.offer_shell(mut r: Older, mut sh: Shell, mut c: complete.Completion, x: Rule, side: Sides, e: complete.Env) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let some = x.offers & (OF_ARRAYS | OF_INTEGERS | OF_EXPORTED | OF_READONLY | OF_SPECIAL | OF_PARAMETERS)
+    if some != 0 { side.add(mut c, true, r.parameters(mut sh, some), e) }
+    for (letter, t) in [(OF_FUNCTIONS, Table.Functions), (OF_BUILTINS, .Builtins)] {
+        if x.offers & letter != 0 { side.add(mut c, true, [n.clone() for (n, off) in table_names(sh, t) if counts_state(x, off)], e) }
+    }
+    if x.offers & OF_EXTERNAL != 0 && counts_state(x, false) { check_hash(mut sh); side.add(mut c, true, [n.clone() for (n, _) in all_commands(sh)], e) }
+    if x.offers & OF_WORDS != 0 { side.add(mut c, true, [n.clone() for (n, off) in table_names(sh, .Words) if counts_state(x, off)], e) }
+    if x.offers & (OF_ALIASES | OF_GLOBAL_ALIASES) != 0 {
+        let all: Vec<Vec<u8>> = []
+        sh.names.aliases.for_each { k, a => { if x.offers & (if a.global { OF_GLOBAL_ALIASES } else { OF_ALIASES }) != 0 && counts_state(x, a.off) { all.push(k.clone()) } } }
+        side.add(mut c, true, all, e)
+    }
+    if r.hash is .Some(name) {
+        let keys: Vec<Vec<u8>> = []
+        let later: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
+        if answer_completion(mut sh, .Values { name: name.clone(), keys: true }, mut later) is .Words(w) { keys = move w }
+        if x.suffix is .Some(_) { side.add(mut c, false, keys, e) }
+    }
+}
+
+// ---- functions, explanations and other commands ----
+
+/// Runs a function of `-K` or `-y`. The system is in the shell meanwhile. False if there is none.
+priv fn Older.call(r: Older, mut sh: Shell, mut c: complete.Completion, name: [u8], args: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(i) = sh.find_function(name) else { return false }
+    let status = sh.status
+    put_system(mut sh, std.mem.replace(mut c, complete.Completion.new()))
+    let running = std.mem.replace(mut sh.assist.running, false)
+    sh.assist.typed = .Some(TypedLine { line: r.line.clone(), cursor: r.cursor, words: [without_quotes(w) for w in r.words], current: r.current })
+    call_function(mut sh, i, name, args.clone())
+    sh.assist.typed = .None
+    sh.assist.running = running
+    c = take_system(mut sh)
+    sh.status = status
+    true
+}
+
+priv fn without_quotes(w: [u8]) -> Vec<u8> { let s = w.to_vec(); base.tok.remove_nulls(mut s); base.tok.untokenize(s) }
+
+/// `$reply`
+priv fn reply(mut sh: Shell) -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let later: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
+    if answer_completion(mut sh, .Array { name: b"reply".to_vec(), only: false }, mut later) is .Words(w) { w } else { [] }
+}
+
+/// `-y`, `-X` and `-Y`
+priv fn Older.show_lines(mut r: Older, mut sh: Shell, mut c: complete.Completion, x: Rule, order: complete.Order) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let later: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
+    let lines: Option<Vec<Vec<u8>>> = .None
+    if x.lines is .Some(source) {
+        let first = at_or_0(source, 0)
+        if first == '$' || first == '(' {
+            lines = complete.words_of(if first == '$' { source[1..] } else { source[..] }, { a => answer_completion(mut sh, a, mut later) })
+        } else if r.call(mut sh, mut c, source, c.group_words()) {
+            if answer_completion(mut sh, .Array { name: b"reply".to_vec(), only: false }, mut later) is .Words(w) { lines = .Some(move w) }
+        }
+        c.show_instead(move lines)
+        if x.group is .Some(name) { c.start_group(.Some(name.clone()), order) }
+    }
+    if x.explain is .Some(given) {
+        let text = given.clone()
+        if x.offers & OF_EXPANDED != 0 && answer_completion(mut sh, .ExpandPlain { text: given.clone() }, mut later) is .Text(t) { text = move t }
+        c.explain_with(move text)
+    }
+    if x.lines is .Some(_) && x.group is .None { c.start_group(.Some(b"default".to_vec()), complete.Order {}) }
+}
+
+/// `-l`: goes on as if the words were those of another command.
+priv fn Older.as_command(mut r: Older, mut sh: Shell, mut c: complete.Completion, name: [u8], word: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let most = std.num.max(r.words.len().to_i64() - 1, 1)
+    let first = std.num.max(std.num.min(r.first, most), 1)
+    let last = std.num.max(std.num.min(r.last, most), 1)
+    let some: Vec<Vec<u8>> = [r.word(i) for i in first..last + 1]
+    let old = (std.mem.take(mut r.words), r.current, r.command.clone(), r.more)
+    let range = (r.first, r.last)
+    r.more = Retry { general: true }
+    r.current -= first
+    let is_command = false
+    if name.len() > 0 {
+        r.current += 1
+        r.words = [name.to_vec()]
+        r.words.append_move(move some)
+        r.command = .Some(name.to_vec())
+    } else {
+        is_command = r.current == 0
+        r.command = .Some(if some.len() > 0 { some[0].clone() } else { [] })
+        r.words = move some
+    }
+    let _ = r.for_command(mut sh, mut c, word, is_command, true, false)
+    r.words = move old.0
+    r.current = old.1
+    r.command = move old.2
+    r.more = old.3
+    r.first = range.0
+    r.last = range.1
+}
+
+/// `-h`: goes on as if the word itself were a command line, after the text in `text`. `sep_comp_string` in C.
+priv fn Older.inside(mut r: Older, mut sh: Shell, mut c: complete.Completion, text: [u8], word: [u8], setting: Setting) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let e = view_setting(setting)
+    let quotes = c.quotes()
+    let s = base.tok.untokenize(word)
+    let slashes = quotes[0] == .Backslash
+    let start = text.to_vec()
+    start.push(' ')
+    let front = if slashes { without_backslashes(start) } else { start.clone() }
+    let own = Vec.filled<u64>(0, 0)
+    // The text, and where each byte is in `s`.
+    let line = front.clone()
+    let i: u64 = 0
+    while i < s.len() {
+        if slashes && s[i] == '\\' && i + 1 < s.len() { i += 1 }
+        line.push(s[i])
+        own.push(i)
+        i += 1
+    }
+    own.push(s.len())
+    let at: u64 = 0
+    while at + 1 < own.len() && own[at] < r.at { at += 1 }
+    let .Some(split) = syntax.split_at_cursor(line, front.len() + at, sh.options) else { return }
+    let size = line.len()
+    let from = std.num.min(std.num.max(split.from, front.len()), size)
+    let to = std.num.min(std.num.max(split.to, from), size)
+    let cursor = std.num.min(std.num.max(front.len() + at, from), to)
+    let first = at_or_0(line, from)
+    let quote: Option<complete.Quoting> = if from == to { .None } else if first == '\'' { .Some(.Single) } else if first == '"' { .Some(.Double) }
+        else if first == '$' && at_or_0(line, from + 1) == '\'' { .Some(.Dollars) } else { .None }
+    let auto: Option<Vec<u8>> = .Some([])
+    let (open, close) = (from, to)
+    if quote is .Some(q) {
+        open += if q == .Dollars { 2 } else { 1 }
+        let tokens: view Vec<u8> = split.words[split.current]
+        let mark = if q == .Double { base.tok.DNULL } else { base.tok.SNULL }
+        if to > open && tokens.len() > 1 && tokens[tokens.len() - 1] == mark { close = to - 1 }
+        cursor = std.num.min(std.num.max(cursor, open), close)
+        if quotes.len() <= 1 { auto = .Some(c.quote_all(line[from..open], true, e)) }
+    }
+    let inner = line[open..close].to_vec()
+    let kept = (std.mem.take(mut r.words), r.current, r.command.clone(), r.more)
+    let place = (r.at, r.first, r.last)
+    let around = (r.open_quote.clone(), r.close_quote.clone(), r.auto_quote.clone(), r.quote, r.backtick)
+    r.open_quote.push_bytes(c.quote_all(s[..own[open - front.len()]], false, e))
+    let end = c.quote_all(s[own[close - front.len()]..], false, e)
+    end.push_bytes(r.close_quote)
+    r.close_quote = move end
+    r.auto_quote = move auto
+    r.quote = quote
+    r.backtick = false
+    r.words = [base.tok.untokenize(w) for w in split.words]
+    r.current = split.current.to_i64()
+    r.command = .Some(if r.words.len() > 0 { r.words[0].clone() } else { [] })
+    r.all_words()
+    r.at = cursor - open
+    r.more = Retry { general: true }
+    c.enter_quotes(quote ?? .Backslash)
+    let _ = r.for_command(mut sh, mut c, inner, split.current == 0, true, false)
+    c.leave_quotes()
+    r.words = move kept.0
+    r.current = kept.1
+    r.command = move kept.2
+    r.more = kept.3
+    r.at = place.0
+    r.first = place.1
+    r.last = place.2
+    r.open_quote = move around.0
+    r.close_quote = move around.1
+    r.auto_quote = move around.2
+    r.quote = around.3
+    r.backtick = around.4
+}
+
+/// `read -l` and `read -c`: the line and its words, for functions of `compctl`. `compctlread` in C.
+priv fn read_typed(mut sh: Shell, name: [u8], flags: format.Flags, move target: Vec<u8>, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.modules.is_loaded(b"zsh/compctl") { sh.warn_from(name, "no loaded module provides read for completion context"); return }
+    let .Some(t) = sh.assist.typed.clone() else { sh.warn_from(name, "option valid only in functions called via compctl"); return }
+    sh.status = 0
+    let shows = flags.has('e') || flags.has('E')
+    let sets = !flags.has('e')
+    let shown: Vec<u8> = []
+    if flags.has('n') || flags.has('l') {
+        let value = if flags.has('n') { int_text((if flags.has('l') { t.cursor.to_i64() } else { t.current }) + 1, 0, .{}) } else { t.line.clone() }
+        if shows { shown = value.clone(); shown.push('\n'); say(mut sh, name, 1, shown) }
+        if sets { set_named(mut sh, target, .Text { text: move value }) }
+        return
+    }
+    if flags.has('A') && sets { set_named(mut sh, target, .Items { items: t.words.clone() }); return }
+    if shows {
+        for w in t.words { shown.push_bytes(w); shown.push('\n') }
+        say(mut sh, name, 1, shown)
+        if !sets { return }
+    }
+    let i: u64 = 0
+    while i < t.words.len() && i < args.len() {
+        set_named(mut sh, target, .Text { text: t.words[i].clone() })
+        target = args[i].clone()
+        i += 1
+    }
+    let rest: Vec<u8> = []
+    for k in i..t.words.len() {
+        if k > i { rest.push(' ') }
+        rest.push_bytes(t.words[k])
+    }
+    set_named(mut sh, target, .Text { text: move rest })
+}

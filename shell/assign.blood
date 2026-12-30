@@ -15,7 +15,16 @@ fn Shell.store(mut sh: Shell, target: [u8], move new: New, adds: bool) needs { b
     let has_index = open < target.len()
     let kind = if new is .Text { .. } { "scalar" } else { "array" }
     sh.params.wake(name)
-    let is_new = !has_index && sh.params.get(name) is .None
+    // `é=1` parses as an assignment, whatever this option says.
+    if sh.options.is_on(.PosixIdentifiers) && name_end(name, 0, false) < name.len() && at_or_0(name, name_end(name, 0, false)) >= 128 {
+        sh.fail_with(joined("not an identifier: ", target))
+        return
+    }
+    let is_new = sh.params.get(name) is .None
+    if is_new && !(name == b"*" || name == b"@") && !sh.is_identifier(name) && sh.computed(name) is .None {
+        sh.fail_with(joined("not an identifier: ", target))
+        return
+    }
     if !has_index && new is .Text { text } && (name == b"histchars" || name == b"HISTCHARS" || name == b"KEYBOARD_HACK") && sh.params.find(name) is .Some(p) && p.attrs.special {
         let all = if append { joined(p.text(), text) } else { text.clone() }
         append = false
@@ -40,19 +49,35 @@ fn Shell.store(mut sh: Shell, target: [u8], move new: New, adds: bool) needs { b
         } else if sh.params.find(name) is .None && !sh.load_param(name) && sh.computed(name) is .Some(_) {
             fail refuse("read-only variable: ", name, "")
         } else if has_index { store_part(mut sh, target, name, move new, append)? } else { store_whole(mut sh, name, move new, append)? }
-    } catch { Refused { message } => { if message.len() > 0 { sh.fail_with(message) } } }
+    } catch { Refused { message } => {
+        if is_new && has_index { sh.check_scope(name, kind, true) }
+        if message.len() > 0 { sh.fail_with(message) }
+    } }
     if sh.is_live(name) && !sh.failed { sh.wrote(name) }
     if name == b"dirstack" && sh.is_live(name) { if sh.params.get(name) is .Some(p) && p.data is .Array { items } { sh.dirs = items.clone() } }
     // What was found along the old path may not be what the new one has.
-    if name == b"PATH" || name == b"path" { sh.commands = Map.new() }
-    if !sh.failed && !has_index { sh.check_scope(name, kind, is_new) }
-    if sh.options.is_on(.AllExport) && !sh.failed && sh.params.find(name) is .Some(p) && !p.attrs.exported && !(has_index && p.data is .Hash { .. }) {
-        let attrs = p.attrs
-        attrs.exported = true
-        sh.params.set_attrs(name, attrs)
+    if name == b"PATH" || name == b"path" { forget_commands(mut sh) }
+    if !sh.failed && (is_new || !has_index) { sh.check_scope(name, kind, is_new) }
+    if !sh.failed {
+        export_new(mut sh, name, has_index)
+        if sh.options.is_on(.Interactive) && sh.params.get(name) is .Some(p) && p.data is .Scalar { text } && !p.attrs.special {
+            let dir = text.clone()
+            sh.add_named_dir(name, dir, false)
+        }
     }
     if name == b"HISTSIZE" || name == b"SAVEHIST" { take_history_sizes(mut sh) }
     if names_locale(name) { sh.find_locale() }
+    if name == b"TERM" && sh.options.is_on(.Interactive) { sh.check_terminal() }
+}
+
+/// With the `allexport` option, whatever gets a value goes into the environment.
+priv fn export_new(mut sh: Shell, name: [u8], has_index: bool) {
+    if !sh.options.is_on(.AllExport) { return }
+    let .Some(p) = sh.params.find(name) else { return }
+    if p.attrs.exported || (has_index && p.data is .Hash { .. }) { return }
+    let attrs = p.attrs
+    attrs.exported = true
+    sh.params.set_attrs(name, attrs)
 }
 
 /// Warnings for assignments in a function that reach outside it. (C: `check_warn_pm`)

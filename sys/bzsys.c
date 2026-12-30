@@ -358,6 +358,34 @@ static int enter_job(int pgid, int tty) {
     return 0;
 }
 
+/* macOS throws an ignored signal away even while it is blocked. A child inherits what the shell ignores
+ * for itself, so a `kill` that comes before the child has reset its signals would be lost. This stops
+ * ignoring them for the time of the fork and returns which. Every signal must be blocked. */
+static uint32_t stop_ignoring(void) {
+    uint32_t changed = 0;
+    struct sigaction sa, was;
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = SIG_DFL;
+    for (int i = 0; i < NSIGNALS; ++i) {
+        if ((ignored_on_entry >> i) & 1u) continue;
+        if ((trap_ignored & (UINT64_C(1) << SIGNALS[i])) && !is_stop_key(SIGNALS[i])) continue;
+        if (sigaction(SIGNALS[i], NULL, &was) != 0 || was.sa_handler != SIG_IGN) continue;
+        if (sigaction(SIGNALS[i], &sa, NULL) == 0) changed |= 1u << i;
+    }
+    return changed;
+}
+
+static void ignore_again(uint32_t changed) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = SIG_IGN;
+    for (int i = 0; i < NSIGNALS; ++i) {
+        if ((changed >> i) & 1u) sigaction(SIGNALS[i], &sa, NULL);
+    }
+}
+
 /* Fork for a subshell: the child goes on running Blood code.
  * pgid: -1 stay in the parent's group, 0 lead a new one, otherwise join that one. */
 /* modules.c */
@@ -368,8 +396,10 @@ int bzsys_fork(int pgid, int tty) {
     sigset_t all, old;
     sigfillset(&all);
     if (sigprocmask(SIG_SETMASK, &all, &old) != 0) return -1;
+    uint32_t ignored = stop_ignoring();
     int pid = fork();
     int saved = errno;
+    if (pid != 0) ignore_again(ignored);
     if (pid == 0) {
         reset_child_signals(1);
         atomic_store(&trap_pending, 0);
@@ -748,6 +778,12 @@ int bzsys_share(int fd) { return fcntl(fd, F_SETFD, 0); }
 int bzsys_make_blocking(int fd) {
     int flags = fcntl(fd, F_GETFL);
     return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+}
+
+/* How many typed bytes nobody has read yet. */
+int bzsys_waiting_bytes(int tty) {
+    int n = 0;
+    return ioctl(tty, FIONREAD, &n) == 0 ? n : 0;
 }
 
 int bzsys_tty_size(int tty, int *rows, int *cols) {

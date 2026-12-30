@@ -17,7 +17,7 @@ priv fn put_key(mut c: Completion, key: Key, move s: Vec<u8>) {
 }
 
 /// The value of `$compstate[key]`. `ListLines` is up to the code that shows lists; it is 0 here.
-pub fn Completion.get(mut c: Completion, key: Key, e: Env) -> Value {
+pub fn Completion.get(mut c: Completion, key: Key, e: Env) -> Value needs { bzsys.Dirs } {
     if !c.is_set[at_key(key)] { return .Unset }
     match key {
         .Nmatches => {

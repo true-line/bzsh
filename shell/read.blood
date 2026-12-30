@@ -59,7 +59,6 @@ priv fn Reader.plain_run(mut r: Reader, last: bool, env: pattern.Env, mut out: V
 /// The `read` and `getln` builtins.
 priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.status = 1
-    for c in b"lc" { if flags.has(c) { sh.unported("read -l and -c"); return } }
     let from_coproc = flags.has('p') || flags.value('u') == .Some(b"p".to_vec())
     let count: i64 = 1
     if flags.value('k') is .Some(v) {
@@ -77,6 +76,7 @@ priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<
         if mark > 0 || mark == first.len() { target = first[..mark].to_vec() } else if args.len() > 0 { target = args.remove(0) ?? [] }
     }
     if into_array && args.len() > 0 { sh.warn_from(name, "only one array argument allowed"); return }
+    if flags.has('l') || flags.has('c') { read_typed(mut sh, name, flags, move target, args); return }
     let keys = (flags.has('k') || flags.has('q')) && !flags.has('u') && !flags.has('p')
     let fd: i32 = 0
     if from_coproc {

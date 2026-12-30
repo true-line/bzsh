@@ -105,6 +105,8 @@ pub linear struct Shell {
     priv buffer: Vec<Vec<u8>>,
     /// The number of the command line that is running.
     priv typed_event: i64,
+    /// The word that `$SPROMPT` asks about, and what it may have meant.
+    priv spelled: Option<(Vec<u8>, Vec<u8>)>,
     /// The line editor, from when something first asks for it, such as `bindkey` in `.zshrc`.
     priv editor: Option<zle.Editor>,
     /// The terminal settings that commands get. (C: `shttyinfo`)
@@ -171,6 +173,8 @@ pub linear struct Shell {
     priv off_patterns: pattern.Disabled,
     priv modules: Modules,
     priv assist: Assist,
+    /// What `compctl` has defined.
+    priv compctls: CompctlRules,
 }
 
 pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
@@ -187,15 +191,17 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         quiet: false, quiet_until_command: false, item_quiet: false, around: [],
         started_us: bzsys.clock_us(), timing: false, front_text: .None, child_due: false, front: Front {}, behind: false,
         depth: 0,
-        jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, broken: false, trace: [], own_output: false, capture: .None, given_fds: [], functions: Map.new(), moving: .None, bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
+        jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, spelled: .None, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, broken: false, trace: [], own_output: false, capture: .None, given_fds: [], functions: Map.new(), moving: .None, bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, contents: [], commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
-        assist: Assist {},
+        assist: Assist {}, compctls: CompctlRules.new(),
         editor: .None, desk: .None, tty_mode: .None, leave_warned: 0, editing: false, in_widget: false, spare_editors: [], watchers: [], covered: [], held_news: .None,
     }
 }
 
-/// Where macOS keeps the functions of its own zsh, which has the version we port.
-priv const FUNCTION_DIRS: str = "/usr/local/share/zsh/site-functions:/usr/share/zsh/site-functions:/usr/share/zsh/5.9/functions"
+/// Where Homebrew puts completions, as in its own build of zsh, and where macOS keeps the functions of
+/// its zsh, which has the version we port. `brew shellenv` adds the first one only for a shell that is
+/// called `zsh`.
+priv const FUNCTION_DIRS: str = "/opt/homebrew/share/zsh/site-functions:/usr/local/share/zsh/site-functions:/usr/share/zsh/site-functions"
 
 /// Parameters that are there from the start. The rest come with what they control.
 priv fn add_specials(mut params: Params, o: base.Options) {
@@ -216,7 +222,7 @@ priv fn add_specials(mut params: Params, o: base.Options) {
             true
         } catch { Refused { .. } => false }
     }
-    for (name, value) in [("PATH", "/bin:/usr/bin:/usr/ucb:/usr/local/bin"), ("FPATH", FUNCTION_DIRS)] {
+    for (name, value) in [("PATH", "/bin:/usr/bin:/usr/ucb:/usr/local/bin"), ("FPATH", "$FUNCTION_DIRS:$ZSH_SHARE/5.9/functions")] {
         let _ = try { params.set_scalar(std.bytes.of_str(name), std.bytes.of_str(value))?; true } catch { Refused { .. } => false }
     }
     add_numbers(mut params)
@@ -587,7 +593,8 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, ends: Ends, last: bool) 
     match c.kind {
         .Simple { .. } | .Function { .. } => {},
         .Cond { .. } | .Arith { .. } => { if c.redirects.len() > 0 { sh.last_word.clear() } },
-        .Typeset { words, .. } => { sh.last_word = if words.len() > 0 { base.tok.untokenize(words[words.len() - 1]) } else { [] } },
+        // It is set once its words are expanded.
+        .Typeset { .. } => {},
         _ => { sh.last_word.clear() },
     }
     let keep = false
@@ -621,7 +628,8 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, ends: Ends, last: bool) 
         .Typeset { assigns, words, args } => {
             let saved_params = assign_for_now(mut sh, assigns)
             if !sh.failed { typeset_word(mut sh, words, args, trace_fd(io)) }
-            undo_assigns(mut sh, move saved_params)
+            // POSIX calls all of these special, so what was assigned in front stays.
+            if !sh.options.is_on(.PosixBuiltins) { undo_assigns(mut sh, move saved_params) }
         },
         .Case { word, arms } => { run_case(mut sh, word, arms, false) },
         .Cond { expr } => { run_cond(mut sh, expr) },
@@ -637,6 +645,8 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, ends: Ends, last: bool) 
     // Compound commands applied `errexit` to what they contain, so it is not applied again to the
     // whole. A function call passes on what its last command left here.
     match c.kind {
+        // As in zsh, a failure that an `always` list follows counts again after it.
+        .Group { always: .Some(_), .. } => { sh.item_quiet = false },
         .Group { .. } | .If { .. } | .While { .. } | .For { .. } | .ForArith { .. } | .Repeat { .. } | .Case { .. } => {
             sh.item_quiet = true
         },
@@ -1100,7 +1110,11 @@ priv fn run_words(mut sh: Shell, assigns: Vec<base.ast.Assign>, move argv: Vec<V
         let own = std.mem.replace(mut sh.own_output, redirects_output(io))
         let outer_trace = sh.trace_to
         if sh.trace_to < 0 && trace_fd(io) != 2 { sh.trace_to = trace_fd(io) }
-        if sh.failed { sh.status = 1 } else { keep = run_builtin(mut sh, b, argv) }
+        if sh.failed { sh.status = 1 } else {
+            keep = run_builtin(mut sh, b, argv)
+            // A signal may have come meanwhile, perhaps from `kill` itself, and `&&` must not go on then.
+            if sh.traps.count > 0 && !sh.exiting { run_pending_traps(mut sh) }
+        }
         sh.trace_to = outer_trace
         sh.own_output = own
         // An error in one of these ends a POSIX shell.
@@ -1278,11 +1292,12 @@ priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, la
             let p = c_string(path)?
             env.truncate(shared)
             if !how.clear_env { push_place(sh, mut env, name, path) }
+            let by_reader = false
             let ran = try { start_program(mut sh, p, args, env, ends)?; true } catch { std.os.Errno { code } => {
                 if code == ENOEXEC || code == std.os.ENOENT {
                     match reader_of(mut sh, p, args, code) {
                         .Runs { program, args: all } => {
-                            if try { start_program(mut sh, program, all, env, ends)?; true } catch { std.os.Errno { .. } => false } { return }
+                            by_reader = try { start_program(mut sh, program, all, env, ends)?; true } catch { std.os.Errno { .. } => false }
                         },
                         .Bad { name: other } => {
                             let m = joined(path, joined(": bad interpreter: ", joined(base.tok.metafy(other), ": ")))
@@ -1294,14 +1309,15 @@ priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, la
                         .Nothing => {},
                     }
                 }
-                if (code != std.os.ENOENT && code != std.os.ENOTDIR) || (has_slash && path == name) { problem = .Some(code) }
-                false
+                if !by_reader && ((code != std.os.ENOENT && code != std.os.ENOTDIR) || (has_slash && path == name)) { problem = .Some(code) }
+                by_reader
             } }
             if ran {
                 if !last && !how.usual_path && !own_path && at_or_0(path, 0) == '/' && at_or_0(name, 0) != '/' && sh.options.is_on(.HashCmds)
                     && sh.commands.index_of_slice_opt(name) is .None {
                     for c in name { if c == '/' { return } }
                     sh.commands.insert(name.clone(), path.clone())
+                    if sh.options.is_on(.HashDirs) { note_hashed_dir(mut sh, path) }
                 }
                 return
             }
@@ -1310,17 +1326,24 @@ priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, la
     if has_slash && problem is .None { problem = .Some(std.os.ENOENT) }
     match problem {
         .Some(code) => {
-            if !told { sh.warn_errno(code, name) }
+            if !told { say_as_copy(mut sh, joined(error_text(code), joined(": ", name))) }
             sh.status = if code == std.os.EACCES || code == ENOEXEC { 126 } else { 127 }
         },
         .None => {
             if told { sh.status = 127; if ends { sh.exiting = true }; return }
             if !has_slash && sh.find_function(b"command_not_found_handler") is .Some(i) { not_found(mut sh, i, argv); return }
-            sh.warn(joined("command not found: ", name))
+            say_as_copy(mut sh, joined("command not found: ", name))
             sh.status = 127
         },
     }
     if ends { sh.exiting = true }
+}
+
+/// zsh finds these errors in a copy of itself, which doesn't move away from the line being typed.
+priv fn say_as_copy(mut sh: Shell, message: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let editing = std.mem.replace(mut sh.editing, false)
+    sh.warn(message)
+    sh.editing = editing
 }
 
 /// Runs a program in place of this shell, or waits for it.
@@ -1434,7 +1457,8 @@ priv fn in_path(sh: Shell, name: [u8], usual: bool, own: Option<Vec<u8>>) -> Vec
             .Scalar { text } => text.clone(),
             _ => [],
         },
-        .None => b"/bin:/usr/bin:/usr/ucb:/usr/local/bin".to_vec(),
+        // Without `$PATH` nothing is found.
+        .None => { if own is .None && !usual { return out }; [] },
     }
     if own is .Some(p) { path = p.clone() }
     if usual { path = b"/bin:/usr/bin:/usr/ucb:/usr/local/bin".to_vec() }

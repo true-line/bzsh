@@ -1,0 +1,52 @@
+// Special parameters where bzsh once differed. Every expected value is what zsh 5.9 prints.
+namespace shell
+
+test "a computed parameter refuses a value that doesn't fit" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("typeset '?'=1; print no")? ==
+            "zsh:1: not an identifier: ?\n=1"
+        assert output("typeset argv=1; print no")? ==
+            "zsh:typeset:1: argv: inconsistent type for assignment\n=1"
+        assert output("typeset -a ARGC; print no")? ==
+            "zsh:typeset:1: ARGC: can't change type of a special parameter\n=1"
+        assert output("typeset -g ARGC; typeset ARGC")? ==
+            "ARGC=0\n=0"
+    }
+}
+
+test "unsetting what the shell computes" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("unset ARGC; print no")? ==
+            "zsh:1: read-only variable: ARGC\n=1"
+        assert output("unset history; print $$? $$+history")? ==
+            "0 0\n=0"
+    }
+}
+
+test "local arguments and a local name" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("f() { local 0=q argv; argv=(1 2); print $$0 $$#; }; f z; f() { local argv=(5 6 7); print $$# $$3; }; f z; print $$#")? ==
+            "q 2\n3 7\n0\n=0"
+    }
+}
+
+test "asking for one parameter's type loads its module" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("print $$parameters[aliases]")? ==
+            "association-hide-hideval-special\n=0"
+    }
+}
+
+test "a function that can't be parsed doesn't end the script" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("functions[bad]=if; print $$? $$+functions[bad]")? ==
+            "zsh:1: parse error near `if'\nzsh:1: invalid function definition\n0 0\n=0"
+    }
+}
+
+test "an unknown locale changes nothing" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("LC_ALL=C; x=é; LC_ALL=nosuch; print $$#x")? ==
+            "2\n=0"
+    }
+}

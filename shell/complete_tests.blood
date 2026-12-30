@@ -19,7 +19,7 @@ priv fn keys(script: str, steps: Vec<(Tab, str)>) -> str needs { bzsys.Posix, bz
             text.push_bytes(given[std.num.min(bar + 1, given.len())..])
             sh.forget_completion()
         }
-        let done = sh.complete_line(Completing { tab, text: text.clone(), cursor, function: .Some(b"fn".to_vec()) }) { _ => .None }
+        let done = sh.complete_line(Completing { tab, text: text.clone(), cursor, function: .Some(b"fn".to_vec()) }) { _sh, _ask => .None }
         text = done.text.clone()
         cursor = done.cursor
         out.push_bytes(text[..cursor])
@@ -85,7 +85,7 @@ priv fn list_of(script: str, columns: u64, rows: u64, answer: Option<bool>) -> s
     sh.assign(b"TERM", b"xterm".to_vec())
     sh.assign(b"COLUMNS", int_text(columns.to_i64(), 0, .{}))
     sh.run(p, false)
-    let done = sh.complete_line(Completing { tab: .List, text: b"ls ".to_vec(), cursor: 3, function: .Some(b"fn".to_vec()) }) { _ => .None }
+    let done = sh.complete_line(Completing { tab: .List, text: b"ls ".to_vec(), cursor: 3, function: .Some(b"fn".to_vec()) }) { _sh, _ask => .None }
     let out: Vec<u8> = []
     if done.show_list {
         match sh.show_matches(columns, rows, answer) {

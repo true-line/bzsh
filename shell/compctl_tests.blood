@@ -1,0 +1,77 @@
+// Every expected value here is what zsh 5.9 gives. `tests/compare_compctl.py` has more.
+namespace shell
+
+/// Runs `script`, then one key for each step without a completion function, and gives the line after
+/// each with `|` for the cursor.
+priv fn older_keys(script: str, steps: Vec<(Tab, str)>) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { syntax.SyntaxError, std.Malformed } {
+    let p = syntax.parse(std.bytes.of_str(script), NameTable.new(), base.Options.new(.Zsh), 1)?
+    let sh = Shell.new(b"zsh", base.Options.new(.Zsh))
+    sh.run(p, false)
+    let out: Vec<u8> = []
+    let text: Vec<u8> = []
+    let cursor: u64 = 0
+    for (tab, line) in steps {
+        let given = std.bytes.of_str(line)
+        if given.len() > 0 {
+            let bar = std.bytes.find_byte(given, 0, given.len(), '|')
+            text = given[..bar].to_vec()
+            cursor = bar
+            text.push_bytes(given[std.num.min(bar + 1, given.len())..])
+            sh.forget_completion()
+        }
+        let done = sh.complete_line(Completing { tab, text: text.clone(), cursor }) { _sh, _ask => .None }
+        text = done.text.clone()
+        cursor = done.cursor
+        out.push_bytes(text[..cursor])
+        out.push('|')
+        out.push_bytes(text[cursor..])
+        out.push('\n')
+    }
+    let _ = sh.close()
+    std.bytes.to_str(out)?
+}
+
+test "without definitions, commands, parameters and options" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "PATH=/nowhere; typeset -A hsh; hsh=(alpha 1 beta 2); zzfunction() { : }; zzparam=1"
+        assert older_keys(script, [(.Complete, "zzf|"), (.Complete, "echo $$zzp|"), (.Complete, "echo $$hsh[al|"), (.Complete, "x=/et|"), (.Complete, "(( zzp|")])?
+            == "zzfunction |\necho $$zzparam |\necho $$hsh[alpha]|\nx=/etc/|\n(( zzparam |\n"
+    }
+}
+
+test "parameters in the subscript of a hash" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "typeset -A hsh; hsh=(one 1 only 2); zzint=1 zzple=2; export zzout=3"
+        assert older_keys(script, [(.Complete, "(( hsh[$$zz|"), (.Menu, ""), (.Menu, ""), (.Menu, "")])? == "(( hsh[$$zz|\n(( hsh[$$zzint|\n(( hsh[$$zzple|\n(( hsh[$$zzint|\n"
+    }
+}
+
+test "words, conditions and other commands" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "compctl -k '(rest)' -x 's[--]' -k '(help)' - 'p[1]' -k '(sub other)' - 'c[-1,-o]' -k '(opt)' -- cmd; compctl -l '' sudo; compctl -h '' eval"
+        assert older_keys(script, [(.Complete, "cmd --|"), (.Complete, "cmd s|"), (.Complete, "cmd a -o |"), (.Complete, "cmd a b |"), (.Complete, "sudo cmd s|"), (.Complete, "eval 'cmd a |")])?
+            == "cmd --help |\ncmd sub |\ncmd a -o opt |\ncmd a b rest |\nsudo cmd sub |\neval 'cmd a rest|\n"
+    }
+}
+
+test "functions see the line and can define more" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "fn() { local w; read -cA w; read -cn n; read -ln c; reply=($$1$$#w.$$n.$$c) }; compctl -K fn f; g() { compctl -k '(new)' g; reply=(old) }; compctl -K g g"
+        assert older_keys(script, [(.Complete, "f a b|"), (.Complete, "g |"), (.Complete, "g |")])? == "f a b3.3.6 |\ng old |\ng new |\n"
+    }
+}
+
+test "a word that -U takes away" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        // The word begins with a `=`, and nothing is left of it to compare.
+        assert older_keys("PATH=/nowhere; alias -g ZZ=1; compctl -c -U -k '(only)' f", [(.Complete, "f =zz|")])?.len() > 0
+        assert older_keys("compctl -U -k '(one)' f", [(.Complete, "f xyz|")])? == "f one |\n"
+    }
+}
+
+test "compctl -H with a pattern" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        // zsh crashes here.
+        assert older_keys("compctl -H 0 't*' f; print -s one two three", [(.Complete, "f |"), (.Complete, "f th|")])? == "f t|\nf three |\n"
+    }
+}

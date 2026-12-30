@@ -26,6 +26,7 @@ pub extern service Posix {
     fn ready(fd: i32, ms: i64) -> i32 = "bzsys_ready";
     fn umask(mask: i32) -> i32 = "bzsys_umask";
     fn stack_left() -> i64 = "bzsys_stack_left";
+    fn waiting_bytes(tty: i32) -> i32 = "bzsys_waiting_bytes";
     fn euid() -> u32 = "bzsys_euid";
     fn egid() -> u32 = "bzsys_egid";
     fn is_elevated() -> i32 = "bzsys_is_elevated";
@@ -280,6 +281,9 @@ pub fn chdir(path: [u8]) needs { Posix } fails { std.os.Errno } { let _ = Posix.
 /// Waits until `fd` has something to read or is at its end, for at most `ms` milliseconds; -1 waits
 /// for ever. False if the time ran out.
 pub fn ready(fd: i32, ms: i64) -> bool needs { Posix } { Posix.ready(fd, ms) > 0 }
+
+/// How many typed bytes nobody has read yet. (C: `noquery`)
+pub fn waiting_bytes(tty: i32) -> i64 needs { Posix } { Posix.waiting_bytes(tty).to_i64() }
 
 /// Sets the mask for new files and returns the old one.
 pub fn umask(mask: i32) -> i32 needs { Posix } { Posix.umask(mask) }

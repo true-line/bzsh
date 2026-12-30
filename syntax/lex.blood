@@ -103,6 +103,7 @@ priv fn Parser.token<N: Names>(mut p: Parser, names: N) -> Tok {
         c = p.get()
         while is_blank(c) && !p.m.stop { c = p.get() }
         p.m.tok_line = p.line
+        p.token_from = if p.top == 0 && p.pos > 0 { .Some(p.pos - 1) } else { .None }
         if p.m.stop { return if p.failed { .Bad } else { .End } }
         p.seek_token()
         if p.m.in_arith { return p.arith_part(names, c) }
@@ -1075,6 +1076,27 @@ priv fn Parser.push_alias<N: Names>(mut p: Parser, names: N, name: [u8]) -> bool
 
 priv fn is_reserved<N: Names>(names: N, word: [u8]) -> bool { reserved(word).is_some() && !names.is_disabled(word) }
 
+/// True if the word has to be checked first, which ends the parse for now. If it has been, this puts the
+/// new one in its place. (C: the start of `exalias`)
+priv fn Parser.must_check(mut p: Parser) -> bool {
+    if p.source != .Lines || (p.checks == .Commands && !p.m.cmd_pos) || p.m.no_correct || p.m.case_pat > 0 { return false }
+    // Not in an alias or `$(...)`, and not the name in `name()`.
+    if p.m.raw > 0 || p.top > 0 || p.m.lex_flags != 0 { return false }
+    let .Some(from) = p.token_from else { return false }
+    if p.pos < p.buf.len() && p.buf[p.pos] == '(' { return false }
+    for c in p.checked {
+        if c.to != p.pos { continue }
+        if c.word is .Some(w) { p.word = w.clone() }
+        return false
+    }
+    if p.starved { return false }
+    let n = p.buf.len()
+    p.suspect = .Some(Suspect { word: p.word.clone(), is_command: p.m.cmd_pos, from_end: n - from, to_end: n - p.pos })
+    p.m.tok = .Bad
+    p.failed = true
+    true
+}
+
 /// Replaces aliases, which gives true, and names reserved words (`exalias`).
 priv fn Parser.expand_alias<N: Names>(mut p: Parser, names: N) -> bool {
     let tok = p.m.tok
@@ -1087,6 +1109,7 @@ priv fn Parser.expand_alias<N: Names>(mut p: Parser, names: N) -> bool {
     }
     p.m.shown = .Word
     if p.seek_word() { return false }
+    if tok == .Word && p.checks != .Nothing && p.must_check() { return false }
     if tok == .Word {
         let has_tokens = base.tok.has_token(p.word)
         // The word itself if that is how it was typed. It goes back below.

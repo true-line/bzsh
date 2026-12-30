@@ -212,7 +212,7 @@ priv fn show(mut out: Vec<u8>, name: str, s: [u8]) {
     out.push('\n')
 }
 
-priv fn show_key(mut out: Vec<u8>, mut c: complete.Completion, key: complete.Key, e: complete.Env) {
+priv fn show_key(mut out: Vec<u8>, mut c: complete.Completion, key: complete.Key, e: complete.Env) needs { bzsys.Dirs } {
     match c.get(key, e) {
         .Unset => show(mut out, key.name(), b"!"),
         .Text(t) => show(mut out, key.name(), t),
@@ -230,7 +230,7 @@ priv fn show_words(mut out: Vec<u8>, name: str, words: [Vec<u8>]) {
     show(mut out, name, s)
 }
 
-priv fn run_case(mut r: Reader, mut c: complete.Completion, mut w: World, mut out: Vec<u8>) {
+priv fn run_case(mut r: Reader, mut c: complete.Completion, mut w: World, mut out: Vec<u8>) needs { bzsys.Dirs } {
     let o = base.Options.new(.Zsh)
     for name in r.texts() { if base.Setting.from_name(name) is .Some(s) { o.set(s.opt, s.on) } }
     w.arrays = Map.new()
@@ -375,7 +375,7 @@ priv fn find_case(mut r: Reader, mut out: Vec<u8>) {
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, bzsys.Dirs } {
         let args = std.os.args()
         let finding = args.len() > 1
         let all = std.sys.Fs.read(args[0])?

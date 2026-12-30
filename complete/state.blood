@@ -57,6 +57,8 @@ pub struct Word {
     pub name: Option<Vec<u8>> = .None
     /// `insubscr`
     pub in_subscript: bool = false
+    /// In `((...))` and the like, not only in a subscript.
+    pub in_expression: bool = false
     /// `linarr`
     pub in_array: bool = false
     /// The words of the command, with tokens, and which one this is. `clwords` and `clwpos`
@@ -202,6 +204,8 @@ pub struct Explanation {
     /// Show it even without matches.
     pub always: bool = false
     pub count: i64 = 0
+    /// The same for matches that `$fignore` leaves out. `fcount`
+    priv spare_count: i64 = 0
 }
 
 /// `CGF_*` in C: how a group is sorted, and which repeated matches it keeps.
@@ -225,7 +229,13 @@ pub struct Group {
     /// How many are listed, and how many of those on a line of their own.
     pub listed: u64 = 0
     pub lines: u64 = 0
+    /// Lines to show instead of the matches. `ylist`
+    pub instead: Option<Vec<Vec<u8>>> = .None
     priv is_new: bool = false
+    /// No name finds it again.
+    priv nameless: bool = false
+    /// Matches that only count if there are no others. `lfmatches`
+    priv spare: Vec<Match> = []
     /// The matches to keep, sorted.
     priv picked: Option<Vec<u64>> = .None
 }
@@ -252,6 +262,16 @@ priv struct Shared {
 
 @derive(Copy, Eq)
 priv enum Exact { No, One, Several }
+
+/// What a completion that starts in a menu does.
+@derive(Copy, Eq)
+pub enum Force {
+    No,
+    /// It goes on with menu completion.
+    Menu,
+    /// Only what the matches have in common goes on the line, and the first match is current.
+    Typed,
+}
 
 /// The line, metafied. The cursor is a byte in it.
 @derive(Eq, Show)
@@ -356,6 +376,14 @@ pub struct Completion {
     /// Counts every match that was added. `mnum`
     priv added: u64 = 0
     priv shared: Shared = Shared {}
+    /// The same for those that `$fignore` leaves out. `fainfo`
+    priv spare: Shared = Shared {}
+    /// The next match is one of those.
+    priv adds_spare: bool = false
+    /// The groups have those in `matches` now, as there are no others.
+    priv on_spare: bool = false
+    /// `compctl -U` asked for menu completion.
+    priv forces_menu: bool = false
     /// Matches that `-F` left out. `compignored`
     priv ignored_count: i64 = 0
     priv shortest: u64 = 0
@@ -387,6 +415,8 @@ pub struct Completion {
     priv use_list: UseList = .No
     priv force_list: bool = false
     priv start_auto: bool = false
+    /// The next completion comes from `menu select`. `iforcemenu`
+    pub force_menu: Force = .No
     priv to_end: ToEnd = .Never
     priv use_exact: bool = false
     priv keep_list: bool = false
@@ -396,6 +426,9 @@ pub struct Completion {
     /// `fromcomp`: the last completion put the word there, or moved the cursor into it.
     priv from_last: bool = false
     priv moved_in: bool = false
+    /// `$PREFIX` and `$SUFFIX` before the last completion function. `complastprefix` and `complastsuffix`
+    pub first_prefix: Vec<u8> = []
+    pub first_suffix: Vec<u8> = []
     /// Where the last insertion ended. `lastend`
     priv last_end: u64 = 0
     /// Where the last brace went before and after the cursor. `brpcs` and `brscs`
@@ -419,7 +452,7 @@ pub fn Completion.new() -> Completion {
 pub fn Group.places(g: Group) -> Vec<u64> { g.picked.clone() ?? [i for i in 0..g.matches.len()] }
 
 /// The list that is being made, for `$compstate[list_lines]`.
-pub fn Completion.new_list(mut c: Completion, e: Env) -> view Matches from c {
+pub fn Completion.new_list(mut c: Completion, e: Env) -> view Matches from c needs { bzsys.Dirs } {
     count_matches(mut c, e)
     c.new
 }
@@ -428,6 +461,42 @@ pub fn Completion.new_list(mut c: Completion, e: Env) -> view Matches from c {
 pub fn Completion.is_choice(c: Completion, list: Matches, m: Match) -> bool {
     c.accepted == 0 || fits_braces(c.work, m, list.common[m.common], true, c.menu.pre, c.menu.post)
 }
+
+/// The group of the match that menu completion has chosen, and its place in it.
+pub fn Completion.current(c: Completion) -> Option<(u64, u64)> { c.menu.now }
+
+/// Whether `$compstate[last_prompt]` lets a list go below the text. Without that zsh selects from none.
+pub fn Completion.goes_below(c: Completion) -> bool { c.texts[std.arena.Ordinal.index<Key>(.LastPrompt)].len() > 0 }
+
+/// Whether the current match can't be chosen in a menu, or fits no brace.
+pub fn Completion.is_unfit(c: Completion) -> bool {
+    let .Some((g, i)) = c.menu.now else { return false }
+    let m: view Match = c.list.groups[g].matches[i]
+    !c.is_choice(c.list, m) || m.traits.dummy || ((m.traits.unlisted || m.traits.repeated) && m.text.len() == 0)
+}
+
+/// The line starts again from here: this is what it goes back to.
+pub fn Completion.start_again_from(mut c: Completion, line: Line) { c.original = line.clone() }
+
+/// The word on the line isn't a match but what was typed. `is_common`: with what the matches have in
+/// common.
+pub fn Completion.word_is_typed(mut c: Completion, is_common: bool) {
+    let end = if is_common { c.last_end } else { c.to }
+    c.menu.from = c.from
+    c.menu.len = std.num.max(end, c.from) - c.from
+    c.menu.suffix_len = 0
+    c.menu.end = std.num.max(end, c.from)
+}
+
+/// The word that completion worked on in `line`, before and after the cursor.
+pub fn Completion.word_parts(c: Completion, line: Line) -> (Vec<u8>, Vec<u8>) {
+    let at = std.num.min(line.cursor, line.text.len())
+    let end = std.num.min(std.num.max(c.last_end, at), line.text.len())
+    (line.text[std.num.min(c.from, at)..at].to_vec(), line.text[at..end].to_vec())
+}
+
+/// The line before the last completion.
+pub fn Completion.before(c: Completion) -> Line { c.original.clone() }
 
 /// Whether to ask before a long list. In menu completion, once is enough.
 pub fn Completion.may_ask(c: Completion) -> bool { c.menu.now is .None || c.wanted is .None }

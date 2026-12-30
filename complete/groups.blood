@@ -11,7 +11,7 @@ priv fn begin_group(mut c: Completion, name: [u8], order: Order) {
     while i > 0 {
         i -= 1
         let g: view Group = c.new.groups[i]
-        if g.order == order && g.name == name {
+        if !g.nameless && g.order == order && g.name == name {
             c.group = i
             return
         }
@@ -38,6 +38,7 @@ priv fn add_explanation(mut c: Completion, always: bool) {
     for i in 0..c.new.groups[g].explanations.len() {
         if c.new.groups[g].explanations[i].text == x.text {
             c.new.groups[g].explanations[i].count += x.count
+            c.new.groups[g].explanations[i].spare_count += x.spare_count
             if always { c.new.groups[g].explanations[i].always = true }
             c.explain = .Some(move x)
             return
@@ -49,20 +50,43 @@ priv fn add_explanation(mut c: Completion, always: bool) {
 
 /// Counts one more match for the current explanation.
 priv fn count_match(mut c: Completion) {
+    let (n, spare): (i64, i64) = if c.adds_spare { (0, 1) } else { (1, 0) }
     if c.explain_at is .Some(i) {
-        c.new.groups[c.group].explanations[i].count += 1
+        c.new.groups[c.group].explanations[i].count += n
+        c.new.groups[c.group].explanations[i].spare_count += spare
     } else if std.mem.take(mut c.explain) is .Some(x) {
-        c.explain = .Some(Explanation { text: x.text, always: x.always, count: x.count + 1 })
+        c.explain = .Some(Explanation { text: x.text, always: x.always, count: x.count + n, spare_count: x.spare_count + spare })
     }
 }
 
 priv fn add_match(mut c: Completion, move m: Match) {
+    if c.on_spare { swap_spare(mut c) }
     c.added += 1
     c.shared.count += 1
     count_match(mut c)
-    c.new.groups[c.group].matches.push(move m)
+    if c.adds_spare {
+        c.ignored_count += 1
+        c.new.groups[c.group].spare.push(move m)
+    } else {
+        c.new.groups[c.group].matches.push(move m)
+    }
     c.new.groups[c.group].is_new = true
     c.changed = true
+}
+
+/// Exchanges the matches with those that `$fignore` leaves out.
+priv fn swap_spare(mut c: Completion) {
+    c.on_spare = !c.on_spare
+    for i in 0..c.new.groups.len() {
+        let mine = std.mem.take(mut c.new.groups[i].matches)
+        c.new.groups[i].matches = std.mem.replace(mut c.new.groups[i].spare, move mine)
+        c.new.groups[i].is_new = true
+        for j in 0..c.new.groups[i].explanations.len() {
+            let n = c.new.groups[i].explanations[j].count
+            c.new.groups[i].explanations[j].count = c.new.groups[i].explanations[j].spare_count
+            c.new.groups[i].explanations[j].spare_count = n
+        }
+    }
 }
 
 /// `matcheq` in C: whether two matches would put the same text on the line.
@@ -78,7 +102,8 @@ priv fn looks_same(a: Match, b: Match) -> bool { a.shown is .None && b.shown is 
 
 /// Sorts places in the group: those with a line of their own first, then those with something else
 /// to show, then the rest. `matchcmp` in C.
-priv fn sorted_places(mut g: Group, e: Env) -> Vec<u64> {
+priv fn sorted_places(mut g: Group, e: Env) -> Vec<u64> needs { bzsys.Dirs } {
+    let plain = bzsys.collates_bytes()
     let numeric = g.order.numeric || e.options.is_on(.NumericGlobSort)
     let how = text.Order {
         backwards: g.order.reverse, ignore_backslashes: true, numeric: if numeric { .Unsigned } else { .No },
@@ -98,14 +123,14 @@ priv fn sorted_places(mut g: Group, e: Env) -> Vec<u64> {
                 words.push(g.matches[i].shown.clone() ?? [])
             }
         }
-        for i in text.sort_order(words, how, e.text, e.options, std.bytes.cmp) { out.push(places[i]) }
+        for i in text.sort_order(words, how, e.text, e.options, { a, b => if plain { std.bytes.cmp(a, b) } else { bzsys.collate_text(a, b) } }) { out.push(places[i]) }
         if bucket == 2 { for i in 0..places.len() { g.matches[places[i]].text = std.mem.take(mut words[i]) } }
     }
     out
 }
 
 /// Which matches stay, in order, and how many are listed. `makearray` in C.
-priv fn pick(mut g: Group, common: [Common], e: Env) {
+priv fn pick(mut g: Group, common: [Common], e: Env) needs { bzsys.Dirs } {
     let out: Vec<u64> = []
     let in_order = g.order.unsorted
     let places: Vec<u64> = if in_order { [i for i in 0..g.matches.len()] } else { sorted_places(mut g, e) }
@@ -143,10 +168,11 @@ priv fn pick(mut g: Group, common: [Common], e: Env) {
 }
 
 /// Brings the counts of the new list up to date. `permmatches` in C.
-priv fn count_matches(mut c: Completion, e: Env) {
+priv fn count_matches(mut c: Completion, e: Env) needs { bzsys.Dirs } {
     if c.sorted && !c.changed { return }
     c.changed = false
     c.sorted = true
+    if !c.on_spare && c.shared.count == 0 && c.spare.count > 0 { swap_spare(mut c) }
     c.new.count = 0
     c.new.listed = 0
     c.new.differ = false
@@ -159,7 +185,7 @@ priv fn count_matches(mut c: Completion, e: Env) {
         let g: view Group = c.new.groups[i]
         let .Some(picked) = g.picked else { continue }
         c.new.count += picked.len()
-        c.new.listed += g.listed
+        c.new.listed = if g.instead is .Some(own) { 2 + own.len() } else { c.new.listed + g.listed }
         if picked.len() > 1 { c.new.differ = true }
         if picked.len() == 0 { continue }
         if first is .Some((a, b)) {
@@ -171,7 +197,7 @@ priv fn count_matches(mut c: Completion, e: Env) {
 }
 
 /// Makes the new list ready to use: only the matches that stay, with their numbers.
-priv fn take_new(mut c: Completion, e: Env) -> Matches {
+priv fn take_new(mut c: Completion, e: Env) -> Matches needs { bzsys.Dirs } {
     count_matches(mut c, e)
     let m = std.mem.replace(mut c.new, Matches {})
     let n: u64 = 0
@@ -189,5 +215,6 @@ priv fn take_new(mut c: Completion, e: Env) -> Matches {
         m.groups[i].matches = move out
     }
     c.sorted = false
+    if c.on_spare { c.shared = std.mem.replace(mut c.spare, Shared {}) }
     m
 }

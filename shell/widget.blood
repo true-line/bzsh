@@ -40,6 +40,9 @@ priv fn take_back(mut sh: Shell, mut d: Desk, mut e: zle.Editor) {
     if std.mem.replace(mut sh.desk, .None) is .Some(real) { d = move real }
 }
 
+/// Whether widgets can be called now. A completion function can't. (C: `zle_usable`)
+priv fn takes_widgets(sh: Shell) -> bool { has_line(sh) && !sh.assist.running }
+
 /// Whether `zle` can work on a line now: one is being typed, and this isn't a subshell.
 priv fn has_line(sh: Shell) -> bool { sh.editing && sh.subshell == 0 && sh.editor is .Some(_) && sh.desk is .Some(_) }
 
@@ -92,7 +95,7 @@ priv fn call_widget(mut sh: Shell, mut d: Desk, mut e: zle.Editor, name: [u8], a
         sh.options.set(.Xtrace, false)
     }
     let outer = std.mem.replace(mut sh.in_widget, is_widget)
-    declare_widget_params(mut sh, counted)
+    declare_widget_params(mut sh, counted, false)
     call_function(mut sh, i, name, args.to_vec())
     sh.in_widget = outer
     if is_widget { sh.options.set(.Xtrace, traced) }
@@ -119,12 +122,13 @@ priv fn take_input_back(sh: Shell, move io: Io, typed: bool) needs { bzsys.Posix
     if typed && !bzsys.is_tty(0) && sh.jobs.tty is .Some(tty) { let _ = try { bzsys.dup2(tty, 0)?; true } catch { std.os.Errno { .. } => false } }
 }
 
-/// They are locals of the function itself, so `local CURSOR` in it is the same one. (C: `makezleparams`)
-priv fn declare_widget_params(mut sh: Shell, counted: bool) {
+/// They are locals of the function itself, so `local CURSOR` in it is the same one. With `fixed`,
+/// none of them but `$registers` can be changed. (C: `makezleparams`)
+priv fn declare_widget_params(mut sh: Shell, counted: bool, fixed: bool) {
     let _ = try {
         for (name, kind, readonly) in WIDGET_PARAMS {
             let data: Data = match kind { .Text => .Scalar { text: [] }, .Number => .Int { value: 0 }, .List => .Array { items: [] }, .Table => .Hash { map: std.OrderedMap.new() } }
-            sh.params.declare_ahead(std.bytes.of_str(name), move data, Attrs { special: true, live: true, readonly, base: if kind == .Number { 10 } else { 0 } }, name != "NUMERIC" || counted)?
+            sh.params.declare_ahead(std.bytes.of_str(name), move data, Attrs { special: true, live: true, readonly: readonly || fixed, base: if kind == .Number { 10 } else { 0 } }, name != "NUMERIC" || counted)?
         }
         sh.params.declare_ahead(b"registers", .Hash { map: std.OrderedMap.new() }, Attrs { special: true, live: true }, true)?
         true
@@ -152,7 +156,7 @@ priv fn widget_data(mut sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Pos
         "KEYS_QUEUED_COUNT" => .Some(e.input.waiting()),
         "MARK" => .Some(e.mark),
         "NUMERIC" => .Some(e.modifier.count),
-        "PENDING" => .Some(if bzsys.ready(d.tty, 0) { 1 } else { 0 }),
+        "PENDING" => .Some(bzsys.waiting_bytes(d.tty)),
         "REGION_ACTIVE" => .Some(match e.selection { .None => 0, .Chars => 1, .Lines => 2 }),
         "UNDO_LIMIT_NO" => .Some(e.undo.limit),
         "YANK_START" => .Some(e.pasted_from),
@@ -315,6 +319,8 @@ priv fn run_on_line(mut sh: Shell, name: [u8], op: u8, flags: format.Flags, args
             }
         },
     }
+    // Ctrl-C while a widget waited for a key ends the function too.
+    if e.interrupted { sh.failed = true }
     let (counted, count) = (e.modifier.counted, e.modifier.count)
     sh.editor = .Some(move e)
     sh.desk = .Some(move d)

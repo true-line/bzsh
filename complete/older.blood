@@ -1,0 +1,292 @@
+// What `compctl`, the completion system that came before functions, needs from here: adding candidates
+// that are compared with one of two versions of the word, and its groups. What it offers is up to
+// `shell/older.blood`. Ported from zsh 5.9 `Src/Zle/compctl.c` (`addmatch`, `ccmakehookfn`) and
+// `Src/Zle/compcore.c` (`check_param`, `begcmgroup`, `permmatches`). See LICENSE-zsh.
+namespace complete
+
+/// How a candidate is quoted before it is compared with the word.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// It has its quotes already.
+    Quoted,
+    Plain,
+    /// The same, but a `~` at the start stays as it is.
+    Path,
+}
+
+/// The word that candidates are compared with.
+pub struct Way {
+    pub prefix: Vec<u8>
+    pub suffix: Vec<u8>
+    /// The candidate must match this instead.
+    pub pattern: Option<pattern.Prog> = .None
+    pub kind: Kind
+    /// How much of the word before and after `prefix` and `suffix` braces don't go into.
+    pub before: u64 = 0
+    pub after: u64 = 0
+}
+
+/// A batch of candidates that have everything else in common.
+pub struct Batch {
+    /// The first that fits counts.
+    pub ways: Vec<Way>
+    pub file: bool = false
+    /// `compctl -q`
+    pub remove: bool = false
+    /// The name of a parameter goes here, and this is what comes before it.
+    pub parameter: Option<Vec<u8>> = .None
+    pub ignored_prefix: Vec<u8> = []
+    pub ignored_suffix: Vec<u8> = []
+    pub open_quote: Vec<u8> = []
+    pub close_quote: Vec<u8> = []
+    pub auto_quote: Option<Vec<u8>> = .None
+    /// The directory as it is on the line, what comes after the name there, and the real one.
+    pub path: Vec<u8> = []
+    pub path_end: Vec<u8> = []
+    pub real_path: Vec<u8> = []
+    /// `-P` and `-S`
+    pub prefix: Option<Vec<u8>> = .None
+    pub suffix: Option<Vec<u8>> = .None
+    /// `$fignore`: what ends like this only counts if there is nothing else.
+    pub spare_ends: Vec<Vec<u8>> = []
+    /// The word on the line is replaced as a whole.
+    pub whole: bool = false
+}
+
+pub fn Completion.add_batch(mut c: Completion, b: Batch, words: [Vec<u8>], e: Env, ask: Ask -> Answer) {
+    if words.len() == 0 { return }
+    let env = e
+    env.commas = c.in_braces
+    if !b.whole { c.matched = true }
+    if b.parameter is .Some(p) { c.parameter_start = .Some(p.clone()) }
+    let traits = Traits {
+        file: b.file, remove: b.remove, parameter: b.parameter is .Some(_), braces: b.parameter is .Some(_) && c.in_parameter == 2,
+        nested: b.parameter is .Some(_) && c.nested,
+        no_space: (c.vars.stack.len() > 1 && c.vars.stack[0] == .Backslash)
+            || (b.auto_quote is .Some(_) && c.vars.stack.len() > 1 && c.vars.stack[1] == .Backslash),
+    }
+    let list = key_text(c, .List)
+    traits.packed = has_text(list, b"packed")
+    traits.rows = has_text(list, b"rows")
+    let place = c.new.common.len()
+    let common = Common {
+        iprefix: joined_bytes([b.open_quote, b.ignored_prefix]), isuffix: joined_bytes([b.ignored_suffix, b.close_quote]),
+        open_len: b.open_quote.len(), close_len: b.close_quote.len(), auto_quote: b.auto_quote.clone(),
+        path: b.path.clone(), path_end: b.path_end.clone(), prefix: b.prefix.clone(), suffix: b.suffix.clone(),
+    }
+    if b.file { common.real_path = b.real_path.clone() }
+    c.new.common.push(move common)
+    let ways: Vec<Adding> = []
+    for w in b.ways {
+        let k = c.vars.stack.view_of()
+        let front = if w.kind == .Path || (b.file && w.kind == .Plain) { quote_path(w.prefix, k, true, env) } else { quote_levels(w.prefix, k, true, env) }
+        let back = quote_levels(w.suffix, k, true, env)
+        let raw: Raw = match w.kind { .Quoted => .Quoted, .Plain => .Plain, .Path => .Path }
+        let a = Adding { prefix: NO_PIECE, suffix: NO_PIECE, raw, pattern: w.pattern.clone(), used_before: w.before.to_i64(), used_after: w.after.to_i64() }
+        a.prefix = add_text(mut c.work.parts, front)
+        a.suffix = add_text(mut c.work.parts, back)
+        a.iprefix = add_text(mut c.work.parts, b.ignored_prefix)
+        a.isuffix = add_text(mut c.work.parts, b.ignored_suffix)
+        a.open_quote = add_text(mut c.work.parts, b.open_quote)
+        a.close_quote = add_text(mut c.work.parts, b.close_quote)
+        a.path = add_text(mut c.work.parts, b.path)
+        a.path_end = add_text(mut c.work.parts, b.path_end)
+        if b.prefix is .Some(p) { a.pre = add_text(mut c.work.parts, p) }
+        a.all_before = add_text(mut c.work.parts, joined_bytes([b.open_quote, b.ignored_prefix, b.path]))
+        if b.file {
+            // Braces in the directory have their places already.
+            while a.first_before < c.work.before.len() && c.work.before[a.first_before].at < w.before.to_i64() { a.first_before += 1 }
+            while a.first_after < c.work.after.len() && c.work.after[a.first_after].at < w.after.to_i64() { a.first_after += 1 }
+        }
+        ways.push(move a)
+    }
+    let quoted = ways.len() == 0 || ways[0].raw == .Quoted || b.file
+    for s in words {
+        if c.work.parts.nodes.len() > COMPACT_NODES || c.work.parts.text.len() > COMPACT_TEXT { compact_all(mut c, mut ways) }
+        for i in 0..c.work.before.len() { c.work.before[i].now = if quoted { c.work.before[i].at } else { c.work.before[i].quoted_at } }
+        for i in 0..c.work.after.len() { c.work.after[i].now = if quoted { c.work.after[i].at } else { c.work.after[i].quoted_at } }
+        let spare = false
+        for x in b.spare_ends { spare = spare || (x.len() < s.len() && s[s.len() - x.len()..] == x[..]) }
+        for i in 0..ways.len() {
+            let mark = (c.work.parts.text.len(), c.work.parts.nodes.len())
+            let .Some(found) = match_candidate(mut c, s, ways[i], env, ask) else {
+                c.work.parts.text.truncate(mark.0)
+                c.work.parts.nodes.truncate(mark.1)
+                continue
+            }
+            if spare { std.mem.swap(mut c.shared, mut c.spare) }
+            c.adds_spare = spare
+            add_candidate(mut c, move found, s, .None, ways[i], traits, place, env)
+            c.adds_spare = false
+            if spare { std.mem.swap(mut c.shared, mut c.spare) }
+            break
+        }
+    }
+}
+
+priv fn compact_all(mut c: Completion, mut ways: Vec<Adding>) {
+    let lists = [c.shared.line, c.spare.line]
+    let pieces: Vec<Piece> = []
+    for a in ways { for p in [a.prefix, a.suffix, a.iprefix, a.isuffix, a.open_quote, a.close_quote, a.pre, a.path, a.path_end, a.all_before] { pieces.push(p) } }
+    compact(mut c.work.parts, mut lists, mut pieces)
+    c.shared.line = lists[0]
+    c.spare.line = lists[1]
+    for i in 0..ways.len() {
+        let n = i * 10
+        ways[i].prefix = pieces[n]
+        ways[i].suffix = pieces[n + 1]
+        ways[i].iprefix = pieces[n + 2]
+        ways[i].isuffix = pieces[n + 3]
+        ways[i].open_quote = pieces[n + 4]
+        ways[i].close_quote = pieces[n + 5]
+        ways[i].pre = pieces[n + 6]
+        ways[i].path = pieces[n + 7]
+        ways[i].path_end = pieces[n + 8]
+        ways[i].all_before = pieces[n + 9]
+    }
+}
+
+/// Begins a list again, for the next of several matchers that are tried in turn.
+pub fn Completion.start_over(mut c: Completion) {
+    c.new = Matches {}
+    c.group = 0
+    c.added = 0
+    c.changed = false
+    c.sorted = false
+    c.explain = .None
+    c.explain_at = .None
+    c.shared = Shared {}
+    c.spare = Shared {}
+    c.on_spare = false
+    c.common_at = .None
+    c.ignored_count = 0
+    c.work.joining = []
+    begin_group(mut c, b"default", Order {})
+}
+
+/// How many matches were added so far. `mnum`
+pub fn Completion.count_added(c: Completion) -> u64 { c.added }
+
+/// Whether the list has anything in it, even if that is only what `$fignore` leaves out.
+pub fn Completion.has_any(c: Completion) -> bool { c.shared.count > 0 || c.spare.count > 0 }
+
+/// The specifications for what is added next, the innermost first. With `own`, the first of them is new.
+pub fn Completion.match_with(mut c: Completion, specs: [Vec<u8>], own: bool, e: Env) {
+    let ids: Vec<u64> = []
+    let first: u64 = 0
+    for i in 0..specs.len() {
+        let more: Vec<u64> = try { matchers_for(mut c, specs[i], e)? } catch { BadMatcher { .. } => [] }
+        ids.append_move(move more)
+        if i == 0 { first = ids.len() }
+    }
+    let joining = c.work.joining.clone()
+    if own && c.added == 0 {
+        c.work.joining = move joining
+        use_matchers(mut c, ids[..first])
+    } else if c.added > 0 {
+        let from: u64 = 0
+        for i in 0..joining.len() { if !ids.contains(joining[i]) { from = i + 1 } }
+        c.work.joining = joining[from..].to_vec()
+    }
+    c.work.active = move ids
+}
+
+/// What is wrong with a specification.
+pub fn check_matcher(spec: [u8], e: Env) -> Vec<Vec<u8>> {
+    try { let _ = parse_matchers(spec, e)?; [] } catch { BadMatcher { messages } => messages.clone() }
+}
+
+/// Goes back to the group with this name and order or begins one. Without a name it is always new.
+pub fn Completion.start_group(mut c: Completion, name: Option<Vec<u8>>, order: Order) {
+    if name is .Some(n) { begin_group(mut c, n, order); return }
+    c.group = c.new.groups.len()
+    c.new.groups.push(Group { name: [], order, nameless: true })
+}
+
+/// Which group this is, and whether it is sorted.
+pub fn Completion.current_group(c: Completion) -> (u64, bool) { (c.group, !c.new.groups[c.group].order.unsorted) }
+
+/// Shows these lines instead of the matches of the group. `compctl -y`
+pub fn Completion.show_instead(mut c: Completion, move lines: Option<Vec<Vec<u8>>>) {
+    let g = c.group
+    c.new.groups[g].instead = move lines
+    c.new.groups[g].is_new = true
+    c.changed = true
+}
+
+/// The matches of the group as they go on the line.
+pub fn Completion.group_words(c: Completion) -> Vec<Vec<u8>> {
+    let g: view Group = c.new.groups[c.group]
+    let all: view Vec<Match> = if c.on_spare { g.spare } else { g.matches }
+    [joined_bytes([c.new.common[m.common].path, m.text, c.new.common[m.common].path_end]) for m in all]
+}
+
+/// Counts the matches from here on for an explanation, whose text comes later.
+pub fn Completion.count_for_explanation(mut c: Completion, on: bool) {
+    c.explain_at = .None
+    c.explain = if on { .Some(Explanation { text: [] }) } else { .None }
+}
+
+pub fn Completion.explain_with(mut c: Completion, move text: Vec<u8>) {
+    if std.mem.take(mut c.explain) is .Some(x) {
+        c.explain = .Some(Explanation { text: move text, count: x.count, spare_count: x.spare_count })
+        add_explanation(mut c, false)
+    }
+}
+
+/// Finds the name of a parameter at `at` in a word with tokens, and where it begins and ends. `check_param` in C.
+pub fn Completion.parameter_at(mut c: Completion, word: [u8], at: u64, e: Env) -> Option<(u64, u64)> {
+    c.in_parameter = 0
+    c.nested = false
+    c.quotes_before = 0
+    c.quotes_after = 0
+    match find_name(word, at, c.use_glob, e) {
+        .No => .None,
+        .Near { braces } => { c.in_parameter = if braces { 2 } else { 1 }; .None },
+        .Yes(n) => {
+            c.in_parameter = if n.braces { 2 } else { 1 }
+            c.nested = n.nested
+            c.quotes_before = n.quotes_before
+            c.quotes_after = n.quotes_after
+            .Some((n.from, n.to))
+        },
+    }
+}
+
+/// Menu completion begins at once. `usemenu = 1`
+pub fn Completion.force_menu(mut c: Completion) { c.forces_menu = true }
+
+/// Whether some word was used as a pattern. `haspattern`
+pub fn Completion.had_pattern(c: Completion) -> bool { c.pattern_used }
+pub fn Completion.set_pattern(mut c: Completion, on: bool) { c.pattern_used = on }
+
+/// The word is inside one more level of quotes, until `leave_quotes`.
+pub fn Completion.enter_quotes(mut c: Completion, q: Quoting) {
+    let all: Vec<Quoting> = [q]
+    for x in c.vars.stack { all.push(x) }
+    c.vars.stack = move all
+}
+
+pub fn Completion.leave_quotes(mut c: Completion) { c.vars.stack = c.vars.stack[1..].to_vec() }
+
+/// All quotes around the word, the innermost first.
+pub fn Completion.quotes(c: Completion) -> Vec<Quoting> { c.vars.stack.clone() }
+
+pub fn Completion.quoting_end(c: Completion) -> Option<Vec<u8>> { c.vars.auto_quote.clone() }
+
+/// Quotes text for one level, as it would be on the line. `quotename` in C.
+pub fn Completion.quote_name(c: Completion, s: [u8], q: Option<Quoting>, given: Env) -> Vec<u8> {
+    let e = given
+    e.commas = c.in_braces
+    quote_levels(s, [q ?? .Backslash], false, e)
+}
+
+/// The same for every level, or for all but the innermost.
+pub fn Completion.quote_all(c: Completion, s: [u8], outer_only: bool, given: Env) -> Vec<u8> {
+    let e = given
+    e.commas = c.in_braces
+    quote_levels(s, c.vars.stack, outer_only, e)
+}
+
+/// `$compstate[quote]`, which a function may have changed. `compquote` in C.
+pub fn Completion.quote_mark(c: Completion) -> Vec<u8> { c.vars.quote.clone() }

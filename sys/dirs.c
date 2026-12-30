@@ -224,6 +224,23 @@ int bzsys_collate(const char *a, const char *b) {
     return (c > 0) - (c < 0);
 }
 
+/* The same for text without a NUL at its end. Text up to a NUL counts. */
+int bzsys_collate_text(const char *a, size_t a_len, const char *b, size_t b_len) {
+    char space[512];
+    char *copy = space;
+    if (a_len + b_len + 2 > sizeof space && (copy = malloc(a_len + b_len + 2)) == NULL) {
+        int c = memcmp(a, b, a_len < b_len ? a_len : b_len);
+        return c != 0 ? (c > 0) - (c < 0) : (a_len > b_len) - (a_len < b_len);
+    }
+    if (a_len > 0) memcpy(copy, a, a_len);
+    copy[a_len] = 0;
+    if (b_len > 0) memcpy(copy + a_len + 1, b, b_len);
+    copy[a_len + 1 + b_len] = 0;
+    int c = bzsys_collate(copy, copy + a_len + 1);
+    if (copy != space) free(copy);
+    return c;
+}
+
 /* Whether `bzsys_collate` only compares bytes, so there is no need to call it. */
 int bzsys_collates_bytes(void) {
     bzsys_need_locale();
@@ -240,7 +257,6 @@ int bzsys_use_locale(void) {
 /* Changes how strings sort and what counts as a letter. A name the system doesn't know changes nothing. */
 int bzsys_set_locale(const char *sorting, const char *letters) {
     bzsys_need_locale(); /* so that it can't undo this later */
-    const char *a = setlocale(LC_COLLATE, sorting);
-    const char *b = setlocale(LC_CTYPE, letters);
-    return a == NULL || b == NULL ? -1 : 0;
+    setlocale(LC_COLLATE, sorting);
+    return setlocale(LC_CTYPE, letters) == NULL ? -1 : 0;
 }

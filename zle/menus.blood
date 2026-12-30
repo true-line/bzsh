@@ -33,6 +33,12 @@ pub fn Editor.set_menus(mut e: Editor, on: bool) {
     }
 }
 
+/// Adds or takes away the commands of `zsh/deltochar`.
+pub fn Editor.set_delete_to_char(mut e: Editor, on: bool) {
+    if (e.widgets.widget(Command.DeleteToChar.fixed()) is .Some(_)) == on { return }
+    for c in [Command.DeleteToChar, .ZapToChar] { e.widgets.show(c, on) }
+}
+
 /// The keymap, which is made again if `bindkey -d` took it away.
 priv fn list_map(mut e: Editor, which: ListMap) -> u32 {
     let name = std.bytes.of_str(which.name())
@@ -65,6 +71,9 @@ pub fn Editor.read_for_list(mut e: Editor, which: ListMap, ask: (mut Editor, Ask
     // A name with a dot is another one, as in zsh.
     if t.id.to_u64() < COUNT && names_command(t) is .Some(c) { .Command(c) } else { .Other(t) }
 }
+
+/// The rest of a paste, after its command was read. Metafied.
+pub fn Editor.read_paste(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> Vec<u8> { base.tok.metafy(pasted_bytes(mut e, ask)) }
 
 /// Puts the keys of the last command back, so that the editor reads them again.
 pub fn Editor.unread_command(mut e: Editor) {

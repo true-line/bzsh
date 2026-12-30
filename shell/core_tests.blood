@@ -1,0 +1,60 @@
+// The core of the shell where bzsh once differed. Every expected value is what zsh 5.9 prints.
+namespace shell
+
+test "a trap stops a list at the signal" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("trap 'print t; return 5' USR1; f() { kill -USR1 $$$$ && print no; print no2; }; f; print a")? ==
+            "t\na\n=0"
+        assert output("TRAPUSR1() { print t; return 0; }; kill -USR1 $$$$ && print yes")? ==
+            "t\nyes\n=0"
+    }
+}
+
+test "a failure counts again after always" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("trap 'print z' ZERR; { false } always { print al }; print $$?")? ==
+            "z\nal\nz\n1\n=0"
+        assert output("trap 'print z' ZERR; for i in 1; do false; done; print $$?")? ==
+            "z\n1\n=0"
+    }
+}
+
+test "without PATH nothing is found" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("unset PATH; ls /; print $$?; whence -p ls; command -p ls / >/dev/null; print $$?")? ==
+            "zsh:1: command not found: ls\n127\n0\n=0"
+        assert output("unset path; exec ls /")? ==
+            "zsh:1: command not found: ls\n=127"
+    }
+}
+
+test "posixbuiltins keeps what stands before export" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("setopt posixbuiltins; x=2 export y=3; print $$x $$y; x=4 readonly z=1; print $$x")? ==
+            "2 3\n4\n=0"
+        assert output("x=2 export y=3; print \"[$$x]\" $$y")? ==
+            "[] 3\n=0"
+    }
+}
+
+test "the last word of typeset has no quotes" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("typeset 'a'; print -r -- $$_; typeset \"b\"='c d'; print -r -- $$_; typeset a=$$_; print $$a")? ==
+            "a\nb=c d\ntypeset\n=0"
+    }
+}
+
+test "hashdirs puts whole directories into the table" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("d=$$(mktemp -d); mkdir $$d/x $$d/y; print > $$d/x/qa; print > $$d/y/qb; print > $$d/y/qc; chmod +x $$d/x/qa $$d/y/qb; path=($$d/x $$d/y); setopt hashdirs; qb; hash | while read l; do print $${l%%=*}; done; unsetopt hashdirs; hash -r; qb; hash | while read l; do print $${l%%=*}; done")? ==
+            "qa\nqb\nqc\nqb\n=0"
+    }
+}
+
+test "a file for a substitution that can't be made" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        // zsh crashes after this message.
+        assert output("TMPPREFIX=/nosuch/x; : =(print a); print no")? ==
+            "zsh:1: process substitution failed: no such file or directory\n=1"
+    }
+}

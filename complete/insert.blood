@@ -645,7 +645,7 @@ priv fn do_ambiguous(mut c: Completion, mut l: Line, e: Env, ask: Ask -> Answer)
     let o: view base.Options = e.options
     c.in_menu = false
     c.accepted = 0
-    if c.shared.exact == .One && !c.from_last && c.shared.exact_match is .Some(_) {
+    if c.shared.exact == .One && !c.from_last && c.force_menu != .Typed && c.shared.exact_match is .Some(_) {
         let .Some(m) = c.shared.exact_match.clone() else { return false }
         c.menu.now = .None
         do_single(mut c, m, mut l, e, ask)
@@ -653,7 +653,7 @@ priv fn do_ambiguous(mut c: Completion, mut l: Line, e: Env, ask: Ask -> Answer)
         return false
     }
     c.ambiguous = 1
-    if c.use_menu != .No || (c.pattern_used && key_text(c, .PatternInsert) == b"menu") {
+    if c.force_menu != .Typed && (c.use_menu != .No || (c.pattern_used && key_text(c, .PatternInsert) == b"menu")) {
         start_menu(mut c, mut l, e, ask)
     } else {
         let was_end = l.cursor == c.to
@@ -686,7 +686,7 @@ priv fn do_ambiguous(mut c: Completion, mut l: Line, e: Env, ask: Ask -> Answer)
         c.moved_in = was_end && l.cursor != c.last_end
         if c.to_end == .Always { l.cursor = c.last_end }
         let only = c.use_list == .Ambiguous || (c.use_list == .No && o.is_on(.BashAutoList) && o.is_on(.ListAmbiguous))
-        if only && changed {
+        if only && changed && c.force_menu != .Typed {
             let (a, b) = (c.from_last, c.moved_in)
             c.invalidate()
             c.from_last = a
@@ -723,6 +723,7 @@ priv fn place_in(list: Matches, nth: u64) -> Option<(u64, u64)> {
 
 /// `do_ambig_menu` in C.
 priv fn start_menu(mut c: Completion, mut l: Line, e: Env, ask: Ask -> Answer) {
+    if c.force_menu == .Typed { let _ = do_ambiguous(mut c, mut l, e, ask) }
     if c.use_menu != .One {
         c.in_menu = true
         c.accepted = 0
@@ -737,9 +738,27 @@ priv fn start_menu(mut c: Completion, mut l: Line, e: Env, ask: Ask -> Answer) {
         c.wanted = .None
         return
     }
-    let m = c.list.groups[place.0].matches[place.1].clone()
-    do_single(mut c, m, mut l, e, ask)
+    if c.force_menu != .Typed {
+        let m = c.list.groups[place.0].matches[place.1].clone()
+        do_single(mut c, m, mut l, e, ask)
+    }
     c.menu.now = .Some(place)
+}
+
+/// Puts this match on the line in place of the current one.
+pub fn Completion.choose(mut c: Completion, group: u64, at: u64, mut l: Line, e: Env, ask: Ask -> Answer) {
+    let m = c.list.groups[group].matches[at].clone()
+    c.menu.now = .Some((group, at))
+    do_single(mut c, m, mut l, e, ask)
+    c.menu.now = .Some((group, at))
+}
+
+/// Ends menu completion. The list stays.
+pub fn Completion.leave_menu(mut c: Completion) {
+    c.in_menu = false
+    c.accepted = 0
+    c.ambiguous = 0
+    c.menu.now = .None
 }
 
 /// Goes `count` matches on in menu completion, or back. `do_menucmp` in C.

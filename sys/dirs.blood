@@ -14,6 +14,7 @@ pub extern service Dirs {
     fn id_of(@ptr name: [u8], group: i32) -> i64 = "bzsys_id_of";
     fn own_id(group: i32) -> i64 = "bzsys_own_id";
     fn collate(@ptr a: [u8], @ptr b: [u8]) -> i32 = "bzsys_collate";
+    fn collate_text(a: [u8], b: [u8]) -> i32 = "bzsys_collate_text";
     fn collates_bytes() -> i32 = "bzsys_collates_bytes";
     fn use_locale() -> i32 = "bzsys_use_locale";
     fn set_locale(@ptr sorting: [u8], @ptr letters: [u8]) -> i32 = "bzsys_set_locale";
@@ -156,11 +157,15 @@ pub fn own_group() -> i64 needs { Dirs } { Dirs.own_id(1) }
 /// Compares two strings in the locale's order. Both end in NUL.
 pub fn collate(a: [u8], b: [u8]) -> std.Ordering needs { Dirs } { Dirs.collate(a, b).cmp(0) }
 
+/// The same for text that has no NUL at its end.
+pub fn collate_text(a: [u8], b: [u8]) -> std.Ordering needs { Dirs } { Dirs.collate_text(a, b).cmp(0) }
+
 /// Whether that order is just the order of the bytes.
 pub fn collates_bytes() -> bool needs { Dirs } { Dirs.collates_bytes() == 1 }
 
 /// Takes the locale from the environment. Until then the order is that of the bytes.
 pub fn use_locale() needs { Dirs } { let _ = Dirs.use_locale() }
 
-/// Changes the order of strings and what counts as a letter. Both names end in NUL.
-pub fn set_locale(sorting: [u8], letters: [u8]) needs { Dirs } { let _ = Dirs.set_locale(sorting, letters) }
+/// Changes the order of strings and what counts as a letter. Both names end in NUL. False if the
+/// system doesn't know the second one.
+pub fn set_locale(sorting: [u8], letters: [u8]) -> bool needs { Dirs } { Dirs.set_locale(sorting, letters) == 0 }

@@ -26,3 +26,18 @@ test "menu-select is there only with its module" {
     assert e.widgets.names().len() == 386
     assert e.keymaps.find(b"menuselect") is .None && e.keymaps.find(b"listscroll") is .None
 }
+
+test "delete-to-char and zap-to-char are there only with their module" {
+    let e = editor(false)
+    e.set_delete_to_char(true)
+    assert e.widgets.names().len() == 390
+    let _ = bound(mut e, "", [b"^Xd".to_vec(), b"delete-to-char".to_vec(), b"^Xz".to_vec(), b"zap-to-char".to_vec()])
+    // What zsh 5.9 leaves of the line.
+    for (keys, want) in [("one two four\x01\x18do", "ne two four"), ("one two four\x01\x1b2\x18zo", "o four"), ("one two four\x1b-\x18do", "one two f"), ("one two four\x1b-\x1b2\x18zo", "one two"), ("one\x01\x18dq", "one")] {
+        e.set_text([], 0)
+        let _ = typing(mut e, std.bytes.of_str(keys))
+        assert line(e) == want
+    }
+    e.set_delete_to_char(false)
+    assert e.widgets.names().len() == 386
+}

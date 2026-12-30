@@ -73,11 +73,17 @@ priv fn leave_history(mut sh: Shell, through: i64) -> bool needs { bzsys.Posix, 
     let n = sh.history.how_many_back(through, sh.params.level().to_i32())
     for _ in 0..n {
         write_history(mut sh, .None, .{ own_file: true, no_rewrite: sh.hung_up, typing: sh.hung_up })
-        let .Some(file) = sh.history.bring_back() else { return false }
-        set_history_file(mut sh, move file)
-        show_history_sizes(mut sh)
+        if !pop_history(mut sh) { return false }
     }
     n > 0
+}
+
+/// Goes back to the last list that was set aside. (C: `pophiststack`)
+priv fn pop_history(mut sh: Shell) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(file) = sh.history.bring_back() else { return false }
+    set_history_file(mut sh, move file)
+    show_history_sizes(mut sh)
+    true
 }
 
 /// At the end of a function, for `fc -ap`.
@@ -202,14 +208,36 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
     // A recalled event may hold more commands than one. None runs unless all make sense.
     let programs: Vec<base.ast.Program> = []
     let wrong = false
+    let spaced = false
     let depth = sh.around.len()
+    let typing = opts.is_on(.Interactive) && opts.is_on(.ShinStdin) && lines.ready is .None
+    parser.checks = if !typing { .Nothing } else if opts.is_on(.CorrectAll) { .Words } else if opts.is_on(.Correct) { .Commands } else { .Nothing }
     loop {
         let (_, _, comment) = sh.hist_chars()
         parser.comment_char = comment
         let e = parser.event(sh.names, sh.options) catch {
             syntax.SyntaxError { messages } => { sh.bad_syntax(messages); wrong = true; break },
         }
+        if parser.alias_space { spaced = true }
         match e {
+            .Check { suspect } => {
+                sh.broken = false
+                let (verdict, word) = check_spelling(mut sh, suspect.word, suspect.is_command, true)
+                parser.answer(suspect, if verdict == .Fix { .Some(word.clone()) } else { .None })
+                if sh.failed {
+                    // Ctrl-C at the question.
+                    if sh.broken { sh.status = 130 }
+                    wrong = true
+                    break
+                }
+                if verdict == .Fix {
+                    let end = typed.text().len()
+                    let (bang, _, _) = sh.hist_chars()
+                    typed.correct(end - suspect.from_end, end - suspect.to_end, base.tok.untokenize(word), bang)
+                    fed = typed.text().len()
+                }
+                if verdict == .Abort || verdict == .Edit { typed.stop(verdict == .Edit); parser.checks = .Nothing }
+            },
             .Program { program } => { programs.push(program.clone()) },
             .Blank => { if programs.len() == 0 { break } },
             .End if programs.len() > 0 => { break },
@@ -232,6 +260,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
                             break
                         },
                     }
+                    if !lines.edits { show_input(sh, line) }
                     if line.len() == 0 { ended = true; parser.close_input(); break }
                     drop_slip(sh, mut line)
                     // The list is out of the shell meanwhile, because the answers need the shell.
@@ -262,9 +291,13 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
     // What was fed of a command that failed must not become part of the next.
     if wrong { parser = syntax.Parser.new([], .Lines, parser.line() + 1) }
     let keep: history.Keep = .Normal
+    let depth_before = sh.history.depth()
+    let number = sh.history.current()
     let line = typed.remembered(opts)
     if line.len() > 0 {
         let failed = std.mem.replace(mut sh.failed, false)
+        // The line isn't being typed any more, but isn't in the history either.
+        let _ = sh.history.set_typing(false)
         match run_hook(mut sh, "zshaddhistory", [line.clone()]) {
             0 => {},
             2 => { keep = .InMemory },
@@ -280,10 +313,14 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
     let now_file = history_file(sh, .None)
     opts = sh.options.clone()
     let entered = match now_file {
-        .Some(f) => sh.history.enter_shared(move typed, keep, parser.alias_space, f, opts) { text => is_ignored(prog, text, env) },
-        .None => sh.history.enter(move typed, keep, parser.alias_space, opts, bzsys.now()),
+        .Some(f) => sh.history.enter_shared(move typed, keep, spaced, f, opts) { text => is_ignored(prog, text, env) },
+        .None => sh.history.enter(move typed, keep, spaced, opts, bzsys.now()),
     }
-    sh.typed_event = if entered.stored { sh.history.current() } else { sh.history.current() + 1 }
+    if sh.history.depth() > depth_before {
+        // `fc -p` in the hook is for this one command.
+        while sh.history.depth() > depth_before && pop_history(mut sh) {}
+        sh.typed_event = number
+    } else { sh.typed_event = if entered.stored { sh.history.current() } else { sh.history.current() + 1 } }
     if entered.show {
         let shown = joined(entered.text, "\n")
         let _ = try { bzsys.write_all(2, base.tok.unmetafy(shown))?; true } catch { std.os.Errno { .. } => false }
@@ -346,6 +383,8 @@ priv fn remember_words(mut sh: Shell, words: Vec<Vec<u8>>, lexed: bool) needs { 
     let opts = sh.options.clone()
     if lexed { spans = history.command_words(text, opts) }
     sh.history.push(move text, move spans, opts, bzsys.now())
+    // A line that is being typed comes after what a hook or widget adds.
+    if sh.history.is_typing() { sh.typed_event = sh.history.current() }
 }
 
 /// The line number that one argument of `fc` names. `.None` after a message.
@@ -619,7 +658,7 @@ priv fn fc_list(
     if !to_run { say(mut sh, "fc", 1, out) }
     if !done {
         sh.status = 1
-        if subs.len() > 0 { sh.warn_from("fc", "no substitutions performed") } else { sh.warn_from("fc", "no matching events found") }
+        if subs.len() > 0 { sh.warn_from("fc", "no substitutions performed") } else if prog is .Some(_) || flags.has('L') || flags.has('I') { sh.warn_from("fc", "no matching events found") }
         return .None
     }
     if to_run { sh.status = 0 }

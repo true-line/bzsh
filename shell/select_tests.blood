@@ -1,0 +1,66 @@
+// Moving about in a list of matches. The keys, and what the screen shows, are in
+// `tests/compare_interactive.py`.
+namespace shell
+
+/// Goes through a list of ten matches in four columns, then of three more in another group:
+/// a d g j / b e h / c f i, and then x y z. `steps` are letters for moves, `>x` and `<x` search for `x`.
+/// Gives the match after each step, and the first line that is visible, with room for `space` lines.
+priv fn walk(steps: str, space: u64) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { syntax.SyntaxError, std.Malformed } {
+    let script = "zmodload zsh/complist; fn() { compadd -V one -X first -- a b c d e f g h i j; compadd -V two -X second -- x y z }"
+    let p = syntax.parse(base.tok.metafy(std.bytes.of_str(script)), NameTable.new(), base.Options.new(.Zsh), 1)?
+    let sh = Shell.new(b"zsh", base.Options.new(.Zsh))
+    sh.assign(b"TERM", b"xterm".to_vec())
+    sh.run(p, false)
+    let _ = sh.complete_line(Completing { tab: .Menu, text: b"ls ".to_vec(), cursor: 3, function: .Some(b"fn".to_vec()) }) { _sh, _ask => .None }
+    sh.find_terminal()
+    let out: Vec<u8> = []
+    let extras = list_extras(mut sh)
+    let c = take_system(mut sh)
+    let style = listing.Style { caps: sh.screen.caps, look: prompt_terminal(sh, 12) }
+    let .Some(x) = move extras else { put_system(mut sh, move c); let _ = sh.close(); return "zsh/complist is not loaded" }
+    let made = listing.Menu.new(c, x, .None, 1, page_of(sh, 12, 24), style) { f => file_modes(f) }
+    if move made is .Some(m) {
+        if c.current() is .Some((group, at)) { let _ = m.select(group, at, true) }
+        let all = std.bytes.of_str(steps)
+        let i: u64 = 0
+        let was_back: Option<bool> = .None
+        while i < all.len() {
+            let to: Option<listing.Move> = match all[i] {
+                'd' => .Some(.Down), 'u' => .Some(.Up), 'r' => .Some(.Right), 'l' => .Some(.Left), 'P' => .Some(.PageDown), 'p' => .Some(.PageUp),
+                't' => .Some(.Top), 'b' => .Some(.Bottom), 's' => .Some(.LineStart), 'e' => .Some(.LineEnd), 'n' => .Some(.NextGroup), 'N' => .Some(.LastGroup),
+                _ => .None,
+            }
+            if to is .Some(t) { m.go(t, space) } else {
+                let back = all[i] == '<'
+                m.search_next(c, back, was_back, [])
+                was_back = .Some(back)
+                i += 1
+                m.search_more(c, [all[i]], back)
+            }
+            let (group, at) = m.selected()
+            let _ = m.select(group, at, false)
+            m.scroll(space)
+            out.push_bytes(c.list.groups[group].matches[at].text)
+            out.push_u64(m.first_line().to_u64())
+            i += 1
+        }
+    }
+    put_system(mut sh, move c)
+    let _ = sh.close()
+    std.bytes.to_str(out)?
+}
+
+test "moving in a menu" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert walk("dddduuuu", 24)? == "b0c0x0d0x0f0e0d0"
+        assert walk("rrrrllll", 24)? == "d0g0j0b0j0g0d0a0"
+        assert walk("bteseNn", 24)? == "x0a0j0a0j0z0j0"
+    }
+}
+
+test "a menu that scrolls" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert walk("dddduuuuPPpp", 3)? == "b0c1x3d0x3f3e2d0f1x3e2d0"
+        assert walk(">y<b>q", 24)? == "y0y0y0"
+    }
+}

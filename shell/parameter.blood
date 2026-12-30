@@ -12,11 +12,11 @@ priv enum LiveKind { Int, Float, List, Hash }
 /// What a live parameter is, and whether a script may not change it.
 priv fn live_kind(name: [u8]) -> (LiveKind, bool) {
     match word_str(name) {
-        "EPOCHSECONDS" => (.Int, true),
+        "EPOCHSECONDS" | "ZCURSES_COLORS" | "ZCURSES_COLOR_PAIRS" => (.Int, true),
         "EPOCHREALTIME" => (.Float, true),
         "dirstack" => (.List, false),
         "epochtime" | "errnos" | "dis_patchars" | "dis_reswords" | "funcfiletrace" | "funcsourcetrace" | "funcstack" | "functrace"
-        | "historywords" | "keymaps" | "patchars" | "reswords" | "zsh_scheduled_events" => (.List, true),
+        | "historywords" | "keymaps" | "patchars" | "reswords" | "zcurses_attrs" | "zcurses_colors" | "zcurses_keycodes" | "zcurses_windows" | "zsh_scheduled_events" => (.List, true),
         "aliases" | "commands" | "dis_aliases" | "dis_functions" | "dis_galiases" | "dis_saliases" | "functions" | "galiases"
         | "langinfo" | "mapfile" | "nameddirs" | "options" | "saliases" => (.Hash, false),
         _ => (.Hash, true),
@@ -49,6 +49,7 @@ fn Shell.freshen(mut sh: Shell, name: [u8]) needs { bzsys.Posix, bzsys.Files, bz
 priv fn live_data(mut sh: Shell, name: [u8]) -> Data needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if special_value(sh, name) is .Some(d) { return d }
     if widget_data(mut sh, name) is .Some(d) { return d }
+    if curses_data(sh, name) is .Some(d) { return d }
     if is_terminal_table(name) { return terminal_table(sh, name == b"termcap") }
     let (seconds, nanos) = bzsys.time_now() catch { std.os.Errno { .. } => (0i64, 0i64) }
     match live_kind(name).0 {
@@ -122,7 +123,11 @@ priv fn live_pairs(mut sh: Shell, name: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> needs {
             for p in COMPUTED { if param_type(mut sh, std.bytes.of_str(p)) is .Some(t) { out.push((std.bytes.of_str(p), move t)) } }
             for (p, _) in sh.modules.stubs_of('p') { out.push((p.clone(), b"undefined".to_vec())) }
         },
-        "commands" => { check_hash(mut sh); out = all_commands(sh) },
+        "commands" => {
+            check_hash(mut sh)
+            if sh.options.is_on(.HashListAll) { sh.modules.hashed_dirs = hash_dirs(sh).len() }
+            out = all_commands(sh)
+        },
         "nameddirs" => { sh.named_dirs.for_each { k, v => { out.push((k.clone(), v.clone())) } } },
         "userdirs" => {
             for one in bzsys.users() {
@@ -239,6 +244,11 @@ priv const COMPUTED: [str; 19] = [
     "TTYIDLE", "ZSH_EVAL_CONTEXT", "zsh_eval_context",
 ]
 
+/// Whether it is one of those that a script can neither change nor unset.
+priv fn is_read_only(name: [u8]) -> bool {
+    word_str(name) is "ARGC" | "HISTCMD" | "LINENO" | "ZSH_SUBSHELL" | "status" | "PPID" | "TTYIDLE" | "ZSH_EVAL_CONTEXT" | "zsh_eval_context"
+}
+
 /// Second names of options.
 priv const OTHER_OPTIONS: [str; 12] = [
     "braceexpand", "dotglob", "hashall", "histappend", "histexpand", "log", "mailwarn", "onecmd", "physical", "promptvars", "stdin",
@@ -277,8 +287,17 @@ priv fn live_key(mut sh: Shell, name: [u8], key: [u8]) -> Option<Vec<u8>> needs 
     match word_str(name) {
         "options" => match base.Setting.from_name(key) { .Some(s) => .Some(on_off(sh.options.is_on(s.opt) == s.on)), .None => .None },
         "modules" => if sh.modules.table.index_of_slice_opt(key) is .Some(_) { module_state(sh, key) } else { .None },
-        "parameters" => param_type(mut sh, key),
-        "commands" => { check_hash(mut sh); find_command(sh, key) },
+        "parameters" => {
+            // Asking for one loads its module; the whole table doesn't.
+            if sh.modules.has_stub('p', key) && !sh.load_param(key) { return .None }
+            param_type(mut sh, key)
+        },
+        "commands" => {
+            check_hash(mut sh)
+            // Looking one up fills the table too.
+            if sh.options.is_on(.HashListAll) { sh.modules.hashed_dirs = hash_dirs(sh).len() }
+            find_command(sh, key)
+        },
         "compstate" => compstate_value(mut sh, key),
         "widgets" => { sh.need_editor(); if sh.editor is .Some(e) { e.widget_kind(key) } else { .None } },
         "nameddirs" => sh.named_dirs.get_cloned(key.to_vec()),
@@ -322,7 +341,7 @@ priv fn live_set(mut sh: Shell, name: [u8], key: [u8], move value: Vec<u8>) need
         "commands" => {
             check_hash(mut sh)
             if sh.options.is_on(.Restricted) { sh.warn(joined("restricted: ", value)); return }
-            sh.commands.insert(key.to_vec(), move value)
+            hash_as(mut sh, key, move value)
         },
         "compstate" => { set_compstate(mut sh, key, move value) },
         "nameddirs" => { sh.named_dirs.insert(key.to_vec(), move value) },
@@ -347,7 +366,7 @@ priv fn set_function(mut sh: Shell, name: [u8], text: [u8], off: bool) needs { b
     let parsed: Option<base.ast.Program> = try { .Some(sh.parse_code(text, 1)?) } catch {
         syntax.SyntaxError { messages } => { sh.bad_syntax(messages); .None },
     }
-    let .Some(p) = move parsed else { sh.warn("invalid function definition"); return }
+    let .Some(p) = move parsed else { sh.warn("invalid function definition"); sh.failed = false; return }
     let base.ast.Program { body, patterns } = move p
     let def = base.ast.Function { names: [name.to_vec()], body: move body, patterns, args: [], traced: false, line: 0 }
     define_function(mut sh, name, FuncEntry { body: 0, redirects: [], file: [], off }, move def)
@@ -373,7 +392,7 @@ priv fn live_unset(mut sh: Shell, name: [u8], key: [u8]) needs { bzsys.Posix, bz
     match word_str(name) {
         "compstate" => { unset_compstate(mut sh, key) },
         "options" => { set_live_option(mut sh, key, false) },
-        "commands" => { let _ = sh.commands.remove(key.to_vec()) },
+        "commands" => { fill_hashed(mut sh); let _ = sh.commands.remove(key.to_vec()); let _ = sh.modules.hashed.remove(key.to_vec()) },
         "registers" => { set_register(mut sh, key, []) },
         "nameddirs" => { let _ = sh.named_dirs.remove(key.to_vec()) },
         "mapfile" => { let _ = try { bzsys.remove_at(bzsys.At.here(), base.tok.unmetafy(key), false)?; true } catch { std.os.Errno { .. } => false } },
@@ -398,6 +417,7 @@ priv fn find_command(sh: Shell, name: [u8]) -> Option<Vec<u8>> needs { bzsys.Pos
     for dir in hash_dirs(sh) {
         let path = joined(dir, "/")
         path.push_bytes(name)
+        if sh.options.is_on(.HashExecutablesOnly) && !is_command(path) { continue }
         if try { let _ = bzsys.stat_full(base.tok.unmetafy(path), false)?; true } catch { std.os.Errno { .. } => false } { return .Some(path) }
     }
     .None
@@ -405,12 +425,17 @@ priv fn find_command(sh: Shell, name: [u8]) -> Option<Vec<u8>> needs { bzsys.Pos
 
 /// Every command: those in the table, then every file in `$PATH`, where the first of a name counts.
 priv fn all_commands(sh: Shell) -> Vec<(Vec<u8>, Vec<u8>)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.options.is_on(.HashListAll) { return commands_of(sh, []) }
+    commands_of(sh, hash_dirs(sh))
+}
+
+/// Those in the table, then every file of `dirs`.
+priv fn commands_of(sh: Shell, dirs: Vec<Vec<u8>>) -> Vec<(Vec<u8>, Vec<u8>)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out: Vec<(Vec<u8>, Vec<u8>)> = []
     let seen: Set<Vec<u8>> = Set.new()
     sh.commands.for_each { k, v => { let _ = seen.insert(k.clone()); out.push((k.clone(), v.clone())) } }
-    if !sh.options.is_on(.HashListAll) { return out }
     let buf: Vec<u8> = Vec.filled(65536, 0)
-    for dir in hash_dirs(sh) {
+    for dir in dirs {
         let path = base.tok.unmetafy(dir)
         path.push(0)
         let d = bzsys.Dir.open(bzsys.At.here(), path) catch { std.os.Errno { .. } => continue }
@@ -420,9 +445,11 @@ priv fn all_commands(sh: Shell) -> Vec<(Vec<u8>, Vec<u8>)> needs { bzsys.Posix, 
             let all = bzsys.Entries.new()
             while all.next(buf, used) is .Some(e) {
                 let name = base.tok.metafy(buf[e.from..e.to])
-                if !seen.insert(name.clone()) { continue }
+                if seen.contains(name) { continue }
                 let full = joined(dir, "/")
                 full.push_bytes(name)
+                if sh.options.is_on(.HashExecutablesOnly) && !is_command(full) { continue }
+                let _ = seen.insert(name.clone())
                 out.push((move name, move full))
             }
         }

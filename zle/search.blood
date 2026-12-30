@@ -382,7 +382,7 @@ priv fn incremental(mut e: Editor, args: [Vec<u8>], forward: bool, is_pattern: b
     let line = raw_line(e)
     let _ = ask(mut e, .Edited { event, text: encode(e.line) })
     let at = cursor_byte(e)
-    e.keymaps.local = .Some(e.keymaps.search)
+    select_local(mut e, .Some(e.keymaps.search))
     e.clear_list = true
     // Keys that an argument gives and that are left over don't count as typed.
     let kept = e.input.pushed.len()
@@ -455,7 +455,7 @@ priv fn incremental(mut e: Editor, args: [Vec<u8>], forward: bool, is_pattern: b
     if last is .Some(c) { let _ = do_command(mut e, c, [], ask) }
     let _ = select_map(mut e, selected, true, ask)
     if args.len() > 0 && e.input.pushed.len() > kept { e.input.pushed.truncate(kept) }
-    e.keymaps.local = .None
+    select_local(mut e, .None)
     if aborted { 3 } else { match s.now.trouble { .None => 0, .Failing => 1, .Invalid => 2 } }
 }
 

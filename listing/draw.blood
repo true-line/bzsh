@@ -81,6 +81,12 @@ pub fn Layout.draw(l: Layout, list: complete.Matches, only: u8, page: Page, styl
             print_format(mut out, text_of(list, g.matches[at], page), .None, page, style)
             used = true
         }
+        if s.instead.len() > 0 {
+            if used { out.push('\n') }
+            push_instead(mut out, s, page)
+            used = true
+            continue
+        }
         if s.cells.len() == 0 { continue }
         if used { out.push('\n') }
         used = true
@@ -112,6 +118,31 @@ pub fn Layout.draw(l: Layout, list: complete.Matches, only: u8, page: Page, styl
         }
     }
     out
+}
+
+/// What `compctl -y` shows, as it is.
+priv fn push_instead(mut out: Vec<u8>, s: Shape, page: Page) {
+    if s.cells.len() == 0 {
+        for i in 0..s.instead.len() {
+            out.push_bytes(base.tok.unmetafy(s.instead[i]))
+            if i + 1 == s.instead.len() { break }
+            if plain_width(s.instead[i], page.utf8) % std.num.max(page.columns, 1) != 0 { out.push('\n') } else { out.push_bytes(b" \x08") }
+        }
+        return
+    }
+    let todo = s.cells.len()
+    let (left, right): (u64, u64) = if s.across { (s.columns, 1) } else { (1, s.lines) }
+    for line in 0..s.lines {
+        for column in 0..s.columns {
+            let n = line * left + column * right
+            if todo == 0 || n >= s.cells.len() { break }
+            out.push_bytes(base.tok.unmetafy(s.instead[n]))
+            if column + 1 < s.columns { for _ in s.cells[n].width..std.num.max(s.widths[column], s.cells[n].width) { out.push(' ') } }
+            todo -= 1
+        }
+        if todo == 0 { break }
+        out.push('\n')
+    }
 }
 
 priv fn text_of(list: complete.Matches, m: complete.Match, page: Page) -> Vec<u8> {

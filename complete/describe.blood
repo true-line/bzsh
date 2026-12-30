@@ -48,7 +48,7 @@ priv struct Describing {
 /// Blanks between columns. `CM_SPACE` in C.
 priv const GAP: i64 = 2
 
-priv fn run_describe(mut state: Option<Describing>, argv: [Vec<u8>], columns: u64, e: Env, ask: Ask -> Answer) -> Helped {
+priv fn run_describe(mut state: Option<Describing>, argv: [Vec<u8>], columns: u64, e: Env, ask: Ask -> Answer) -> Helped needs { bzsys.Dirs } {
     let word: [u8] = argv[0]
     if word.len() != 2 { return failed_with(b"invalid argument: ", word) }
     match word[1] {
@@ -77,7 +77,7 @@ priv fn run_describe(mut state: Option<Describing>, argv: [Vec<u8>], columns: u6
 priv fn begin_describing(
     mut state: Option<Describing>, argv: [Vec<u8>], separator: [u8], options: [Vec<u8>], args: [Vec<u8>], about: bool, columns: u64,
     e: Env, ask: Ask -> Answer,
-) -> Helped {
+) -> Helped needs { bzsys.Dirs } {
     state = .None
     let wide = columns.to_i64()
     let d = Describing { separator: separator.to_vec(), separator_width: columns_of(separator, e), columns: wide, most: 0 }
@@ -138,7 +138,7 @@ priv fn make_lists(mut d: Describing, about: bool) {
 
 /// Puts matches with the same description into one row. `false` if there are none. `cd_group` and
 /// `cd_prep` in C, without comparing all descriptions with each other.
-priv fn make_table(mut d: Describing, e: Env) -> bool {
+priv fn make_table(mut d: Describing, e: Env) -> bool needs { bzsys.Dirs } {
     let same: Map<Vec<u8>, Vec<u64>> = Map.new()
     let kinds: Vec<Vec<u8>> = []
     for i in 0..d.items.len() {
@@ -207,13 +207,14 @@ priv fn widest_first(mut row: Vec<u64>, items: [Described]) {
 }
 
 /// Sorts the rows and makes the runs, one column after the other.
-priv fn arrange(mut d: Describing, move given: Vec<Vec<u64>>, columns: u64, e: Env) {
+priv fn arrange(mut d: Describing, move given: Vec<Vec<u64>>, columns: u64, e: Env) needs { bzsys.Dirs } {
     // In the order of their first matches, and then rows with the same description together.
     let order: Vec<u64> = [i for i in 0..given.len()]
     if wants_sorting(d.sets) {
         let words: Vec<Vec<u8>> = []
         for i in 0..given.len() { words.push(if given[i].len() > 0 { d.items[given[i][0]].shown.clone() } else { [] }) }
-        order = text.sort_order(words, text.Order {}, e.text, e.options, std.bytes.cmp)
+        let plain = bzsys.collates_bytes()
+        order = text.sort_order(words, text.Order {}, e.text, e.options, { a, b => if plain { std.bytes.cmp(a, b) } else { bzsys.collate_text(a, b) } })
     }
     let rows: Vec<Vec<u64>> = []
     let done: Map<Vec<u8>, bool> = Map.new()

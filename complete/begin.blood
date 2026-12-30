@@ -205,6 +205,9 @@ pub fn Completion.begin(mut c: Completion, w: Word, task: Task, line: Line, orig
     c.explain = .None
     c.explain_at = .None
     c.shared = Shared {}
+    c.spare = Shared {}
+    c.on_spare = false
+    c.forces_menu = false
     c.common_at = .None
     c.matchers = []
     c.specs = Map.new()
@@ -402,6 +405,7 @@ priv fn read_state(mut c: Completion, o: base.Options) {
         if c.insert == .Common && colon < insert.len() { c.chosen = to_number(insert[colon + 1..]) }
     }
     c.start_auto = c.start_auto || insert == b"automenu-unambiguous" || (c.list_first && o.is_on(.AutoMenu) && insert.len() == 0)
+    if c.forces_menu { c.use_menu = if c.use_menu == .Auto || c.use_menu == .One { .One } else { .Yes } }
     c.use_exact = key_text(c, .Exact) == b"accept"
     let end = key_text(c, .ToEnd).to_vec()
     c.to_end = if end.len() == 0 { .Never } else if end == b"single" { .Single } else if end == b"always" { .Always } else { .Match }
@@ -412,7 +416,7 @@ priv fn read_state(mut c: Completion, o: base.Options) {
 
 /// Ends a completion after its function has run: takes the matches and changes the line. `interrupted` is
 /// for an error or a signal in the function. The second half of `do_completion` in C.
-pub fn Completion.finish(mut c: Completion, mut line: Line, interrupted: bool, e: Env, ask: Ask -> Answer) -> Outcome {
+pub fn Completion.finish(mut c: Completion, mut line: Line, interrupted: bool, e: Env, ask: Ask -> Answer) -> Outcome needs { bzsys.Dirs } {
     let o: view base.Options = e.options
     read_state(mut c, o)
     if !c.keep_list {
@@ -432,6 +436,12 @@ pub fn Completion.finish(mut c: Completion, mut line: Line, interrupted: bool, e
     let count = c.list.count
     let differ = c.list.differ
     let failed = false
+    if c.force_menu != .No {
+        if count == 0 { return .Failed }
+        start_menu(mut c, mut line, e, ask)
+        line.cursor = std.num.min(line.cursor, line.text.len())
+        return .Done
+    }
     if c.insert == .Tab { return .InsertKey }
     if c.insert == .Nothing && c.use_list != .No {
         line = c.original.clone()

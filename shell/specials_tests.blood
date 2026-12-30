@@ -14,6 +14,8 @@ test "read-only and private parameters" {
         assert output("f() { local status=3; print no }; f")? == "f: read-only variable: status\n=1"
         assert output("f() { print $$ZSH_EVAL_CONTEXT $$(print $$zsh_eval_context[-1]) }; f; eval 'print $$ZSH_EVAL_CONTEXT'; print $${(t)zsh_eval_context}")? ==
             "toplevel:shfunc cmdsubst\ntoplevel:eval\narray-readonly-tied-special\n=0"
+        assert output("unset LINENO; print no")? == "zsh:1: read-only variable: LINENO\n=1"
+        assert output("unset builtins; print $$? $$#builtins")? == "0 0\n=0"
         // A number from the environment is never evaluated.
         assert plain_number(b"12x") == 12
         assert plain_number(b"-3") == -3

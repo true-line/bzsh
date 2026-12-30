@@ -27,6 +27,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     sh.options.set(.ShinStdin, true)
     if bzsys.is_elevated() { sh.options.set(.Privileged, true) }
     add_defaults(mut sh, env)
+    find_functions(mut sh)
     for e in env { import(mut sh, e) }
     sh.find_encoding()
     bzsys.use_locale()
@@ -62,6 +63,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
         sh.specials.origin = .None
         if bzsys.was_ignored(.Hup) { sh.options.set(.Hup, false) } else { sh.catch_hangup() }
         sh.modules.last_mail = bzsys.now()
+        sh.specials.is_typed = sh.options.is_on(.Interactive) && (start.stdin || (start.command is .None && start.script is .None))
         run_startup_files(mut sh, sh.options.is_on(.Login))
         if restricted { let _ = sh.change_option(base.Setting { opt: .Restricted, on: true }, true) }
         sh.specials.origin = .Some(if start.command is .Some(_) { "cmdarg" } else { "toplevel" })
@@ -83,6 +85,26 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     bzsys.exit_now(sh.status & 255)
     sh.close()
 }
+
+/// A macOS update may bring another version of zsh, and with it another folder for its functions.
+priv fn find_functions(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if is_dir("$ZSH_SHARE/5.9/functions", true) { return }
+    let versions: Vec<Vec<u8>> = try {
+        let at = bzsys.At.here().enter("$ZSH_SHARE\0")?
+        defer at.leave()
+        names_in(at)?
+    } catch { std.os.Errno { .. } => [] }
+    for v in versions {
+        let dir = joined("$ZSH_SHARE/", v)
+        dir.push_bytes("/functions")
+        if v.len() > 0 && v[0] >= '0' && v[0] <= '9' && is_dir(dir, true) {
+            sh.assign("FPATH", joined("$FUNCTION_DIRS:", dir))
+            return
+        }
+    }
+}
+
+priv const ZSH_SHARE: str = "/usr/share/zsh"
 
 /// Sets the parameters that `main` sets, for tools that run a shell of their own.
 pub fn Shell.add_parameters(mut sh: Shell, env: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
@@ -173,6 +195,7 @@ priv fn read_command_line(mut sh: Shell, args: Vec<Vec<u8>>) -> Option<Start> ne
                 if i != 1 { return bad_start(mut sh, "bad option string: '", arg, "'") }
                 let long = arg[2..].to_vec()
                 if long == b"version" { return show_version(mut sh) }
+                if long == b"help" { return show_help(mut sh, args[0]) }
                 if long == b"emulate" {
                     at += 1
                     if at >= args.len() { return bad_start(mut sh, "--emulate: argument required", [], "") }
@@ -231,13 +254,15 @@ priv fn read_command_line(mut sh: Shell, args: Vec<Vec<u8>>) -> Option<Start> ne
 }
 
 /// Sets one option from the command line. False if there is no such option.
-priv fn start_option(mut sh: Shell, setting: Option<base.Setting>, on: bool, mut stdin: bool) -> bool needs { bzsys.Posix } {
+priv fn start_option(mut sh: Shell, setting: Option<base.Setting>, on: bool, mut stdin: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let .Some(s) = setting else { return false }
     let value = s.on == on
     // Kept apart until it is known what will run: messages look at the option.
     if s.opt == .ShinStdin { stdin = value; return true }
     if s.opt == .Privileged && !value { return sh.change_option(s, on) }
     sh.options.set(s.opt, value)
+    if value && s.opt == .Vi { sh.options.set(.Emacs, false) }
+    if value && s.opt == .Emacs { sh.options.set(.Vi, false) }
     true
 }
 
@@ -251,6 +276,59 @@ priv fn bad_start(mut sh: Shell, before: str, name: [u8], after: str) -> Option<
 
 priv fn show_version(mut sh: Shell) -> Option<Start> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.status = write_out(mut sh, "bzsh 0.1.0 (a port of zsh 5.9)\n")
+    .None
+}
+
+priv const HELP: str = r#"
+Special options:
+  --help     show this message, then exit
+  --version  show bzsh version number, then exit
+"#
+
+priv const HELP_OPTIONS: str = r#"  -c         take first argument as a command to execute
+  -o OPTION  set an option by name (see below)
+
+Normal options are named.  An option may be turned on by
+`-o OPTION', `--OPTION', `+o no_OPTION' or `+-no-OPTION'.  An
+option may be turned off by `-o no_OPTION', `--no-OPTION',
+`+o OPTION' or `+-OPTION'.  Options are listed below only in
+`--OPTION' or `--no-OPTION' form.
+
+Named options:
+"#
+
+priv fn push_same(mut out: Vec<u8>, s: base.Setting) {
+    out.push_bytes(if s.on { "equivalent to --" } else { "equivalent to --no-" })
+    out.push_bytes("${s.opt.name()}\n")
+}
+
+/// `printhelp` in C.
+priv fn show_help(mut sh: Shell, program: [u8]) -> Option<Start> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let letters = sh.options.is_on(.ShOptionLetters)
+    let out = joined("Usage: ", program)
+    out.push_bytes(" [<options>] [<argument> ...]\n")
+    out.push_bytes(HELP)
+    if !letters { out.push_bytes("  -b         end option processing, like --\n") }
+    out.push_bytes(HELP_OPTIONS)
+    for o in all_options() { out.push_bytes("  --${o.name()}\n") }
+    out.push_bytes("\nOption aliases:\n")
+    for (name, s) in base.ALIASES {
+        out.push_bytes("  --$name")
+        for _ in name.len()..19 { out.push(' ') }
+        out.push_bytes("    ")
+        push_same(mut out, s)
+    }
+    out.push_bytes("\nOption letters:\n")
+    for at in 48..123 {
+        let c: u8 = at.to_u8()
+        if base.Setting.from_letter(c, letters) is .Some(s) {
+            out.push_bytes("  -")
+            out.push(c)
+            out.push_bytes("    ")
+            push_same(mut out, s)
+        }
+    }
+    sh.status = write_out(mut sh, out)
     .None
 }
 
@@ -273,12 +351,15 @@ priv fn read_script(mut sh: Shell, mut path: Vec<u8>) -> Vec<u8> needs { bzsys.P
 }
 
 priv fn run_start(mut sh: Shell, start: Start) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    // What is typed is from no file.
+    if start.command is .None && start.script is .None { sh.file.clear() }
     if sh.options.is_on(.Interactive) && start.command is .None && start.script is .None && bzsys.is_tty(0) {
         run_editing(mut sh)
         return
     }
     if start.command is .Some(text) {
         sh.options.set(.ShinStdin, start.stdin)
+        show_input(sh, joined(text, "\n"))
         run_text(mut sh, text, true)
         return
     }
@@ -355,19 +436,28 @@ fn Shell.parse_code(sh: Shell, text: [u8], line: u64) -> base.ast.Program fails 
 priv fn run_file(mut sh: Shell, move text: Vec<u8>) -> Option<bool> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let parser = syntax.Parser.new(move text, .File, 1)
     let ran = false
+    let seen: u64 = 0
     while !sh.stops() {
         let (_, _, comment) = sh.hist_chars()
         parser.comment_char = comment
         let e = parser.event(sh.names, sh.options) catch {
-            syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return .None },
+            syntax.SyntaxError { messages } => { show_input(sh, parser.lines_since(seen)); sh.bad_syntax(messages); return .None },
         }
+        if sh.options.is_on(.Verbose) { show_input(sh, parser.lines_since(seen)) }
+        seen = std.num.max(seen, parser.offset())
         match e {
             .Program { program } => { ran = true; if sh.options.is_on(.Exec) { sh.run_owned(move program, false) } },
             .Blank => {},
-            .End | .More { .. } => { break },
+            .End | .More { .. } | .Check { .. } => { break },
         }
     }
     .Some(ran)
+}
+
+/// The `verbose` option shows each line that the shell reads. (C: `inputline`)
+fn show_input(sh: Shell, text: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.options.is_on(.Verbose) || text.len() == 0 { return }
+    let _ = try { bzsys.write_all(2, base.tok.unmetafy(text))?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// Runs standard input, which the commands read too: no byte is taken before it is needed.
@@ -383,9 +473,10 @@ priv fn run_input(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } 
         match e {
             .Program { program } => { if sh.options.is_on(.Exec) { sh.run(program, false) }; if sh.failed && sh.options.is_on(.ContinueOnError) { sh.failed = false } },
             .Blank => {},
-            .End | .More { .. } => {
+            .End | .More { .. } | .Check { .. } => {
                 if ended { return }
                 let line = read_line(0)
+                show_input(sh, line)
                 if line.len() == 0 { ended = true; parser.close_input() } else { parser.feed(line) }
             },
         }
@@ -473,7 +564,9 @@ priv fn run_source(mut sh: Shell, command: [u8], args: [Vec<u8>]) needs { bzsys.
     let error: i32 = std.os.ENOENT
     let places: Vec<Vec<u8>> = []
     if has_slash || command == b"source" { places.push(path.clone()) }
-    if !has_slash { for c in move in_path(sh, path, false, .None) { places.push(move c) } }
+    if !has_slash || sh.options.is_on(.PathDirs) {
+        for c in move in_path(sh, path, false, .None) { if !places.contains(c) { places.push(move c) } }
+    }
     for place in places {
         if text is .None {
             text = try { .Some(read_source(mut sh, place)?) } catch { std.os.Errno { code } => {
@@ -494,7 +587,7 @@ priv fn run_source(mut sh: Shell, command: [u8], args: [Vec<u8>]) needs { bzsys.
     let own = args.len() > 1
     let old_args: Vec<Vec<u8>> = if own { std.mem.replace(mut sh.args, args[1..].to_vec()) } else { [] }
     let arg0 = sh.arg0.clone()
-    if sh.options.is_on(.FunctionArgzero) { sh.arg0 = path.clone() }
+    if sh.options.is_on(.FunctionArgzero) && !sh.options.is_on(.PosixArgzero) { sh.arg0 = path.clone() }
     if !source_text(mut sh, path, move found) { sh.status = 126 }
     if own { sh.args = move old_args }
     sh.arg0 = move arg0

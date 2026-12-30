@@ -1,0 +1,305 @@
+// Spelling correction. Ported from `spckword`, `spname`, `mindist`, `spdist` and `getquery` in zsh 5.9
+// `Src/utils.c`. See LICENSE-zsh.
+namespace shell
+
+/// What came of checking a word.
+@derive(Copy, Eq)
+priv enum Verdict {
+    Keep,
+    /// The word is to be replaced.
+    Fix,
+    /// `a`: the command isn't run.
+    Abort,
+    /// `e`: nor that, and it comes back in the editor.
+    Edit,
+}
+
+/// The name that is closest so far. A later one that is as close wins.
+priv struct Closest { name: Option<Vec<u8>> = .None, distance: i64 = 100 }
+
+fn Closest.offer(mut c: Closest, name: [u8], guess: [u8], ignored: Option<pattern.Prog>, env: pattern.Env, dvorak: bool) {
+    if ignored is .Some(p) && p.matches(name, env) { return }
+    let d = distance(name, guess, (guess.len() / 4).to_i64() + 1, dvorak)
+    if d <= c.distance { c.distance = d; c.name = .Some(name.to_vec()) }
+}
+
+/// Checks a word with tokens, and suggests another if nothing of that name exists. `asks` puts the
+/// question to the user; otherwise the answer is yes. (C: `spckword`)
+priv fn check_spelling(mut sh: Shell, word: [u8], is_command: bool, asks: bool) -> (Verdict, Vec<u8>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let same: (Verdict, Vec<u8>) = (.Keep, [])
+    let first = at_or_0(word, 0)
+    if word.len() < 2 || word == b"in" { return same }
+    if if is_command { first == '%' } else { first == '-' || first == base.tok.DASH } { return same }
+    if is_command && names_something(sh, word) { return same }
+    let mark = first == base.tok.TILDE || first == base.tok.EQUALS || first == base.tok.STRING
+    let plain = word.to_vec()
+    for i in (if mark { 1u64 } else { 0u64 })..plain.len() {
+        if plain[i] == base.tok.DASH { plain[i] = '-' } else if base.tok.is_token(plain[i]) { return same }
+    }
+    let slash = std.bytes.find_byte(plain, 0, plain.len(), '/')
+    let has_slash = slash < plain.len()
+    if first == base.tok.TILDE && !has_slash { return same }
+    let ignored = pattern_of(mut sh, "CORRECT_IGNORE")
+    let env = sh.env.clone()
+    let dvorak = sh.options.is_on(.Dvorak)
+    let best = Closest {}
+    let guess = plain.clone()
+    // How much of `guess` came from an expansion, and the part of the word that stood for it.
+    let expanded: u64 = 0
+    if first == base.tok.STRING && !has_slash {
+        guess = plain[1..].to_vec()
+        if !is_name(at_or_0(guess, 0)) { return same }
+        for k in sh.params.names() { best.offer(k, guess, ignored, env, dvorak) }
+    } else if first == base.tok.EQUALS {
+        guess = plain[1..].to_vec()
+        if has_slash || is_in_path(sh, guess) { return same }
+        for k in sorted_names(sh.names.aliases) { best.offer(k, guess, ignored, env, dvorak) }
+        for k in names_in_path(sh) { best.offer(k, guess, ignored, env, dvorak) }
+    } else {
+        if mark {
+            if slash + 1 >= plain.len() { return same }
+            let failed = std.mem.replace(mut sh.failed, false)
+            let whole = quiet_expand(mut sh, plain)
+            sh.failed = failed
+            let .Some(w) = whole else { return same }
+            guess = move w
+            let rest = plain.len() - slash - 1
+            if guess.len() < rest { return same }
+            expanded = guess.len() - rest
+        }
+        if exists(guess) { return same }
+        let files = pattern_of(mut sh, "CORRECT_IGNORE_FILE")
+        best.name = near_path(sh, guess, files, dvorak)
+        if !has_slash && is_command {
+            if is_in_path(sh, guess) { return same }
+            let words: Vec<Vec<u8>> = [std.bytes.of_str(w.0) for w in syntax.RESERVED]
+            words.sort_by { a, b => std.bytes.cmp(a, b) }
+            let builtins: Vec<Vec<u8>> = [std.bytes.of_str(b.0) for b in TABLE if sh.find_builtin(std.bytes.of_str(b.0)) is .Some(_)]
+            builtins.sort_by { a, b => std.bytes.cmp(a, b) }
+            for names in [words, sorted_names(sh.names.aliases), sorted_names(sh.functions), builtins, names_in_path(sh)] {
+                for k in names { best.offer(k, guess, ignored, env, dvorak) }
+            }
+            if sh.options.is_on(.AutoCd) && plain != b"." && plain != b".." {
+                if sh.options.is_on(.CdableVars) && sh.params.get(guess) is .Some(_) { return same }
+                let places: Vec<Vec<u8>> = if sh.params.get("cdpath") is .Some(p) { data_items(p.data, whole([])) } else { [] }
+                for p in places {
+                    let (d, name) = near_name(sh, p, plain, true, files, dvorak)
+                    if d < best.distance { best.distance = d; best.name = .Some(name.clone()) }
+                }
+            }
+        }
+    }
+    if sh.failed { return same }
+    let .Some(new) = best.name else { return same }
+    if new.len() < 2 || new == guess { return same }
+    if mark {
+        if expanded > 0 {
+            // What was expanded isn't corrected.
+            if new.len() < expanded || new.view_of()[..expanded] != guess.view_of()[..expanded] { return same }
+            let back = plain[..slash + 1].to_vec()
+            back.push_bytes(new.view_of()[expanded..])
+            new = move back
+        } else {
+            let marked: Vec<u8> = [first]
+            marked.push_bytes(new)
+            new = move marked
+        }
+    }
+    if !asks { return (.Fix, new) }
+    match ask_about(mut sh, plain, new) {
+        'y' => (.Fix, new),
+        'a' => (.Abort, []),
+        'e' => (.Edit, []),
+        _ => same,
+    }
+}
+
+/// Whether a command word needs no check: a function, builtin, alias, reserved word or known command.
+priv fn names_something(sh: Shell, word: [u8]) -> bool {
+    if sh.find_function(word) is .Some(_) || sh.find_builtin(word) is .Some(_) { return true }
+    if sh.names.aliases.get_view(word.to_vec()) is .Some(a) && !a.off { return true }
+    syntax.reserved(word) is .Some(_) && !syntax.Names.is_disabled(sh.names, word)
+}
+
+/// `$path` has a file of this name.
+priv fn is_in_path(sh: Shell, name: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if std.bytes.find_byte(name, 0, name.len(), '/') < name.len() { return false }
+    for path in candidates(sh, name, false, .None) { if is_command(path) { return true } }
+    false
+}
+
+/// Everything in the directories of `$path`, sorted. Those that can't be run are there too, as in zsh
+/// without `hashexecutablesonly`.
+priv fn names_in_path(sh: Shell) -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let all: Map<Vec<u8>, bool> = Map.new()
+    for k in sh.commands.keys_view() { all.insert(k.clone(), true) }
+    for place in candidates(sh, b"", false, .None) {
+        if at_or_0(place, 0) != '/' { continue }
+        for n in files_in(place) { all.insert(n.clone(), true) }
+    }
+    sorted_names(all)
+}
+
+/// The names in a directory, metafied, or none if it can't be read.
+priv fn files_in(dir: [u8]) -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<Vec<u8>> = []
+    let name = base.tok.unmetafy(dir)
+    name.push(0)
+    let d = bzsys.Dir.open(bzsys.At.here(), name) catch { std.os.Errno { .. } => return out }
+    let buf: Vec<u8> = Vec.filled(32768, 0)
+    while true {
+        let used = d.read(mut buf) catch { std.os.Errno { .. } => 0 }
+        if used == 0 { break }
+        let e = bzsys.Entries.new()
+        while e.next(buf, used) is .Some(x) { out.push(base.tok.metafy(buf[x.from..x.to])) }
+    }
+    d.close()
+    out
+}
+
+priv fn exists(path: [u8]) -> bool needs { bzsys.Posix } {
+    let raw = base.tok.unmetafy(path)
+    raw.push(0)
+    bzsys.may_access(raw, 0)
+}
+
+priv fn pattern_of(mut sh: Shell, name: str) -> Option<pattern.Prog> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(p) = sh.params.get(name) else { return .None }
+    let text = p.text()
+    sh.make_pattern(mut text)
+    quiet_compile(mut sh, text)
+}
+
+/// Expands a word, and says nothing if that fails.
+priv fn quiet_expand(mut sh: Shell, word: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let status = sh.status
+    let out = sh.expand_single(word)
+    sh.status = status
+    out
+}
+
+/// Corrects a path part by part, for as long as the parts are close to something. (C: `spname`)
+priv fn near_path(sh: Shell, path: [u8], ignored: Option<pattern.Prog>, dvorak: bool) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let new: Vec<u8> = []
+    let at: u64 = 0
+    let total: i64 = 0
+    let most: i64 = 0
+    loop {
+        while at < path.len() && path[at] == '/' { new.push('/'); at += 1 }
+        if at >= path.len() { return .Some(new) }
+        let end = std.bytes.find_byte(path, at, path.len(), '/')
+        let part = path[at..end]
+        let limit = std.num.clamp((part.len() / 4).to_i64() + 1, 3, 100)
+        let (d, name) = near_name(sh, new, part, end < path.len(), ignored, dvorak)
+        if d >= limit {
+            if total >= most { return .None }
+            new.push_bytes(path[at..])
+            return .Some(new)
+        }
+        most = total + limit
+        total += d
+        new.push_bytes(name)
+        at = end
+    }
+}
+
+/// The name in a directory that is closest to `guess`, and how close. (C: `mindist`)
+priv fn near_name(sh: Shell, dir: [u8], guess: [u8], wants_dir: bool, ignored: Option<pattern.Prog>, dvorak: bool) -> (i64, Vec<u8>)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let place = if dir.len() == 0 { b".".to_vec() } else { dir.to_vec() }
+    let start = joined(place, "/")
+    if stat(joined(start, guess)) is .Some(s) && (!wants_dir || s.mode & KIND == 0x4000) { return (0, guess.to_vec()) }
+    let best = Closest {}
+    let names: Vec<Vec<u8>> = [b".".to_vec(), b"..".to_vec()]
+    names.append_move(files_in(place))
+    for name in names {
+        if ignored is .Some(p) && p.matches(name, sh.env) { continue }
+        let d = distance(name, guess, (guess.len() / 4).to_i64() + 1, dvorak)
+        if d > best.distance { continue }
+        if wants_dir && !(stat(joined(start, name)) is .Some(s) && s.mode & KIND == 0x4000) { continue }
+        best.distance = d
+        best.name = .Some(name.clone())
+        if d == 0 { break }
+    }
+    (best.distance, best.name ?? [])
+}
+
+priv const QWERTY: [u8] = b"\n\n\n\n\n\n\n\n\n\n\n\n\n\n\t1234567890-=\t\tqwertyuiop[]\t\tasdfghjkl;'\n\t\tzxcvbnm,./\t\t\t\n\n\n\n\n\n\n\n\n\n\n\n\n\n\t!@#$$%^&*()_+\t\tQWERTYUIOP{}\t\tASDFGHJKL:\"\n\t\tZXCVBNM<>?\n\n\t\n\n\n\n\n\n\n\n\n\n\n\n\n\n"
+priv const DVORAK: [u8] = b"\n\n\n\n\n\n\n\n\n\n\n\n\n\n\t1234567890[]\t\t',.pyfgcrl/=\t\taoeuidhtns-\n\t\t;qjkxbmwvz\t\t\t\n\n\n\n\n\n\n\n\n\n\n\n\n\n\t!@#$$%^&*(){}\t\t\"<>PYFGCRL?+\t\tAOEUIDHTNS_\n\t\t:QJKXBMWVZ\n\n\t\n\n\n\n\n\n\n\n\n\n\n\n\n\n"
+
+priv const FAR: i64 = 200
+
+/// How many slips lie between two names; `FAR` if more than `limit` or of another kind. (C: `spdist`)
+priv fn distance(s: [u8], t: [u8], limit: i64, dvorak: bool) -> i64 {
+    if s == t { return 0 }
+    if s.len() == t.len() {
+        let i: u64 = 0
+        while i < s.len() && small(s[i]) == small(t[i]) { i += 1 }
+        if i == s.len() { return 1 }
+    }
+    if limit == 0 { return FAR }
+    let i: u64 = 0
+    while i < s.len() && i < t.len() && s[i] == t[i] { i += 1 }
+    if i < s.len() && i < t.len() {
+        let (p, q) = (at_or_0(s, i + 1), at_or_0(t, i + 1))
+        // Two letters the wrong way round, or one too many or too few.
+        if p == t[i] && q == s[i] { return distance(s[i + 2..], t[i + 2..], limit - 1, dvorak) + 1 }
+        if p == t[i] { return distance(s[i + 1..], t[i..], limit - 1, dvorak) + 2 }
+        if s[i] == q { return distance(s[i..], t[i + 1..], limit - 1, dvorak) + 2 }
+    }
+    if (i == s.len() && t.len() == i + 1) || (i == t.len() && s.len() == i + 1) { return 2 }
+    if i >= s.len() || i >= t.len() || at_or_0(s, i + 1) != at_or_0(t, i + 1) { return FAR }
+    // Another letter: near on the keyboard?
+    let keys = if dvorak { DVORAK } else { QWERTY }
+    let k = std.bytes.find_byte(keys, 0, keys.len(), s[i])
+    if k >= keys.len() || s[i] == '\n' || s[i] == '\t' { return distance(s[i + 1..], t[i + 1..], limit - 1, dvorak) + 1 }
+    for by in [1u64, 13, 14, 15] {
+        if at_or_0(keys, k + by) == t[i] || (k >= by && keys[k - by] == t[i]) { return distance(s[i + 1..], t[i + 1..], limit - 1, dvorak) + 2 }
+    }
+    FAR
+}
+
+priv fn small(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Shows `$SPROMPT` and waits for one of its answers. What was typed before the question means no.
+priv fn ask_about(mut sh: Shell, typed: [u8], new: [u8]) -> u8 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(tty) = sh.jobs.tty else { return 'n' }
+    if bzsys.ready(tty, 0) { return 'n' }
+    sh.spelled = .Some((base.tok.untokenize(typed), base.tok.untokenize(new)))
+    let asks = text_of(sh, "SPROMPT")
+    let shown = base.tok.unmetafy(sh.expand_prompt(asks))
+    sh.spelled = .None
+    put_prompt(tty, shown)
+    sound_bell(mut sh, tty)
+    ask_letter(mut sh, tty, b"nyae")
+}
+
+/// The word that `$SPROMPT` is about, or the one that may have been meant.
+priv fn spelled(sh: Shell, new: bool) -> Vec<u8> {
+    let .Some((typed, meant)) = sh.spelled else { return [] }
+    if new { meant.clone() } else { typed.clone() }
+}
+
+/// Waits for one of these letters; Enter stands for the first. 0 if there is none. (C: `getquery`)
+priv fn ask_letter(mut sh: Shell, tty: i32, letters: [u8]) -> u8 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let whole_lines = text_of(sh, "TERM") == b"emacs"
+    let mode = set_mode(tty, !whole_lines, true)
+    let one: Vec<u8> = [0]
+    let answer: u8 = 0
+    if bzsys.ready(tty, 0) {
+        put_prompt(tty, b"n\n")
+        answer = 'n'
+    } else {
+        while read_key(mut sh, tty, mut one) is .Some(c) {
+            let known = small(c)
+            if c == '\n' || c == '\r' { answer = letters[0] }
+            else if (c == 'Y' || c == 'N' || c == known) && std.bytes.find_byte(letters, 0, letters.len(), known) < letters.len() { answer = known }
+            if answer == 0 { sound_bell(mut sh, tty); continue }
+            put_prompt(tty, [answer, '\n'])
+            while whole_lines && c != '\n' && read_key(mut sh, tty, mut one) is .Some(d) { if d == '\n' { break } }
+            break
+        }
+    }
+    if mode is .Some(m) { let _ = try { bzsys.restore_mode(tty, m)?; true } catch { std.os.Errno { .. } => false } }
+    answer
+}

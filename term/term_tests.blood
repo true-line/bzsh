@@ -170,6 +170,11 @@ test "typed bytes and characters" {
         assert k.finish(0xe2, 0, mut rest)? == .Partial
         bzsys.write_all(other.w, b"x")?
         assert k.next(-1, [other.r])? == .Watched { index: 0, state: bzsys.READY }
+        bzsys.write_all(p.w, b"c")?
+        k.signals = other.r
+        assert k.next(-1, [other.r])? == .Interrupted
+        k.signals = -1
+        assert k.next(-1, [other.r])? == .Byte('c')
         bzsys.close(p.w)?
         assert k.next(-1, [])? == .End
         for fd in [p.r, other.r, other.w] { bzsys.close(fd)? }

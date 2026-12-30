@@ -38,7 +38,7 @@ jobs:
   # How far bzsh is, and how fast, next to the shell it has to beat.
   zsh-suite:
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - name: Install the pinned Blood toolchain
@@ -64,10 +64,24 @@ jobs:
       - run: python3 tests/compare_jobs.py "$RUNNER_TEMP/jobcheck" /bin/zsh
       - run: python3 tests/compare_modules.py "$RUNNER_TEMP/bzsh" /bin/zsh
       - run: python3 tests/bench.py /bin/zsh "$RUNNER_TEMP/bzsh"
+      - name: Compare typed sessions with macOS's own zsh
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q pyte==0.8.2
+          "$RUNNER_TEMP/venv/bin/python" tests/compare_interactive.py "$RUNNER_TEMP/bzsh" /bin/zsh
+      - name: Compare sessions with plugins
+        if: ${{ !cancelled() }}
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" tests/compare_plugins.py "$RUNNER_TEMP/bzsh" /bin/zsh "$RUNNER_TEMP/plugins"
+      - name: Compare completion with compctl
+        if: ${{ !cancelled() }}
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" tests/compare_compctl.py "$RUNNER_TEMP/bzsh" /bin/zsh
   # What people run to install it.
   brew:
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       HOMEBREW_BZSH_BRANCH: ${{ github.head_ref || 'main' }}
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -82,3 +96,6 @@ jobs:
         run: |
           python3 tests/first_session.py /bin/zsh
           python3 tests/first_session.py "$(brew --prefix)/bin/bzsh"
+      - name: Use it as the login shell, and upgrade it while it runs
+        if: ${{ !cancelled() }}
+        run: python3 tests/login_shell.py "$(brew --prefix)/opt/bzsh/bin/bzsh" /bin/zsh --during "brew reinstall true-line/bzsh/bzsh" --login

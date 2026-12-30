@@ -8,10 +8,11 @@ priv enum Builtin {
     Fc, Again, Alias, Unalias, Unfunction, Functions, Whence, Getopts, Zmodload, Strftime, Stat, Sysread, Syswrite,
     Sysopen, Sysseek, Syserror, Zsystem, Zselect, Zstyle, Zformat, Zparseopts, Zregexparse, Limit, Unlimit, Ulimit, Ttyctl, Sched, Log, PcreCompile, PcreMatch, PcreStudy, Chgrp, Chmod, Chown, Ln, Mkdir, Mv, Rm, Rmdir, Sync, Enable, Disable, Hash, Rehash, Unhash, Trap, Times,
     Echotc, Echoti, Compadd, Compset, Computil, Zcompile,
-    Jobs, Fg, Bg, Disown, Wait, Kill, Suspend, Clone, Zftp,
+    Jobs, Fg, Bg, Disown, Wait, Kill, Suspend, Clone, Zftp, Zcurses,
     Zpty, Zsocket, Ztcp,
     NotHere, Zprof, Zdelattr, Zgetattr, Zlistattr, Zsetattr,
     Vared,
+    Compctl, Compcall,
 }
 
 /// How a builtin takes its options.
@@ -37,7 +38,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 141] = [
+priv const TABLE: [(str, Builtin, Style); 144] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -122,6 +123,8 @@ priv const TABLE: [(str, Builtin, Style); 141] = [
     ("compdescribe", .Computil, Style { least: 3, in_module: true }),
     ("compfiles", .Computil, Style { least: 1, in_module: true }),
     ("compgroups", .Computil, Style { least: 1, in_module: true }),
+    ("compctl", .Compctl, Style { own: true, in_module: true }),
+    ("compcall", .Compcall, Style { letters: "TD", most: 0, in_module: true }),
     ("compquote", .Computil, Style { letters: "p", least: 1, in_module: true }),
     ("comptags", .Computil, Style { least: 1, in_module: true }),
     ("comptry", .Computil, Style { least: 0, in_module: true }),
@@ -138,6 +141,7 @@ priv const TABLE: [(str, Builtin, Style); 141] = [
     ("cap", .NotHere, Style { most: 1, in_module: true }),
     ("clone", .Clone, Style { least: 1, most: 1, in_module: true }),
     ("zftp", .Zftp, Style { least: 1, in_module: true }),
+    ("zcurses", .Zcurses, Style { least: 1, in_module: true }),
     ("getcap", .NotHere, Style { least: 1, in_module: true }),
     ("setcap", .NotHere, Style { least: 2, in_module: true }),
     ("zdelattr", .Zdelattr, Style { letters: "h", least: 2, in_module: true }),
@@ -375,11 +379,14 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Zsystem => { run_zsystem(mut sh, name, move args) },
         .Clone => { run_clone(mut sh, name, args) },
         .Zftp => { run_zftp(mut sh, name, args) },
+        .Zcurses => { run_zcurses(mut sh, name, move args) },
         .NotHere => { sh.warn_from(name, "not available on this system"); sh.status = 1 },
         .Zdelattr => { run_attr(mut sh, name, .Drop, flags, args) },
         .Zgetattr => { run_attr(mut sh, name, .Get, flags, args) },
         .Zlistattr => { run_attr(mut sh, name, .List, flags, args) },
         .Zsetattr => { run_attr(mut sh, name, .Set, flags, args) },
+        .Compctl => { run_compctl(mut sh, name, args) },
+        .Compcall => { run_compcall(mut sh, name, flags) },
         .Zprof => { run_zprof(mut sh, name, flags) },
         .Zsocket => { run_zsocket(mut sh, name, flags, args) },
         .Ztcp => { run_ztcp(mut sh, name, flags, args) },
@@ -514,6 +521,11 @@ priv fn answer_print(mut sh: Shell, ask: format.Ask) -> format.Answer needs { bz
         },
         .Prompt { text } => .Text(sh.expand_prompt(text)),
         .Directory { text } => .Text(sh.short_dir(text)),
+        .Sort { words, backwards, ignore_case } => {
+            let sorted = words.clone()
+            sort_words(sh, .{ backwards, ignore_case }, mut sorted)
+            .Words(move sorted)
+        },
     }
 }
 
@@ -524,8 +536,8 @@ priv fn run_print(mut sh: Shell, name: [u8], b: format.Builtin, move flags: form
     if into is .Some(var) && sh.params.get(var) is .Some(p) { into_array = p.data is .Array { .. } }
     sh.refresh_env()
     let setting = format.Setting {
-        options: sh.options.clone(), classes: sh.env.classes.clone(), utf8: sh.utf8(), point: b".".to_vec(), separator: [],
-        columns: 80, into_array,
+        options: sh.options.clone(), classes: sh.char_classes(), utf8: sh.utf8(), point: b".".to_vec(), separator: [],
+        columns: if sh.number_of("COLUMNS") is .Some(n) { std.num.max(n, 0).to_u64() } else { 80 }, into_array,
     }
     let r = format.run(b, move flags, move args, setting, { ask => answer_print(mut sh, ask) })
     if r.message is .Some(m) {
