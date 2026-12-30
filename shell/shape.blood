@@ -3,7 +3,18 @@
 namespace shell
 
 fn Shell.text_env(sh: Shell) -> text.Env {
-    text.Env.new(sh.env.classes.clone(), if sh.params.get(b"IFS") is .None { base.tok.metafy(base.tok.DEFAULT_IFS) } else { sh.ifs() }, '!', sh.utf8_locale)
+    let (bang, _, _) = sh.hist_chars()
+    text.Env.new(sh.char_classes(), if sh.params.get(b"IFS") is .None { base.tok.metafy(base.tok.DEFAULT_IFS) } else { sh.ifs() }, bang, sh.utf8_locale)
+}
+
+/// The classes of characters for quoting. In a shell for typed commands the character of
+/// history expansion needs quotes too, so that what is printed can be typed again.
+fn Shell.char_classes(sh: Shell) -> base.tok.Classes {
+    if sh.specials.is_typed && sh.options.is_on(.BangHist) {
+        let (bang, _, _) = sh.hist_chars()
+        if bang != 0 { return sh.env.classes.with(bang, .Special) }
+    }
+    sh.env.classes.clone()
 }
 
 /// Reshapes the text, or each item of a list.

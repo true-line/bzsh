@@ -1,0 +1,428 @@
+// The matches of a menu on the screen, and how to move among them. Ported from `domenuselect`, `msearch`
+// and `adjust_mcol` in zsh 5.9 `Src/Zle/complist.c`. See LICENSE-zsh.
+namespace listing
+
+/// How to go to another match.
+@derive(Copy, Eq, Show)
+pub enum Move {
+    Down, Up, Right, Left,
+    /// As many lines as fit on the screen.
+    PageDown, PageUp,
+    Top, Bottom, LineStart, LineEnd,
+    /// To the next or the previous group.
+    NextGroup, LastGroup,
+}
+
+/// What a search found. `Failed` keeps the match.
+@derive(Copy, Eq, Show)
+priv struct Found { failed: bool = false, wrapped: bool = false }
+
+/// The state before a character of a search was typed.
+priv struct SearchStep { text: Vec<u8>, line: i64, column: i64, back: bool, found: Found }
+
+/// A list on the screen in which one match is selected. Lines and columns are counted from 0.
+pub struct Menu {
+    layout: Layout
+    page: Page
+    spots: Vec<Spot>
+    /// For each place on the screen, 0 if nothing is there, `NOTE` for an explanation, and otherwise the
+    /// place in `spots` plus 1. `mtab` in C.
+    grid: Vec<u32>
+    /// Matches that can't be chosen.
+    dummy: Vec<bool>
+    columns: i64
+    lines: i64
+    /// Where the selected match is. `mline` and `mcol`
+    line: i64 = 0
+    column: i64 = 0
+    /// The column to stay in when the line changes. `wishcol`
+    wish: i64 = 0
+    /// The first line that is visible, and what it was before. `mlbeg` and `lbeg`
+    first: i64 = 0
+    shown_first: i64 = 0
+    /// How many lines to scroll. `$MENUSCROLL`
+    step: i64 = 1
+    /// `$MENUPROMPT`
+    prompt: Option<Vec<u8>> = .None
+    searched: Vec<u8> = []
+    found: Found = Found {}
+    search_steps: Vec<SearchStep> = []
+}
+
+priv const NOTE: u32 = 0xffffffff
+priv const STATUS: str = "%SScrolling active: current selection at %p%s"
+
+/// The list of `c` with all its matches. `.None` if there is nothing to select.
+pub fn Menu.new(c: complete.Completion, x: Extras, prompt: Option<Vec<u8>>, step: i64, page: Page, style: Style, kind: Vec<u8> -> Modes) -> Option<Menu> {
+    let layout = Layout.new(c, c.list, 0, true, page, kind)
+    if layout.lines == 0 { return .None }
+    let p = paint(layout, c.list, 0, x, page, style, .Some(View { first: 0, end: 0, group: 0, at: 0 }))
+    let (columns, lines) = (std.num.max(page.columns, 1), std.num.max(layout.lines, p.line + 1))
+    let grid: Vec<u32> = Vec.filled(columns * lines, 0)
+    for n in p.notes { for i in 0..columns { grid[n * columns + i] = NOTE } }
+    let dummy: Vec<bool> = []
+    let any = false
+    for i in 0..p.spots.len() {
+        let s = p.spots[i]
+        for at in s.from..std.num.min(s.end, columns) { grid[s.line * columns + at] = i.to_u32() + 1 }
+        let is_dummy = c.list.groups[s.group].matches[s.at].traits.dummy
+        any = any || !is_dummy
+        dummy.push(is_dummy)
+    }
+    if !any { return .None }
+    let status: Option<Vec<u8>> = match prompt {
+        .Some(t) => .Some(if t.len() == 0 { std.bytes.of_str(STATUS) } else { t.clone() }),
+        .None => .None,
+    }
+    .Some(Menu { layout: move layout, page, spots: move p.spots, grid: move grid, dummy: move dummy, columns: columns.to_i64(), lines: lines.to_i64(), step, prompt: move status })
+}
+
+/// Keeps what the user did in `old`, for a new list.
+pub fn Menu.go_on(mut m: Menu, old: Menu) {
+    m.wish = old.wish
+    m.first = std.num.min(old.first, m.lines - 1)
+    m.shown_first = old.shown_first
+    m.step = old.step
+    m.searched = old.searched.clone()
+    m.found = old.found
+}
+
+/// The first line that is visible.
+pub fn Menu.first_line(m: Menu) -> i64 { m.first }
+
+pub fn Menu.show_from(mut m: Menu, line: i64) { m.first = std.num.clamp(line, 0, m.lines - 1) }
+
+/// Whether it was made for a window of this size.
+pub fn Menu.is_for(m: Menu, columns: u64, rows: u64) -> bool { m.page.columns == columns && m.page.rows == rows }
+
+priv fn grid_at(m: Menu, line: i64, column: i64) -> u32 { m.grid[(line * m.columns + column).to_u64()] }
+
+/// The match at a place, plus 1, or 0 if none can be chosen there.
+priv fn match_at(m: Menu, line: i64, column: i64) -> u32 {
+    let n = grid_at(m, line, column)
+    if n == 0 || n == NOTE || m.dummy[(n - 1).to_u64()] { 0 } else { n }
+}
+
+/// The group and the place of the selected match.
+pub fn Menu.selected(m: Menu) -> (u64, u64) {
+    let n = grid_at(m, m.line, m.column)
+    if n == 0 || n == NOTE { return (0, 0) }
+    let s = m.spots[(n - 1).to_u64()]
+    (s.group, s.at)
+}
+
+/// Selects a match. False if the list doesn't show it. With `keep_column`, moving up and down goes on
+/// from its column.
+pub fn Menu.select(mut m: Menu, group: u64, at: u64, keep_column: bool) -> bool {
+    let found = for i in 0..m.spots.len() {
+        let s = m.spots[i]
+        if s.group != group || s.at != at { continue }
+        m.line = s.line.to_i64()
+        m.column = std.num.min(s.from.to_i64(), m.columns - 1)
+        break true
+    } else { false }
+    if !found { return false }
+    if keep_column { m.wish = m.column; return true }
+    let here = grid_at(m, m.line, m.column)
+    while m.column < m.wish && m.column + 1 < m.columns && grid_at(m, m.line, m.column + 1) == here { m.column += 1 }
+    true
+}
+
+/// Goes to the match in this line that is closest to `wish`. False if there is none. `adjust_mcol` in C.
+priv fn settle(mut m: Menu) -> bool {
+    let left = m.wish
+    while left >= 0 && match_at(m, m.line, left) == 0 { left -= 1 }
+    let right = m.wish
+    while right < m.columns && match_at(m, m.line, right) == 0 { right += 1 }
+    if left < 0 && right == m.columns { return false }
+    m.column = if left < 0 { right } else if right == m.columns { left } else if m.column - left < right - m.column { left } else { right }
+    true
+}
+
+/// `space` is how many lines are left below the text.
+pub fn Menu.go(mut m: Menu, to: Move, space: u64) {
+    match to {
+        .Down => down(mut m, false),
+        .Up => up(mut m, false),
+        .Right => right(mut m, false),
+        .Left => left(mut m, false),
+        .PageDown => page(mut m, space.to_i64() - 1, true),
+        .PageUp => page(mut m, space.to_i64() - 1, false),
+        .Top => to_end(mut m, false),
+        .Bottom => to_end(mut m, true),
+        .LineStart => {
+            m.column = 0
+            while m.column + 1 < m.columns && match_at(m, m.line, m.column) == 0 { m.column += 1 }
+            m.wish = 0
+        },
+        .LineEnd => {
+            m.column = m.columns - 1
+            while m.column > 0 && match_at(m, m.line, m.column) == 0 { m.column -= 1 }
+            m.wish = m.columns - 1
+        },
+        .NextGroup => other_group(mut m, true),
+        .LastGroup => other_group(mut m, false),
+    }
+}
+
+/// `turned`: the search for a match already went from the end of a line to its start.
+priv fn down(mut m: Menu, turned: bool) {
+    let old = m.line
+    let wrapped = false
+    loop {
+        if m.line == m.lines - 1 {
+            if turned { m.line = old; break }
+            m.line = 0
+            wrapped = true
+        } else { m.line += 1 }
+        let _ = settle(mut m)
+        if match_at(m, m.line, m.column) != 0 { break }
+    }
+    if wrapped && !turned { right(mut m, true) }
+}
+
+priv fn up(mut m: Menu, turned: bool) {
+    let old = m.line
+    let wrapped = false
+    loop {
+        if m.line == 0 {
+            if turned { m.line = old; break }
+            m.line = m.lines - 1
+            wrapped = true
+        } else { m.line -= 1 }
+        let _ = settle(mut m)
+        if match_at(m, m.line, m.column) != 0 { break }
+    }
+    if wrapped && !turned { if m.column == m.wish { left(mut m, true) } else { m.wish = m.column } }
+}
+
+priv fn right(mut m: Menu, turned: bool) {
+    let (old, here) = (m.column, grid_at(m, m.line, m.column))
+    let wrapped = false
+    loop {
+        if m.column == m.columns - 1 {
+            if turned { m.column = old; break }
+            m.column = 0
+            wrapped = true
+        } else { m.column += 1 }
+        let n = match_at(m, m.line, m.column)
+        if n != 0 && (m.column == old || n != here) { break }
+    }
+    m.wish = m.column
+    if wrapped && !turned { down(mut m, true) }
+}
+
+priv fn left(mut m: Menu, turned: bool) {
+    let (old, here) = (m.column, grid_at(m, m.line, m.column))
+    let wrapped = false
+    loop {
+        if m.column == 0 {
+            if turned { m.column = old; break }
+            m.column = m.columns - 1
+            wrapped = true
+        } else { m.column -= 1 }
+        let n = match_at(m, m.line, m.column)
+        if n != 0 && (m.column == old || n != here) { break }
+    }
+    m.wish = m.column
+    if wrapped && !turned {
+        m.wish = m.columns - 1
+        m.column = m.wish
+        let _ = settle(mut m)
+        up(mut m, true)
+    }
+}
+
+priv fn page(mut m: Menu, lines: i64, forward: bool) {
+    let last = if forward { m.lines - 1 } else { 0 }
+    if m.line == last { to_end(mut m, !forward); return }
+    let left = lines
+    let at: Option<(i64, i64)> = .None
+    while left > 0 {
+        if m.line == last {
+            if at is .None { to_end(mut m, !forward); return }
+            break
+        }
+        m.line += if forward { 1 } else { -1 }
+        if settle(mut m) { left -= 1; at = .Some((m.line, m.column)) }
+    }
+    if at is .Some((line, column)) { m.line = line; m.column = column }
+}
+
+priv fn to_end(mut m: Menu, bottom: bool) {
+    let at = (m.line, m.column)
+    let last = if bottom { m.lines - 1 } else { 0 }
+    while m.line != last {
+        m.line += if bottom { 1 } else { -1 }
+        if settle(mut m) { at = (m.line, m.column) }
+    }
+    m.line = at.0
+    m.column = at.1
+}
+
+priv fn other_group(mut m: Menu, forward: bool) {
+    let old = (m.line, m.column)
+    let group = m.selected().0
+    loop {
+        m.line = (m.line + (if forward { 1 } else { m.lines - 1 })) % m.lines
+        let _ = settle(mut m)
+        if m.line == old.0 { m.column = old.1; return }
+        if match_at(m, m.line, m.column) != 0 && m.selected().0 != group { return }
+    }
+}
+
+// ---- what is visible ----
+
+/// Scrolls so that the selected match is visible. `space` lines of the list fit.
+pub fn Menu.scroll(mut m: Menu, space: u64) {
+    let fits = space.to_i64()
+    if m.line < m.first {
+        // At the top, zsh goes no further than the first line.
+        while m.line < m.first { m.first = std.num.max(m.first - m.step, 0) }
+    }
+    if m.first > 0 && m.shown_first != m.first {
+        while m.first > 0 && !has_match(m, m.first - 1) { m.first -= 1 }
+    }
+    if fits > 0 {
+        while m.line >= m.first + fits {
+            m.first += m.step
+            if m.first + fits > m.lines { m.first = m.lines - fits }
+        }
+    }
+    if m.shown_first != m.first {
+        while m.first < m.lines - 1 && is_empty(m, m.first) { m.first += 1 }
+    }
+    m.shown_first = m.first
+}
+
+priv fn has_match(m: Menu, line: i64) -> bool {
+    for i in 0..m.columns { if match_at(m, line, i) != 0 { return true } }
+    false
+}
+
+priv fn has_match_above(m: Menu) -> bool {
+    for i in 0..m.line { if has_match(m, i) { return true } }
+    false
+}
+
+priv fn is_empty(m: Menu, line: i64) -> bool {
+    for i in 0..m.columns { if grid_at(m, line, i) != 0 { return false } }
+    true
+}
+
+/// How many lines the status takes that `$MENUPROMPT` asks for.
+pub fn Menu.status_lines(m: Menu) -> u64 { if m.prompt is .Some(_) { 1 } else { 0 } }
+
+/// What to print below the text, and how many lines that is. `above` is how many the text takes.
+pub fn Menu.draw(m: Menu, c: complete.Completion, x: Extras, above: u64, style: Style) -> (Vec<u8>, u64) {
+    let room = std.num.max(m.page.rows, above + m.status_lines() + 1) - above - m.status_lines()
+    let first = m.first.to_u64()
+    let end = std.num.min(first + room, m.lines.to_u64())
+    let (group, at) = m.selected()
+    let p = paint(m.layout, c.list, 0, x, m.page, style, .Some(View { first, end, group, at }))
+    let (out, lines) = (move p.out, end - first)
+    if m.prompt is .Some(t) && m.lines.to_u64() + above >= m.page.rows {
+        out.push('\n')
+        let number = c.list.groups[group].matches[at].number
+        let status = Status { match_number: number, count: m.layout.count, line: m.line.to_u64(), lines: m.layout.lines, top: m.first == 0 && !has_match_above(m) }
+        out.push_bytes(status_text(t, status, 1, m.page, style))
+        lines += 1
+    }
+    (move out, lines)
+}
+
+// ---- search ----
+
+pub fn Menu.end_search(mut m: Menu) {
+    m.searched.clear()
+    m.search_steps.clear()
+    m.found = Found {}
+}
+
+/// The line that says what is searched for.
+pub fn Menu.search_text(m: Menu, back: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if m.found.failed { out.push_bytes("failed ") }
+    if m.found.wrapped { out.push_bytes("wrapped ") }
+    out.push_bytes(if back { "isearch backward: " } else { "isearch: " })
+    out.push_bytes(m.searched)
+    out
+}
+
+/// What is searched for.
+pub fn Menu.search_word(m: Menu) -> Vec<u8> { m.searched.clone() }
+
+/// Adds typed text to the search. `was_back` is the direction so far.
+pub fn Menu.search_more(mut m: Menu, c: complete.Completion, text: [u8], was_back: bool) {
+    m.column = m.wish
+    if search(mut m, c, text, was_back, false).0 { m.wish = m.column }
+    let _ = settle(mut m)
+}
+
+/// Goes to the next match for the search. `before` is the direction so far, or `.None` if this starts one,
+/// and `last` what was searched for in an earlier one.
+pub fn Menu.search_next(mut m: Menu, c: complete.Completion, back: bool, before: Option<bool>, last: [u8]) {
+    let here = grid_at(m, m.line, m.column)
+    if before is .None { m.end_search() }
+    loop {
+        if before is .Some(was_back) {
+            m.column = m.wish
+            if m.searched.len() == 0 && back == was_back { m.searched = last.to_vec() }
+        }
+        let (found, wrapped) = search(mut m, c, [], back, before is .Some(_))
+        if found { m.wish = m.column }
+        let _ = settle(mut m)
+        if !found || wrapped || before is .None || grid_at(m, m.line, m.column) != here { return }
+    }
+}
+
+/// Takes back the last step of the search. The direction it had.
+pub fn Menu.search_back(mut m: Menu) -> bool {
+    if m.search_steps.len() == 0 { return true }
+    let last = m.search_steps.len() - 1
+    let s = m.search_steps[last].clone()
+    if last > 0 { m.search_steps.truncate(last) }
+    m.searched = s.text.clone()
+    m.line = s.line
+    m.column = s.column
+    m.found = s.found
+    m.wish = m.column
+    let _ = settle(mut m)
+    s.back
+}
+
+/// Whether it found something, and whether it had to begin again at the other end. `msearch` in C.
+priv fn search(mut m: Menu, c: complete.Completion, more: [u8], back: bool, again: bool) -> (bool, bool) {
+    m.search_steps.push(SearchStep { text: m.searched.clone(), line: m.line, column: m.column, back, found: m.found })
+    m.searched.push_bytes(more)
+    let total = m.columns * m.lines
+    let start = m.line * m.columns + m.column
+    let at = start
+    let last: u32 = if again { m.grid[at.to_u64()] } else { 0 }
+    let (skip, wrapped) = (again, false)
+    let was_wrapped = m.found.wrapped
+    loop {
+        let n = m.grid[at.to_u64()]
+        if !skip && n != 0 && n != NOTE && n != last {
+            last = n
+            let s = m.spots[(n - 1).to_u64()]
+            let shown = shown_text(c.list.groups[s.group].matches[s.at])
+            if m.searched.len() == 0 || std.bytes.find(shown, 0, shown.len(), m.searched) < shown.len() {
+                m.line = at / m.columns
+                m.column = at % m.columns
+                return (true, wrapped)
+            }
+        }
+        skip = false
+        at += if back { -1 } else { 1 }
+        if wrapped && at == start || (at < 0 || at >= total) && wrapped { break }
+        if at < 0 || at >= total {
+            at = if back { total - 1 } else { 0 }
+            m.found.wrapped = true
+            wrapped = true
+            if at == start { break }
+        }
+    }
+    m.found = Found { failed: true, wrapped: was_wrapped }
+    (false, wrapped)
+}

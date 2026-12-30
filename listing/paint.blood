@@ -48,6 +48,8 @@ priv struct Painter {
     out: Vec<u8> = []
     stops: Vec<Stop> = []
     spots: Vec<Spot> = []
+    /// Lines where an explanation begins.
+    notes: Vec<u64> = []
     line: u64 = 0
     last: u64 = 0
     /// The first line with something in it.
@@ -301,6 +303,7 @@ priv fn paint(l: Layout, list: complete.Matches, only: u8, x: Extras, page: Page
             if !is_shown(e, only) { continue }
             if used { p.new_line() }
             if part is .None && p.first is .None { p.first = .Some(p.line) }
+            p.notes.push(p.line)
             p.line += p.format(e.text, .Some(number_in(e)))
             used = true
         }

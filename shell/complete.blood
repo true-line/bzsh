@@ -16,6 +16,12 @@ priv struct Assist {
     others: Vec<(Vec<u8>, Vec<u8>)> = [],
     /// Mistakes in the word to expand print nothing. (C: `noerrs`)
     muted: bool = false,
+    /// The list that a match is being selected from.
+    menu: Option<listing.Menu> = .None,
+    /// By how many lines that scrolls.
+    menu_step: i64 = 1,
+    /// What was last searched for in one.
+    last_search: Vec<u8> = [],
 }
 
 /// What a key asks for.
@@ -665,6 +671,8 @@ priv fn complete_once(mut sh: Shell, ask: Completing, takes_tab: bool, move same
     declare_vars(mut sh, c, ask.shown)
     sh.assist.others = []
     if ask.function is .Some(name) {
+        c.first_prefix = c.vars.prefix.clone()
+        c.first_suffix = c.vars.suffix.clone()
         put_system(mut sh, move c)
         sh.assist.running = true
         let trace = sh.options.is_on(.Xtrace)
