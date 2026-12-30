@@ -73,11 +73,17 @@ priv fn leave_history(mut sh: Shell, through: i64) -> bool needs { bzsys.Posix, 
     let n = sh.history.how_many_back(through, sh.params.level().to_i32())
     for _ in 0..n {
         write_history(mut sh, .None, .{ own_file: true, no_rewrite: sh.hung_up, typing: sh.hung_up })
-        let .Some(file) = sh.history.bring_back() else { return false }
-        set_history_file(mut sh, move file)
-        show_history_sizes(mut sh)
+        if !pop_history(mut sh) { return false }
     }
     n > 0
+}
+
+/// Goes back to the last list that was set aside. (C: `pophiststack`)
+priv fn pop_history(mut sh: Shell) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(file) = sh.history.bring_back() else { return false }
+    set_history_file(mut sh, move file)
+    show_history_sizes(mut sh)
+    true
 }
 
 /// At the end of a function, for `fc -ap`.
@@ -282,9 +288,13 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
     // What was fed of a command that failed must not become part of the next.
     if wrong { parser = syntax.Parser.new([], .Lines, parser.line() + 1) }
     let keep: history.Keep = .Normal
+    let depth_before = sh.history.depth()
+    let number = sh.history.current()
     let line = typed.remembered(opts)
     if line.len() > 0 {
         let failed = std.mem.replace(mut sh.failed, false)
+        // The line isn't being typed any more, but isn't in the history either.
+        let _ = sh.history.set_typing(false)
         match run_hook(mut sh, "zshaddhistory", [line.clone()]) {
             0 => {},
             2 => { keep = .InMemory },
@@ -303,7 +313,11 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
         .Some(f) => sh.history.enter_shared(move typed, keep, parser.alias_space, f, opts) { text => is_ignored(prog, text, env) },
         .None => sh.history.enter(move typed, keep, parser.alias_space, opts, bzsys.now()),
     }
-    sh.typed_event = if entered.stored { sh.history.current() } else { sh.history.current() + 1 }
+    if sh.history.depth() > depth_before {
+        // `fc -p` in the hook is for this one command.
+        while sh.history.depth() > depth_before && pop_history(mut sh) {}
+        sh.typed_event = number
+    } else { sh.typed_event = if entered.stored { sh.history.current() } else { sh.history.current() + 1 } }
     if entered.show {
         let shown = joined(entered.text, "\n")
         let _ = try { bzsys.write_all(2, base.tok.unmetafy(shown))?; true } catch { std.os.Errno { .. } => false }
@@ -366,6 +380,8 @@ priv fn remember_words(mut sh: Shell, words: Vec<Vec<u8>>, lexed: bool) needs { 
     let opts = sh.options.clone()
     if lexed { spans = history.command_words(text, opts) }
     sh.history.push(move text, move spans, opts, bzsys.now())
+    // A line that is being typed comes after what a hook or widget adds.
+    if sh.history.is_typing() { sh.typed_event = sh.history.current() }
 }
 
 /// The line number that one argument of `fc` names. `.None` after a message.
@@ -639,7 +655,7 @@ priv fn fc_list(
     if !to_run { say(mut sh, "fc", 1, out) }
     if !done {
         sh.status = 1
-        if subs.len() > 0 { sh.warn_from("fc", "no substitutions performed") } else { sh.warn_from("fc", "no matching events found") }
+        if subs.len() > 0 { sh.warn_from("fc", "no substitutions performed") } else if prog is .Some(_) || flags.has('L') || flags.has('I') { sh.warn_from("fc", "no matching events found") }
         return .None
     }
     if to_run { sh.status = 0 }

@@ -399,7 +399,10 @@ priv fn load_function(mut sh: Shell, name: [u8], f: FuncEntry, style: Option<boo
     if own { read = read_function(mut sh, name, [f.file.clone()], f.unaliased) }
     if read is .None && (!own || current_fpath || f.cur_fpath) { read = read_function(mut sh, name, fpath(sh), f.unaliased) }
     let .Some(definition) = move read else {
-        sh.warn_outside(joined(name, ": function definition file not found"))
+        let message = joined(name, ": function definition file not found")
+        // `autoload +X` stays in the function that ran it.
+        let n = sh.calls.len()
+        if n > 0 && sh.calls[n - 1].name == name || sh.params.level() == 1 && sh.options.is_on(.ShinStdin) { sh.warn_outside(message) } else { sh.warn(message) }
         return false
     }
     let Definition { dir: found, program, style: compiled_style } = move definition
@@ -431,6 +434,15 @@ priv fn load_function(mut sh: Shell, name: [u8], f: FuncEntry, style: Option<boo
 
 /// A message about the function that is being called, as from the place that called it.
 fn Shell.warn_outside(mut sh: Shell, message: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.params.level() == 1 && sh.options.is_on(.ShinStdin) {
+        // Called from the prompt, which has no line number.
+        let name = std.mem.replace(mut sh.name, b"zsh".to_vec())
+        let line = std.mem.replace(mut sh.line, 0)
+        sh.warn(message)
+        sh.name = move name
+        sh.line = line
+        return
+    }
     let n = sh.calls.len()
     if n == 0 || sh.calls[n - 1].kind != .Function || sh.calls[n - 1].name != sh.name { sh.warn(message); return }
     let name = std.mem.replace(mut sh.name, sh.calls[n - 1].caller.clone())

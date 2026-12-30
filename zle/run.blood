@@ -322,6 +322,8 @@ priv fn do_command(mut e: Editor, c: Command, args: [Vec<u8>], ask: (mut Editor,
             let _ = ask(mut e, .ForgetList)
             delete_char(mut e)
         },
+        .DeleteToChar => delete_to_char(mut e, false, ask),
+        .ZapToChar => delete_to_char(mut e, true, ask),
         .DeleteWord => delete_word(mut e),
         .DigitArgument => digit_argument(mut e),
         .DownCaseWord => case_word(mut e, .Lower),

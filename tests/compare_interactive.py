@@ -67,6 +67,13 @@ CASES = {
     "edits in history go away": ([b"echo one\r", UP + b"X", DOWN, b"echo 2\r", UP, UP], ""),
     "history ends": ([UP, b"echo a\r", UP, UP, UP, b"\x1b<", b"\x1b>"], ""),
     "history without duplicates": ([b"echo a\r", b"echo b\r", b"echo b\r", b"echo b", UP, UP], "setopt histignoredups"),
+    "history in hooks": ([b": a\r", b": b\r", b"fc -l\r", b"print -s x; print $HISTCMD\r"], r"""
+print -s zero; precmd() { print "$HISTCMD <$history[$HISTCMD]> <$history[$((HISTCMD-1))]>"; fc -ln -1; print -s by $HISTCMD; fc -ln -1 }
+preexec() { print pre $HISTCMD }; zshaddhistory() { print add $HISTCMD }"""),
+    "another history in the hook": ([b": a\r", b": b\r", b"fc -l; print $HISTFILE $HISTCMD\r", b"setopt incappendhistory\r", b": c\r", b"cat other\r"],
+        "HISTFILE=$PWD/hist; zshaddhistory() { print -sr -- ${1%%$'\\n'}; fc -p other 20 20 }"),
+    "message at the start": ([b"a", b"\x15", b"\r"], "zle-line-init() { zle -M hello }; zle -N zle-line-init"),
+    "function without a file": ([b"n9\r", b"f\r"], "autoload -Uz n9; f() { n9 }"),
     "several lines": ([b"for i in 1 2; do\r", b"echo $i\r", b"done\r", UP, UP, b"\r"], ""),
     "continuation prompts": ([b"echo 'a\r", b"b'\r", b"if true\r", b"then\r", b"(echo x |\r", b"cat)\r", b"fi\r", b"cat <<E\r", b"x\r", b"E\r"], ""),
     "backslash": ([b"echo a \\\r", b"b\r", UP], ""),
