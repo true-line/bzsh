@@ -318,7 +318,7 @@ priv fn run_chain(mut sh: Shell, c: base.ast.Chain, run: base.ast.Run, last: boo
         let link = c.rest[i]
         skipped = (link.join == .And) != (sh.status == 0)
         sh.around.push(if link.join == .And { .CmdAnd } else { .CmdOr })
-        if !skipped { sh.quiet = outer; sh.quiet_return = outer_return; chain_part(mut sh, link.pipeline, i + 1 == n, last && i + 1 == n) }
+        if !skipped { sh.quiet = outer; sh.quiet_return = outer_return; chain_part(mut sh, link.pipeline, i + 1 == n, if i + 1 == n { run } else { .Wait }, last && i + 1 == n) }
     }
     sh.around.truncate(depth)
     skipped
