@@ -28,7 +28,7 @@ pub struct How {
     pub max_errors: Option<u8> = .None
 }
 
-priv const PATIENCE: u32 = 512
+priv const PATIENCE: u64 = 512
 priv const ANY_PLACE: u64 = std.u64.MAX
 
 /// Runs patterns, and holds what the last match found. Keep one to reuse its memory.
@@ -47,6 +47,10 @@ pub struct Matcher {
     /// The answer to `Goal.ExcludeAny`, for each place in the text.
     priv ends: Vec<bool> = []
     priv spare: Vec<Matcher> = []
+    /// Choices made by the searches since `clear`.
+    priv choices: u64 = 0
+    /// The last try of `find` failed.
+    priv failed: bool = false
 }
 
 /// Where we are.
@@ -124,6 +128,8 @@ priv enum Goal {
     ExcludeAll,
     /// Every place where an exclusion can end.
     ExcludeAny,
+    /// The first place where a match can end.
+    Shortest,
 }
 
 @derive(Copy)
@@ -184,7 +190,18 @@ pub fn Matcher.run_path(mut m: Matcher, p: Prog, path: [u8], text: [u8], how: Ho
         if std.bytes.find(text, 0, text.len(), p.text[w.from..w.to]) == text.len() { return false }
     }
     let s = Search { p, text, path, how, env, goal: .Match }
+    m.clear()
     m.search(s, Here { node: 1, at: 0, flags: p.start, errors: how.errors })
+}
+
+/// Tries to match from `at` on, for a pattern whose kind is `Nodes`. `m.end` and the groups count
+/// from the start of the text. With `resume`, a state that failed in the searches just before this
+/// one isn't tried again, so they must have been for the same thing and have failed.
+priv fn match_from(mut m: Matcher, p: Prog, text: [u8], at: u64, how: How, env: Env, resume: bool) -> bool {
+    m.errors = 0
+    if p.groups > 0 { m.groups = [Span { from: ANY_PLACE, to: 0 }; 9] }
+    if !resume { m.clear() }
+    m.search(Search { p, text, path: b"", how, env, goal: .Match }, Here { node: 1, at, flags: p.start, errors: 0 })
 }
 
 @inline
@@ -195,25 +212,32 @@ priv fn starts_with(text: [u8], at: u64, what: [u8]) -> bool {
 }
 
 priv fn Matcher.clear(mut m: Matcher) {
-    m.todo.clear()
-    m.undo.clear()
-    m.loops.truncate(1)
+    m.choices = 0
     if m.seen.len() > 0 { m.seen.clear() }
     if m.lowest.len() > 0 { m.lowest.clear() }
     if m.loop_ids.len() > 0 { m.loop_ids.clear() }
     if m.excluded.len() > 0 { m.excluded.clear() }
 }
 
-/// With `Goal.ExcludeAny` the answer is in `m.ends` and the result means nothing.
+/// Begin with `clear`. With `Goal.ExcludeAny` the answer is in `m.ends` and the result means nothing.
 priv fn Matcher.search(mut m: Matcher, s: Search, first: Here) -> bool {
-    m.clear()
+    m.todo.clear()
+    m.undo.clear()
+    m.loops.truncate(1)
     let text = s.text
     let len = text.len()
     let h = first
-    let choices: u32 = 0
+    let choices = m.choices
     // The first `.` of a file name needs a real one.
     let hidden = s.how.hide_dots && len > 0 && text[0] == '.'
+    // For `Goal.Shortest`: the best end so far, which nothing that starts later can beat.
+    let limit = ANY_PLACE
     while true {
+        if h.at >= limit {
+            choices += 1
+            if !m.retreat(s, mut h, choices > PATIENCE) { return true }
+            continue
+        }
         let n = s.p.nodes[h.node.to_u64()]
         let step: Step = .Go
         let next = n.next
@@ -352,6 +376,11 @@ priv fn Matcher.search(mut m: Matcher, s: Search, first: Here) -> bool {
                 }
             }
             .End => {
+                if s.goal == .Shortest {
+                    limit = h.at
+                    m.end = h.at
+                    continue
+                }
                 if h.at == len || !s.how.to_end {
                     m.end = h.at
                     m.errors = h.errors
@@ -380,9 +409,21 @@ priv fn Matcher.search(mut m: Matcher, s: Search, first: Here) -> bool {
             }
         }
         choices += 1
-        if !m.retreat(s, mut h, choices > PATIENCE) { return false }
+        if !m.retreat(s, mut h, choices > PATIENCE) {
+            m.choices = choices
+            return limit != ANY_PLACE
+        }
     }
     false
+}
+
+/// The shortest match from `at` on, for a pattern that allows no errors and is known to match there.
+/// Puts the end in `m.end`, and leaves the groups in disorder.
+///
+/// C tries every length in turn, which is slow, but right for errors: a shorter text allows others.
+priv fn find_shortest(mut m: Matcher, p: Prog, text: [u8], at: u64, how: How, env: Env) {
+    m.clear()
+    let _ = m.search(Search { p, text, path: b"", how, env, goal: .Shortest }, Here { node: 1, at, flags: p.start, errors: 0 })
 }
 
 /// Whether nothing can follow, so only the end of the text will do.
@@ -486,6 +527,10 @@ priv fn Matcher.run_back(mut m: Matcher, s: Search, mut h: Here, n: Node, next: 
         low += decode(s.text, low, utf8).len
     }
     let after = s.p.nodes[next.to_u64()]
+    if after.op == .End && s.goal == .Shortest {
+        h.at = low
+        return .Go
+    }
     if after.op == .End && (n.op == .Star || h.flags.errors == 0) {
         h.at = high
         return .Go
@@ -682,6 +727,7 @@ priv fn Matcher.excludes(mut m: Matcher, s: Search, node: u32, n: Node, from: u6
     let key = ExcludeKey { node, from }
     if !last && m.excluded.get_view(key) is .Some(ends) { return ends[h.at] }
     let sub = if m.spare.len() > 0 { m.spare.pop() ?? Matcher.new() } else { Matcher.new() }
+    sub.clear()
     let begin = Here { node: n.a, at: from, flags: Flags { errors: 0, ..h.flags }, errors: 0 }
     let how = How { hide_dots: false, max_errors: .None, ..s.how }
     let goal: Goal = if last { .ExcludeAll } else { .ExcludeAny }

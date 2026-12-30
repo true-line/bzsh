@@ -1,0 +1,95 @@
+// `${x#pat}` and its relatives. What is expected comes from zsh 5.9.
+namespace pattern
+
+priv const TAIL: Look = Look { at_end: true }
+priv const PART: Look = Look { anywhere: true, longest: true }
+priv const EVERY: Look = Look { anywhere: true, longest: true, every: true }
+
+priv fn cut(text: [u8], pat: str, look: Look, want: Want) -> Vec<u8> fails { BadPattern } {
+    let o = options([.ExtendedGlob])
+    let m = Matcher.new()
+    want.show(text, m.find(prog(pat, o)?, text, look, env(o)), true)
+}
+
+priv fn swap(text: [u8], pat: str, look: Look) -> Vec<u8> fails { BadPattern } {
+    let o = options([.ExtendedGlob])
+    let m = Matcher.new()
+    replace(text, m.find(prog(pat, o)?, text, look, env(o)), [b"-".to_vec()])
+}
+
+test "cutting the start and the end" {
+    let path = "/usr/lib/zsh.tar.gz"
+    assert cut(path, "*/", Look {}, Want {})? == b"usr/lib/zsh.tar.gz".to_vec()
+    assert cut(path, "*/", Look { longest: true }, Want {})? == b"zsh.tar.gz".to_vec()
+    assert cut(path, ".*", TAIL, Want {})? == b"/usr/lib/zsh.tar".to_vec()
+    assert cut(path, ".*", Look { longest: true, ..TAIL }, Want {})? == b"/usr/lib/zsh".to_vec()
+    assert cut(path, "nope", TAIL, Want {})? == b"/usr/lib/zsh.tar.gz".to_vec()
+    assert cut("aéb", "??", TAIL, Want {})? == b"a".to_vec() && cut("aéb", "??", Look {}, Want {})? == b"b".to_vec()
+}
+
+test "what to give back" {
+    let all = Want { matched: true, rest: true, begin: true, end: true, length: true }
+    assert cut("éabc", "ab", PART, all)? == b"ab \xc3\xa9c 2 4 2".to_vec()
+    assert cut("abc", "x", PART, all)? == b" abc 1 1 0".to_vec()
+    assert cut("abc", "b", PART, Want { matched: true })? == b"b".to_vec()
+    // `(S)`, and `(SI:N:)` from each end.
+    let s = Look { anywhere: true }
+    let b = Want { begin: true }
+    assert cut("abcabcab", "b", s, b)? == b"2".to_vec() && cut("abcabcab", "b", Look { nth: 2, ..s }, b)? == b"5".to_vec()
+    assert cut("abcabcab", "b", Look { nth: 2, at_end: true, ..s }, b)? == b"5".to_vec()
+    assert cut("abcabcab", "b*b", s, Want { matched: true })? == b"bcab".to_vec()
+    assert cut("aaa", "aa", Look { nth: 2, ..PART }, b)? == b"2".to_vec()
+}
+
+test "replacing" {
+    assert swap("banana", "a", PART)? == b"b-nana".to_vec() && swap("banana", "a", EVERY)? == b"b-n-n-".to_vec()
+    assert swap("banana", "an", Look { nth: 2, ..EVERY })? == b"ban-a".to_vec()
+    assert swap("banana", "", EVERY)? == b"-b-a-n-a-n-a".to_vec() && swap("é", "", EVERY)? == b"-\xc3\xa9".to_vec()
+    assert swap("", "*", EVERY)? == b"-".to_vec() && swap("ab", "*", EVERY)? == b"-".to_vec()
+    assert swap("aab", "a#", Look { longest: true })? == b"-b".to_vec()
+    assert swap("aab", "a*", Look { at_end: true, at_start: true, longest: true })? == b"-".to_vec()
+    assert swap("xaab", "a*", Look { at_end: true, at_start: true, longest: true })? == b"xaab".to_vec()
+    assert swap("ab", "(#e)", PART)? == b"ab-".to_vec() && swap("ab", "(#s)", EVERY)? == b"-ab".to_vec()
+}
+
+test "groups in each match" {
+    let o = options([.ExtendedGlob])
+    let p = prog("(#b)(?)=(?)", o)?
+    let m = Matcher.new()
+    let hits = m.find(p, "é=1,b=2", EVERY, env(o))
+    assert p.sets_match() && hits.len() == 2
+    assert hits[0] == Hit { from: 0, to: 4, chars: 0, groups: [.Some(Span { from: 0, to: 2 }), .Some(Span { from: 3, to: 4 })] }
+    assert hits[1].from == 5 && hits[1].chars == 4 && hits[1].groups[1] == .Some(Span { from: 7, to: 8 })
+    // The shortest match has groups of its own.
+    let q = prog("(#b)a(*)b", o)?
+    assert m.find(q, "aXbXb", Look {}, env(o))[0].groups == [.Some(Span { from: 1, to: 2 })]
+}
+
+test "arrays" {
+    let o = options([.ExtendedGlob])
+    let none: Vec<u8> = []
+    let words = [b"foo".to_vec(), b"bar".to_vec(), none.clone(), b"baz".to_vec()]
+    let p = prog("b*", o)?
+    let all = Look { whole: true }
+    assert cut_each(p, words, all, Want {}, env(o)) == [b"foo".to_vec(), none.clone()]
+    assert cut_each(p, words, all, Want { matched: true }, env(o)) == [b"bar".to_vec(), b"baz".to_vec()]
+    assert cut_each(prog("?", o)?, words, Look {}, Want {}, env(o)) == [b"oo".to_vec(), b"ar".to_vec(), none.clone(), b"az".to_vec()]
+}
+
+test "zsh gets these wrong too" {
+    // It gives the start of the text for a match that only its end allows.
+    assert swap("ab", "(#e)", Look { anywhere: true })? == b"ab-".to_vec()
+    // After looking for a shorter match, `(#e)` never matched again.
+    assert cut("ababBBa", "a?#(#e)", Look { anywhere: true, nth: 3 }, Want { end: true })? == b"8".to_vec()
+}
+
+test "looking in long texts" {
+    let long: Vec<u8> = []
+    for _ in 0..20000u64 { long.push_bytes(b"abcdefg/") }
+    assert cut(long, "*/", Look {}, Want { end: true })? == b"9".to_vec()
+    assert cut(long, "*z", Look { anywhere: true }, Want { length: true })? == b"0".to_vec()
+    assert cut(long, "(a|b|[^b])#/", Look { anywhere: true }, Want { matched: true })? == b"abcdefg/".to_vec()
+    let m = Matcher.new()
+    let hits = m.find(prog("/", options([]))?, long, EVERY, env(options([])))
+    assert hits.len() == 20000
+}

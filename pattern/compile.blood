@@ -266,6 +266,8 @@ pub struct Prog {
     pub groups: u64 = 0
     /// Whether `Matcher.run` wants the path that comes before a file name.
     pub needs_path: bool = false
+    /// Whether text is made of characters, whatever `(#U)` says.
+    pub utf8: bool = false
     /// Something to warn about, though the pattern works.
     pub warning: Option<Vec<u8>> = .None
 }
@@ -308,7 +310,7 @@ pub fn compile_file_part(exp: [u8], mut at: u64, r: Rules, mode: Mode, mut flags
 
 priv fn compile_part(exp: [u8], mut at: u64, r: Rules, mode: Mode, mut flags: Flags) -> Prog fails { BadPattern } {
     if mode.lower_matches_upper { flags.case = .LowerMatchesUpper }
-    let begin = Prog { kind: .Any, nodes: [], start: flags, flags }
+    let begin = Prog { kind: .Any, nodes: [], start: flags, flags, utf8: r.utf8 }
     if mode.anything { return begin }
     if !is_loose(flags) && !flags.groups && !flags.whole {
         if at < exp.len() && exp[at] == base.tok.NULARG { at += 1 }
