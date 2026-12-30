@@ -1,0 +1,160 @@
+/// Draws editor states and prints the bytes for each, with a 0x1e before every state but the first.
+/// For `tests/compare_screen.py`, which describes the file it takes after the name of a terminal.
+namespace screencheck
+
+priv fn unhex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if s != "-" { let _ = out.push_hex_decoded(s) ?? 0 }
+    out
+}
+
+/// Real bytes to one number per character.
+priv fn chars(raw: [u8], utf8: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let d = prompt.Decoder.new(utf8)
+        let end = i
+        let step = prompt.Step.More
+        while step == .More && end < raw.len() {
+            step = d.feed(raw[end])
+            end = end + 1
+        }
+        if step is .Char(c) {
+            out.push(c)
+            i = end
+        } else {
+            out.push(screen.BAD_BYTE + raw[i].to_u32())
+            i = i + 1
+        }
+    }
+    out
+}
+
+priv fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+priv fn span(s: str) -> Option<screen.Span> {
+    if s == "-" { return .None }
+    let parts = s.split(",")
+    .Some(screen.Span { start: number(parts[0]), end: number(parts[1]) })
+}
+
+priv struct Job {
+    s: screen.Screen,
+    caps: term.Caps,
+    look: prompt.Terminal,
+    palette: screen.Palette,
+    left: Vec<u8>,
+    right: Vec<u8>,
+    set: Vec<str>,
+}
+
+priv fn Job.expand(mut j: Job) {
+    let o = base.Options.new(.Zsh)
+    o.set(.SingleLineZle, j.set[2] == "1")
+    let shown = prompt.Look {}
+    let (left, left_end) = prompt.expand_marked(j.left, j.look, o, mut shown) { a => answer(a, j.caps) }
+    let (right, right_end) = prompt.expand_marked(j.right, j.look, o, mut shown) { a => answer(a, j.caps) }
+    j.s.set_prompts(left, left_end, right, right_end)
+}
+
+priv fn answer(a: prompt.Ask, caps: term.Caps) -> prompt.Answer {
+    if a is .SetColor { index, foreground } { return .Text(base.tok.metafy(caps.color(index, foreground))) }
+    .None
+}
+
+/// `F CURSOR BEFORE LINE AFTER STATUS SELECTION HIGHLIGHT...`
+priv fn Job.draw(mut j: Job, words: Vec<str>, finish: bool) {
+    let utf8 = j.look.utf8
+    let line = chars(unhex(words[3]), utf8)
+    let before = chars(unhex(words[2]), utf8)
+    let after = chars(unhex(words[4]), utf8)
+    let status = chars(unhex(words[5]), utf8)
+    let highlights: Vec<screen.Highlight> = []
+    for i in 7..words.len() { highlights.push(screen.Highlight.read(base.tok.metafy(unhex(words[i])), j.look)) }
+    let f = screen.Frame {
+        line, cursor: number(words[1]), before, after,
+        status: if finish || words[5] == "-" { .None } else { .Some(status) },
+        spots: screen.Spots { selection: span(words[6]) }, highlights,
+        columns: number(j.set[0]), lines: number(j.set[1]), single_line: j.set[2] == "1", combining: j.set[3] == "1",
+        transient_right: j.set[4] == "1", right_indent: number(j.set[5]).to_i64(), expands_tabs: false, post_edit: false,
+    }
+    if j.s.needs_prompt() { j.expand() }
+    if finish { j.s.finish(j.caps, j.look, j.palette, f, []) } else {
+        let _ = j.s.refresh(j.caps, j.look, j.palette, f)
+    }
+}
+
+priv fn terminal(c: term.Caps, columns: u64, utf8: bool) -> prompt.Terminal {
+    let t = prompt.Terminal.dumb(columns, utf8)
+    if !c.usable { return t }
+    t.colors = if c.colors < 0 { .None } else { .Some(c.colors.to_u32()) }
+    t.sets_fg = c.has(.FgColor)
+    t.sets_bg = c.has(.BgColor)
+    c.put(mut t.bold, .Bold)
+    c.put(mut t.standout, .Standout)
+    c.put(mut t.standout_end, .StandoutEnd)
+    c.put(mut t.underline, .Underline)
+    c.put(mut t.underline_end, .UnderlineEnd)
+    c.put(mut t.plain, .AllOff)
+    c.put(mut t.clear_to_end, .ClearEol)
+    t
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, bzsys.Posix } {
+        let args = std.os.args()
+        let info = term.load(std.bytes.of_str(args[0]), term.Places {})
+        let caps = if info is .Some(i) { term.Caps.of(i) } else { term.Caps.none() }
+        let lines = std.sys.Fs.read_text(args[1])?.lines()
+        let set = lines[0].split(" ")
+        let look = terminal(caps, number(set[0]), set[6] == "1")
+        let words = [base.tok.metafy(unhex(w)) for w in lines[1].split(" ")]
+        let palette = screen.Palette.read(words, mut look)
+        let j = Job {
+            s: screen.Screen.new(), caps, look, palette, left: base.tok.metafy(unhex(lines[2])),
+            right: base.tok.metafy(unhex(lines[3])), set,
+        }
+        j.expand()
+        let blank = "F 0 - - - - -".split(" ")
+        j.draw(blank, false)
+        for i in 4..lines.len() {
+            j.s.out.push(0x1e)
+            let w = lines[i].split(" ")
+            match w[0] {
+                "I" => {
+                    j.draw(w, true)
+                    j.draw(w, false)
+                }
+                "R" => {
+                    j.s.redisplay(j.caps, j.look)
+                    j.draw(w, false)
+                }
+                "C" => {
+                    j.s.clear(j.caps, j.look)
+                    j.expand()
+                    j.draw(w, false)
+                }
+                "L" => {
+                    j.s.clear_list = true
+                    if w[5] == "-" { j.s.list_place = .Below }
+                    j.draw(w, false)
+                }
+                "F" => j.draw(w, false),
+                _ => {
+                    // `W80`: the window got this wide. zsh draws right away, without the status line.
+                    j.set[0] = w[0][1..].clone()
+                    j.s.reset = true
+                    j.s.resized = true
+                    j.expand()
+                    j.s.redisplay(j.caps, j.look)
+                    let plain = w.clone()
+                    plain[5] = "-"
+                    j.draw(plain, false)
+                    j.draw(w, false)
+                }
+            }
+        }
+        std.sys.Stdio.write_out(j.s.out)?
+    }
+}

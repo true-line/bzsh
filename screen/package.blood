@@ -1,0 +1,9 @@
+/// Draws the line editor: works out what the screen should show, and the shortest way there.
+Package {
+    name: "screen"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "base" }, Dep { name: "format" }, Dep { name: "prompt" }, Dep { name: "term" }]
+    test_deps: [Dep { name: "vt", source: .Blood }]
+}
