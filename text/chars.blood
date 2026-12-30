@@ -3,7 +3,7 @@
 namespace text
 
 /// What these helpers need to know about the shell besides its options. Build it again when `$IFS`
-/// or the `multibyte` option changes.
+/// or the locale changes.
 pub struct Env {
     pub classes: base.tok.Classes
     /// `$IFS`, metafied, or its default while it is unset.
@@ -12,7 +12,8 @@ pub struct Env {
     priv wide_ifs: Vec<u32>
     /// The first of `$histchars`.
     pub bang: u8
-    /// Off in a locale such as `C`, where only ASCII is text.
+    /// Off in a locale such as `C`, where only ASCII is text. This is the locale alone: the
+    /// `multibyte` option is read from the options, and `visible` and `quote_value` ignore it.
     pub utf8: bool
 }
 
