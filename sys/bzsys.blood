@@ -60,6 +60,7 @@ pub extern service Posix {
     fn tty_restore(tty: i32, buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_restore";
     fn tty_edit(tty: i32, saved: [u8], flow: i32, mut out: [i32]) -> i32 fails { std.os.Errno } = "bzsys_tty_edit";
     fn wait_any(fds: [i32], mut found: [i32], ms: i64) -> i32 fails { std.os.Errno } = "bzsys_wait_any";
+    fn share(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_share";
     fn make_blocking(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_make_blocking";
     fn tty_raw(tty: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_raw";
     fn local_now(mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_local_now";
@@ -399,6 +400,9 @@ pub fn dup2(from: i32, to: i32) needs { Posix } fails { std.os.Errno } {
 
 /// Copies `fd` to a close-on-exec descriptor numbered 10 or higher, to restore it later.
 pub fn dup_high(fd: i32) -> i32 needs { Posix } fails { std.os.Errno } { Posix.dup_high(fd)? }
+
+/// Lets the programs we start see a descriptor that would close.
+pub fn share(fd: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.share(fd)? }
 
 pub fn close(fd: i32) needs { Posix } fails { std.os.Errno } {
     let _ = Posix.close(fd)?

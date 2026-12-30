@@ -89,11 +89,17 @@ pub fn Shell.make_pattern(sh: Shell, mut s: Vec<u8>) {
 pub fn Shell.compile(mut sh: Shell, text: [u8]) -> Option<pattern.Prog> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let rules = pattern.Rules.new(sh.options, sh.off_patterns, sh.utf8())
     sh.refresh_env()
+    if sh.patterns.take(text, rules) is .Some(known) { return .Some(move known) }
     try { .Some(pattern.compile(text, rules, .{})?) } catch { pattern.BadPattern { .. } => {
         let plain = base.tok.untokenize(text)
         sh.fail_with(joined("bad pattern: ", plain))
         .None
     } }
+}
+
+/// Keeps a pattern that `compile` gave for `text`, for the next time.
+fn Shell.keep(mut sh: Shell, text: [u8], move prog: pattern.Prog) {
+    sh.patterns.put(text, pattern.Rules.new(sh.options, pattern.Disabled.new(), sh.utf8()), move prog)
 }
 
 /// Whether metafied `text` matches. Sets `$match` and `$MATCH` if the pattern asks for it.
@@ -135,6 +141,7 @@ priv fn expand_elements(mut sh: Shell, words: Vec<Vec<u8>>) -> Option<Vec<Vec<u8
 }
 
 priv fn expand_as(mut sh: Shell, words: Vec<Vec<u8>>, mode: Mode) -> Option<Vec<Vec<u8>>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if words.len() == 0 { return .Some([]) }
     let out = Vec.with_capacity<Vec<u8>>(words.len())
     let tally = glob.Tally {}
     for w in words {
@@ -154,9 +161,24 @@ priv fn expand_as(mut sh: Shell, words: Vec<Vec<u8>>, mode: Mode) -> Option<Vec<
 /// Expands one word to one word and leaves its tokens, for patterns. (`singsub`)
 pub fn Shell.expand_single(mut sh: Shell, word: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !base.tok.has_token(word) { return .Some(word.to_vec()) }
+    if is_fixed(word) {
+        let same = word.to_vec()
+        drop_nulls(mut same)
+        return .Some(same)
+    }
     let found = Found {}
     let .Some(list) = expand_list(mut sh, [word.to_vec()], Mode { single: true }, mut found) else { return .None }
     .Some(list.pop() ?? [])
+}
+
+/// Whether there is nothing to expand, though there may be quotes and wildcards.
+priv fn is_fixed(w: [u8]) -> bool {
+    for c in w {
+        if c < base.tok.POUND || c > base.tok.NULARG { continue }
+        if c == base.tok.STRING || c == base.tok.QSTRING || c == base.tok.TICK || c == base.tok.QTICK || c == base.tok.TILDE
+            || c == base.tok.EQUALS || c == base.tok.INANG || c == base.tok.OUTANG_PROC || c == base.tok.INBRACE { return false }
+    }
+    true
 }
 
 /// The same as plain text, as for `x=word`.
@@ -230,16 +252,18 @@ priv fn expand_node(mut sh: Shell, move s: Vec<u8>, at: u64, mode: Mode, mut fou
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out: Vec<Vec<u8>> = []
     let i = at
-    for k in at..s.len() {
-        let c = s[k]
-        if (c == base.tok.INANG || c == base.tok.OUTANG_PROC || (k == 0 && c == base.tok.EQUALS))
-            && k + 1 < s.len() && s[k + 1] == base.tok.INPAR {
-            sh.unported("process substitution")
-            return .None
-        }
-    }
     while i < s.len() {
         let c = s[i]
+        if (c == base.tok.INANG || c == base.tok.OUTANG_PROC || (i == 0 && c == base.tok.EQUALS))
+            && i + 1 < s.len() && s[i + 1] == base.tok.INPAR {
+            let .Some((name, end)) = substitute_process(mut sh, s, i) else { return .None }
+            let whole = s[..i].to_vec()
+            whole.push_bytes(name)
+            i = whole.len()
+            whole.push_bytes(s[end..])
+            s = move whole
+            continue
+        }
         let quoted = c == base.tok.QSTRING || c == base.tok.QTICK
         if c == base.tok.STRING || c == base.tok.QSTRING {
             let next: u8 = if i + 1 < s.len() { s[i + 1] } else { 0 }
@@ -280,6 +304,17 @@ priv fn expand_node(mut sh: Shell, move s: Vec<u8>, at: u64, mode: Mode, mut fou
             if next != base.tok.INPAR {
                 let m = mode
                 if mode.split || (sh.options.is_on(.ShWordSplit) && !mode.no_split_params) { m.split_params = true }
+                if !m.split_params && plain_param(sh, s, i) is .Some((value, end)) {
+                    // Nothing but `$name` or `${name}`, which is most of them.
+                    found.list = false
+                    let all = Vec.with_capacity<u8>(i + value.len() + s.len() - end)
+                    all.push_bytes(s[..i])
+                    all.push_bytes(value)
+                    all.push_bytes(s[end..])
+                    i += value.len()
+                    s = move all
+                    continue
+                }
                 let .Some(step) = expand_param(mut sh, s, i, quoted, m, mut found) else { return .None }
                 let Step { words, resume, again } = move step
                 if again {
@@ -343,6 +378,30 @@ priv fn expand_node(mut sh: Shell, move s: Vec<u8>, at: u64, mode: Mode, mut fou
     }
     out.push(move s)
     .Some(out)
+}
+
+/// The text of the parameter whose `$` is at `at`, and where what follows it begins. `.None` if
+/// there is more to do than copying the text of a string or number that isn't empty.
+priv fn plain_param(sh: Shell, s: [u8], at: u64) -> Option<(Vec<u8>, u64)> {
+    let braces = at + 1 < s.len() && s[at + 1] == base.tok.INBRACE
+    let from = if braces { at + 2 } else { at + 1 }
+    let to = name_end(s, from)
+    if to == from || is_digit(s[from]) || sh.options.is_on(.GlobSubst) { return .None }
+    let end = to
+    if braces {
+        if to == s.len() || s[to] != base.tok.OUTBRACE { return .None }
+        end += 1
+    } else if to < s.len() && (s[to] == ':' || is_open(s[to])) { return .None }
+    if s[from..to] == b"argv" { return .None }
+    let .Some(p) = sh.params.get(s[from..to]) else { return .None }
+    if p.attrs.pad != .None || p.attrs.case != .Asis { return .None }
+    let text: Vec<u8> = match p.data {
+        .Scalar { text: own } => own.clone(),
+        .Int { value } => int_text(value, p.attrs.base, .{}),
+        _ => { return .None },
+    }
+    if text.len() == 0 { return .None }
+    .Some((move text, end))
 }
 
 /// Where the bracket opened at `at` is closed.
@@ -519,7 +578,7 @@ priv fn tilde_at(mut sh: Shell, mut w: Vec<u8>, at: u64, assign: bool) -> bool n
         if !sh.options.is_on(.Equals) || end == w.len() || w[end] == base.tok.INPAR { return true }
         while end < w.len() && w[end] != base.tok.INPAR && !(assign && w[end] == ':') { end += 1 }
         let name = as_number(w[at + 1..end])
-        for path in move candidates(sh, name, false) {
+        for path in move candidates(sh, name, false, .None) {
             if runs(path) { put(mut w, at, end, path); return true }
         }
         if sh.options.is_on(.Nomatch) { sh.fail_with(joined(name, " not found")); return false }

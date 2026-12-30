@@ -1,0 +1,32 @@
+namespace pattern
+
+test "keeping compiled patterns" {
+    let plain = Rules.new(options([]), Disabled.new(), true)
+    let more = Rules.new(options([.ExtendedGlob]), Disabled.new(), true)
+    let c = Cache.new()
+    assert c.take("a*", plain) is .None
+    let o = options([])
+    c.put("a*", plain, prog("a*", o)?)
+    // The same text means something else under other rules.
+    assert c.take("a*", more) is .None && c.take("b*", plain) is .None
+    let .Some(p) = c.take("a*", plain) else { fail BadPattern {} }
+    assert p.matches("abc", env(o)) && !p.matches("bc", env(o))
+    assert c.take("a*", plain) is .None
+    c.put("a*", plain, move p)
+    assert c.take("a*", plain) is .Some(_)
+    // Different patterns share a place only by chance.
+    let places: Vec<u64> = []
+    for x in ["a", "b", ".*", "*.c", "*a", "x*", "?", "foo", "bar"] {
+        let i = slot(x)
+        if !places.contains(i) { places.push(i) }
+    }
+    assert places.len() >= 7
+}
+
+test "sets of ASCII characters" {
+    for (from, to) in [(0u32, 200u32), (60, 70), (63, 63), (64, 64), (97, 122), (127, 300), (128, 300), (70, 60)] {
+        let s = Set.new()
+        s.add(.Range { from, to })
+        for i in 0..128u32 { assert ((s.ascii[(i / 64).to_u64()] >> (i % 64).to_u64()) & 1 == 1) == (from <= i && i <= to) }
+    }
+}

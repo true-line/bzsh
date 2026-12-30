@@ -76,6 +76,7 @@ fn Shell.computed(sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Posix, bz
     if name == b"LINENO" { return .Some(.Int { value: sh.line.to_i64() }) }
     if name == b"HISTCMD" { return .Some(.Int { value: sh.history.current() }) }
     if name == b"ZSH_SUBSHELL" { return .Some(.Int { value: sh.subshell.to_i64() }) }
+    if name == b"terminfo" || name == b"termcap" { return .Some(terminal_table(sh, name == b"termcap")) }
     if name == b"pipestatus" { return .Some(.Array { items: [int_text(n.to_i64(), 0, .{}) for n in sh.pipe_status] }) }
     .None
 }
@@ -141,9 +142,10 @@ priv fn fetch(mut sh: Shell, s: [u8], mut at: u64, brackets: i32, want: Want, qu
         // With a subscript only one key may be wanted; `get_index` sees to that.
         if p.attrs.live && !(p.data is .Hash { .. } && brackets > 0 && at < s.len() && is_open(s[at])) { sh.freshen(name) }
     } else if sh.computed(name) is .Some(d) {
-        is_list = d is .Array { .. }
+        is_list = d is .Array { .. } | .Hash { .. }
         v.own = .Some(move d)
         v.attrs.special = true
+        if name == b"terminfo" || name == b"termcap" { v.attrs.hide = true; v.attrs.hide_value = true }
         v.attrs.readonly = true
     } else { return .None }
     if is_list {
@@ -178,9 +180,15 @@ priv fn is_array(sh: Shell, v: Lookup) -> bool {
 /// Works out the subscript whose `[` is at `at`, and moves past it. False after an error.
 priv fn get_index(mut sh: Shell, s: [u8], mut at: u64, mut v: Lookup, quoted: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let inside = s[at + 1..]
-    let .Some(sub) = syntax.subscript(inside, quoted, ']', sh.names, sh.options) else {
-        sh.fail_with("invalid subscript")
-        return false
+    let plain: u64 = 0
+    while plain < inside.len() && is_name(inside[plain]) { plain += 1 }
+    let sub = syntax.Subscript { text: [], used: plain }
+    if plain > 0 && plain < inside.len() && (inside[plain] == ']' || inside[plain] == base.tok.OUTBRACK) { sub.text = inside[..plain].to_vec() } else {
+        let .Some(got) = syntax.subscript(inside, quoted, ']', sh.names, sh.options) else {
+            sh.fail_with("invalid subscript")
+            return false
+        }
+        sub = move got
     }
     at = at + 1 + sub.used + 1
     let w: Vec<u8> = []

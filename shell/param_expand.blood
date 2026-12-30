@@ -811,7 +811,7 @@ priv fn match_value(mut sh: Shell, body: [u8], colon: bool, f: Flags, mut w: Wor
         new = .Some(if i + 1 < body.len() { body[i + 1..].to_vec() } else { [] })
     } else { exp = body[i..].to_vec() }
     // `parse_subst_string`: in double quotes the pattern is still a pattern.
-    exp = syntax.mark_word(exp, sh.names, sh.options, sh.line.to_u64()) catch { syntax.SyntaxError { .. } => {
+    if !is_marked(exp) { exp = syntax.mark_word(exp, sh.names, sh.options, sh.line.to_u64()) catch { syntax.SyntaxError { .. } => {
         if f.report {
             sh.fail_with(std.bytes.of_str("parse error in $${...%${std.text.from_utf8_lossy([op])}...} substitution"))
             return false
@@ -819,7 +819,7 @@ priv fn match_value(mut sh: Shell, body: [u8], colon: bool, f: Flags, mut w: Wor
         let plain = exp.clone()
         sh.make_pattern(mut plain)
         plain
-    } }
+    } } }
     let .Some(ready) = sh.expand_single(exp) else { return false }
     let extended = sh.options.is_on(.ExtendedGlob)
     if f.extended { sh.options.set(.ExtendedGlob, true) }
@@ -837,6 +837,7 @@ priv fn match_value(mut sh: Shell, body: [u8], colon: bool, f: Flags, mut w: Wor
         if w.list != 0 {
             for k in 0..w.items.len() { if !replace_in(mut sh, mut m, p, mut w.items[k], look, n, fixed) { return false } }
         } else if !replace_in(mut sh, mut m, p, mut w.text, look, n, fixed) { return false }
+        if !f.extended { sh.keep(ready, move p) }
         return true
     }
     let want = f.show
@@ -856,6 +857,13 @@ priv fn match_value(mut sh: Shell, body: [u8], colon: bool, f: Flags, mut w: Wor
         if p.sets_match() { for h in hits { sh.set_match(p, raw, h) } }
         w.text = base.tok.metafy(want.show(raw, hits, p.utf8))
     }
+    if !f.extended { sh.keep(ready, move p) }
+    true
+}
+
+/// Whether `mark_word` would change nothing, because all that is special is marked.
+priv fn is_marked(s: [u8]) -> bool {
+    for c in s { if !is_name(c) && c != '.' && c != '/' && c != base.tok.STAR && c != base.tok.QUEST { return false } }
     true
 }
 

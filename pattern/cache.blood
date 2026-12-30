@@ -1,0 +1,43 @@
+// Keeps compiled patterns. zsh keeps one in each place of a script that has a constant pattern; here
+// any pattern that comes back is found again by its text.
+namespace pattern
+
+priv const SLOTS: u64 = 64
+/// Longer patterns are not kept, so the cache stays small.
+priv const LONGEST: u64 = 256
+
+pub struct Cache { priv slots: Vec<Kept> = [] }
+
+priv struct Kept {
+    text: Vec<u8>
+    rules: Rules
+    /// `.None` while someone has it.
+    prog: Option<Prog> = .None
+}
+
+pub fn Cache.new() -> Cache { Cache {} }
+
+/// The pattern that `compile(text, r, .{})` gave before, if it was `put` back. It leaves the cache.
+pub fn Cache.take(mut c: Cache, text: [u8], r: Rules) -> Option<Prog> {
+    if c.slots.len() == 0 { return .None }
+    let i = slot(text)
+    if c.slots[i].rules != r || c.slots[i].text != text { return .None }
+    std.mem.replace(mut c.slots[i].prog, .None)
+}
+
+/// Keeps `prog`, which `take` or `compile` gave for `text` and `r`, in place of an older one.
+pub fn Cache.put(mut c: Cache, text: [u8], r: Rules, move prog: Prog) {
+    if text.len() > LONGEST { return }
+    if c.slots.len() == 0 { c.slots = [Kept { text: [], rules: r } for _ in 0..SLOTS] }
+    let i = slot(text)
+    if c.slots[i].rules != r || c.slots[i].text != text { c.slots[i] = Kept { text: text.to_vec(), rules: r } }
+    c.slots[i].prog = .Some(move prog)
+}
+
+@overflow(wrap)
+priv fn slot(text: [u8]) -> u64 {
+    let h: u64 = text.len()
+    // The top bits of the product depend on every byte.
+    for b in text { h = (h ^ b.to_u64()) * 0x9e3779b97f4a7c15 }
+    h >> 58
+}

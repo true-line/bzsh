@@ -279,9 +279,9 @@ test "assignments and the environment" {
         assert text(sh.params, "x") == b"5"
         let declared = try { sh.params.declare("z", .Scalar { text: b"8".to_vec() }, .{ exported: true }, true)?; true } catch { Refused { .. } => false }
         assert declared
-        let env = environment(mut sh, [assign("x", "6"), assign("y", "7")])
+        let env = environment(sh, own_values(mut sh, [assign("x", "6"), assign("y", "7")]))
         assert env == b"z=8\0x=6\0y=7\0"
-        let other = environment(mut sh, [assign("z", "9")])
+        let other = environment(sh, own_values(mut sh, [assign("z", "9")]))
         assert other == b"z=9\0"
         let _ = move sh.close()
     }

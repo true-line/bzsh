@@ -567,6 +567,8 @@ int bzsys_tty_edit(int tty, const uint8_t *buf, size_t len, int flow, int *out, 
     return set_attrs(tty, &t);
 }
 
+int bzsys_share(int fd) { return fcntl(fd, F_SETFD, 0); }
+
 int bzsys_make_blocking(int fd) {
     int flags = fcntl(fd, F_GETFL);
     return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);

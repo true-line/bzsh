@@ -154,6 +154,12 @@ priv fn forget_function(mut sh: Shell, name: [u8]) -> bool {
 priv fn run_function_def(mut sh: Shell, def: base.ast.Function, redirects: Vec<base.ast.Redirect>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if def.names.len() == 0 {
         let .Some(args) = expand_words(mut sh, def.args, false) else { sh.status = 1; return }
+        if sh.traces() {
+            sh.trace_start()
+            sh.trace_quoted(b"(anon)")
+            for a in args { sh.trace_text(b" "); sh.trace_quoted(a) }
+            sh.trace_end(2)
+        }
         let body = Shared.new(def.clone())
         let f = FuncEntry { body: 0, redirects: [], traced_local: def.traced, file: sh.file.clone(), sticky: sh.sticky.clone() }
         call(mut sh, b"(anon)", move args, body, f)

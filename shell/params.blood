@@ -333,17 +333,17 @@ pub fn Params.set_scalar(mut p: Params, name: [u8], move text: Vec<u8>) fails { 
     if q[i].attrs.pad != .None && q[i].attrs.width == 0 { q[i].attrs.width = text.len().to_u32() }
     q[i].data = .Scalar { text: move text }
     q[i].is_set = true
-    p.follow(name)
+    if q[i].tied is .Some(_) { p.follow(name) }
 }
 
 pub fn Params.set_int(mut p: Params, name: [u8], value: i64) fails { Refused } {
-    p.set_number(name, .Int { value }, 0, .{}, -1, false)?
+    let _ = p.set_number(name, .Int { value }, 0, .{}, -1, false)?
 }
 
 /// Sets a number, keeping the type of a parameter that holds one value. `radix` and `style` are how
 /// arithmetic asked for its result to look, `last_base` is that of its last constant, and `as_text`
 /// makes a new parameter a scalar. (C: `setnparam`)
-pub fn Params.set_number(mut p: Params, name: [u8], n: math.Number, radix: i32, style: IntStyle, last_base: i32, as_text: bool) fails { Refused } {
+pub fn Params.set_number(mut p: Params, name: [u8], n: math.Number, radix: i32, style: IntStyle, last_base: i32, as_text: bool) -> math.Kind fails { Refused } {
     let fresh: Data = match n {
         .Int { value } => .Int { value },
         .Float { value } => .Float { value, exp: false },
@@ -353,7 +353,7 @@ pub fn Params.set_number(mut p: Params, name: [u8], n: math.Number, radix: i32, 
     let .Some(i) = p.table.index_of_slice_opt(name) else {
         if as_text { p.declare(name, .Scalar { text: number_text(n, radix, style) }, Attrs {}, true)? }
         else { p.declare(name, move fresh, Attrs { base: if whole { kept } else { 0 } }, true)? }
-        return
+        return if as_text { .Other } else if whole { .Integer } else { .Float }
     }
     p.check(name, p.table.values_view()[i])?
     let q = p.table.values_view_mut()
@@ -365,7 +365,13 @@ pub fn Params.set_number(mut p: Params, name: [u8], n: math.Number, radix: i32, 
     }
     if q[i].data is .Int { .. } && q[i].attrs.base == 0 && last_base > 0 { q[i].attrs.base = last_base }
     q[i].is_set = true
-    p.follow(name)
+    let kind: math.Kind = match q[i].data {
+        .Int { .. } => .Integer,
+        .Float { .. } => .Float,
+        _ => .Other,
+    }
+    if q[i].tied is .Some(_) { p.follow(name) }
+    kind
 }
 
 /// How a result of arithmetic is written. A `radix` of 0 means it didn't ask for one.
@@ -518,7 +524,7 @@ pub fn Params.set_array(mut p: Params, name: [u8], move items: Vec<Vec<u8>>) fai
         q[i].data = .Array { items: move items }
     }
     q[i].is_set = true
-    p.follow(name)
+    if q[i].tied is .Some(_) { p.follow(name) }
 }
 
 /// Removes a value. A local stays behind as unset, so the outer one does not show through.

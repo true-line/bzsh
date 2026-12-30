@@ -34,6 +34,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     if read_command_line(mut sh, typed) is .Some(start) {
         if start.stdin && arg0.len() > 0 { sh.name = arg0.clone() }
         if sh.arg0.len() == 0 { sh.arg0 = move arg0 }
+        default_prompts(mut sh, start.command is .None && start.script is .None && sh.options.is_on(.Interactive))
         run_start(mut sh, start)
         sh.run_exit_trap()
     }
@@ -68,8 +69,19 @@ priv fn import(mut sh: Shell, entry: [u8]) needs { bzsys.Posix, bzsys.Files, bzs
             attrs.exported = true
             sh.params.set_attrs(name, attrs)
         }
+        share_name(mut sh, name)
     } catch {
         Refused { message } => { sh.warn(message) },
+    }
+}
+
+/// What prompts are unless the environment or a script says otherwise.
+priv fn default_prompts(mut sh: Shell, interactive: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let other = sh.options.emulation == .Sh || sh.options.emulation == .Ksh
+    let first = if !interactive { "" } else if !other { "%m%# " } else if bzsys.user() == 0 { "# " } else { "$$ " }
+    let second = if !interactive { "" } else if other { "> " } else { "%_> " }
+    for (name, value) in [("PS1", first), ("PS2", second), ("PS3", "?# "), ("PS4", if other { "+ " } else { "+%N:%i> " }), ("SPROMPT", "zsh: correct '%R' to '%r' [nyae]? ")] {
+        if sh.params.get(name) is .None { sh.assign(std.bytes.of_str(name), std.bytes.of_str(value)) }
     }
 }
 
@@ -177,6 +189,17 @@ priv fn write_out(mut sh: Shell, text: [u8]) -> i32 needs { bzsys.Posix, bzsys.F
     } }
 }
 
+/// A script is looked for in `$path` too, with `pathscript`.
+priv fn read_script(mut sh: Shell, mut path: Vec<u8>) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let first: Option<Vec<u8>> = try { .Some(read_file(path)?) } catch { std.os.Errno { code } => { if !sh.options.is_on(.PathScript) { fail std.os.Errno { code } }; .None } }
+    if first is .Some(text) { return text.clone() }
+    for place in candidates(sh, path, false, .None) {
+        let found: Option<Vec<u8>> = try { .Some(read_file(place)?) } catch { std.os.Errno { .. } => .None }
+        if found is .Some(text) { path = place.clone(); return text.clone() }
+    }
+    fail std.os.Errno { code: std.os.ENOENT }
+}
+
 priv fn run_start(mut sh: Shell, start: Start) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let interactive = start.command is .None && start.script is .None && bzsys.is_tty(0) && bzsys.is_tty(2)
     if interactive || (sh.options.is_on(.Interactive) && start.command is .None && start.script is .None && bzsys.is_tty(0)) {
@@ -189,9 +212,13 @@ priv fn run_start(mut sh: Shell, start: Start) needs { bzsys.Posix, bzsys.Files,
         run_text(mut sh, text, true)
         return
     }
-    if start.script is .Some(path) {
-        let text = read_file(path) catch { std.os.Errno { .. } => {
+    if start.script is .Some(given) {
+        let path = given.clone()
+        let text = read_script(mut sh, mut path) catch { std.os.Errno { .. } => {
+            // This message starts with the program's own path.
+            let shown = std.mem.replace(mut sh.name, sh.arg0.clone())
             sh.warn(joined("can't open input file: ", path))
+            sh.name = move shown
             sh.status = 127
             return
         } }
@@ -271,7 +298,7 @@ priv fn run_input(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } 
             syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return },
         }
         match e {
-            .Program { program } => { if sh.options.is_on(.Exec) { sh.run(program, false) } },
+            .Program { program } => { if sh.options.is_on(.Exec) { sh.run(program, false) }; if sh.failed && sh.options.is_on(.ContinueOnError) { sh.failed = false } },
             .Blank => {},
             .End | .More { .. } => {
                 if ended { return }
@@ -352,7 +379,7 @@ priv fn run_source(mut sh: Shell, command: [u8], args: [Vec<u8>]) needs { bzsys.
     let error: i32 = std.os.ENOENT
     let places: Vec<Vec<u8>> = []
     if has_slash || command == b"source" { places.push(path.clone()) }
-    if !has_slash { for c in move candidates(sh, path, false) { places.push(move c) } }
+    if !has_slash { for c in move candidates(sh, path, false, .None) { places.push(move c) } }
     for place in places {
         if text is .None {
             text = try { .Some(read_file(place)?) } catch { std.os.Errno { code } => {
@@ -366,6 +393,7 @@ priv fn run_source(mut sh: Shell, command: [u8], args: [Vec<u8>]) needs { bzsys.
         m.push_bytes(path)
         sh.warn_from(command, m)
         sh.status = 127
+        if sh.options.is_on(.PosixBuiltins) { sh.failed = true }
         return
     }
     let name = std.mem.replace(mut sh.name, path.clone())

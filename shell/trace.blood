@@ -1,0 +1,212 @@
+// `set -x`, and `select`. Ported from zsh 5.9 `Src/exec.c`, `Src/cond.c`, `Src/utils.c`
+// (`printprompt4`) and `Src/loop.c` (`execselect`). See LICENSE-zsh.
+namespace shell
+
+// A traced line is put together in `sh.trace` and written in one go.
+
+@inline
+fn Shell.traces(sh: Shell) -> bool { sh.options.is_on(.Xtrace) }
+
+/// Starts a line with `$PS4`, unless there is one already. (C: `printprompt4`)
+fn Shell.trace_start(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.trace.len() > 0 { return }
+    let text = match sh.params.get("PS4") { .Some(p) => p.text(), .None => [] }
+    sh.options.set(.Xtrace, false)
+    let line = sh.expand_prompt(text)
+    sh.options.set(.Xtrace, true)
+    // Even an empty prompt counts as a start.
+    sh.trace = if line.len() > 0 { line } else { b"\0".to_vec() }
+}
+
+fn Shell.trace_text(mut sh: Shell, text: [u8]) {
+    if sh.trace.len() == 1 && sh.trace[0] == 0 { sh.trace.clear() }
+    sh.trace.push_bytes(text)
+}
+
+fn Shell.trace_quoted(mut sh: Shell, word: [u8]) {
+    let q = sh.quoted(word)
+    sh.trace_text(q)
+}
+
+/// A whole line of plain text.
+fn Shell.trace_line(mut sh: Shell, text: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.trace_start()
+    sh.trace_text(base.tok.unmetafy(text))
+    sh.trace_end(2)
+}
+
+/// Writes the line, if there is one.
+fn Shell.trace_end(mut sh: Shell, fd: i32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.trace.len() == 0 { return }
+    sh.trace_text(b"\n")
+    let line = std.mem.take(mut sh.trace)
+    let _ = try { bzsys.write_all(fd, line)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// The words of a command, and then the line is done.
+priv fn trace_words(mut sh: Shell, argv: [Vec<u8>], io: Io) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.trace_start()
+    for i in 0..argv.len() {
+        if i > 0 { sh.trace_text(b" ") }
+        sh.trace_quoted(argv[i])
+    }
+    sh.trace_end(trace_fd(io))
+}
+
+/// Standard error as it was before the command redirected it.
+priv fn trace_fd(io: Io) -> i32 {
+    for s in io.saved { if s.fd == 2 { return s.copy ?? 2 } }
+    2
+}
+
+priv fn trace_assign(mut sh: Shell, name: [u8], append: bool, value: New) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.trace_start()
+    sh.trace_text(base.tok.unmetafy(name))
+    if append { sh.trace_text(b"+") }
+    sh.trace_text(b"=")
+    match value {
+        .Text { text } => { sh.trace_quoted(text) },
+        .Items { items } => {
+            sh.trace_text(b"( ")
+            for t in items { sh.trace_quoted(t); sh.trace_text(b" ") }
+            sh.trace_text(b")")
+        },
+    }
+    sh.trace_text(b" ")
+}
+
+/// A pattern as it could be typed. (C: `quote_tokenized_output`)
+priv fn pattern_text(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        i += 1
+        if c == base.tok.META { if i < s.len() { out.push(s[i] ^ 32) }; i += 1; continue }
+        if c == base.tok.NULARG { continue }
+        if c >= base.tok.POUND && c < base.tok.NULARG { out.push_bytes(base.tok.untokenize([c])); continue }
+        if c == '\t' { out.push_bytes("$$'\\t'"); continue }
+        if c == '\n' { out.push_bytes("$$'\\n'"); continue }
+        if c == '\r' { out.push_bytes("$$'\\r'"); continue }
+        if std.bytes.find_byte(b"\\<>(|)^#~[]*?$ ", 0, 15, c) < 15 || (c == '=' && i == 1) { out.push('\\') }
+        out.push(c)
+    }
+    out
+}
+
+priv fn binary_name(op: base.ast.Binary) -> str {
+    match op {
+        .Before => "<",
+        .After => ">",
+        .NewerThan => "-nt",
+        .OlderThan => "-ot",
+        .SameFile => "-ef",
+        .Eq => "-eq",
+        .Ne => "-ne",
+        .Lt => "-lt",
+        .Gt => "-gt",
+        .Le => "-le",
+        .Ge => "-ge",
+    }
+}
+
+/// Inside a traced `[[ ]]`: ` left op right`.
+priv fn trace_test(mut sh: Shell, left: [u8], op: str, right: [u8]) {
+    sh.trace_text(b" ")
+    sh.trace_quoted(left)
+    sh.trace_text(std.bytes.of_str(" $op "))
+    sh.trace_text(right)
+}
+
+// ---- select ----
+
+/// One line from standard input, without reading past it. `.None` at the end.
+priv fn read_reply() -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<u8> = []
+    while true {
+        let c = read_char(0, false)
+        if c.len() == 0 { return if out.len() > 0 { .Some(out) } else { .None } }
+        if c == b"\n" { return .Some(out) }
+        out.push_bytes(c)
+    }
+    .None
+}
+
+/// Prints the menu from row `start`, as far as it fits. Gives the row to go on with. (C: `selectlist`)
+priv fn show_menu(mut sh: Shell, items: [Vec<u8>], start: u64) -> u64 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let columns: u64 = 80
+    let rows: u64 = 24
+    let size: Option<bzsys.TtySize> = if bzsys.is_tty(2) { try { .Some(bzsys.tty_size(2)?) } catch { std.os.Errno { .. } => .None } } else { .None }
+    if size is .Some(t) { if t.cols > 0 { columns = t.cols.to_u64() }; if t.rows > 2 { rows = t.rows.to_u64() } }
+    if sh.number_of("COLUMNS") is .Some(n) && n > 1 { columns = n.to_u64() }
+    if sh.number_of("LINES") is .Some(n) && n > 2 { rows = n.to_u64() }
+    let longest: u64 = 1
+    for x in items { longest = std.num.max(longest, x.len()) }
+    longest += 1
+    let left = items.len()
+    while left > 0 { left = left / 10; longest += 1 }
+    let across = (columns - 1) / (longest + 3)
+    let width: u64 = 0
+    if across == 0 { across = 1 } else { width = (columns - 1) / across }
+    let deep = (items.len() + across - 1) / across
+    let out: Vec<u8> = []
+    let row = start
+    while row != deep && row - start < rows - 2 {
+        let at = row
+        while at < items.len() {
+            let cell = int_text(at.to_i64() + 1, 0, .{})
+            cell.push_bytes(") ")
+            cell.push_bytes(items[at])
+            for _ in cell.len()..width { cell.push(' ') }
+            out.push_bytes(base.tok.unmetafy(cell))
+            at += deep
+        }
+        out.push('\n')
+        row += 1
+    }
+    let _ = try { bzsys.write_all(2, out)?; true } catch { std.os.Errno { .. } => false }
+    if row < deep { row } else { 0 }
+}
+
+/// A parameter's value if it is a plain number.
+fn Shell.number_of(sh: Shell, name: str) -> Option<i64> {
+    match sh.params.get(name) { .Some(p) => plain_int(p.text()), .None => .None }
+}
+
+priv fn run_select(mut sh: Shell, name: [u8], over: base.ast.Over, body: base.ast.List) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let items: Vec<Vec<u8>> = match over {
+        .Args => sh.args.clone(),
+        .Words { words } => {
+            let .Some(all) = expand_words(mut sh, words, false) else { sh.status = 1; return }
+            all
+        },
+    }
+    if items.len() == 0 { sh.status = 0; return }
+    sh.loops = sh.loops + 1
+    let more = show_menu(mut sh, items, 0)
+    while true {
+        let reply: Vec<u8> = []
+        let ended = false
+        while reply.len() == 0 {
+            let asks = match sh.params.get("PROMPT3") { .Some(p) => p.text(), .None => [] }
+            let line = sh.expand_prompt(asks)
+            let _ = try { bzsys.write_all(2, line)?; true } catch { std.os.Errno { .. } => false }
+            let .Some(got) = read_reply() else { ended = true; break }
+            reply = move got
+            if reply.len() == 0 { more = show_menu(mut sh, items, more) }
+        }
+        if ended {
+            sh.assign(b"REPLY".to_vec(), [])
+            let _ = try { bzsys.write_all(2, b"\n")?; true } catch { std.os.Errno { .. } => false }
+            break
+        }
+        let n: u64 = 0
+        for c in reply { if !is_digit(c) || n > 1000000000 { break }; n = n * 10 + (c - '0').to_u64() }
+        sh.assign(b"REPLY".to_vec(), base.tok.metafy(reply))
+        sh.assign(name, if n > 0 && n <= items.len() { items[n - 1].clone() } else { Vec.new<u8>() })
+        if sh.failed { sh.status = 1; break }
+        run_list(mut sh, body, false)
+        if leaves_loop(mut sh) { break }
+    }
+    sh.loops = sh.loops - 1
+}
