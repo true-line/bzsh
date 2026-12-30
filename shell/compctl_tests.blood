@@ -41,7 +41,7 @@ test "without definitions, commands, parameters and options" {
 
 test "parameters in the subscript of a hash" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-        let script = "typeset -A hsh; hsh=(one 1 only 2); zzint=1 zzple=2"
+        let script = "typeset -A hsh; hsh=(one 1 only 2); zzint=1 zzple=2; export zzout=3"
         assert older_keys(script, [(.Complete, "(( hsh[$$zz|"), (.Menu, ""), (.Menu, ""), (.Menu, "")])? == "(( hsh[$$zz|\n(( hsh[$$zzint|\n(( hsh[$$zzple|\n(( hsh[$$zzint|\n"
     }
 }
