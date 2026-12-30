@@ -1,0 +1,7 @@
+/// What every part of the shell shares: options, token bytes, character classes and the syntax tree.
+Package {
+    name: "base"
+    src: "."
+    caps: []
+    deps: []
+}
