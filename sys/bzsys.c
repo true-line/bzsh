@@ -151,6 +151,8 @@ int bzsys_trap_signal(int signo, int action) {
         return -1;
     }
     uint64_t bit = UINT64_C(1) << signo;
+    /* What the shell caught for itself was not for a trap that is set only now. */
+    if (!(trap_caught & bit)) atomic_fetch_and(&trap_pending, ~bit);
     for (int i = 0; i < NSIGNALS; ++i) {
         if (SIGNALS[i] == signo) ignored_on_entry &= ~(1u << i);
     }

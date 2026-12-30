@@ -1,0 +1,41 @@
+// What an interactive shell does with a signal that would end it.
+namespace shell
+
+/// Whether writing to a pipe that nobody reads fails, instead of ending this process.
+priv fn write_fails() -> bool needs { bzsys.Posix } fails { std.os.Errno } {
+    let p = bzsys.pipe()?
+    bzsys.close(p.r)?
+    let code: i32 = try { bzsys.write_all(p.w, "x")?; 0 } catch { std.os.Errno { code } => code }
+    bzsys.close(p.w)?
+    code == std.os.EPIPE
+}
+
+/// The status of a child that writes to such a pipe as a shell or, with `apart`, as a subshell of one.
+priv fn ending(interactive: bool, apart: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    if bzsys.fork(.Same, .None)? is .Parent { pid } { return wait_for(pid) }
+    bzsys.on_signal(.Pipe, .Default)?
+    let sh = Shell.new("zsh", base.Options.new(.Zsh))
+    sh.options.set(.Interactive, interactive)
+    sh.jobs.tty = .Some(0)
+    sh.catch_broken_pipe()
+    let good = try {
+        if apart && sh.fork(false)? is .Parent { pid } { bzsys.exit_now(wait_for(pid)) }
+        // Setting and removing a trap must not change it, even after a signal came.
+        let first = write_fails()?
+        let at = (bzsys.signal_number("PIPE") ?? 13).to_u64()
+        let fresh = set_trap(mut sh, at, Trap { kind: .Code, ..Trap.none() }) && bzsys.take_traps() == 0
+        let second = write_fails()?
+        drop_trap(mut sh, at)
+        first && fresh && second && write_fails()?
+    } catch { std.os.Errno { .. } => false }
+    bzsys.exit_now(if good { 0 } else { 1 })
+    sh.close()
+}
+
+test "a write that nobody reads doesn't end an interactive shell" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert ending(true, false)? == 0
+        assert ending(true, true)? == 128 + 13
+        assert ending(false, false)? == 128 + 13
+    }
+}

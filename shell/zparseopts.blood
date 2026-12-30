@@ -89,8 +89,7 @@ priv fn run_zparseopts(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bz
     let o = Opts { specs: [], lists: [], found: [] }
     let plan = OptPlan {}
     let at: u64 = 0
-    let ready = false
-    while !ready {
+    while true {
         if at == args.len() { sh.warn_from(name, "missing option descriptions"); return }
         let a = args[at]
         let c = at_or_0(a, 1)
@@ -111,7 +110,7 @@ priv fn run_zparseopts(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bz
                 given = args[at].clone()
             }
             if c == 'a' { plan.main = .Some(o.lists.len()); o.lists.push(OptList { name: move given }) } else { plan.assoc = .Some(move given) }
-        } else { ready = true; at -= 1 }
+        } else { break }
         at += 1
     }
     for a in args[at..] { if !describe_option(mut sh, name, mut o, plan, a) { return } }
