@@ -268,6 +268,11 @@ priv fn inverse_index(mut sh: Shell, w: [u8], pos: u64, one: Arg, mut v: Lookup)
     true
 }
 
+/// A number in a subscript. It is kept far enough from the largest ones to count from either end.
+priv fn Shell.position(mut sh: Shell, text: [u8]) -> i64 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    std.num.min(std.num.max(sh.arith_int(as_number(text)) ?? 0, -(1i64 << 62)), 1i64 << 62)
+}
+
 /// One side of a subscript.
 @derive(Copy)
 priv struct Arg {
@@ -388,7 +393,7 @@ priv fn get_arg(mut sh: Shell, w: [u8], mut pos: u64, mut v: Lookup, second: boo
                                 if escapes { sh.unported("the (p) subscript flag") }
                                 sep = .Some(w[a..b].to_vec())
                             } else {
-                                let n = sh.arith_int(as_number(w[a..b])) ?? 0
+                                let n = sh.position(w[a..b])
                                 if w[i] == 'n' { num = if n == 0 { 1 } else { n } } else {
                                     has_from = true
                                     from = if n > 0 { n - 1 } else { n }
@@ -464,9 +469,9 @@ priv fn get_arg(mut sh: Shell, w: [u8], mut pos: u64, mut v: Lookup, second: boo
         take_key(mut sh, mut v, base.tok.untokenize(part), inverse)
         return Arg { at: 0, done: true }
     }
-    let r = sh.arith_int(as_number(part)) ?? 0
+    let r = sh.position(part)
     if sh.failed { return Arg { at: 0 } }
-    if sh.options.is_on(.KshArrays) && r >= 0 { r = std.i64.saturating_add(r, 1) }
+    if sh.options.is_on(.KshArrays) && r >= 0 { r += 1 }
     if v.list { return Arg { at: r, inverse } }
     let text = str_value(sh, v)
     if by_word { return nth_word(sh, text, r, sep, second, pos < w.len(), inverse) }

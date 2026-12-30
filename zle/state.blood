@@ -47,7 +47,7 @@ pub fn Editor.set_mark(mut e: Editor, at: i64) { e.mark = std.num.clamp(at, 0, l
 
 /// `NUMERIC=n`, and `unset NUMERIC` for `.None`.
 pub fn Editor.set_count(mut e: Editor, n: Option<i64>) {
-    e.modifier = if n is .Some(x) { Modifier { count: x, typing: e.modifier.typing, counted: true, base: e.modifier.base } } else { Modifier {} }
+    e.modifier = if n is .Some(x) { Modifier { count: std.num.clamp(x, -MOST, MOST), typing: e.modifier.typing, counted: true, base: e.modifier.base } } else { Modifier {} }
 }
 
 priv fn cut_text(c: Option<Cut>) -> Vec<u8> { if c is .Some(x) { encode(x.text) } else { [] } }

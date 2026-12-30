@@ -56,6 +56,14 @@ test "whence -s always tells the real path" {
     }
 }
 
+test "popd with a word stays where it is" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        for word in ["x", "''", "-", "+0", "-0"] { assert output("cd /; popd $word; print $$? $$PWD $$#dirstack")? == "0 / 0\n=0" }
+        assert output("cd /; pushd /usr; pushd /bin; popd x; dirs; popd -; dirs; popd +0; print $$dirstack")? == "/bin /usr /\n/bin /usr /\n/\n=0"
+        assert output("cd /; popd; print $$?")? == "zsh:popd:1: directory stack empty\n1\n=0"
+    }
+}
+
 test "names that need quotes in a list" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         assert output("set a b; set | grep -a '^.[*#?]'; readonly | grep -a '^.[*#?]'")? ==

@@ -389,6 +389,15 @@ test "a new map under an old name" {
     assert bound(mut e, "lL", [b"main".to_vec()]).0 == "bindkey -N main\n"
 }
 
+// A command may set any count for the next one.
+test "the largest count" {
+    let e = editor(false)
+    e.set_count(.Some(9223372036854775807))
+    assert e.modifier.count == 2147483647
+    e.set_count(.Some(-9223372036854775807))
+    assert e.modifier.count == -2147483647
+}
+
 test "commands that tell about keys" {
     let e = editor(false)
     let log: Vec<Vec<u8>> = []

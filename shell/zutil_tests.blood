@@ -24,6 +24,13 @@ test "zparseopts" {
     }
 }
 
+test "zparseopts starts with a description" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("zparseopts -x; print $$?; set -- -x; zparseopts -x=y; print $$? $$y")? ==
+            "zsh:zparseopts:1: no default array defined: -x\n1\n0\n=0"
+    }
+}
+
 test "zregexparse" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         assert output("zregexparse p q abb '/a/' '{print A $$match}' '(' '/b/' '{print B}' ')' '#'; print $$? $$p $$q; zregexparse p q ax /a/ /b/ ':print want b'; print $$? $$p $$q; zregexparse p q a '('; print $$?")? ==

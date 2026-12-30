@@ -241,13 +241,16 @@ priv fn run_cd(mut sh: Shell, b: Builtin, name: [u8], flags: format.Flags, args:
             let _ = stack.remove(n) ?? []
             next = stack.remove(0) ?? []
         } else {
-            let .Some(d) = find_dir(mut sh, name, stack[1], strict, mut chase, mut tell) else {
-                let _ = sh.dirs.remove(0) ?? []
+            // Only a bare `popd` or `+0` goes to the next entry. Any other word, or a stack without one,
+            // means the directory we are in.
+            let goes = stack.len() > 1 && (args.len() == 0 || chosen is .Some(_))
+            let .Some(d) = find_dir(mut sh, name, if goes { stack[1] } else { stack[0] }, strict, mut chase, mut tell) else {
+                if goes { let _ = sh.dirs.remove(0) ?? [] }
                 return
             }
             next = move d
             let _ = stack.remove(0) ?? []
-            let _ = stack.remove(0) ?? []
+            if goes { let _ = stack.remove(0) ?? [] }
         }
     } else {
         let want = if chosen is .Some(n) { stack[n].clone() } else { dest.clone() }
