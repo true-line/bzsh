@@ -196,8 +196,10 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
     }
 }
 
-/// Where macOS keeps the functions of its own zsh, which has the version we port.
-priv const FUNCTION_DIRS: str = "/usr/local/share/zsh/site-functions:/usr/share/zsh/site-functions:/usr/share/zsh/5.9/functions"
+/// Where Homebrew puts completions, as in its own build of zsh, and where macOS keeps the functions of
+/// its zsh, which has the version we port. `brew shellenv` adds the first one only for a shell that is
+/// called `zsh`.
+priv const FUNCTION_DIRS: str = "/opt/homebrew/share/zsh/site-functions:/usr/local/share/zsh/site-functions:/usr/share/zsh/site-functions:/usr/share/zsh/5.9/functions"
 
 /// Parameters that are there from the start. The rest come with what they control.
 priv fn add_specials(mut params: Params, o: base.Options) {
