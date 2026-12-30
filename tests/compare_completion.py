@@ -13,6 +13,7 @@ word that ends in an unfinished $'', and braces that `-U` replaces.
 """
 from concurrent.futures import ProcessPoolExecutor
 import ast, os, pty, random, select, subprocess, sys, tempfile, time
+from pathlib import Path
 
 RUN = r'''
 unsetopt beep; PS1=; LISTMAX=100000; ORFRESH=1
@@ -228,8 +229,8 @@ def run_part(zsh, cases, d):
         if f.endswith('/'): os.makedirs(work + '/' + f, exist_ok=True)
         else: open(work + '/' + f, 'w').close()
     os.makedirs(d + '/c')
-    for i, c in enumerate(cases): open(d + '/c/%07d' % i, 'w').write(zsh_case(c))
-    open(d + '/run.zsh', 'w').write(RUN)
+    for i, c in enumerate(cases): Path(d + '/c/%07d' % i).write_text(zsh_case(c))
+    Path(d + '/run.zsh').write_text(RUN)
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(work)
@@ -247,7 +248,7 @@ def run_part(zsh, cases, d):
     except OSError: pass
     os.close(fd)
     os.kill(pid, 9); os.waitpid(pid, 0)
-    return open(d + '/ctx', 'rb').read().split(b'\n')[:-1], open(d + '/out', 'rb').read()
+    return Path(d + '/ctx').read_bytes().split(b'\n')[:-1], Path(d + '/out').read_bytes()
 
 def blocks(b):
     out = []
@@ -267,7 +268,7 @@ def compare(zsh, mine, cases):
         for c, t in zip(cases, theirs):
             if 'context' not in t: continue
             used.append((c, t)); lines += ours_case(c) + ctx[i].decode().split()[1:]; i += 1
-        open(d + '/in', 'w').write('\n'.join(lines) + '\n')
+        Path(d + '/in').write_text('\n'.join(lines) + '\n')
         p = subprocess.run([mine, d + '/in'], capture_output=True)
         if p.returncode: print('compcheck failed', p.returncode, p.stderr[-2000:].decode('utf8', 'replace'))
         ours = blocks(p.stdout)
@@ -307,7 +308,7 @@ def compare_words(zsh, mine, cases):
             lines += ours_case(c)[:1 + len(c['opts'])] + [hx(c['line']), str(len(meta(c['line'][:c['cursor']])))]
             if 'context' in t: want.append(parse(ctx[i].decode(), c['opts']['completeinword'])); i += 1
             else: want.append(None if not t else dict(found='no'))
-        open(d + '/in', 'w').write('\n'.join(lines) + '\n')
+        Path(d + '/in').write_text('\n'.join(lines) + '\n')
         p = subprocess.run([mine, d + '/in', 'find'], capture_output=True)
         if p.returncode: print('compcheck failed', p.returncode, p.stderr[-2000:].decode('utf8', 'replace'))
         ours = p.stdout.decode().split('\n')

@@ -12,6 +12,7 @@ With ZSH_SOURCE, zsh's own completion functions run, too, for the commands in FU
 Left out, because zsh is wrong or needs compctl: `expand-word` deletes "$HOME"x and an empty "$x".
 """
 import difflib, os, pty, select, subprocess, sys, tempfile, time
+from pathlib import Path
 
 ZSH, TABCHECK = sys.argv[1:3]
 
@@ -396,11 +397,11 @@ def zq(s):
 
 def ours(code, steps):
     d=tempfile.mkdtemp()
-    open(d+'/s','w').write(f'PATH={zq(os.environ["PATH"])}; LANG=C.UTF-8; LISTMAX=100000; COLUMNS=80; HOME={d}\ncd {d}\n{FILES}say() {{ print -ru9 -- "$@" }}\n{code}\nexec 9>{d}/out 2>&9\n')
-    open(d+'/c','w').write('\n'.join(steps)+'\n')
+    Path(d+'/s').write_text(f'PATH={zq(os.environ["PATH"])}; LANG=C.UTF-8; LISTMAX=100000; COLUMNS=80; HOME={d}\ncd {d}\n{FILES}say() {{ print -ru9 -- "$@" }}\n{code}\nexec 9>{d}/out 2>&9\n')
+    Path(d+'/c').write_text('\n'.join(steps)+'\n')
     p=subprocess.run([TABCHECK,d+'/s',d+'/c'],capture_output=True,text=True,timeout=60,errors='replace',env={'TERM':'xterm','LANG':'C.UTF-8','HOME':d,'PATH':os.environ['PATH']})
     if p.returncode: print('OURS rc',p.returncode,p.stderr[-2000:])
-    return open(d+'/out',errors='replace').read().replace(d,'D') if os.path.exists(d+'/out') else '', p.stdout.replace(d,'D')
+    return Path(d+'/out').read_text(errors='replace').replace(d,'D') if os.path.exists(d+'/out') else '', p.stdout.replace(d,'D')
 
 W = dict(c='complete-word',m='menu-complete',r='reverse-menu-complete',a='accept-and-menu-complete',l='list-choices',e='expand-word',o='expand-or-complete',p='expand-or-complete-prefix',x='menu-expand-or-complete')
 
@@ -413,7 +414,7 @@ def theirs(code, steps):
         k=s[0]; name='w_'+k if k.islower() and k not in 'ea' else '.'+W[k.lower()]
         run+=f'zle {name} -N; r=$?; print -r -- "${{BUFFER[1,CURSOR]}}|${{BUFFER[CURSOR+1,-1]}}|$r" >> {d}/res\n'
     wid=''.join(f'zle -C w_{k} {v} fn\n' for k,v in W.items())
-    open(d+'/s','w').write(f'cd {d}\n{FILES}unsetopt beep; PS1=; LISTMAX=100000\n{wid}say() {{ print -ru9 -- "$@" }}\n{code}\nrun() {{\n{run}}}\ngo() {{ exec 9>{d}/out; run 2>&9; exec 9>&-; BUFFER=; : > {d}/done }}\nzle -N go; bindkey "^X" go; : > {d}/ready\n')
+    Path(d+'/s').write_text(f'cd {d}\n{FILES}unsetopt beep; PS1=; LISTMAX=100000\n{wid}say() {{ print -ru9 -- "$@" }}\n{code}\nrun() {{\n{run}}}\ngo() {{ exec 9>{d}/out; run 2>&9; exec 9>&-; BUFFER=; : > {d}/done }}\nzle -N go; bindkey "^X" go; : > {d}/ready\n')
     pid,fd=pty.fork()
     if pid==0:
         os.chdir(d); os.execve(ZSH,['zsh','-f','-i'],{'TERM':'xterm','HOME':d,'LANG':'C.UTF-8','PATH':os.environ['PATH']})
@@ -425,7 +426,7 @@ def theirs(code, steps):
                 except OSError: return
     wait('/none',.4); os.write(fd,f'source {d}/s\n'.encode()); wait('/ready',30); wait('/none',.2); os.write(fd,b'\x18'); wait('/done',60)
     os.kill(pid,9); os.waitpid(pid,0)
-    g=lambda f: open(d+f,errors='replace').read().replace(d,'D') if os.path.exists(d+f) else ''
+    g=lambda f: Path(d+f).read_text(errors='replace').replace(d,'D') if os.path.exists(d+f) else ''
     return g('/out'),g('/res')
 
 bad = 0

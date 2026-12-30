@@ -14,6 +14,7 @@ compares random `bindkey` commands and their listings.
 zsh reads past its line in places. Built with `-fsanitize=address`, it stops there, and few differences
 are left that come from zsh itself."""
 import os, pty, random, re, select, subprocess, sys, tempfile, time
+from pathlib import Path
 
 LEFT_OUT = """accept-and-hold accept-and-infer-next-history accept-and-menu-complete accept-line
 accept-line-and-down-history accept-search beginning-of-history clear-screen complete-word
@@ -84,8 +85,8 @@ def unhex(w): return b"" if w == "-" else bytes.fromhex(w)
 def run_zsh(zsh, steps, quiet=1.5):
     with tempfile.TemporaryDirectory() as d:
         paths = {n: os.path.join(d, n) for n in ("IN", "OUT", "driver")}
-        open(paths["IN"], "w").write("".join(s + "\n" for s in steps if s != "O"))
-        open(paths["driver"], "w").write(DRIVER)
+        Path(paths["IN"]).write_text("".join(s + "\n" for s in steps if s != "O"))
+        Path(paths["driver"]).write_text(DRIVER)
         env = {"IN": paths["IN"], "OUT": paths["OUT"], "TERM": "vt100", "LC_ALL": "C.UTF-8", "PATH": os.environ["PATH"], "HOME": d}
         pid, fd = pty.fork()
         if pid == 0:
@@ -104,7 +105,7 @@ def run_zsh(zsh, steps, quiet=1.5):
                 break
         status = os.waitpid(pid, 0)[1]; os.close(fd)
         if status & 127 not in (0, 9): print("zsh crashed with signal", status & 127)
-        return open(paths["OUT"], "rb").read().split(b"\x1c")[:-1] if os.path.exists(paths["OUT"]) else []
+        return Path(paths["OUT"]).read_bytes().split(b"\x1c")[:-1] if os.path.exists(paths["OUT"]) else []
 
 def run_ours(ours, steps):
     with tempfile.NamedTemporaryFile("w") as f:
