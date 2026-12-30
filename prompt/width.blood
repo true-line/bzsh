@@ -1,0 +1,290 @@
+// Ported from zsh 5.9 `Src/wcwidth9.h`, and from `countprompt` in `Src/prompt.c`, `mb_metastrlenend`,
+// `nicechar` and `wcs_nicechar` in `Src/utils.c`. See LICENSE-zsh.
+namespace prompt
+
+// Apple builds zsh with its own Unicode 9 widths, not the C library's. `PACKED` holds them as runs
+// of characters with the same width. A run is `length * 4 + width`, with 3 for "not printable", in
+// base 32 from the low digit up. A digit is a byte from '0', plus 32 if another digit follows.
+priv const PACKED: [str; 26] = [
+    r"4o3m;W4e17YZ2P>Q1;ICM757a27QLLiD7i4;M7m479;=7d554585854S1]3GE_1Q2\197e5d2Q24e<L9H985@Q4;54i3\3;U",
+    r";\15k1]5T1MGi2@5T15<5D;m17U3<;5W8e27Q1k2h15T4i6<5X25LY18e3<7Q1;9;i27M75?A;45L;8;<5S14C97=8;i2G<7",
+    r"IC9;i27M797979;47DC8;<?4OA75OY18=4_1<7U17=7i27M797E;45P17<7<;5o198;a1O5O<7Q1;9;i27M797E;45L;8;<S",
+    r"18C97=8;Y2[1457I?=7A?97579?9?=?a1CD?<7@;5K4k1e2G@7Q17=7m27Q2?5L7<7@O87=G98;Y1S1U1<7Q17=7m27Y17E;",
+    r"45L7<7@O8O5798;Y179k1<7Q17=7U5;5L7<7@9C=4Y18;Y3;87Y2?Q37U175;M?4CH747P1KY1;85c1Q649LCQ1P1e1g4975",
+    r";975;5KA7M7=7575;97A49H785;E757H;Y1;AS4Q38]345454A8Q17a4C`258E\17`47Q14I7e1g4]5`2m2@A<5<9L=@e1`1",
+    r"54Y1@Q575G5;Q6R<UM7A;M757A;U57A;U47A;M757A;m17U77A;]8;<e3?Y3Ki:;I;ec2?U;Oe17A<_1Y2<9W1Y28c1e17=7",
+    r"8c1a6P4U14;Y1KY1K]1GY1KQ;S1E8Y445Gi8[1m37`1C`1C5?Y5;E_1a5CY3K]1?U7D;m6X17d3;4Y1KY1Ki1;l1W8Dm5T2M",
+    r"C]3T1U1?<i3d1Q7h1S1Q5`2?m1?a7o6Q1S1<5d2A4A<978KQHh6GDiR1;I;i4;I;Q17575757m3;e67m17i1;I7]2;=7U17]",
+    r"1GQ3Oi67AK9;]37e1?m3W2T4o1aACYa1:e1:iGB=696]17m4W3]1g2ec1:e2:Y6b1]56]26e16Q1:U2:E:Q16E6e26M:56A6",
+    r"96M6A:a36]4656A>56e7>Q36i16][3:]66A6i3;Q4;Y4?a17Q1[3AS2m57m57mA<9Ge575G5;Q7O9k14m2W1M7M7M7M7M7M7",
+    r"M7M7P4e8_7Z37V;c1jJ[3b1CZ5Hn157j:;8f<GV5?j;7^5Gb4c1n57R5Q1nE7jfJ[1Q8jja2[5fa4?n6W1a[1c2m5@5X1Q48",
+    r"Q:8IS1mE7Q1o7]14=4A4m2DACY1KQ7S18Y6X2S1a1KX2a1;i4P1U3d1_15f3?@m5h1e17]1CM4U37U5h1W1=4Q18;Y1;m3<Y",
+    r"645<98E8545S3Q2DE8[1I;I;IW1M7M7i6[1]>P158;Y1Kbd[1c1m2CU6cP8QPIj]1;Z=k4Mc1EG54Q37E7579797a?W2e]1S",
+    r"2Q8;i6S5i1;P2Z1KP2^47^27BCE7m@CR<i;?I;I;I;=?N7Mg19;a17Y37]2797m1;i1[4]?G=Ce5?Q;7a1C5o5e54[@e3?U6",
+    r"o14]3Ca4c1]3Gi4DGi37e4Ci1[5iC;Y1Ka4Ca4CQ5S1a6_15SBmV1W1i2[1Q1SCI;57a579?5;m27Q9S1U1S6]279GU4?]3G",
+    r"5S8Q7Ca2;m5<78G@A7=7]3C<C4Q1S1U1OQ8S4e48Ca1W1i6?e3;]3GY3OAc1MS:U9o6]6g1]6OIS\1m3W`1<e6l1MCi3o1@e",
+    r"5\1Mk1U3OY1K<a4h17i1c1]44=W1<Q6h1U1<5;Q27a2_1Y27U3`1I4W8M757A7m17]1Km5`1GY1K@7Q1;9;i27M797E;45L;",
+    r"8;<;5K4GE8;L?D_Ae6X2]27575[4Q6`2AS1Y1kDm5L;T1]38[4Q6T2A_1Y1Ke1_2]5d1S1Y1k6Y3?l1CQ2S\1]:c15Sh1U7o",
+    r"P1U17e4P17P1I[1e3?Q4;h27h1WY3Yc3k<m=7E_1aHcg:mU4Wj?mX2WgQ1UW2Om37Y1C9S<i3;D5[1Q6Lm1[1Y17M7e2G]2S",
+    r"^3e8_15h5S2@e1S86o3fmG_2^n2gQU1:ko;]=Ge1?U1OY1;58Ec[CiN[1m4;a7D=HQ1P19Li3@]7o2Y8<5[Gm:W1Y2kAe:7m",
+    r"879;5;9;A7a1757M7U87A;Q17M7a37A7E75?M7aZ1;aT1;YV2l6AX6Q14i14Mo1D7l1SZ5L7T2;L787Dgj7eH;U1LW5a8LGY",
+    r"1C9Sd4A7]37975;57Y17A7575K5C575757=7975;5757575757975;A7M7A7A757Y17U2G=7E7U2c69kQ1A6m4Ca<c1m1;m1",
+    r"7i167e4[1e1?m37a7Ci369Z1Y2W7f3g1b5CV1O:kEZ49R>9:5>9^:9>5nP15n7]1J5R3M:9R1a169B96A:e1:96Q1:U16E>a",
+    r"1>Q1>9656A6I6=6Ij:Q6j8ER1g1J=65:?69BW1a>c1e:_5a1CQ7S1Y1KQ5S1i3[<n17R1S16;b17b1Cn1W4Z2k56oW6njV5W",
+    r"5fV@_1jK;Z`Fk[Y1jS2_lUh25k3Q<S@PNSRn7ioo7;QPP8",
+]
+
+/// Where each run starts, times 4, plus its width.
+priv const RUNS: [u32; 1721] = unpack()
+
+priv fn unpack() -> [u32; 1721] {
+    let runs: [u32; 1721] = [0; 1721]
+    let n: u64 = 0
+    let start: u32 = 0
+    let value: u32 = 0
+    let shift: u32 = 0
+    for line in PACKED {
+        for i in 0..line.len() {
+            let digit = (line.byte(i) - '0').to_u32()
+            value = value | ((digit & 31) << shift)
+            shift = shift + 5
+            if digit < 32 {
+                runs[n] = start * 4 + (value & 3)
+                start = start + value / 4
+                n = n + 1
+                value = 0
+                shift = 0
+            }
+        }
+    }
+    runs
+}
+
+/// How many columns a character takes, or `.None` if it can't be printed.
+pub fn char_width(c: u32) -> Option<u64> {
+    if c >= 32 && c < 127 { return .Some(1) }
+    if c > 0x10ffff { return .None }
+    let low: u64 = 0
+    let high = RUNS.len()
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if RUNS[mid] / 4 <= c { low = mid } else { high = mid }
+    }
+    let w = (RUNS[low] & 3).to_u64()
+    if w == 3 { .None } else { .Some(w) }
+}
+
+/// Reads UTF-8 a byte at a time, as `mbrtowc` does.
+@derive(Copy)
+pub struct Decoder {
+    /// Off in a locale such as `C`, where only ASCII is text.
+    priv utf8: bool,
+    priv need: u8,
+    /// The range the next byte must be in.
+    priv low: u8,
+    priv high: u8,
+    priv value: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step { More, Bad, Char(u32) }
+
+pub fn Decoder.new(utf8: bool) -> Decoder { Decoder { utf8, need: 0, low: 0x80, high: 0xbf, value: 0 } }
+
+/// Takes one real byte. After `Bad` it starts over.
+pub fn Decoder.feed(mut d: Decoder, c: u8) -> Step {
+    if d.need == 0 {
+        if c < 0x80 { return .Char(c.to_u32()) }
+        if !d.utf8 || c < 0xc2 || c > 0xf4 { return .Bad }
+        d.need = if c < 0xe0 { 1 } else if c < 0xf0 { 2 } else { 3 }
+        d.value = (c & (0x3f >> d.need)).to_u32()
+        // No overlong forms, surrogates or values past the end of Unicode.
+        d.low = if c == 0xe0 { 0xa0 } else if c == 0xf0 { 0x90 } else { 0x80 }
+        d.high = if c == 0xed { 0x9f } else if c == 0xf4 { 0x8f } else { 0xbf }
+        return .More
+    }
+    if c < d.low || c > d.high {
+        d.need = 0
+        return .Bad
+    }
+    d.low = 0x80
+    d.high = 0xbf
+    d.value = (d.value << 6) | (c & 0x3f).to_u32()
+    d.need = d.need - 1
+    if d.need == 0 { .Char(d.value) } else { .More }
+}
+
+/// The real byte at `at` in a metafied string. Moves past it.
+priv fn next_byte(s: [u8], mut at: u64) -> u8 {
+    let c = s[at]
+    at = at + 1
+    if c != base.tok.META || at >= s.len() { return c }
+    at = at + 1
+    s[at - 1] ^ 32
+}
+
+/// What to do when text is wider than the screen.
+@derive(Copy, Eq, Show)
+pub enum Edge {
+    /// Nothing: measure as if the screen had no edge.
+    None,
+    /// Go on to the next line. A line that fills the screen exactly puts the cursor on the next one.
+    Wrap(u64),
+    /// The same, but after a line that fills the screen the cursor stays where it is.
+    Stay(u64),
+}
+
+@derive(Copy, Eq, Show)
+pub struct Size {
+    /// Of the last line.
+    pub width: u64,
+    pub height: u64,
+}
+
+/// Measures the result of `expand_marked`.
+pub fn measure(text: [u8], edge: Edge, utf8: bool) -> Size {
+    let columns: u64 = match edge { .None => 0, .Wrap(n) => n, .Stay(n) => n }
+    let w: u64 = 0
+    let h: u64 = 1
+    let last: u64 = 0
+    let shown = true
+    let partial = false
+    let d = Decoder.new(utf8)
+    let i: u64 = 0
+    while i < text.len() {
+        if !partial { wrap(mut w, mut h, last, columns) }
+        last = 0
+        let c = text[i]
+        if c == base.tok.INPAR || c == base.tok.OUTPAR {
+            shown = c == base.tok.OUTPAR
+            i = i + 1
+        } else if c == base.tok.NULARG {
+            w = w + 1
+            i = i + 1
+        } else if !shown {
+            let _ = next_byte(text, mut i)
+        } else if !partial && c == '\t' {
+            w = (w | 7) + 1
+            i = i + 1
+        } else if !partial && c == '\n' {
+            w = 0
+            h = h + 1
+            i = i + 1
+        } else {
+            let step = d.feed(next_byte(text, mut i))
+            partial = step == .More
+            match step {
+                .More => {}
+                .Bad => { w = w + 1 }
+                .Char(0) => {}
+                .Char(u) => {
+                    last = char_width(u) ?? 1
+                    w = w + last
+                }
+            }
+        }
+    }
+    wrap(mut w, mut h, last, columns)
+    if columns > 0 && w == columns && edge is .Wrap(_) { return Size { width: 0, height: h + 1 } }
+    Size { width: w, height: h }
+}
+
+priv fn wrap(mut w: u64, mut h: u64, last: u64, columns: u64) {
+    if columns == 0 { return }
+    while w > columns {
+        h = h + 1
+        // A wide character isn't split: all of it moves down. A tab is, like the spaces it stands for.
+        if last > 0 {
+            w = last
+            return
+        }
+        w = w - columns
+    }
+}
+
+/// The width of plain metafied text, without marks. What can't be printed takes no room.
+pub fn text_width(s: [u8], utf8: bool) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    let start: u64 = 0
+    let partial = false
+    let d = Decoder.new(utf8)
+    while i < s.len() {
+        let step = d.feed(next_byte(s, mut i))
+        partial = step == .More
+        match step {
+            .More => continue,
+            .Bad => {
+                // Only the first byte was wrong. Look at the rest again.
+                n = n + 1
+                i = start
+                let _ = next_byte(s, mut i)
+            }
+            .Char(u) => { n = n + if u < 0x80 { 1 } else { char_width(u) ?? 0 } }
+        }
+        start = i
+    }
+    if partial { n + 1 } else { n }
+}
+
+/// Appends a metafied string with everything that can't be printed made visible: `^A`, `\n`,
+/// `\M-x`, `\u200b`. `eight_bit` is the `printeightbit` option.
+priv fn push_visible(mut out: Vec<u8>, s: [u8], utf8: bool, eight_bit: bool) {
+    let i: u64 = 0
+    // Once the text ends inside a character, its bytes are taken one by one.
+    let cut = false
+    while i < s.len() {
+        let start = i
+        let d = Decoder.new(utf8 && !cut)
+        let step = d.feed(next_byte(s, mut i))
+        while step == .More && i < s.len() { step = d.feed(next_byte(s, mut i)) }
+        match step {
+            .Char(u) if u < 0x80 => push_byte(mut out, u.to_u8(), eight_bit),
+            .Char(u) => push_char(mut out, u, s[start..i], eight_bit),
+            .More | .Bad => {
+                cut = cut || step == .More
+                i = start
+                push_byte(mut out, next_byte(s, mut i), eight_bit)
+            }
+        }
+    }
+}
+
+/// `form` is how `u` was written.
+priv fn push_char(mut out: Vec<u8>, u: u32, form: [u8], eight_bit: bool) {
+    if eight_bit || char_width(u) is .Some(_) {
+        for c in form { out.push(c) }
+    } else if u >= 0x10000 {
+        out.push_str("\\U")
+        out.push_hex(u.to_u64(), 8, .Lower)
+    } else if u >= 0x100 {
+        out.push_str("\\u")
+        out.push_hex(u.to_u64(), 4, .Lower)
+    } else {
+        push_byte(mut out, u.to_u8(), false)
+    }
+}
+
+priv fn push_byte(mut out: Vec<u8>, byte: u8, eight_bit: bool) {
+    let c = byte
+    if c >= 0x80 {
+        if eight_bit {
+            base.tok.push_meta(mut out, c)
+            return
+        }
+        out.push_str("\\M-")
+        c = c & 0x7f
+    }
+    match c {
+        '\n' => out.push_str("\\n"),
+        '\t' => out.push_str("\\t"),
+        127 => out.push_str("^?"),
+        _ => {
+            if c < 32 {
+                out.push('^')
+                c = c + 64
+            }
+            out.push(c)
+        }
+    }
+}

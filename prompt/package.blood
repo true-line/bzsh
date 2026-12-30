@@ -1,0 +1,7 @@
+/// Turns prompt strings such as `%n@%m %~ %#` into text for the terminal.
+Package {
+    name: "prompt"
+    src: "."
+    caps: []
+    deps: [Dep { name: "base" }]
+}

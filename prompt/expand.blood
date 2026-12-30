@@ -1,0 +1,781 @@
+// Ported from zsh 5.9 `Src/prompt.c`. See LICENSE-zsh.
+namespace prompt
+
+/// A construct that isn't finished yet, for `%_` and `%^`.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Construct {
+    For, While, Repeat, Select, Until, If, Then, Else, Elif, Math, Cond, CmdOr, CmdAnd, Pipe, ErrPipe,
+    Foreach, Case, Function, Subsh, Cursh, Array, Quote, Dquote, Bquote, CmdSubst, MathSubst, ElifThen,
+    Heredoc, HeredocDash, Brace, BraceParam, Always,
+}
+
+priv const CONSTRUCTS: [str; 32] = [
+    "for", "while", "repeat", "select", "until", "if", "then", "else", "elif", "math", "cond", "cmdor",
+    "cmdand", "pipe", "errpipe", "foreach", "case", "function", "subsh", "cursh", "array", "quote", "dquote",
+    "bquote", "cmdsubst", "mathsubst", "elif-then", "heredoc", "heredocd", "brace", "braceparam", "always",
+]
+
+pub fn Construct.name(c: Construct) -> str { CONSTRUCTS[std.arena.Ordinal.index(c)] }
+
+/// What a prompt can need to know. The answer is `Text` unless the comment names another. Text is
+/// metafied. `.None` is always allowed, and counts as empty or 0.
+pub enum Ask {
+    /// `$PWD`.
+    Dir,
+    /// `Named`: the named directory that `$PWD` is in, which may run `zsh_directory_name`.
+    NamedDir,
+    /// `$HOST`.
+    Host,
+    User,
+    /// The full path of the terminal.
+    Tty,
+    /// `%N`: the function, script or sourced file, or else the shell's `$0`.
+    Script,
+    /// `%x`: the file with the code that is running.
+    File,
+    /// `%r` and `%R`: the word that `correct` suggests, and the one that was typed.
+    Suggestion,
+    Typed,
+    /// `Number`: the current history event.
+    History,
+    /// `Number`: jobs, without those marked not to be printed.
+    Jobs,
+    /// `Number`: `$SHLVL`.
+    Level,
+    /// `Number`: `$?`.
+    Status,
+    /// `Number`: 1 for a privileged shell.
+    Privileged,
+    /// `Number`: the effective user and group.
+    UserId,
+    GroupId,
+    /// `Number`: seconds since the shell started.
+    Elapsed,
+    /// `Number`: how many functions, sourced files and evals are running.
+    Depth,
+    /// `Number`: `%i`.
+    Line,
+    /// `Number`: `%I`, the line in the file that `File` names.
+    FileLine,
+    /// `Words`.
+    Psvar,
+    /// `Open`, outermost first.
+    Constructs,
+    /// `Time`.
+    Now,
+    /// One `strftime` conversion, such as `%a`, for this time.
+    TimeText { conversion: Vec<u8>, at: Clock },
+    /// The terminal's sequence for a color, without padding, if `Terminal` says that it has one.
+    SetColor { index: u32, foreground: bool },
+    /// `Number`: the nearest color that the terminal has, if `zsh/nearcolor` is loaded. Below 0 if
+    /// it can't tell.
+    NearColor { red: u8, green: u8, blue: u8 },
+}
+
+pub enum Answer {
+    None,
+    Number(i64),
+    Text(Vec<u8>),
+    /// The name without `~`, and how many bytes of the directory it stands for.
+    Named { name: Vec<u8>, covers: u64 },
+    Words(Vec<Vec<u8>>),
+    Open(Vec<Construct>),
+    Time(Clock),
+}
+
+/// Expands a prompt to metafied text. The caller does `promptsubst` first.
+/// `look` is what the terminal shows now; the shell keeps it from one prompt to the next.
+pub fn expand(format: [u8], term: Terminal, options: base.Options, mut look: Look, ask: Ask -> Answer) -> Vec<u8> {
+    let (text, _) = start(format, term, Rules.of(options), mut look, 0, ask)
+    drop_marks(mut text)
+    text
+}
+
+/// The same for the line editor. In the result, `base.tok.INPAR` and `OUTPAR` enclose what takes no
+/// room on the screen, and each `NULARG` stands for one column that something in there does take.
+pub fn expand_marked(
+    format: [u8], term: Terminal, options: base.Options, mut look: Look, ask: Ask -> Answer,
+) -> (Vec<u8>, Change) {
+    start(format, term, Rules.of(options), mut look, 0, ask)
+}
+
+priv fn drop_marks(mut s: Vec<u8>) {
+    let to: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == base.tok.INPAR || c == base.tok.OUTPAR || c == base.tok.NULARG { i = i + 1; continue }
+        let n: u64 = if c == base.tok.META && i + 1 < s.len() { 2 } else { 1 }
+        for _ in 0..n {
+            s[to] = s[i]
+            to = to + 1
+            i = i + 1
+        }
+    }
+    s.truncate(to)
+}
+
+/// The options that matter here.
+@derive(Copy)
+priv struct Rules { percent: bool, bang: bool, single_line: bool, eight_bit: bool, multibyte: bool }
+
+priv fn Rules.of(o: base.Options) -> Rules {
+    Rules {
+        percent: o.is_on(.PromptPercent), bang: o.is_on(.PromptBang), single_line: o.is_on(.SingleLineZle),
+        eight_bit: o.is_on(.PrintEightBit), multibyte: o.is_on(.Multibyte),
+    }
+}
+
+/// Conditions and truncations nest by recursion, so a hostile prompt could use up the stack.
+priv const MAX_DEPTH: u64 = 500
+/// More padding than any screen is wide.
+priv const MAX_GLITCH: i64 = 10000
+
+/// `buf_vars` in C.
+priv struct Work {
+    out: Vec<u8>,
+    /// Where the last line of `out` starts.
+    line: u64,
+    /// The next byte of the format.
+    at: u64,
+    /// The width of the truncation in progress, or 0.
+    limit: i64,
+    /// How many `%{` are open, and how many were when the truncation started.
+    hidden: u64,
+    held: u64,
+    depth: u64,
+    look: Look,
+    change: Change,
+}
+
+priv fn start(
+    format: [u8], term: Terminal, rules: Rules, mut look: Look, depth: u64, ask: Ask -> Answer,
+) -> (Vec<u8>, Change) {
+    let w = Work { out: [], line: 0, at: 0, limit: 0, hidden: 0, held: 0, depth, look, change: Change {} }
+    let _ = run(format, term, rules, mut w, true, 0, ask)
+    if w.hidden > 0 { w.out.push(base.tok.OUTPAR) }
+    look = w.look
+    let Work { out, change, .. } = move w
+    (out, change)
+}
+
+/// Expands up to `until`. Returns the byte it stopped at, or 0 at the end of the format. With `show`
+/// off, it only skips.
+priv fn run(f: [u8], term: Terminal, rules: Rules, mut w: Work, show: bool, until: u8, ask: Ask -> Answer) -> u8 {
+    if w.depth >= MAX_DEPTH {
+        w.at = f.len()
+        return 0
+    }
+    w.depth = w.depth + 1
+    let stopped = until
+    while true {
+        let c = byte_at(f, w.at)
+        if c == 0 || c == until {
+            stopped = c
+            break
+        }
+        if c == '%' && rules.percent {
+            if escape(f, term, rules, mut w, show, until, ask) is .Some(end) {
+                stopped = end
+                break
+            }
+        } else if c == '!' && rules.bang {
+            if byte_at(f, w.at + 1) == '!' && show {
+                w.at = w.at + 1
+                w.out.push('!')
+            } else if show {
+                w.out.push_i64(number(ask(.History)))
+            }
+        } else {
+            if c == base.tok.META && w.at + 1 < f.len() {
+                w.at = w.at + 1
+                c = f[w.at] ^ 32
+            }
+            if show { w.put(c) }
+        }
+        w.at = w.at + 1
+    }
+    w.depth = w.depth - 1
+    stopped
+}
+
+/// Handles the escape at `w.at`, and leaves `w.at` on its last byte. Returns `run`'s result if `run`
+/// has to stop.
+priv fn escape(
+    f: [u8], term: Terminal, rules: Rules, mut w: Work, show: bool, until: u8, ask: Ask -> Answer,
+) -> Option<u8> {
+    w.at = w.at + 1
+    let minus = byte_at(f, w.at) == '-'
+    if minus { w.at = w.at + 1 }
+    let arg: i64 = 0
+    if is_digit(byte_at(f, w.at)) {
+        arg = read_number(f, mut w.at)
+        if minus { arg = -arg }
+    } else if minus {
+        arg = -1
+    }
+    let c = byte_at(f, w.at)
+    if c == '(' { return condition(f, term, rules, mut w, show, arg, minus, ask) }
+    if !show {
+        w.skip(f)
+        return .None
+    }
+    match c {
+        0 => return .Some(0),
+        '~' => w.path(term, rules, directory(ask), arg),
+        'd' | '/' => w.path(term, rules, words(ask(.Dir)), arg),
+        'c' | '.' => w.path(term, rules, directory(ask), if arg == 0 { 1 } else { arg }),
+        'C' => w.path(term, rules, words(ask(.Dir)), if arg == 0 { 1 } else { arg }),
+        'N' => w.path(term, rules, words(ask(.Script)), arg),
+        'x' => w.path(term, rules, words(ask(.File)), arg),
+        'h' | '!' => w.out.push_i64(number(ask(.History))),
+        'j' => w.out.push_i64(number(ask(.Jobs))),
+        'L' => w.out.push_i64(number(ask(.Level))),
+        '?' => w.out.push_i64(number(ask(.Status))),
+        'e' => w.out.push_i64(number(ask(.Depth))),
+        'i' => w.out.push_i64(number(ask(.Line))),
+        'I' => w.out.push_i64(number(ask(.FileLine))),
+        'M' => w.text(term, rules, words(ask(.Host))),
+        'm' => {
+            let host = words(ask(.Host))
+            w.text(term, rules, host_part(host, if arg == 0 { 1 } else { arg }))
+        }
+        'n' => w.text(term, rules, words(ask(.User))),
+        'l' => {
+            let tty = words(ask(.Tty))
+            w.text(term, rules, tty_name(tty, std.bytes.starts_with(tty, b"/dev/tty")))
+        }
+        'y' => w.text(term, rules, tty_name(words(ask(.Tty)), false)),
+        'r' => w.text(term, rules, words(ask(.Suggestion))),
+        'R' => w.text(term, rules, words(ask(.Typed))),
+        'v' => {
+            let vars = list(ask(.Psvar))
+            let n = if arg == 0 { 1 } else if arg < 0 { arg + vars.len().to_i64() + 1 } else { arg }
+            if n > 0 && n <= vars.len().to_i64() { w.text(term, rules, vars[n.to_u64() - 1]) }
+        }
+        '_' | '^' => w.constructs(open(ask(.Constructs)), arg, c == '^'),
+        '%' | ')' => w.out.push(c),
+        '#' => w.out.push(if number(ask(.Privileged)) != 0 { '#' } else { '%' }),
+        'S' | 's' => {
+            w.look.standout = c == 'S'
+            w.change.standout = .Some(c == 'S')
+            let glitch = term.standout_glitch
+            if c == 'S' {
+                w.capability(term, rules, term.standout, glitch, false, true, ask)
+            } else {
+                w.capability(term, rules, term.standout_end, glitch, true, true, ask)
+            }
+        }
+        'U' | 'u' => {
+            w.look.underline = c == 'U'
+            w.change.underline = .Some(c == 'U')
+            let glitch = term.underline_glitch
+            if c == 'U' {
+                w.capability(term, rules, term.underline, glitch, false, true, ask)
+            } else {
+                w.capability(term, rules, term.underline_end, glitch, true, true, ask)
+            }
+        }
+        'B' | 'b' => {
+            w.look.bold = c == 'B'
+            w.change.bold = .Some(c == 'B')
+            w.capability(term, rules, if c == 'B' { term.bold } else { term.plain }, 0, true, c == 'b', ask)
+        }
+        'F' | 'f' | 'K' | 'k' => {
+            let foreground = c == 'F' || c == 'f'
+            let color: Option<Color> = if c == 'F' || c == 'K' { color_argument(f, term, rules, mut w, arg, foreground, ask) } else { .None }
+            let paint: Paint = if color is .Some(to) { .To(to) } else { .Default }
+            if foreground {
+                w.look.fg = color
+                w.change.fg = paint
+            } else {
+                w.look.bg = color
+                w.change.bg = paint
+            }
+            w.color(term, color, foreground, ask)
+        }
+        'E' => w.capability(term, rules, term.clear_to_end, 0, false, true, ask),
+        '[' => {
+            w.at = w.at + 1
+            if is_digit(byte_at(f, w.at)) { arg = read_number(f, mut w.at) }
+            if !truncate(f, term, rules, mut w, arg, ']', until, ask) { return .Some(byte_at(f, w.at)) }
+        }
+        '<' | '>' => {
+            // `minus`, not a negative `arg`, so that `-0` means the right margin.
+            if minus {
+                arg = arg + term.columns.to_i64() - w.column(term)
+                if arg <= 0 { arg = 1 }
+            }
+            if !truncate(f, term, rules, mut w, arg, c, until, ask) { return .Some(byte_at(f, w.at)) }
+        }
+        '{' => {
+            if w.hidden == 0 { w.out.push(base.tok.INPAR) }
+            w.hidden = w.hidden + 1
+            if arg > 0 { w.glitch(arg) }
+        }
+        '}' => {
+            if w.held > 0 && w.held >= w.hidden { return .Some(c) }
+            if w.hidden > 0 {
+                w.hidden = w.hidden - 1
+                if w.hidden == 0 { w.out.push(base.tok.OUTPAR) }
+            }
+        }
+        'G' => w.glitch(if arg > 0 { arg } else { 1 }),
+        't' | '@' | 'T' | '*' | 'w' | 'W' | 'D' => w.time(f, c, ask),
+        // The escape is a character that isn't ASCII, and so is nothing.
+        base.tok.META => { w.at = w.at + 1 }
+        _ => {}
+    }
+    .None
+}
+
+/// `%(x.true.false)`.
+priv fn condition(
+    f: [u8], term: Terminal, rules: Rules, mut w: Work, show: bool, before: i64, minus: bool, ask: Ask -> Answer,
+) -> Option<u8> {
+    w.at = w.at + 1
+    // A negative number makes no sense here.
+    let arg = if before < 0 { -before } else { before }
+    if is_digit(byte_at(f, w.at)) { arg = read_number(f, mut w.at) }
+    let c = byte_at(f, w.at)
+    // A test that doesn't exist shows neither text.
+    let known = true
+    let holds = match c {
+        // Skipped text isn't worth asking about: a named directory can run a function.
+        _ if !show => false,
+        '~' | 'c' | '.' => {
+            match move ask(.NamedDir) {
+                .Named { covers, .. } => parts(words(ask(.Dir)), covers) + 1 >= arg,
+                _ => parts(words(ask(.Dir)), 0) >= arg,
+            }
+        }
+        '/' | 'C' => parts(words(ask(.Dir)), 0) >= arg,
+        't' => now(ask).minute.to_i64() == arg,
+        'T' => now(ask).hour.to_i64() == arg,
+        'd' => now(ask).day.to_i64() == arg,
+        'D' => now(ask).month.to_i64() == arg,
+        'w' => now(ask).weekday.to_i64() == arg,
+        '?' => number(ask(.Status)) == arg,
+        '#' => number(ask(.UserId)) == arg,
+        'g' => number(ask(.GroupId)) == arg,
+        'j' => number(ask(.Jobs)) >= arg,
+        'l' => {
+            let column = w.column(term)
+            (if minus { term.columns.to_i64() - column } else { column }) >= arg
+        }
+        'e' => number(ask(.Depth)) >= arg,
+        'L' => number(ask(.Level)) >= arg,
+        'S' => number(ask(.Elapsed)) >= arg,
+        'v' => list(ask(.Psvar)).len().to_i64() >= arg,
+        'V' => {
+            let vars = list(ask(.Psvar))
+            let n = if arg == 0 { 1 } else { arg }
+            n <= vars.len().to_i64() && !vars[n.to_u64() - 1].is_empty()
+        }
+        '_' => open(ask(.Constructs)).len().to_i64() >= arg,
+        '!' => number(ask(.Privileged)) != 0,
+        _ => {
+            known = false
+            false
+        }
+    }
+    let separator = byte_at(f, w.at + 1)
+    if c == 0 || separator == 0 { return .Some(0) }
+    w.at = w.at + 2
+    // A truncation in progress applies to the result, not inside.
+    let limit = w.limit
+    w.limit = 0
+    let whole = run(f, term, rules, mut w, show && known && holds, separator, ask) != 0
+    if whole {
+        w.at = w.at + 1
+        whole = byte_at(f, w.at) != 0 && run(f, term, rules, mut w, show && known && !holds, ')', ask) != 0
+    }
+    w.limit = limit
+    if whole { .None } else { .Some(0) }
+}
+
+/// Moves over an escape in text that isn't shown.
+priv fn Work.skip(mut w: Work, f: [u8]) {
+    let c = byte_at(f, w.at)
+    let stop = c
+    if c == '[' {
+        w.at = w.at + 1
+        while is_digit(byte_at(f, w.at)) { w.at = w.at + 1 }
+        stop = ']'
+    } else if c == 'D' && byte_at(f, w.at + 1) == '{' {
+        stop = '}'
+    } else if c != '<' && c != '>' {
+        return
+    }
+    w.at = w.at + 1
+    while w.at < f.len() && f[w.at] != stop { w.at = w.at + 1 }
+}
+
+/// `%10<...<` and the like. The truncated text runs to the next truncation, so this expands that too.
+/// Returns false if `run` has to stop.
+priv fn truncate(
+    f: [u8], term: Terminal, rules: Rules, mut w: Work, arg: i64, stop: u8, until: u8, ask: Ask -> Answer,
+) -> bool {
+    if arg <= 0 {
+        if byte_at(f, w.at) != until { w.at = w.at + 1 }
+        while byte_at(f, w.at) != 0 && f[w.at] != stop {
+            if f[w.at] == '\\' && byte_at(f, w.at + 1) != 0 { w.at = w.at + 1 }
+            w.at = w.at + 1
+        }
+        return w.limit == 0 && byte_at(f, w.at) != 0
+    }
+    let left = byte_at(f, w.at) == '<'
+    if w.limit > 0 {
+        // Go back to before the `%`. The truncation in progress ends here and then this one starts.
+        w.at = w.at - 1
+        while f[w.at] != '%' { w.at = w.at - 1 }
+        w.at = w.at - 1
+        return false
+    }
+    w.limit = arg
+    if byte_at(f, w.at) != ']' { w.at = w.at + 1 }
+    let mark: Vec<u8> = []
+    while byte_at(f, w.at) != 0 && f[w.at] != stop {
+        if f[w.at] == '\\' && byte_at(f, w.at + 1) != 0 { w.at = w.at + 1 }
+        mark.push(f[w.at])
+        w.at = w.at + 1
+    }
+    if byte_at(f, w.at) == 0 {
+        push_all(mut w.out, mark)
+        return false
+    }
+    if mark.is_empty() && stop == ']' { mark.push('<') }
+    let from = w.out.len()
+    w.at = w.at + 1
+    w.held = w.hidden
+    let _ = run(f, term, rules, mut w, true, until, ask)
+    w.held = 0
+    let width = measure(w.out[from..], .None, term.utf8).width.to_i64()
+    if width > w.limit {
+        let text = w.out[from..].to_vec()
+        w.out.truncate(from)
+        w.line = std.num.min(w.line, from)
+        let room = w.limit - (if rules.multibyte { text_width(mark, term.utf8) } else { text_width(mark, false) }).to_i64()
+        if room <= 0 {
+            push_all(mut w.out, mark)
+        } else if left {
+            cut_left(mut w.out, text, mark, width - room, term.utf8)
+        } else {
+            cut_right(mut w.out, text, mark, room, term.utf8)
+        }
+    }
+    w.limit = 0
+    if byte_at(f, w.at) == 0 { return false }
+    if f[w.at] != until {
+        w.at = w.at + 1
+        // No truncation is in progress now, so this gets to `until`.
+        if run(f, term, rules, mut w, true, until, ask) == 0 { return false }
+    }
+    // `run` has to find `until` again.
+    w.at = w.at - 1
+    true
+}
+
+/// Copies `text` without its first `excess` columns. What takes no room is kept.
+priv fn cut_left(mut out: Vec<u8>, text: [u8], mark: [u8], excess: i64, utf8: bool) {
+    push_all(mut out, mark)
+    let left = excess
+    let i: u64 = 0
+    let d = Decoder.new(utf8)
+    while left > 0 && i < text.len() {
+        if text[i] == base.tok.INPAR {
+            let end = group_end(text, i)
+            left = left - columns_in(text[i..end])
+            push_all(mut out, text[i..end])
+            i = end
+        } else {
+            left = left - step_width(d.feed(next_byte(text, mut i)))
+        }
+    }
+    push_all(mut out, text[i..])
+}
+
+/// Copies the first `room` columns of `text`. What takes no room is kept, after `mark`, because it
+/// may turn off an attribute.
+priv fn cut_right(mut out: Vec<u8>, text: [u8], mark: [u8], room: i64, utf8: bool) {
+    let left = room
+    let i: u64 = 0
+    let d = Decoder.new(utf8)
+    while left > 0 && i < text.len() {
+        if text[i] == base.tok.INPAR {
+            let end = group_end(text, i)
+            left = left - columns_in(text[i..end])
+            i = end
+        } else {
+            left = left - step_width(d.feed(next_byte(text, mut i)))
+        }
+    }
+    push_all(mut out, text[..i])
+    push_all(mut out, mark)
+    while i < text.len() {
+        if text[i] == base.tok.INPAR {
+            let end = group_end(text, i)
+            push_all(mut out, text[i..end])
+            i = end
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+/// Past the `OUTPAR` that ends the group at `from`.
+priv fn group_end(text: [u8], from: u64) -> u64 {
+    let i = from
+    while i < text.len() && text[i] != base.tok.OUTPAR { i = i + 1 }
+    std.num.min(i + 1, text.len())
+}
+
+priv fn columns_in(group: [u8]) -> i64 {
+    let n: i64 = 0
+    for c in group { if c == base.tok.NULARG { n = n + 1 } }
+    n
+}
+
+priv fn step_width(s: Step) -> i64 {
+    match s {
+        .More => 0,
+        .Bad => 1,
+        .Char(c) => if c == 0 { 1 } else { (char_width(c) ?? 1).to_i64() },
+    }
+}
+
+/// The color after `%F` or `%K`, or `.None` for the default and for anything that isn't a color.
+priv fn color_argument(
+    f: [u8], term: Terminal, rules: Rules, mut w: Work, arg: i64, foreground: bool, ask: Ask -> Answer,
+) -> Option<Color> {
+    let paint: Paint = .To(.Index((arg & 0xffffff).to_u32()))
+    if byte_at(f, w.at + 1) == '{' {
+        w.at = w.at + 2
+        let end = w.at
+        while byte_at(f, end) != 0 && f[end] != '}' { end = end + 1 }
+        if end < f.len() {
+            // The color can itself come from an escape such as `%v`.
+            let inner = Rules { percent: true, bang: false, ..rules }
+            let (text, _) = start(f[w.at..end], term, inner, mut w.look, w.depth, ask)
+            drop_marks(mut text)
+            let i: u64 = 0
+            paint = read_color(text, mut i)
+            w.at = end
+        } else {
+            paint = read_color(f, mut w.at)
+            w.at = w.at - 1
+        }
+    }
+    let .To(color) = paint else { return .None }
+    if color is .Rgb { red, green, blue } {
+        if ask(.NearColor { red, green, blue }) is .Number(n) {
+            if n < 0 { return .None }
+            color = .Index(n.to_u32())
+        }
+    }
+    if color is .Index(n) && !term.has_color(n, foreground) { return .None }
+    .Some(color)
+}
+
+/// Adds one real byte.
+priv fn Work.put(mut w: Work, c: u8) {
+    base.tok.push_meta(mut w.out, c)
+    if c == '\n' && w.hidden == 0 { w.line = w.out.len() }
+}
+
+/// Adds metafied text in visible form.
+priv fn Work.text(mut w: Work, term: Terminal, rules: Rules, s: [u8]) {
+    push_visible(mut w.out, s, term.utf8, rules.eight_bit)
+}
+
+priv fn Work.glitch(mut w: Work, n: i64) {
+    for _ in 0..std.num.min(n, MAX_GLITCH) { w.out.push(base.tok.NULARG) }
+}
+
+/// The column the cursor is in.
+priv fn Work.column(w: Work, term: Terminal) -> i64 {
+    measure(w.out[std.num.min(w.line, w.out.len())..], .Wrap(term.columns), term.utf8).width.to_i64()
+}
+
+/// Adds a sequence for the terminal. It takes no room but `glitch`.
+priv fn Work.sequence(mut w: Work, s: [u8], glitch: u64) {
+    if w.hidden == 0 { w.out.push(base.tok.INPAR) }
+    let i: u64 = 0
+    while i < s.len() { w.put(next_byte(s, mut i)) }
+    if w.hidden == 0 {
+        w.glitch(glitch.to_i64())
+        w.out.push(base.tok.OUTPAR)
+    }
+}
+
+/// Adds one of the terminal's own sequences. If it is `dirty`, it may have turned off other
+/// attributes, so they are set again: `bold` too, unless `s` is what sets bold.
+priv fn Work.capability(
+    mut w: Work, term: Terminal, rules: Rules, s: [u8], glitch: u64, dirty: bool, bold: bool, ask: Ask -> Answer,
+) {
+    if s.is_empty() || rules.single_line { return }
+    w.sequence(s, glitch)
+    if !dirty { return }
+    if w.look.bold && bold && !term.bold.is_empty() { w.sequence(term.bold, 0) }
+    if w.look.standout && !term.standout.is_empty() { w.sequence(term.standout, term.standout_glitch) }
+    if w.look.underline && !term.underline.is_empty() { w.sequence(term.underline, term.underline_glitch) }
+    if w.look.fg is .Some(_) { w.color(term, w.look.fg, true, ask) }
+    if w.look.bg is .Some(_) { w.color(term, w.look.bg, false, ask) }
+}
+
+priv fn Work.color(mut w: Work, term: Terminal, color: Option<Color>, foreground: bool, ask: Ask -> Answer) {
+    if color is .Some(.Index(index)) {
+        // `$zle_highlight` overrules the terminal's own sequence.
+        let own = if foreground {
+            term.sets_fg && term.fg == ColorCodes.foreground()
+        } else {
+            term.sets_bg && term.bg == ColorCodes.background()
+        }
+        if own && index < (term.colors ?? std.u32.MAX) {
+            if ask(.SetColor { index, foreground }) is .Text(s) {
+                w.sequence(s, 0)
+                return
+            }
+        }
+        if index > 255 { return }
+    }
+    w.sequence(color_text(term, color, foreground), 0)
+}
+
+/// Adds a path, or its last `n` parts, or its first `-n`.
+priv fn Work.path(mut w: Work, term: Terminal, rules: Rules, p: [u8], n: i64) {
+    let left = n
+    if n > 0 {
+        let i = p.len()
+        while i > 0 {
+            if byte_at(p, i) == '/' {
+                left = left - 1
+                if left == 0 {
+                    i = i + 1
+                    break
+                }
+            }
+            i = i - 1
+        }
+        if byte_at(p, i) == '/' && i + 1 < p.len() && i > 0 { i = i + 1 }
+        w.text(term, rules, p[i..])
+    } else {
+        let i = std.num.min(1u64, p.len())
+        while i < p.len() {
+            if p[i] == '/' {
+                left = left + 1
+                if left == 0 { break }
+            }
+            i = i + 1
+        }
+        w.text(term, rules, p[..i])
+    }
+}
+
+/// `%_` shows the innermost `n` open constructs, or the outermost `-n`. `%^` is the same, backwards.
+priv fn Work.constructs(mut w: Work, all: Vec<Construct>, n: i64, backwards: bool) {
+    let len = all.len().to_i64()
+    let count = if n == 0 || n > len || n < -len { len } else if n < 0 { -n } else { n }
+    let first = if n < 0 { 0 } else { len - count }
+    for i in 0..count {
+        if i > 0 { w.out.push(' ') }
+        let at = if backwards { first + count - 1 - i } else { first + i }
+        w.out.push_str(all[at.to_u64()].name())
+    }
+}
+
+priv fn Work.time(mut w: Work, f: [u8], c: u8, ask: Ask -> Answer) {
+    let format: Vec<u8> = match c {
+        'T' => b"%K:%M",
+        '*' => b"%K:%M:%S",
+        'w' => b"%a %f",
+        'W' => b"%m/%d/%y",
+        'D' => b"%y-%m-%d",
+        _ => b"%l:%M%p",
+    }
+    if c == 'D' && byte_at(f, w.at + 1) == '{' {
+        format.clear()
+        w.at = w.at + 2
+        while byte_at(f, w.at) != 0 && f[w.at] != '}' {
+            if f[w.at] == '\\' && byte_at(f, w.at + 1) != 0 { w.at = w.at + 1 }
+            format.push(f[w.at])
+            w.at = w.at + 1
+        }
+        if byte_at(f, w.at) == 0 { w.at = w.at - 1 }
+        if format.is_empty() { return }
+    }
+    let at = now(ask)
+    let text = time_text(format, at) { conversion => words(ask(.TimeText { conversion: conversion.clone(), at })) }
+    push_all(mut w.out, text)
+}
+
+priv fn number(a: Answer) -> i64 { if a is .Number(n) { n } else { 0 } }
+
+priv fn words(move a: Answer) -> Vec<u8> { match move a { .Text(s) => s, _ => [] } }
+
+priv fn list(move a: Answer) -> Vec<Vec<u8>> { match move a { .Words(v) => v, _ => [] } }
+
+priv fn open(move a: Answer) -> Vec<Construct> { match move a { .Open(v) => v, _ => [] } }
+
+priv fn now(ask: Ask -> Answer) -> Clock {
+    if ask(.Now) is .Time(t) { return t }
+    Clock { seconds: 0, nanos: 0, year: 1970, month: 0, day: 1, hour: 0, minute: 0, second: 0, weekday: 4 }
+}
+
+/// `$PWD`, with `~name` for the named directory it is in.
+priv fn directory(ask: Ask -> Answer) -> Vec<u8> {
+    let dir = words(ask(.Dir))
+    match move ask(.NamedDir) {
+        .Named { name, covers } => {
+            let out: Vec<u8> = ['~']
+            push_all(mut out, name)
+            push_all(mut out, dir[std.num.min(covers, dir.len())..])
+            out
+        }
+        _ => dir,
+    }
+}
+
+/// How many names are in the part of a path after `from`: 0 for `/`, 1 for `/any`.
+priv fn parts(dir: [u8], from: u64) -> i64 {
+    let i = from + 1
+    if i >= dir.len() { return 0 }
+    let n: i64 = if dir[from] == '/' { 1 } else { 0 }
+    while i < dir.len() {
+        if dir[i] == '/' { n = n + 1 }
+        i = i + 1
+    }
+    n
+}
+
+/// The first `n` parts of a host name, or the last `-n`.
+priv fn host_part(host: [u8], n: i64) -> [u8] from { host } {
+    let left = n
+    if n < 0 {
+        let i = host.len()
+        while i > 0 {
+            if host[i - 1] == '.' {
+                left = left + 1
+                if left == 0 { break }
+            }
+            i = i - 1
+        }
+        return host[i..]
+    }
+    let i: u64 = 0
+    while i < host.len() {
+        if host[i] == '.' {
+            left = left - 1
+            if left == 0 { break }
+        }
+        i = i + 1
+    }
+    host[..i]
+}
+
+/// Without `/dev/`, or without `/dev/tty` if `short`.
+priv fn tty_name(tty: [u8], short: bool) -> Vec<u8> {
+    if tty.is_empty() { return b"()" }
+    if short { return tty[8..].to_vec() }
+    if std.bytes.starts_with(tty, b"/dev/") { tty[5..].to_vec() } else { tty.to_vec() }
+}
