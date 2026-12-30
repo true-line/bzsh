@@ -233,7 +233,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
                 if verdict == .Fix {
                     let end = typed.text().len()
                     let (bang, _, _) = sh.hist_chars()
-                    typed.correct(end - suspect.from_end, end - suspect.to_end, base.tok.untokenize(word), bang)
+                    typed.correct(end - suspect.from_end, end - suspect.to_end, typed_name(sh, word, suspect.is_command, completion_setting(mut sh).no_history), bang)
                     fed = typed.text().len()
                 }
                 if verdict == .Abort || verdict == .Edit { typed.stop(verdict == .Edit); parser.checks = .Nothing }

@@ -17,6 +17,12 @@ test "whose compiled files count" {
     assert is_trusted_owner(502, 0, 502)
     assert !is_trusted_owner(503, 501, 502)
     assert !is_trusted_owner(503, 0, 0)
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let fd = bzsys.open(b"/bin/sh", .Read)?
+        assert is_from(fd, 501)
+        close_quietly(fd)
+        assert !is_from(fd, 501)
+    }
 }
 
 // zsh changes what the link in the tree points to.
@@ -52,6 +58,25 @@ test "zcompile and what it lists" {
         assert in_empty_dir("print 'print one' >a; zcompile a; print 'print two' >a; touch -t 200101010000 a.zwc; . ./a")? == "two\n=0"
         assert in_empty_dir("print a long line that is not compiled at all >c.zwc; zcompile -t c; print $$?")? ==
             "zsh:zcompile:1: invalid zwc file: c.zwc\n1\n=0"
+    }
+}
+
+// Files with the names we use, from zsh, from bzsh before its files started as zsh's do, and from a bzsh
+// that packs programs in another way. `zrecompile` counts the lines to see if a file is good.
+test "compiled files of other shells and versions" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {
+        let start = "print 'print text' >f; zcompile f"
+        let change = "z() { dd of=f.zwc bs=1 seek=$$1 conv=notrunc 2>/dev/null }; chmod u+w f.zwc"
+        let told = "zcompile -t f; print $$?; zcompile -t f f; print $$?; . ./f; autoload -w f"
+        let not_ours = "text\nzsh:autoload:1: zwc file is from another shell or version: f.zwc\n=1"
+        assert in_empty_dir("$start; $change; printf '\\0\\0\\0\\0\\0\\0\\0\\0' | z 16; $told")? == "zwc file (read) for zsh-5.9\nf\n0\n1\n$not_ours"
+        assert in_empty_dir("$start; $change; printf '\\377' | z 24; $told")? == "zwc file (read) for zsh-5.9\n0\n1\n$not_ours"
+        assert in_empty_dir("$start; $change; printf 'bzsh zwc' | z 0; $told")? == "zwc file (read) for zsh-5.9\n0\n1\n$not_ours"
+        assert in_empty_dir("$start; $change; printf '5.8' | z 8; zcompile -t f; . ./f")? == "zsh:zcompile:1: zwc file has wrong version (zsh-5.8): f.zwc\ntext\n=0"
+        // Empty, cut short, and with a head that has no size.
+        assert in_empty_dir("$start; rm -f f.zwc; : >f.zwc; zcompile -t f; . ./f")? == "zsh:zcompile:1: invalid zwc file: f.zwc\ntext\n=0"
+        assert in_empty_dir("$start; head -c 70 f.zwc >c; mv -f c f.zwc; zcompile -t f; . ./f")? == "zsh:zcompile:1: invalid zwc file: f.zwc\ntext\n=0"
+        assert in_empty_dir("$start; $change; printf '\\0' | z 64; zcompile -t f; . ./f")? == "zsh:zcompile:1: invalid zwc file: f.zwc\ntext\n=0"
     }
 }
 

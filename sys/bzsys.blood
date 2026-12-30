@@ -59,7 +59,8 @@ pub extern service Posix {
     priv fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "bzsys_dup2";
     priv fn dup_high(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_dup_high";
     priv fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
-    priv fn open(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "bzsys_open";
+    priv fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    priv fn fstat(fd: i32, mut out: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
     priv fn temp(data: [u8]) -> i32 fails { std.os.Errno } = "bzsys_temp";
     priv fn strerror(code: i32, mut buf: [u8]) -> i64 = "bzsys_strerror";
     priv fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
@@ -425,8 +426,7 @@ pub fn pipe() -> Pipe needs { Posix } fails { std.os.Errno } {
     Pipe { r, w }
 }
 
-/// In the order `bzsys_open` in `bzsys.c` numbers them.
-@derive(Copy, Eq, Show, std.arena.Ordinal)
+@derive(Copy, Eq, Show)
 pub enum Open {
     Read,
     /// Creates the file if needed and keeps what is in it.
@@ -443,8 +443,47 @@ pub enum Open {
 
 /// Opens a file on a close-on-exec descriptor numbered 10 or higher.
 pub fn open(path: [u8], how: Open) -> i32 needs { Posix } fails { std.os.Errno } {
-    Posix.open(c_bytes(path)?, std.arena.Ordinal.index(how).to_i32())?
+    let p = c_bytes(path)?
+    let base = O_NOCTTY | std.os.O_CLOEXEC
+    let flags = match how {
+        .Read => std.os.O_RDONLY,
+        .ReadWrite => std.os.O_RDWR | std.os.O_CREAT,
+        .Truncate => std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC,
+        .Fresh | .FreshOrEmpty => std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL,
+        .Append => std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND,
+        .AppendExisting => std.os.O_WRONLY | std.os.O_APPEND,
+    }
+    let fd = Posix.open(p, flags | base, 0o666) catch {
+        std.os.Errno { code } => {
+            // Refusing to overwrite only protects regular files, so /dev/null still works.
+            let old = if how == .Fresh || how == .FreshOrEmpty { open_special(p, base, how == .FreshOrEmpty) } else { -1 }
+            if old < 0 { fail std.os.Errno { code } }
+            old
+        },
+    }
+    lift(fd)?
 }
+
+/// Opens what is at a path for writing unless it is a regular file, or -1. `or_empty` takes an empty one.
+priv fn open_special(path: [u8], base: i32, or_empty: bool) -> i32 needs { Posix } {
+    let fd = try { Posix.open(path, std.os.O_WRONLY | base, 0)? } catch { std.os.Errno { .. } => return -1 }
+    let st = std.sys.zero_stat()
+    let known = try { let _ = Posix.fstat(fd, mut st)?; true } catch { std.os.Errno { .. } => false }
+    let s = status_of(st)
+    if known && (s.kind() != .Regular || (or_empty && s.size == 0)) { return fd }
+    shut(fd)
+    -1
+}
+
+/// Moves a new descriptor out of the range scripts use.
+priv fn lift(fd: i32) -> i32 needs { Posix } fails { std.os.Errno } {
+    if fd >= 10 { return fd }
+    defer shut(fd)
+    Posix.dup_high(fd)?
+}
+
+/// `std.os` lacks this one.
+priv const O_NOCTTY: i32 = if std.os.linux() { 0x100 } else { 0x20000 }
 
 /// A nameless file holding `data`, open for reading from the start.
 pub fn temp(data: [u8]) -> i32 needs { Posix } fails { std.os.Errno } { Posix.temp(data)? }

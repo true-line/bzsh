@@ -80,6 +80,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
         run_exit_hook(mut sh)
         sh.end_ptys()
         sh.end_ftp()
+        sh.give_back_screen()
         sh.release_terminal()
     }
     // The system frees memory faster than we would.
@@ -87,9 +88,26 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     sh.close()
 }
 
-/// A macOS update may bring another version of zsh, and with it another folder for its functions.
+/// Sets `$fpath`. A macOS update may bring another version of zsh, and with it another folder for its
+/// functions.
 priv fn find_functions(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    if is_dir("$ZSH_SHARE/5.9/functions", true) { return }
+    let raised = sh.options.is_on(.Privileged) || bzsys.in_installer() != .No
+    sh.assign("FPATH", function_path(system_functions(), raised, bzsys.user() == 0))
+}
+
+/// The default `$fpath`. `brew shellenv` adds Homebrew's folder only for a shell that is called `zsh`, so
+/// it is here too. It comes last, where it can't replace a function of the system. The user who installed
+/// Homebrew can write there, and often in `/usr/local`, so root doesn't look in the first, nor a shell
+/// with more rights than its user in either.
+priv fn function_path(functions: [u8], raised: bool, is_root: bool) -> Vec<u8> {
+    let out = joined(if raised { "/usr/share/zsh/site-functions:" } else { "$FUNCTION_DIRS:" }, functions)
+    if !raised && !is_root { out.push_bytes(":/opt/homebrew/share/zsh/site-functions") }
+    out
+}
+
+priv fn system_functions() -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let usual = std.bytes.of_str("$ZSH_SHARE/5.9/functions")
+    if is_dir(usual, true) { return usual }
     let versions: Vec<Vec<u8>> = try {
         let at = bzsys.At.here().enter(ZSH_SHARE)?
         defer at.leave()
@@ -98,11 +116,9 @@ priv fn find_functions(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Di
     for v in versions {
         let dir = joined("$ZSH_SHARE/", v)
         dir.push_bytes("/functions")
-        if v.len() > 0 && v[0] >= '0' && v[0] <= '9' && is_dir(dir, true) {
-            sh.assign("FPATH", joined("$FUNCTION_DIRS:", dir))
-            return
-        }
+        if v.len() > 0 && v[0] >= '0' && v[0] <= '9' && is_dir(dir, true) { return dir }
     }
+    usual
 }
 
 priv const ZSH_SHARE: str = "/usr/share/zsh"
@@ -143,8 +159,8 @@ priv fn import(mut sh: Shell, entry: [u8]) needs { bzsys.Posix, bzsys.Files, bzs
     for c in entry[..eq] { if !is_name(c) { return } }
     let text = base.tok.metafy(entry[eq + 1..])
     let name = entry[..eq].to_vec()
-    // Not taken from outside, for safety.
-    if is_private(name) || (name == b"PS4" && sh.options.is_on(.Privileged)) { return }
+    // Not taken from outside, for safety. zsh takes `FPATH` even with more rights than the user has.
+    if is_private(name) || ((name == b"PS4" || name == b"FPATH") && sh.options.is_on(.Privileged)) { return }
     try {
         if sh.params.find(name) is .Some(p) && p.data is .Int { .. } {
             sh.params.set_int(name, plain_number(text))?

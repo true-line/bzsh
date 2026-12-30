@@ -21,3 +21,47 @@ test "a typed line stops at words to check" {
     let .Program { program } = p.event(syntax.NoNames {}, base.Options.new(.Zsh))? else { fail std.NotFound {} }
     assert syntax.job_text(program.body) == b"echo a; lss | wc"
 }
+
+/// `spell-word` at the end of a line. `T` stands for a directory with this file, which is also `~`.
+priv fn respelled(line: str, file: str) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Env, std.sys.Fs } fails { std.Malformed, std.sys.IoError, std.os.Errno } {
+    let t = std.r#test.TempDir.with_prefix("bzspell")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let place = "${t.path()}"
+    bzsys.close(bzsys.open(std.bytes.of_str("$place/$file"), .ReadWrite)?)?
+    let sh = Shell.new(b"zsh", base.Options.new(.Zsh))
+    sh.options.set(.BangHist, true)
+    sh.assign(b"histchars", b"!^#".to_vec())
+    sh.assign(b"HOME", std.bytes.of_str(place))
+    sh.assign(b"d", std.bytes.of_str(place))
+    let text = std.bytes.of_str(line.replace("T", place))
+    let done = sh.complete_line(Completing { tab: .Spell, text: text.clone(), cursor: text.len() }) { _sh, _ask => .None }
+    let _ = sh.close()
+    std.bytes.to_str(done.text)?.replace(place, "T")
+}
+
+test "a corrected name is quoted" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {
+        // zsh inserts all of these without quotes.
+        for (line, file, want) in [
+            ("echo T/onetwo", "one two", "echo T/one\\ two"), ("echo T/onetwo", "one&two", "echo T/one\\&two"),
+            ("echo T/onetwo", "one$$two", "echo T/one\\$$two"), ("echo T/onetwo", "one\ntwo", "echo T/one$$'\\n'two"),
+            ("echo T/onetwo", "one\x1btwo", "echo T/one$$'\\033'two"), ("echo T/onetwo", "one!two", "echo T/one\\!two"),
+            ("echo \"T/onetwo\"", "one two", "echo T/one\\ two"), ("echo 'T/onetwo'", "one two", "echo T/one\\ two"),
+            ("echo ~/onetwo", "one two", "echo ~/one\\ two"), ("echo $$d/onetwo", "one two", "echo $$d/one\\ two"),
+            ("echo T/one\\ fiel", "one file", "echo T/one\\ file"), ("echo $$HOMR", "a", "echo $$HOME"), ("echo ~\"\"/onetwo", "one two", "echo ~\"\"/onetwo"), ("echo a\\!b", "a", "echo a\\!b"),
+        ] { assert respelled(line, file)? == want }
+    }
+}
+
+test "what stays active in a corrected word" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let sh = Shell.new(b"zsh", base.Options.new(.Zsh))
+        let e = text.Env.new(base.tok.Classes.new(base.tok.DEFAULT_IFS, [], .None), base.tok.DEFAULT_IFS, '!', true)
+        assert typed_name(sh, b"[[", true, e) == b"[["
+        assert typed_name(sh, b"[[", false, e) == b"\\[\\["
+        assert typed_name(sh, b"~a", false, e) == b"\\~a"
+        assert typed_name(sh, joined([base.tok.EQUALS], b"a b"), false, e) == b"=a\\ b"
+        assert typed_name(sh, joined([base.tok.TILDE], b"x/~a"), false, e) == b"~x/\\~a"
+        let _ = sh.close()
+    }
+}

@@ -226,37 +226,6 @@ static int lift(int fd) {
     return high;
 }
 
-/* Modes are numbered as `Open` in bzsys.blood. */
-int bzsys_open(const char *path, int mode) {
-    static const int flags[] = {
-        O_RDONLY,
-        O_RDWR | O_CREAT,
-        O_WRONLY | O_CREAT | O_TRUNC,
-        O_WRONLY | O_CREAT | O_EXCL,
-        O_WRONLY | O_CREAT | O_APPEND,
-        O_WRONLY | O_APPEND,
-        O_WRONLY | O_CREAT | O_EXCL,
-    };
-    if (mode < 0 || (size_t)mode >= sizeof flags / sizeof *flags) {
-        errno = EINVAL;
-        return -1;
-    }
-    int common = O_NOCTTY | O_CLOEXEC;
-    int fd = open(path, flags[mode] | common, 0666);
-    if (fd < 0 && (mode == 3 || mode == 6)) {
-        /* Refusing to overwrite only protects regular files, so /dev/null still works. */
-        int saved = errno;
-        struct stat st;
-        fd = open(path, O_WRONLY | common);
-        if (fd >= 0 && (fstat(fd, &st) != 0 || (S_ISREG(st.st_mode) && !(mode == 6 && st.st_size == 0)))) {
-            close(fd);
-            fd = -1;
-        }
-        errno = saved;
-    }
-    return lift(fd);
-}
-
 /* A file that has no name, holds data and is ready to read from the start. */
 int bzsys_temp(const uint8_t *data, size_t len) {
     const char *dir = getenv("TMPDIR");
