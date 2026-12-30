@@ -7,6 +7,12 @@ redirection, and a crash costs the rest of one file, not the run.
 
     tests/ztst.py --source DIR --shell PATH [--reference /bin/zsh] [--json OUT] [NAME ...]
 
+Files in INTERACTIVE type at an inner shell on a pseudo-terminal, through the zpty module. There the
+reference shell runs the file and the shell under test is the inner one, so a failure is about the
+editor or job control and not about zpty. Cases that don't use the inner shell run in the shell under
+test, and `--driver self` makes it do both. If the inner shell doesn't answer, the file goes on with the
+next case in a new one, up to three times in a row.
+
 DIR is a zsh source tree. NAME picks files by prefix, such as A or C02. Lines that the suite
 compares as patterns are matched by the reference shell.
 """
@@ -21,6 +27,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -88,6 +95,12 @@ def quote(s):
     return "'" + s.replace("'", "'\\''") + "'"
 
 
+INTERACTIVE = {
+    "W02jobs", "W03jobparameters", "X02zlevi", "X03zlebindkey", "X04zlehighlight",
+    "Y01completion", "Y02compmatch", "Y03arguments",
+}
+INNER = re.compile(r"\b(zpty\w*|zletest|comptest\w*)\b")
+
 # Reads config.modules from a compiled C zsh, so no other shell can run it.
 NEEDS_C_BUILD = {"V01zmodload"}
 
@@ -106,8 +119,8 @@ ZTST_test() { ZTST_execchunk }
 """
 
 
-def script(prep, cases, clean, work):
-    """One shell script for a whole file, because cases share state."""
+def script(prep, cases, clean, work, numbers):
+    """One shell script for the cases `numbers` of a file, because cases share state."""
     out = [
         f"ZTST_testdir={quote(str(work / 'Test'))}",
         "ZTST_srcdir=$ZTST_testdir",
@@ -121,8 +134,8 @@ def script(prep, cases, clean, work):
         out.append(f"() {{\neval {quote(code)}\n}} >/dev/null")
         out.append(f"[[ $? -eq 0 || -n $ZTST_unimplemented ]] || {{ echo prep >{io}/stop; exit 1 }}")
         out.append(f"[[ -z $ZTST_unimplemented ]] || {{ print -r -- $ZTST_unimplemented >{io}/skip; exit 0 }}")
-    for n, c in enumerate(cases):
-        base = io / str(n)
+    for n in numbers:
+        c, base = cases[n], io / str(n)
         Path(f"{base}.in").write_bytes(raw(c.stdin))
         if "q" in c.flags and c.stdin:
             out.append(f"print -r -- \"${{(e)$(<{base}.in)}}\" >{base}.in2; command mv {base}.in2 {base}.in")
@@ -164,6 +177,8 @@ def judge(case, base, reference):
     """Returns (result, detail)."""
     if os.path.exists(f"{base}.skip"):
         return "skip", text(f"{base}.skip").strip()
+    if os.path.exists(f"{base}.hung"):
+        return "fail", "the inner shell never answered"
     if not os.path.exists(f"{base}.st"):
         return "fail", "not reached: the shell stopped earlier"
     problems = []
@@ -204,25 +219,65 @@ def run_file(path, args):
             (work / d).symlink_to(source / d)
         (work / "config.h").write_text("#define PATH_DEV_FD 1\n")  # lets process substitution run
         (work / "Src/zsh").symlink_to(args.shell)
-        run = work / "run.zsh"
-        run.write_bytes(raw(script(prep, cases, clean, work)))
         env = {k: v for k, v in os.environ.items() if not k.startswith(("LC_", "ZTST_", "ZDOTDIR"))}
         env["TMPPREFIX"] = str(work / "tmp/zsh")
         note = ""
-        with open(work / "log", "wb") as log:
-            p = subprocess.Popen(
-                [work / "Src/zsh", "+Z", "-f", run], cwd=work / "Test", env=env,
-                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
-            )
-            try:
-                p.wait(args.timeout)
-            except subprocess.TimeoutExpired:
-                note = f"timed out after {args.timeout}s"
-            try:  # leftovers from a test, or everything after a timeout
-                os.killpg(p.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass  # nothing was left; macOS reports a zombie-only group as EPERM
-            p.wait()
+
+        def run(shell, prep, clean, numbers, stall=None):
+            """Runs one script, for `args.timeout` or as long as no case takes more than `stall`.
+            Returns the place in `numbers` of a case that did."""
+            nonlocal note
+            (work / "run.zsh").write_bytes(raw(script(prep, cases, clean, work, numbers)))
+            with open(work / "log", "ab") as log:
+                p = subprocess.Popen(
+                    [shell, "+Z", "-f", work / "run.zsh"], cwd=work / "Test", env=env,
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                )
+                done, last, stuck = 0, time.monotonic(), None
+                while stuck is None:
+                    try:
+                        p.wait(0.2 if stall else args.timeout)
+                        break
+                    except subprocess.TimeoutExpired:
+                        now = time.monotonic()
+                    while stall and done < len(numbers) and (work / f"io/{numbers[done]}.st").exists():
+                        done, last = done + 1, now
+                    if not stall:
+                        note = f"timed out after {args.timeout:g}s"
+                        break
+                    if now - last > stall:
+                        if done == len(numbers):
+                            break  # only cleaning up
+                        stuck = done
+                try:  # leftovers from a test, or everything after a timeout
+                    os.killpg(p.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass  # nothing was left; macOS reports a zombie-only group as EPERM
+                p.wait()
+            return stuck
+
+        def run_inner(shell, numbers):
+            """A case whose inner shell never answers would block the rest, so start again after it."""
+            row = 0
+            while numbers:
+                stuck = run(shell, prep, clean, numbers, args.stall)
+                if stuck is None:
+                    return
+                row = row + 1 if stuck == 0 else 1
+                (work / f"io/{numbers[stuck]}.hung").touch()
+                numbers = numbers[stuck + 1:]
+                if row == 3:
+                    return
+
+        every = range(len(cases))
+        if path.stem in INTERACTIVE and args.driver != "self":
+            inner = [n for n in every if INNER.search(cases[n].code)]
+            run_inner(args.driver or args.reference, inner)
+            own = [n for n in every if n not in inner]
+            if own and not (work / "io/skip").exists():
+                run(work / "Src/zsh", [], [], own)
+        else:
+            run(work / "Src/zsh", prep, clean, every)
         io = work / "io"
         if (io / "skip").exists():
             reason = text(io / "skip").strip()
@@ -248,9 +303,11 @@ def main():
     ap.add_argument("--source", required=True, type=Path)
     ap.add_argument("--shell", required=True, type=os.path.abspath)
     ap.add_argument("--reference", default=shutil.which("zsh") or "/bin/zsh")
+    ap.add_argument("--driver", help="runs the files that type at an inner shell; the reference by default, or self")
     ap.add_argument("--expect", type=Path, help="fail only on cases that this earlier --json run passed")
     ap.add_argument("--json", type=Path)
     ap.add_argument("--timeout", type=float, default=60, help="seconds per file")
+    ap.add_argument("--stall", type=float, default=20, help="seconds for one case that types at an inner shell")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count())
     ap.add_argument("-v", "--verbose", action="store_true", help="show why cases failed")
     ap.add_argument("names", nargs="*")
