@@ -1,0 +1,281 @@
+namespace screen
+
+// These feed the output to a terminal emulator and look at its screen. `tests/compare_screen.py`
+// compares the bytes with a real zsh.
+
+struct Rig { t: vt.Terminal, s: Screen, caps: term.Caps, look: prompt.Terminal, sent: Vec<u8>, last: bool }
+
+fn xterm() -> term.Caps needs { std.sys.Fs } {
+    for dir in ["/lib/terminfo/x", "/usr/share/terminfo/x", "/usr/share/terminfo/78"] {
+        let data = std.sys.Fs.read("$dir/xterm-256color") catch { std.sys.IoError { .. } => continue }
+        if term.Info.read(data) is .Some(info) { return term.Caps.of(info) }
+    }
+    term.Caps.none()
+}
+
+fn Rig.new(columns: u64, lines: u64, left: str, right: str) -> Rig needs { std.sys.Fs } {
+    let look = prompt.Terminal.dumb(columns, true)
+    look.sets_fg = true
+    look.sets_bg = true
+    look.colors = .Some(256)
+    let r = Rig { t: vt.Terminal.new(lines, columns), s: Screen.new(), caps: xterm(), look, sent: [], last: false }
+    r.s.set_prompts(std.bytes.of_str(left), .{}, std.bytes.of_str(right), .{})
+    r
+}
+
+fn letters(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let u: u32 = c
+        out.push(u)
+    }
+    out
+}
+
+/// Sends what there is to the terminal, as a terminal driver would, and keeps it in `sent`.
+fn Rig.flush(mut r: Rig) {
+    r.sent.clear()
+    std.mem.swap(mut r.sent, mut r.s.out)
+    let out: Vec<u8> = []
+    for c in r.sent {
+        if c == '\n' { out.push('\r') }
+        out.push(c)
+    }
+    r.t.feed(out)
+}
+
+@derive(Copy)
+struct How { single: bool = false, transient: bool = false, selection: Option<Span> = .None }
+
+/// Draws `line` with the cursor at `cursor`, and with the settings in `how`.
+fn Rig.draw(mut r: Rig, line: [u32], cursor: u64, marks: [Highlight], how: How) -> bool {
+    let none: Vec<u32> = []
+    let f = Frame {
+        line, cursor, before: none, after: none, status: .None, spots: Spots { selection: how.selection }, highlights: marks,
+        columns: r.t.cols(), lines: r.t.rows(), single_line: how.single, combining: true, transient_right: how.transient,
+        right_indent: 1, expands_tabs: false, post_edit: false,
+    }
+    let look: prompt.Terminal = r.look.clone()
+    let palette = Palette.read([], mut look)
+    let wanted = false
+    if r.last { r.s.finish(r.caps, look, palette, f, b"") } else { wanted = r.s.refresh(r.caps, look, palette, f) }
+    r.flush()
+    wanted
+}
+
+fn Rig.show(mut r: Rig, text: str, cursor: u64) { let _ = r.draw(letters(text), cursor, [], .{}) }
+
+fn Rig.row(r: Rig, row: u64) -> str { r.t.row_text(row).trim_end() }
+fn Rig.at(r: Rig, row: u64, col: u64) -> bool { r.t.cursor().row == row && r.t.cursor().col == col }
+
+test "a change sends only what changed" {
+    provide { std.sys.SystemFs } {
+        let r = Rig.new(40, 5, "% ", "")
+        r.show("echo hello", 10)
+        assert r.row(0) == "% echo hello" && r.at(0, 12)
+        r.show("echo hello!", 11)
+        assert r.sent == b"!"
+        r.show("echo hell!", 9)
+        assert r.row(0) == "% echo hell!" && r.at(0, 11)
+        r.show("say echo hell!", 4)
+        assert r.row(0) == "% say echo hell!" && r.at(0, 6)
+        assert r.sent == b"\x1b[9Dsay echo hell!\x1b[10D"
+    }
+}
+
+test "long text wraps as the terminal's own" {
+    provide { std.sys.SystemFs } {
+        let r = Rig.new(10, 5, "% ", "")
+        r.show("abcdefghijkl", 12)
+        assert r.row(0) == "% abcdefgh" && r.row(1) == "ijkl" && r.at(1, 4)
+        // So copying it gives one line.
+        assert r.t.row_wrapped(0) || r.t.row_wrapped(1)
+        r.show("abcdefgh", 8)
+        assert r.row(1) == "" && r.at(1, 0)
+        r.show("ab\ncd", 5)
+        assert r.row(0) == "% ab" && r.row(1) == "cd"
+    }
+}
+
+test "text taller than the screen shows the part with the cursor" {
+    provide { std.sys.SystemFs } {
+        let r = Rig.new(20, 4, "% ", "")
+        r.show("1\n2\n3\n4\n5\n6\n7\n8", 15)
+        assert r.row(0) == "% >...." && r.row(3) == "8" && r.at(3, 1)
+        r.show("1\n2\n3\n4\n5\n6\n7\n8", 0)
+        assert r.row(0) == "% 1" && r.row(3) == "4             <...." && r.at(0, 2)
+    }
+}
+
+test "the right prompt makes way for the text" {
+    provide { std.sys.SystemFs } {
+        let r = Rig.new(20, 4, "% ", "[here]")
+        r.show("ab", 2)
+        assert r.row(0) == "% ab         [here]" && r.at(0, 4)
+        r.show("abcdefghijk", 11)
+        assert r.row(0) == "% abcdefghijk"
+        r.show("ab", 2)
+        assert r.row(0) == "% ab         [here]"
+    }
+}
+
+test "characters of other shapes" {
+    provide { std.sys.SystemFs } {
+        let r = Rig.new(12, 4, "% ", "")
+        r.show("日本e\u{301}x", 3)
+        assert r.row(0) == "% 日本e\u{301}x" && r.at(0, 6)
+        // The cursor on a combining character shows on the one it belongs to.
+        assert r.t.grapheme_at(0, 6) == "e\u{301}"
+        r.show("abcdefghi漢", 9)
+        assert r.row(0) == "% abcdefghi" && r.row(1) == "漢" && r.at(1, 0)
+        let line = [BAD_BYTE + 0xff, 1, 0x200b, 0xe0a0]
+        let _ = r.draw(line, 0, [], .{})
+        assert r.row(0) == "% <ff>^A<200" && r.row(1) == "b>\u{e0a0}"
+    }
+}
+
+test "highlighting" {
+    provide { std.sys.SystemFs } {
+        let r = Rig.new(30, 4, "% ", "")
+        let line = letters("abcdef")
+        let marks = [Highlight.read(b"0 3 bold", r.look), Highlight.read(b"P2 5 fg=red", r.look)]
+        let _ = r.draw(line, 6, marks, selection: .Some(Span { start: 5, end: 6 }))
+        let plain = vt.Style {}
+        let (a, c, e, last) = (r.t.style_at(0, 2), r.t.style_at(0, 4), r.t.style_at(0, 6), r.t.style_at(0, 7))
+        assert a.attrs != 0 && a.fg == plain.fg
+        // A color takes over from everything before it.
+        assert c == e && c.attrs == 0 && c.fg != plain.fg
+        assert last.attrs != 0 && last.attrs != a.attrs
+        assert r.t.style_at(0, 8) == plain
+    }
+}
+
+test "a color goes on after bold text inside it" {
+    provide { std.sys.SystemFs } {
+        let r = Rig.new(30, 4, "% ", "")
+        let line = letters("abcdefgh")
+        let marks = [Highlight.read(b"0 8 fg=red", r.look), Highlight.read(b"2 4 bold", r.look)]
+        let _ = r.draw(line, 8, marks, .{})
+        let (a, c, e) = (r.t.style_at(0, 2), r.t.style_at(0, 4), r.t.style_at(0, 6))
+        assert a.fg != vt.Style {}.fg && c.fg == a.fg && c.attrs != 0 && e == a
+        // Again when only the bold part moves.
+        let moved = [Highlight.read(b"0 8 fg=red", r.look), Highlight.read(b"1 3 bold", r.look)]
+        let _ = r.draw(line, 8, moved, .{})
+        assert r.t.style_at(0, 3).attrs != 0
+        for i in 5..10u64 { assert r.t.style_at(0, i) == a }
+    }
+}
+
+test "region_highlight entries read and print the same" {
+    let look = prompt.Terminal.dumb(80, true)
+    for s in ["0 5 bold", "P0 20 fg=red,bold memo=me", "3 4 none", "1 2 bg=#102030,underline"] {
+        assert Highlight.read(std.bytes.of_str(s), look).describe() == std.bytes.of_str(s)
+    }
+    let h = Highlight.read(b"P 7 x standout memo=a,b", look)
+    assert h.describe() == b"P7 -1 none"
+}
+
+test "zle_highlight" {
+    let look = prompt.Terminal.dumb(80, true)
+    let p = Palette.read([b"none", b"region:bold", b"fg_start_code:\\e[9", b"what:ever"], mut look)
+    assert p.special == 0 && p.spots == [attr.BOLD, 0, 0, 0]
+    assert look.fg.start == b"\x1b[9"
+}
+
+test "a single line scrolls sideways" {
+    provide { std.sys.SystemFs } {
+        let r = Rig.new(12, 4, "% ", "")
+        let line = letters("one two three four")
+        let _ = r.draw(line, 18, [], single: true)
+        assert r.row(0) == "<four" && r.at(0, 5)
+        let _ = r.draw(line, 0, [], single: true)
+        assert r.row(0) == "% one two >" && r.at(0, 2)
+        let odd = [1u32, 'b', '\n']
+        let _ = r.draw(odd, 0, [], single: true)
+        assert r.row(0) == "% ^Ab\\n"
+    }
+}
+
+test "finishing leaves the cursor below, and the next line starts with the prompt" {
+    provide { std.sys.SystemFs } {
+        let r = Rig.new(20, 6, "% ", "[r]")
+        let line = letters("ab\ncd")
+        let _ = r.draw(line, 0, [], transient: true)
+        assert r.row(0) == "% ab            [r]"
+        r.last = true
+        let _ = r.draw(line, 0, [], transient: true)
+        r.last = false
+        assert r.row(0) == "% ab" && r.row(1) == "cd" && r.at(2, 0)
+        assert r.s.needs_prompt()
+        r.show("x", 1)
+        assert r.row(2) == "% x             [r]"
+    }
+}
+
+test "the caller shows a completion list when asked" {
+    provide { std.sys.SystemFs } {
+        let r = Rig.new(20, 6, "% ", "")
+        r.s.list = .Wanted
+        let line = letters("l")
+        assert r.draw(line, 1, [], .{})
+        // Drawing while the list is being shown does nothing.
+        assert !r.draw(line, 1, [], .{})
+        assert r.sent.is_empty()
+        r.s.list = .New
+        r.s.list_done()
+        assert !r.draw(line, 1, [], .{})
+        assert r.s.list == .Shown(1)
+        // Text that grows over the list asks for it again.
+        let more = letters("l\nm")
+        assert r.draw(more, 1, [], .{})
+    }
+}
+
+test "uses of capabilities can be replaced" {
+    provide { std.sys.SystemFs } {
+        let r = Rig.new(20, 6, "% ", "")
+        r.show("abcdefghijkl", 12)
+        r.s.note_uses = true
+        r.show("abcdefghijkl", 1)
+        assert r.s.uses.len() == 1
+        let u = r.s.uses[0]
+        assert u.cap == .MultLeft && u.arg == .Some(11) && r.sent[u.from..u.to] == b"\x1b[11D"
+    }
+}
+
+// However the text got there, the screen must be the same as if it were drawn at once.
+test "many small changes add up to the right screen" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.SystemFs } {
+        let (columns, lines) = (t.pick(30) + 3, t.pick(6) + 3)
+        let right = if t.pick(2) == 0 { "" } else { "[r]" }
+        let r = Rig.new(columns, lines, "% ", right)
+        let pieces = ["a", "bcd", " ", "\n", "日", "e\u{301}", "\t", "\u{1}", "one two three ", "\u{200b}"]
+        let text: Vec<u32> = []
+        for _ in 0..25u64 {
+            let at = t.pick(text.len() + 1)
+            let gone = std.num.min(t.pick(4), text.len() - at)
+            let next = text[..at].to_vec()
+            if t.pick(4) > 0 { next.append_copy(letters(pieces[t.pick(pieces.len())])) }
+            next.append_copy(text[at + gone..].to_vec())
+            text = next
+            let cursor = t.pick(text.len() + 1)
+            let marks: Vec<Highlight> = []
+            for _ in 0..t.pick(4) {
+                let from = t.pick(text.len() + 1)
+                let looks = ["bold", "fg=red", "underline", "bg=blue,bold", "standout"]
+                marks.push(Highlight.read(std.bytes.of_str("$from ${from + t.pick(8)} ${looks[t.pick(5)]}"), r.look))
+            }
+            let _ = r.draw(text, cursor, marks, .{})
+            let fresh = Rig.new(columns, lines, "% ", right)
+            // Which part shows depends on how the text scrolled before.
+            fresh.s.old_scrolls = r.s.old_scrolls
+            let _ = fresh.draw(text, cursor, marks, .{})
+            if r.s.more_above || fresh.s.more_above || r.s.more_below || fresh.s.more_below { continue }
+            for i in 0..lines {
+                assert r.row(i) == fresh.row(i)
+                for j in 0..columns { assert r.t.style_at(i, j) == fresh.t.style_at(i, j) }
+            }
+            assert r.t.cursor().col == fresh.t.cursor().col
+        }
+    }
+}

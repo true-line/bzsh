@@ -19,6 +19,7 @@ at a time, and zsh's own test suite decides when a subsystem is done.
 | `prompt` | `prompt.c`, `wcwidth9.h`, `ztrftime` from `utils.c` | `base` |
 | `history` | `hist.c`: the history list, `!` expansion and the history file | `base`, `bzsys` |
 | `term` | the terminal parts of `init.c`, `termcap.c`, `terminfo.c`, `zle_main.c` and `zle_refresh.c`, and the terminfo reading that zsh leaves to curses | `bzsys` |
+| `screen` | `zle_refresh.c`: what the line editor shows, and the shortest way there | `base`, `format`, `prompt`, `term` |
 | `shell` | parameters, expansion, execution, builtins, jobs | all of the above |
 | `bzsh` | the program | `shell`, `bzsys` |
 | `zle` | the line editor and completion | `shell` |
