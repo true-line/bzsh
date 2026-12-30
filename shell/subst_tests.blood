@@ -1,0 +1,32 @@
+// Every expected value here is what zsh 5.9 prints for the script. They are commands that `$(...)` runs
+// without a subshell, and some near them that need one.
+namespace shell
+
+test "substitutions leave the shell as it was" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("a=1; x=$$(printf '%d' a++); print $$x $$a; x=$$(print $${new:=5}); print $$x $${new-unset}; x=$$(print -v a hey); print $$a")? == "1 1\n5 unset\n1\n=0"
+        assert output("f() { a=2; print f $$1; return 4 }; a=1; x=$$(f y); print $$? $$x $$a; print() { builtin print mine $$* }; x=$$(print z); builtin print $$x")? == "4 f y 1\nmine z\n=0"
+        assert output("x=$$(print $$ZSH_SUBSHELL); print $$x; print last; x=$$(print other); print $$_; x=$$(print $$LINENO); print $$x")? == "1\nlast\n\n1\n=0"
+        assert output("trap 'print bye' EXIT; x=$$(print hey); print $$x; trap - EXIT")? == "hey\n=0"
+    }
+}
+
+test "substitutions give output and status" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("b='x  y'; e=; print -r -- \"$$(print -r -- \"$$b\" $$e z)\" $$(echo a b) \"$$(printf '%s|%3s|%%\n\n' p q)\"")? == "x  y z a b p|  q|%\n=0"
+        assert output("x=$$(false); print $$?; x=$$(true); print $$?; x=$$(/bin/sh -c 'echo out; exit 3'); print $$? $$x; x=$$(print -q); print $$?")? == "1\n0\n3 out\nzsh:print:1: bad option: -q\n1\n=0"
+        assert output("x=$$(nosuchcommand); print $$?; setopt nounset; x=$$(print $$9 ok); print $$?")? ==
+            "zsh:1: command not found: nosuchcommand\n127\nzsh:1: 9: parameter not set\n1\n=0"
+        assert output("x=$$(/usr/bin/env); print -r -- $${(M)$${(f)x}:#_=*}")? == "_=/usr/bin/env\n=0"
+    }
+}
+
+test "substitutions find programs as commands do" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {
+        assert in_empty_dir("mkdir d; print 'echo bare $$1' >d/t; chmod +x d/t; path=(d $$path); x=$$(t 1); print $$? $$x; print '#!/bin/sh\necho $$_' >d/u; chmod +x d/u; x=$$(u); print $${x#$$PWD}")? ==
+            "0 bare 1\n/d/u\n=0"
+        // A program with a missing interpreter isn't passed over in silence.
+        assert in_empty_dir("mkdir d; print '#!/no/such' >d/t; chmod +x d/t; path=(d); x=$$(t); print $$?")? ==
+            "zsh:1: d/t: bad interpreter: /no/such: no such file or directory\n127\n=0"
+    }
+}

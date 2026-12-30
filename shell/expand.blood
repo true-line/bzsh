@@ -529,6 +529,11 @@ priv fn output_of(mut sh: Shell, cmd: [u8]) -> Option<Vec<u8>> needs { bzsys.Pos
         trim(mut text)
         return .Some(text)
     }
+    if output_without_fork(mut sh, p) is .Some(text) {
+        sh.output_status = sh.status
+        trim(mut text)
+        return .Some(text)
+    }
     try {
         let pipe = bzsys.pipe()?
         match sh.fork(false)? {
@@ -582,13 +587,15 @@ priv fn file_only(p: base.ast.Program) -> Option<Vec<u8>> {
 /// Everything `fd` gives, metafied.
 priv fn read_all(fd: i32) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let raw: Vec<u8> = []
-    let buf: Vec<u8> = Vec.filled(65536, 0)
+    // Most commands print little.
+    let buf: Vec<u8> = Vec.filled(4096, 0)
     while true {
         let n = try { bzsys.read(fd, mut buf)? } catch {
             std.os.Errno { code } => { if code == std.os.EINTR { continue } else { break } },
         }
         if n == 0 { break }
         raw.push_bytes(buf[..n])
+        if n == 4096 { buf = Vec.filled(65536, 0) }
     }
     base.tok.metafy(raw)
 }
