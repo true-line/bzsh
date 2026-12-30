@@ -9,7 +9,9 @@ fn Shell.add_named_dir(mut sh: Shell, name: [u8], dir: [u8], always: bool) {
     if !always && !sh.options.is_on(.AutoNameDirs) && sh.named_dirs.index_of_slice_opt(name) is .None { return }
     if at_or_0(dir, 0) != '/' { let _ = sh.named_dirs.remove(name.to_vec()); return }
     let end = dir.len()
-    while end > 1 && dir[end - 1] == '/' { end -= 1 }
+    while end > 0 && dir[end - 1] == '/' { end -= 1 }
+    // Slashes at the start may mean something, so a directory of nothing else keeps them.
+    if end == 0 { end = dir.len() }
     sh.named_dirs.insert(name.to_vec(), dir[..end].to_vec())
 }
 

@@ -309,7 +309,8 @@ a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=
     "quoted insert with a count": ([b"echo \x1b3\x16a", b"\x1b2\x16" + "é".encode(), b"\x1b0\x16b", b"\x1b-2\x16c", b"\r"], ""),
     "quoted insert waits": ([b"echo \x16", b"\x1b", b"[A", b"\x16", b"\x00", LEFT * 2, b"\x1f" + C], ""),
     "quoted insert while overwriting": ([b"echo abc" + LEFT * 2, b"\x18\x0f", b"\x16\x01", b"\x16" + "é".encode(), b"\r"], ""),
-    "quoted insert in vi": ([b"echo \x16\x1b", b"\x16\x01\x1b", b"r\x16", b"\x02", b"3i\x16\x07\x1b", b".", b"u" + C], "bindkey -v"),
+    # `.` plays the escape back, and the usual wait after one is as long as this test's.
+    "quoted insert in vi": ([b"echo \x16\x1b", b"\x16\x01\x1b", b"r\x16", b"\x02", b"3i\x16\x07\x1b", b".", b"u" + C], "bindkey -v; KEYTIMEOUT=10"),
     "vared": ([b"x=abc\r", b"vared x\r", LEFT + b"X\r", b"echo $x\r", b"vared -p 'new> ' -r '<%~' x\r", b"\x15q\r", b"echo $? $x\r"], ""),
     "vared refuses": ([b"vared nosuch\r", b"vared -c 'x[1]'\r", b"vared -aA -c y\r", b"vared -c -M nope y\r", b"a\r", b"echo $?\r", b"x=1; vared 'x y'\r", b"vared -a x\r", b"\r"], ""),
     "vared arrays": ([b"a=(one 'two words' 'b\\c' '')\r", b"vared a\r", b" new\\ word\r", b"typeset -p a\r", b"vared 'a[2]'\r", b"X\r", b"vared 'a[1,2]'\r", b"\r", b"typeset -p a\r"], ""),

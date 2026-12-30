@@ -44,6 +44,14 @@ fn Shell.find_terminal(mut sh: Shell) needs { bzsys.Posix } {
     if look_up_terminal(sh, sh.screen.key) is .Some(s) { sh.screen = s.clone() }
 }
 
+/// Says so if nothing is known about the new `$TERM`. (C: `init_term`)
+fn Shell.check_terminal(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.find_terminal()
+    if sh.screen.info is .Some(_) { return }
+    let name = terminal_param(sh, "TERM")
+    if name.len() > 0 { sh.warn(joined("can't find terminal definition for ", base.tok.metafy(name))) }
+}
+
 /// What prompts need to know.
 priv fn prompt_terminal(sh: Shell, columns: u64) -> prompt.Terminal {
     let t = prompt.Terminal.dumb(columns, sh.utf8())

@@ -137,6 +137,11 @@ priv fn unlink(mut k: Keymaps, name: [u8]) -> Linked {
     .Yes
 }
 
+/// What the options `emacs` and `vi` do.
+pub fn Keymaps.use_main(mut k: Keymaps, vi: bool) {
+    if k.find(if vi { b"viins".to_vec() } else { b"emacs".to_vec() }) is .Some(map) { let _ = link(mut k, map, b"main", false) }
+}
+
 /// Lets `name` stand for the map `other`, until `give_back`. False if there is no such map.
 /// (C: `savekeymap`)
 pub fn Keymaps.borrow(mut k: Keymaps, name: [u8], other: [u8]) -> bool {

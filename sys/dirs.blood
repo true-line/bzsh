@@ -166,5 +166,6 @@ pub fn collates_bytes() -> bool needs { Dirs } { Dirs.collates_bytes() == 1 }
 /// Takes the locale from the environment. Until then the order is that of the bytes.
 pub fn use_locale() needs { Dirs } { let _ = Dirs.use_locale() }
 
-/// Changes the order of strings and what counts as a letter. Both names end in NUL.
-pub fn set_locale(sorting: [u8], letters: [u8]) needs { Dirs } { let _ = Dirs.set_locale(sorting, letters) }
+/// Changes the order of strings and what counts as a letter. Both names end in NUL. False if the
+/// system doesn't know the second one.
+pub fn set_locale(sorting: [u8], letters: [u8]) -> bool needs { Dirs } { Dirs.set_locale(sorting, letters) == 0 }

@@ -1,0 +1,82 @@
+// Options that change what a script does. Every expected value is what zsh 5.9 prints.
+namespace shell
+test "verbose shows what a file says" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("x=$$(mktemp); print 'print a\\nsetopt verbose\\nprint b; f() {\\n print in\\n}\\n\\n# c\\nf\\nunsetopt verbose\\nprint z' > $$x; . $$x; command rm -f $$x")? ==
+            "a\nprint b; f() {\n print in\n}\nb\n\n# c\nf\nin\nunsetopt verbose\nz\n=0"
+    }
+}
+
+test "sourcetrace alone traces no commands" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("setopt sourcetrace; PS4='+ '; . /dev/null; print a")? ==
+            "+ <sourcetrace>\na\n=0"
+    }
+}
+
+test "allexport takes numbers too" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("setopt allexport; : $$((ee=8)); typeset -p ee")? ==
+            "export -i ee=8\n=0"
+    }
+}
+
+test "cbases counts for the type of an integer" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("setopt cbases; typeset -i 16 x=255; typeset -i 8 y=9; print $$x $$y; setopt octalzeroes; print $$x $$y")? ==
+            "0xFF 8#11\n0xFF 011\n=0"
+    }
+}
+
+test "posixidentifiers and posixargzero" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("export LC_ALL=C.UTF-8; setopt posixidentifiers; é=1; print no")? ==
+            "zsh:1: not an identifier: é\n=1"
+        assert output("setopt posixargzero; f() { print $$0; }; f")? ==
+            "zsh\n=0"
+    }
+}
+
+test "unset IFS splits as usual" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("setopt shwordsplit; z='a b'; IFS=; set -- $$z; print $$#; unset IFS; set -- $$z; print $$#")? ==
+            "1\n2\n=0"
+    }
+}
+
+test "warnings about parameters of outer functions" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("setopt warncreateglobal; f() { a=1; : $$((n=3)); h[k]=1; }; f")? ==
+            "f: scalar parameter a created globally in function f\nf: numeric parameter n created globally in function f\nf: scalar parameter h created globally in function f\nf: h: assignment to invalid subscript range\n=1"
+        assert output("setopt warnnestedvar; f() { local l=1; k; }; k() { l=2; : $$((l++)) $$((l=3)); }; f")? ==
+            "k: scalar parameter l set in enclosing scope in function k\nk: numeric parameter l set in enclosing scope in function k\n=0"
+    }
+}
+
+test "localloops warns in the caller's name" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("setopt localloops; f() { break; }; for i in 1; do f; print $$i; done")? ==
+            "zsh:1: `break' active at end of function scope\n1\n=0"
+    }
+}
+
+test "vi and emacs choose the keymap" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("setopt vi; bindkey -lL main; setopt emacs; bindkey -lL main; print $$options[vi] $$options[emacs]")? ==
+            "bindkey -A viins main\nbindkey -A emacs main\noff on\n=0"
+    }
+}
+
+test "set stops at the first bad option" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("set -{0}; print no")? ==
+            "zsh:set:1: bad option: -{\n=1"
+    }
+}
+
+test "the lines of functions made by eval" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("\n\neval 'f() { print $${(%):-%I}; }'; f; unsetopt evallineno; eval 'f() { print $${(%):-%I}; }'; f")? ==
+            "4\n3\n=0"
+    }
+}

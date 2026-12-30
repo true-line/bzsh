@@ -59,7 +59,7 @@ priv fn Reader.plain_run(mut r: Reader, last: bool, env: pattern.Env, mut out: V
 /// The `read` and `getln` builtins.
 priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.status = 1
-    for c in b"lc" { if flags.has(c) { sh.unported("read -l and -c"); return } }
+    for c in b"lc" { if flags.has(c) { sh.warn_from(name, "no loaded module provides read for completion context"); return } }
     let from_coproc = flags.has('p') || flags.value('u') == .Some(b"p".to_vec())
     let count: i64 = 1
     if flags.value('k') is .Some(v) {

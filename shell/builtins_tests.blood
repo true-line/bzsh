@@ -1,0 +1,64 @@
+// Builtins where bzsh once differed. Every expected value is what zsh 5.9 prints.
+namespace shell
+test "pushd without arguments swaps the top two" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("cd /; pushd /usr; pushd /bin; pushd; dirs; pushd +2; dirs")? ==
+            "/usr /bin /\n/ /usr /bin\n=0"
+    }
+}
+
+test "print -c takes its width from COLUMNS" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("COLUMNS=20; print -c aaa bbb ccc ddd eee fff; print -ac aaa bbb ccc ddd eee fff; COLUMNS=0; print -c a b")? ==
+            "aaa  ccc  eee\nbbb  ddd  fff\naaa  bbb  ccc  ddd\neee  fff  \na\nb\n=0"
+    }
+}
+
+test "builtins refuse what is no name" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        // zsh leaves with status 0 after the error of `print`; that is not kept.
+        assert output("print -v 1x a; print no")? ==
+            "zsh:1: not an identifier: 1x\n=1"
+        assert output("read 1x <<<a; print no")? ==
+            "zsh:1: not an identifier: 1x\n=1"
+        assert output("print -v a-b a; print no")? ==
+            "zsh:1: not an identifier: a-b\n=1"
+    }
+}
+
+test "popd with a number is a change of directory" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("cd /usr; dirs /bin /; chpwd() { print hook; }; popd +1; dirs; print $$OLDPWD")? ==
+            "hook\n/usr /\n/usr\n=0"
+    }
+}
+
+test "read for completion, and what test says" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("read -c x; print $$?")? ==
+            "zsh:read:1: no loaded module provides read for completion context\n1\n=0"
+        assert output("test a b; print $$?; [ a b c ]; print $$?; [ -q x ]; print $$?")? ==
+            "zsh:1: parse error: condition expected: a\n2\nzsh:1: condition expected: b\n2\nzsh:[:1: unknown condition: -q\n2\n=0"
+    }
+}
+
+test "unset argv" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("set a b; unset argv; print $$#")? ==
+            "0\n=0"
+    }
+}
+
+test "whence -s always tells the real path" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("whence -s sh | sed 's/.* -> .*/yes/'")? ==
+            "yes\n=0"
+    }
+}
+
+test "names that need quotes in a list" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("set a b; set | grep -a '^.[*#?]'; readonly | grep -a '^.[*#?]'")? ==
+            "'#'=2\n'*'=( a b )\n'?'=0\n'#'=2\n'*'=( a b )\n'?'=0\n=0"
+    }
+}
