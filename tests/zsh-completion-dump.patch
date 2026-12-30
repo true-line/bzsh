@@ -153,3 +153,46 @@
  /* This counts how often the list of completions was invalidated.
   * Can be used to detect if we have a new list.  */
  
+--- a/Src/Zle/zle_tricky.c
++++ b/Src/Zle/zle_tricky.c
+@@ -1379,6 +1379,7 @@
+ 		    }
+ 		}
+             }
++	    zlemetacs_qsub = zlemetacs - qsub;
+ 	    /* If we added a `x', remove it. */
+ 	    if (addedx && tt)
+ 		chuck(tt + zlemetacs - wb - qsub);
+@@ -1430,7 +1431,6 @@
+ 	 * remove it.                                               */
+ 	if (clwpos == wordpos++ && addedx) {
+ 	    int chuck_at, word_diff;
+-	    zlemetacs_qsub = zlemetacs - qsub;
+ 	    word_diff = zlemetacs_qsub - wb;
+ 	    /* Ensure we chuck within the word... */
+ 	    if (word_diff >= sl)
+@@ -1448,6 +1448,7 @@
+     zsfree(clwords[clwnum]);
+     clwords[clwnum] = NULL;
+     t0 = tt0;
++    if (tt0 != NULLTOK) linarr = ia;
+     if (ia) {
+ 	lincmd = linredir = 0;
+ 	inwhat = IN_ENV;
+@@ -1948,6 +1949,7 @@
+ 			tt = NULL;
+ 			break;
+ 		    }
++		    tp--;
+ 		    i += tp - p;
+ 		    dp += tp - p;
+ 		    p = tp;
+@@ -1963,7 +1965,7 @@
+ 			*tp == Qstring || *tp == '?' || *tp == '*' ||
+ 			*tp == '$' || *tp == '-' || *tp == '!' ||
+ 			*tp == '@')
+-			p++, i++;
++			p++, i++, dp++;
+ 		    else {
+ 			char *ie;
+ 			if (idigit(*tp))

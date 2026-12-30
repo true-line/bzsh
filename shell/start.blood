@@ -20,6 +20,8 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     let base_name = file_name(arg0)
     // By zsh's first-letter rule our own name would mean bash.
     let e = if base_name == b"bzsh" { base.Emulation.Zsh } else { base.Emulation.from_name(base_name) }
+    // It decides which parameters there are, so this can't wait for the other options.
+    if typed.len() > 2 && typed[1] == b"--emulate" { e = base.Emulation.from_name(typed[2]) }
     let sh = Shell.new(b"zsh", base.Options.new(e))
     // Messages about the command line have no line number and always start with "zsh: ".
     sh.options.set(.ShinStdin, true)
@@ -33,6 +35,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     for (name, value) in [("NULLCMD", "cat"), ("READNULLCMD", "more")] {
         if sh.params.get(name) is .None { sh.assign(std.bytes.of_str(name), std.bytes.of_str(value)) }
     }
+    sh.assign(b"TIMEFMT", std.bytes.of_str(DEFAULT_TIMEFMT))
     sh.arg0 = []
     sh.assign(b"ZSH_ARGZERO", arg0.clone())
     // How `login` and terminals ask for a login shell.
@@ -441,6 +444,7 @@ priv fn source_text(mut sh: Shell, path: Vec<u8>, move text: Vec<u8>) -> bool ne
     let file = std.mem.replace(mut sh.file, path.clone())
     let line = std.mem.replace(mut sh.line, 1)
     let loops = std.mem.replace(mut sh.loops, 0)
+    let around = std.mem.replace(mut sh.around, [])
     // Comments and messages in a file are not those of typed text.
     let typed = sh.options.is_on(.ShinStdin)
     sh.options.set(.ShinStdin, false)
@@ -460,6 +464,7 @@ priv fn source_text(mut sh: Shell, path: Vec<u8>, move text: Vec<u8>) -> bool ne
     if !parsed { sh.failed = false }
     sh.options.set(.ShinStdin, typed)
     sh.loops = loops
+    sh.around = move around
     sh.name = move name
     sh.line = line
     parsed

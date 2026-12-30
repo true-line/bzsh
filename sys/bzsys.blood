@@ -183,9 +183,9 @@ pub fn exec_raw(path: [u8], argv: [u8], env: [u8]) needs { Posix } fails { std.o
     let _ = Posix.exec(path, argv, env, 0)?
 }
 
-/// `spawn` for byte strings, laid out as for `exec_raw`. The child stays in this process's group.
-pub fn spawn_raw(path: [u8], argv: [u8], env: [u8]) -> i32 needs { Posix } fails { std.os.Errno } {
-    Posix.spawn(path, argv, env, 0, [], -1, -1)?
+/// `spawn` for byte strings, laid out as for `exec_raw`.
+pub fn spawn_raw(path: [u8], argv: [u8], env: [u8], group: Group, foreground: Option<i32>) -> i32 needs { Posix } fails { std.os.Errno } {
+    Posix.spawn(path, argv, env, 0, [], group.raw(), foreground ?? -1)?
 }
 
 pub fn pid() -> i32 needs { Posix } { Posix.getpid() }

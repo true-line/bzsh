@@ -356,7 +356,9 @@ priv fn value_text(sh: Shell, p: Param, lines: bool) -> Vec<u8> {
             let out = b"(".to_vec()
             if !lines { out.push(' ') }
             let any = false
-            map.for_each { k, v => {
+            let pairs = map.entries()
+            pairs.sort()
+            for (k, v) in pairs {
                 any = true
                 if lines { out.push_bytes("\n  ") }
                 out.push('[')
@@ -364,7 +366,7 @@ priv fn value_text(sh: Shell, p: Param, lines: bool) -> Vec<u8> {
                 out.push_bytes("]=")
                 out.push_bytes(sh.quoted(v))
                 if !lines { out.push(' ') }
-            } }
+            }
             if any && lines { out.push('\n') }
             out.push(')')
             out
@@ -419,14 +421,15 @@ priv fn run_shift(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec
 
 // ---- unset ----
 
-priv fn is_identifier(s: [u8]) -> bool {
+fn Shell.is_identifier(sh: Shell, s: [u8]) -> bool {
     if s.len() == 0 { return false }
     if is_digit(s[0]) { for c in s { if !is_digit(c) { return false } }; return true }
-    name_end(s, 0) == s.len()
+    name_end(s, 0, sh.wide_names()) == s.len()
 }
 
 priv fn forget(mut sh: Shell, name: [u8], var: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let problem = try { sh.params.unset(var)?; Option<Vec<u8>>.None } catch { Refused { message } => .Some(message.clone()) }
+    if names_locale(var) { sh.find_locale() }
     if problem is .Some(m) { sh.fail_with(m); return false }
     let _ = name
     true
@@ -461,7 +464,7 @@ priv fn run_unset(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<
         while open < a.len() && a[open] != '[' { open += 1 }
         let var = a[..open].to_vec()
         let has_index = open < a.len()
-        if !is_identifier(var) || (has_index && a[a.len() - 1] != ']') {
+        if !sh.is_identifier(var) || (has_index && a[a.len() - 1] != ']') {
             sh.warn_from(name, joined(a, ": invalid parameter name"))
             sh.failed = true
             bad = true

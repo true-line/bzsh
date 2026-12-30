@@ -130,6 +130,13 @@ pub fn eval<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     }
     let s = skip_nularg(text)
     if s.len() == 0 { return .Int(0) }
+    if st.level < MAX_LEVEL && short_number(s) is .Some(n) && !sh.options().is_on(.ForceFloat) {
+        // What `run` would leave behind.
+        if st.level == 0 { st.base = -1 }
+        st.last = .Int(n)
+        sh.set_state(st)
+        return .Int(n)
+    }
     let r = run(mut sh, s, .Whole, ask)?
     if r.end < s.len() { fail illegal(s, r.end) }
     r.value
@@ -147,6 +154,18 @@ pub fn eval_arg<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     let r = run(mut sh, s, .Argument, ask)?
     let end = if r.comma { r.end - 1 } else { r.end }
     (r.value.to_int(), end + (text.len() - s.len()))
+}
+
+/// The value of text that is nothing but a few decimal digits, as the values of parameters often are.
+/// A leading 0 could mean octal.
+priv fn short_number(s: [u8]) -> Option<i64> {
+    if s.len() > 18 || (s[0] == '0' && s.len() > 1) { return .None }
+    let n: i64 = 0
+    for c in s {
+        if !is_digit(c) { return .None }
+        n = n * 10 + (c - '0').to_i64()
+    }
+    .Some(n)
 }
 
 priv fn skip_nularg(s: [u8]) -> [u8] from { s } {

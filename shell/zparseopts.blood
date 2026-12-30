@@ -1,0 +1,256 @@
+// Ported from `zparseopts` in zsh 5.9 `Src/Modules/zutil.c`. See LICENSE-zsh.
+namespace shell
+
+/// One option that `zparseopts` looks for.
+priv struct OptSpec {
+    name: Vec<u8>,
+    takes: bool = false,
+    /// `::`: the argument may be missing.
+    maybe: bool = false,
+    /// `+`: each use counts, not only the last.
+    many: bool = false,
+    /// `:-`: the argument stays in the same word.
+    joined: bool = false,
+    /// `=name` with `-M`: `name` may be another option.
+    maps: bool = false,
+    list: Option<u64> = .None,
+    /// Places in `Opts.found`.
+    uses: Vec<u64> = [],
+}
+
+/// An array to fill.
+priv struct OptList { name: Vec<u8>, uses: Vec<u64> = [], used: bool = false, is_option: bool = false }
+
+/// One use of an option.
+priv struct OptUse { name: Vec<u8>, arg: Option<Vec<u8>> = .None, word: Option<Vec<u8>> = .None }
+
+priv struct Opts { specs: Vec<OptSpec>, lists: Vec<OptList>, found: Vec<OptUse> }
+
+priv fn Opts.by_name(o: Opts, name: [u8]) -> Option<u64> {
+    for i in 0..o.specs.len() { if o.specs[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn Opts.list_named(o: Opts, name: [u8]) -> Option<u64> {
+    for i in 0..o.lists.len() { if o.lists[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The option that a word without its `-` is for, the one defined last first.
+priv fn Opts.for_word(o: Opts, word: [u8]) -> Option<u64> {
+    let i = o.specs.len()
+    while i > 0 {
+        i -= 1
+        let name = o.specs[i].name
+        if word == name || (o.specs[i].takes && word.len() > name.len() && word[..name.len()] == name) { return .Some(i) }
+    }
+    .None
+}
+
+/// The option that `-M` puts this one's values with, or `.None` if that goes in a circle.
+/// (C: `map_opt_desc`)
+priv fn Opts.target(mut o: Opts, from: u64) -> Option<u64> {
+    let at = from
+    let seen: Vec<u64> = []
+    while o.specs[at].maps {
+        let .Some(list) = o.specs[at].list else { break }
+        let .Some(next) = o.by_name(o.lists[list].name) else { break }
+        if next == at { o.specs[at].maps = false; break }
+        if seen.contains(next) { return .None }
+        seen.push(at)
+        at = next
+    }
+    .Some(at)
+}
+
+/// (C: `add_opt_val`)
+priv fn Opts.add(mut o: Opts, from: u64, move arg: Option<Vec<u8>>) {
+    let at = o.target(from) ?? from
+    let s = o.specs[at].clone()
+    let word: Option<Vec<u8>> = .None
+    if !(s.takes && !s.maybe && !s.joined) && arg is .Some(a) { word = .Some(joined(joined("-", s.name), a)) }
+    if s.list is .Some(l) { o.lists[l].used = true }
+    if !s.many && s.uses.len() > 0 {
+        o.found[s.uses[0]].arg = move arg
+        o.found[s.uses[0]].word = move word
+        return
+    }
+    let n = o.found.len()
+    o.found.push(OptUse { name: joined("-", o.specs[from].name), arg: move arg, word: move word })
+    o.specs[at].uses.push(n)
+    if s.list is .Some(l) { o.lists[l].uses.push(n) }
+}
+
+/// What the options in front of the descriptions ask for.
+priv struct OptPlan { del: bool = false, extract: bool = false, fail_bad: bool = false, keep: bool = false, map: bool = false, main: Option<u64> = .None, assoc: Option<Vec<u8>> = .None }
+
+priv fn run_zparseopts(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let o = Opts { specs: [], lists: [], found: [] }
+    let plan = OptPlan {}
+    let at: u64 = 0
+    let ready = false
+    while !ready {
+        if at == args.len() { sh.warn_from(name, "missing option descriptions"); return }
+        let a = args[at]
+        let c = at_or_0(a, 1)
+        if at_or_0(a, 0) != '-' { break }
+        if a.len() == 1 || a == b"--" { at += 1; break }
+        if a.len() == 2 && c == 'D' { plan.del = true }
+        else if a.len() == 2 && c == 'E' { plan.extract = true }
+        else if a.len() == 2 && c == 'F' { plan.fail_bad = true }
+        else if a.len() == 2 && c == 'K' { plan.keep = true }
+        else if a.len() == 2 && c == 'M' { plan.map = true }
+        else if c == 'a' || c == 'A' {
+            if c == 'a' && plan.main is .Some(_) { sh.warn_from(name, "default array given more than once"); return }
+            if c == 'A' && plan.assoc is .Some(_) { sh.warn_from(name, "associative array given more than once"); return }
+            let given = a[2..].to_vec()
+            if a.len() == 2 {
+                at += 1
+                if at == args.len() { sh.warn_from(name, "missing array name"); return }
+                given = args[at].clone()
+            }
+            if c == 'a' { plan.main = .Some(o.lists.len()); o.lists.push(OptList { name: move given }) } else { plan.assoc = .Some(move given) }
+        } else { ready = true; at -= 1 }
+        at += 1
+    }
+    for a in args[at..] { if !describe_option(mut sh, name, mut o, plan, a) { return } }
+    let .Some((kept, rest)) = scan_options(mut sh, name, mut o, plan) else { return }
+    sh.status = 0
+    store_options(mut sh, mut o, plan)
+    if plan.del { sh.args = if plan.extract { move kept } else { move rest } }
+}
+
+/// Reads a description such as `x+:-=list`. False if it is bad, with its message out.
+priv fn describe_option(mut sh: Shell, name: [u8], mut o: Opts, plan: OptPlan, text: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let s = OptSpec { name: [] }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        if c == '\\' && i + 1 < text.len() { s.name.push(text[i + 1]); i += 2; continue }
+        if i > 0 && (c == '+' || c == ':' || c == '=') { break }
+        s.name.push(c)
+        i += 1
+    }
+    if at_or_0(text, i) == '+' { s.many = true; i += 1 }
+    if at_or_0(text, i) == ':' {
+        s.takes = true
+        i += 1
+        if at_or_0(text, i) == ':' { s.maybe = true; i += 1 }
+        if at_or_0(text, i) == '-' { s.joined = true; i += 1 }
+    }
+    if text.len() > 0 && at_or_0(text, i) == '=' {
+        s.maps = plan.map
+        let list = text[i + 1..]
+        s.list = o.list_named(list)
+        if s.list is .None { s.list = .Some(o.lists.len()); o.lists.push(OptList { name: list.to_vec() }) }
+    } else if text.len() == 0 || i < text.len() {
+        sh.warn_from(name, joined("invalid option description: ", text))
+        return false
+    } else {
+        s.list = plan.main
+        if s.list is .None && plan.assoc is .None { sh.warn_from(name, joined("no default array defined: ", text)); return false }
+    }
+    if o.by_name(s.name) is .Some(_) { sh.warn_from(name, joined("option defined more than once: ", s.name)); return false }
+    let n = o.specs.len()
+    o.specs.push(move s)
+    if plan.map && o.target(n) is .None { sh.warn_from(name, joined("cyclic option mapping: ", text)); return false }
+    true
+}
+
+/// Goes through `$@`. Gives the words that are no options, for `-D` with `-E`, and those after the
+/// place where it stopped. `.None` after an error.
+priv fn scan_options(mut sh: Shell, name: [u8], mut o: Opts, plan: OptPlan) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let words = sh.args.clone()
+    let kept: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < words.len() {
+        let w = words[at]
+        if at_or_0(w, 0) != '-' {
+            if !plan.extract { break }
+            kept.push(w.clone())
+            at += 1
+            continue
+        }
+        if w == b"-" || w == b"--" { kept.push(w.clone()); at += 1; break }
+        let first = at
+        let known = true
+        if o.for_word(w[1..]) is .Some(i) {
+            if !take_argument(mut sh, name, mut o, i, w[1 + o.specs[i].name.len()..], words, mut at) { return .None }
+        } else {
+            let k: u64 = 1
+            while k < w.len() {
+                let .Some(i) = o.by_name(w[k..k + 1]) else {
+                    if plan.fail_bad {
+                        sh.warn_from(name, joined("bad option: -", if w[k] == '-' { w[k..] } else { w[k..k + 1] }))
+                        return .None
+                    }
+                    known = false
+                    break
+                }
+                let takes = o.specs[i].takes
+                if !take_argument(mut sh, name, mut o, i, if takes { w[k + 1..] } else { w[..0] }, words, mut at) { return .None }
+                if takes { break }
+                k += 1
+            }
+        }
+        if !known {
+            if !plan.extract { break }
+            kept.push(words[first].clone())
+        }
+        at += 1
+    }
+    let rest: Vec<Vec<u8>> = [a.clone() for a in words[at..]]
+    kept.append_move(rest.clone())
+    .Some((move kept, move rest))
+}
+
+/// Notes a use of option `i`. `tail` is what follows it in its word; `at` moves on if its argument is
+/// the next word.
+priv fn take_argument(mut sh: Shell, name: [u8], mut o: Opts, i: u64, tail: [u8], words: Vec<Vec<u8>>, mut at: u64) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let next = at + 1
+    if !o.specs[i].takes { o.add(i, .None); return true }
+    if tail.len() > 0 { o.add(i, .Some(tail.to_vec())); return true }
+    if o.specs[i].maybe && (next == words.len() || at_or_0(words[next], 0) == '-') { o.add(i, .None); return true }
+    if next == words.len() { sh.warn_from(name, joined("missing argument for option: -", o.specs[i].name)); return false }
+    at = next
+    o.add(i, .Some(words[next].clone()))
+    true
+}
+
+priv fn store_options(mut sh: Shell, mut o: Opts, plan: OptPlan) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    // With `-M`, the name after `=` may be an option and no array.
+    for s in o.specs {
+        if s.maps && s.uses.len() == 0 && s.list is .Some(l) && !o.lists[l].used && o.by_name(o.lists[l].name) is .Some(_) { o.lists[l].is_option = true }
+    }
+    for l in o.lists {
+        if l.is_option || (plan.keep && !l.used) { continue }
+        let items: Vec<Vec<u8>> = []
+        for u in l.uses {
+            let use = o.found[u].clone()
+            if use.word is .Some(w) { items.push(w.clone()); continue }
+            items.push(use.name.clone())
+            if use.arg is .Some(a) { items.push(a.clone()) }
+        }
+        set_named(mut sh, l.name, .Items { items: move items })
+    }
+    let .Some(assoc) = plan.assoc else { return }
+    let pairs: Vec<Vec<u8>> = []
+    let any = false
+    for s in o.specs {
+        if s.uses.len() == 0 { continue }
+        any = true
+        pairs.push(joined("-", s.name))
+        let value: Vec<u8> = []
+        for u in s.uses { if o.found[u].arg is .Some(a) { value.push_bytes(a) } }
+        pairs.push(move value)
+    }
+    if plan.keep && !any { return }
+    if plan.keep && sh.params.get(assoc) is .Some(p) && p.data is .Hash { map } {
+        let all: Vec<Vec<u8>> = []
+        map.for_each { k, v => { all.push(k.clone()); all.push(v.clone()) } }
+        all.append_move(move pairs)
+        pairs = move all
+    }
+    sh.store_hash(assoc, move pairs)
+}

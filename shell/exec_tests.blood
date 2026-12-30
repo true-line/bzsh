@@ -174,6 +174,9 @@ test "pipelines" {
         let codes = item(chain(pipe_of([subshell([one(s("exit 3"))]), subshell([one(s("exit 4"))]), s("true")])))
         assert result([codes.clone()], [])? == "=0"
         assert result([codes.clone()], [.PipeFail])? == "=4"
+        // Waiting inside the last part must not lose the status of the first: (exit 3) | { sleep 0.05; wait; }
+        let waits = item(chain(pipe_of([subshell([one(s("exit 3"))]), group([one(s("sleep 0.05")), one(s("wait"))])])))
+        assert result([waits], [.PipeFail])? == "=3"
         // The last part runs in this shell: echo a | { cat; exit 4; }; echo no
         let ends = item(chain(pipe_of([s("echo a"), group([one(s("cat")), one(s("exit 4"))])])))
         assert result([ends, one(s("echo no"))], [])? == "a\n=4"
@@ -214,6 +217,19 @@ test "functions" {
         let deep = define("f", [one(base.ast.Command { line: 0, ..s("f") })])
         assert result([deep, one(s("f")), one(s("echo no"))], [])? ==
             "f: maximum nested function level reached; increase FUNCNEST?\n=1"
+    }
+}
+
+/// `echo $_`
+priv fn echo_last() -> base.ast.Command {
+    command(.Simple { assigns: [], words: [b"echo".to_vec(), [base.tok.STRING, '_']] })
+}
+
+test "the last word of the command before" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert result([one(s("echo a b")), one(echo_last())], [])? == "a b\nb\n=0"
+        // f() { echo $_; }; f arg; echo $_
+        assert result([define("f", [one(echo_last())]), one(s("f arg")), one(echo_last())], [])? == "arg\narg\n=0"
     }
 }
 

@@ -253,6 +253,11 @@ priv fn run_case(mut r: Reader, mut c: complete.Completion, mut w: World, mut ou
     let fresh = r.number() != 0
     if fresh { c = complete.Completion.new() }
     let (word, line, old, menu, glob, tab, task) = read_word(mut r)
+    // Find the word here, too. What zsh wrote is only used if that fails, so that the rest still shows.
+    if complete.find_word(old, b"", false, syntax.NoNames {}, e) is .Some(f) {
+        word = f.word
+        line = f.line
+    }
     c.use_menu = menu
     c.use_glob = glob
     c.would_insert_tab = tab
@@ -298,9 +303,81 @@ priv fn run_case(mut r: Reader, mut c: complete.Completion, mut w: World, mut ou
     out.push_bytes([1u8, 10])
 }
 
+priv fn put_number(mut out: Vec<u8>, n: i64) { out.push_str(" $n") }
+
+priv fn put_flag(mut out: Vec<u8>, on: bool) { put_number(mut out, if on { 1 } else { 0 }) }
+
+priv fn put_maybe(mut out: Vec<u8>, s: Option<Vec<u8>>) {
+    let .Some(t) = s else {
+        out.push_str(" !")
+        return
+    }
+    out.push_str(" =")
+    for c in t { for d in [c >> 4, c & 15] { out.push(if d < 10 { '0' + d } else { 'a' - 10 + d }) } }
+}
+
+priv fn put_braces(mut out: Vec<u8>, all: [complete.Brace]) {
+    put_number(mut out, all.len().to_i64())
+    for b in all {
+        put_maybe(mut out, .Some(b.text.clone()))
+        put_number(mut out, b.at)
+        put_number(mut out, b.quoted_at)
+    }
+}
+
+priv fn put_words(mut out: Vec<u8>, all: [Vec<u8>]) {
+    put_number(mut out, all.len().to_i64())
+    for w in all { put_maybe(mut out, .Some(w.clone())) }
+}
+
+/// Finds the word on one line, and prints it as the patched zsh does.
+priv fn find_case(mut r: Reader, mut out: Vec<u8>) {
+    let o = base.Options.new(.Zsh)
+    for name in r.texts() { if base.Setting.from_name(name) is .Some(s) { o.set(s.opt, s.on) } }
+    let old = complete.Line { text: r.text(), cursor: r.number().to_u64() }
+    let ifs = std.bytes.of_str(base.tok.DEFAULT_IFS)
+    let wordchars = std.bytes.of_str(base.tok.DEFAULT_WORDCHARS)
+    let env = text.Env.new(base.tok.Classes.new(ifs, wordchars, .Some('!')), base.tok.metafy(ifs), '!', true)
+    let quiet = text.Env.new(base.tok.Classes.new(ifs, wordchars, .None), base.tok.metafy(ifs), '!', true)
+    let penv = pattern.Env.new(ifs, wordchars, o)
+    let rules = pattern.Rules.new(o, pattern.Disabled.new(), true)
+    let e = complete.Env { text: env, no_history: quiet, pattern: penv, options: o, rules }
+    out.push_str("ctx")
+    let .Some(f) = complete.find_word(old, b"", false, syntax.NoNames {}, e) else {
+        out.push('\n')
+        return
+    }
+    let w: view complete.Word = f.word
+    put_number(mut out, 0)
+    put_maybe(mut out, .Some(w.text.clone()))
+    for n in [w.at, w.from, w.to, f.line.cursor] { put_number(mut out, n.to_i64()) }
+    put_maybe(mut out, .Some(f.line.text.clone()))
+    put_number(mut out, old.cursor.to_i64())
+    put_maybe(mut out, .Some(old.text.clone()))
+    put_number(mut out, match w.quote { .Some(.Single) => 2, .Some(.Double) => 3, .Some(.Dollars) => 4, _ => 0 })
+    put_flag(mut out, w.backtick)
+    for s in [w.pre.clone(), w.post.clone(), .Some(w.open_quote.clone()), .Some(w.close_quote.clone()), w.auto_quote.clone()] {
+        put_maybe(mut out, s)
+    }
+    put_number(mut out, match w.place { .Nothing => 0, .Command => 1, .Math => 2, .Condition => 3, .Assignment => 4, .Parameters => 5 })
+    put_flag(mut out, w.is_command)
+    put_flag(mut out, w.redirect is .Some(_))
+    for s in [w.redirect.clone(), w.command.clone(), w.name.clone()] { put_maybe(mut out, s) }
+    put_flag(mut out, w.in_subscript)
+    put_flag(mut out, w.in_array)
+    for _ in 0..3 { put_number(mut out, 0) }
+    put_braces(mut out, w.before)
+    put_braces(mut out, w.after)
+    put_number(mut out, w.word_at.to_i64())
+    put_words(mut out, w.words)
+    put_words(mut out, w.redirections)
+    out.push('\n')
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
+        let finding = args.len() > 1
         let all = std.sys.Fs.read(args[0])?
         let r = Reader { lines: [], at: 0 }
         let from: u64 = 0
@@ -308,6 +385,12 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             if all[i] != '\n' { continue }
             r.lines.push(all.view_of()[from..i].to_vec())
             from = i + 1
+        }
+        if finding {
+            let out: Vec<u8> = []
+            while r.at < r.lines.len() { find_case(mut r, mut out) }
+            std.sys.Stdio.write_out(out)?
+            return 0
         }
         let w = World { arrays: Map.new(), files: r.texts(), log: [], len: 0, chars: [] }
         let c = complete.Completion.new()

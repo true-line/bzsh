@@ -12,14 +12,14 @@ fn Shell.apply_jobs(mut sh: Shell, move out: jobs.Outcome, from: [u8], fd: i32) 
         match piece {
             .Text { text: t } => { text.push_bytes(t) },
             .Dir { path } => { text.push_bytes(base.tok.unmetafy(short_dir(mut sh, path))) },
-            // `time` and `$REPORTTIME` will report here.
-            .Ended { .. } => {},
+            .Ended { job } => { sh.report_time(job) },
         }
     }
     if text.len() > 0 {
         let _ = try { bzsys.write_all(fd, text)?; true } catch { std.os.Errno { .. } => false }
     }
     for w in out.warnings { sh.warn_from(from, w) }
+    if out.child_trap && sh.traps.count > 0 { sh.child_due = true }
     if out.lost_tty { sh.options.set(.Monitor, false) }
     if out.last is .Some(s) { sh.job_status = s }
     if out.status is .Some(s) { sh.status = s }
@@ -62,7 +62,9 @@ fn Shell.wait_for_job(mut sh: Shell, n: u64, by_wait: bool) -> Option<i32> needs
     let out = jobs.Outcome {}
     sh.jobs.start_wait(n, sh.options, sh.pwd, mut out)
     sh.apply_jobs(move out, [], fd)
-    while sh.jobs.is_busy(n, sh.options) && !sh.failed {
+    // After an error elsewhere the job still has to end.
+    let failed = sh.failed
+    while sh.jobs.is_busy(n, sh.options) && (failed || !sh.failed) {
         if by_wait && take_signal(mut sh) is .Some(s) { return .Some(s) }
         if !sh.reap_child(true) { break }
         let next = jobs.Outcome {}
@@ -82,13 +84,25 @@ priv fn take_signal(mut sh: Shell) -> Option<i32> needs { bzsys.Posix, bzsys.Fil
     let n: i32 = 0
     while set != 0 {
         if set & 1 != 0 && sh.trapped(n.to_u64()) {
-            sh.do_trap(n.to_u64())
+            // The one for a child runs once the job table knows what happened.
+            if n == child { continue_child(mut sh) } else { sh.do_trap(n.to_u64()) }
             if n != child || sh.stops() { status = .Some(128 + n) }
         }
         set = set >> 1
         n += 1
     }
     status
+}
+
+/// Takes in what happened to children, and runs the trap for `CHLD` if a job in the background changed.
+fn continue_child(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    while sh.reap_child(false) {}
+    sh.run_child_trap()
+}
+
+fn Shell.run_child_trap(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !std.mem.replace(mut sh.child_due, false) { return }
+    if bzsys.signal_number(b"CHLD") is .Some(n) && sh.trapped(n.to_u64()) { sh.do_trap(n.to_u64()) }
 }
 
 /// Takes in what happened to children and reports what is due. Call it before a prompt.
@@ -206,7 +220,7 @@ priv fn run_wait(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Po
     if args.len() == 0 {
         for n in 1..=sh.jobs.highest() {
             if sh.jobs.this == .Some(n) { continue }
-            if sh.jobs.get(n) is .Some(j) && !j.hidden { status = sh.wait_for_job(n, true) ?? 0 }
+            if sh.jobs.get(n) is .Some(j) && !j.hidden && j.complete { status = sh.wait_for_job(n, true) ?? 0 }
             if sh.stops() { return }
         }
     }

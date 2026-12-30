@@ -54,8 +54,10 @@ pub const DEFAULT_WORDCHARS: str = "*?_-.[]~=/&;!#$$%^(){}<>"
 /// changes. Bytes from 128 up are only ever `Control`; wide characters are the caller's job.
 pub struct Classes { priv bits: [u16; 256] }
 
-/// Takes real bytes, not metafied ones. `history` is the `!` of history expansion while that is on.
-pub fn Classes.new(ifs: [u8], wordchars: [u8], history: Option<u8>) -> Classes {
+/// The part that nothing changes.
+priv const FIXED: Classes = fixed()
+
+priv fn fixed() -> Classes {
     let t = Classes { bits: [0; 256] }
     for i in 0..256u64 {
         let c = i.to_u8()
@@ -70,6 +72,14 @@ pub fn Classes.new(ifs: [u8], wordchars: [u8], history: Option<u8>) -> Classes {
         if c == ' ' || c == '\t' { t.add(c, .Blank) }
         if c == ' ' || c == '\t' || c == '\n' { t.add(c, .Space) }
     }
+    for c in b"#$^*()=|{}[]`<>?~;&\n\t \\'\"" { t.add(c, .Special) }
+    for c in b"#^*()|[]<>?~\\" { t.add(c, .Pattern) }
+    t
+}
+
+/// Takes real bytes, not metafied ones. `history` is the `!` of history expansion while that is on.
+pub fn Classes.new(ifs: [u8], wordchars: [u8], history: Option<u8>) -> Classes {
+    let t = Classes { bits: FIXED.bits }
     let i: u64 = 0
     while i < ifs.len() {
         let c = ifs[i]
@@ -83,9 +93,7 @@ pub fn Classes.new(ifs: [u8], wordchars: [u8], history: Option<u8>) -> Classes {
         i = i + 1
     }
     for c in wordchars { if c < 128 { t.add(c, .Word) } }
-    for c in b"#$^*()=|{}[]`<>?~;&\n\t \\'\"" { t.add(c, .Special) }
     if history is .Some(c) { t.add(c, .Special) }
-    for c in b"#^*()|[]<>?~\\" { t.add(c, .Pattern) }
     t
 }
 

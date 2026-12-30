@@ -1,0 +1,282 @@
+// Ported from `zstyle` in zsh 5.9 `Src/Modules/zutil.c`. See LICENSE-zsh.
+namespace shell
+
+/// A pattern for contexts, and what a style is there.
+priv struct StyleRule {
+    pattern: Vec<u8>,
+    prog: pattern.Prog,
+    /// How specific the pattern is: its number of parts, then their weights.
+    weight: (u64, u64),
+    values: Vec<Vec<u8>>,
+    /// `zstyle -e`: the values as code, which sets `$reply`.
+    code: Option<base.ast.Program>,
+}
+
+/// Counts the parts of a pattern between colons. A part weighs 0 if it is `*`, 1 if it is another
+/// pattern, and 2 if it is plain.
+priv fn style_weight(p: [u8]) -> (u64, u64) {
+    let parts: u64 = 0
+    let total: u64 = 0
+    let this: u64 = 2
+    let first = true
+    for i in 0..p.len() {
+        let c = p[i]
+        if first && c == '*' && (i + 1 == p.len() || p[i + 1] == ':') { this = 0; continue }
+        first = false
+        if c == '(' || c == '|' || c == '*' || c == '[' || c == '<' || c == '?' || c == '#' || c == '^' { this = 1 }
+        if c == ':' {
+            parts += 1
+            total += this
+            first = true
+            this = 2
+        }
+    }
+    (parts, total + this)
+}
+
+/// Compiles plain text as a pattern, without a message.
+priv fn text_pattern(mut sh: Shell, s: [u8]) -> Option<pattern.Prog> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let t = s.to_vec()
+    pattern.tokenize(mut t, .{})
+    quiet_compile(mut sh, t)
+}
+
+/// `$match` and its places, to put them back.
+priv struct MatchWords { words: Vec<Option<Vec<Vec<u8>>>> }
+
+priv const MATCH_NAMES: [str; 3] = ["match", "mbegin", "mend"]
+
+priv fn save_match(sh: Shell) -> MatchWords {
+    MatchWords { words: [array_of(sh, n) for n in MATCH_NAMES] }
+}
+
+priv fn restore_match(mut sh: Shell, m: MatchWords) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    for i in 0..MATCH_NAMES.len() {
+        let name = std.bytes.of_str(MATCH_NAMES[i])
+        if m.words[i] is .Some(items) { sh.store(name, .Items { items: items.clone() }, false) } else { forget_quietly(mut sh, name) }
+    }
+}
+
+priv fn array_of(sh: Shell, name: str) -> Option<Vec<Vec<u8>>> {
+    match sh.params.get(name) { .Some(p) => match p.data { .Array { items } => .Some(items.clone()), _ => .None }, .None => .None }
+}
+
+priv fn forget_quietly(mut sh: Shell, name: [u8]) { let _ = try { sh.params.unset(name)?; true } catch { Refused { .. } => false } }
+
+/// Gives a parameter named by an argument its value. (C: `setsparam`, `setaparam`)
+priv fn set_named(mut sh: Shell, name: [u8], move new: New) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !is_target(name) { sh.fail_with(joined("not an identifier: ", name)); return }
+    sh.store(name, move new, false)
+}
+
+/// The values of a style in a context, or `.None` if no pattern matches or its code failed.
+priv fn find_style(mut sh: Shell, context: [u8], style: [u8]) -> Option<Vec<Vec<u8>>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let hit: Option<StyleRule> = .None
+    sh.refresh_env()
+    let .Some(i) = sh.modules.styles.index_of_slice_opt(style) else { return .None }
+    let rules = sh.modules.styles.values_view()[i]
+    for r in rules {
+        if r.prog.matches(context, sh.env) {
+            if r.code is .None { return .Some(r.values.clone()) }
+            hit = .Some(r.clone())
+            break
+        }
+    }
+    let .Some(r) = hit else { return .None }
+    let .Some(code) = r.code else { return .None }
+    let saved = save_match(sh)
+    // The code may use what the pattern's groups matched.
+    let _ = sh.matches(r.prog, context)
+    let out = style_reply(mut sh, code)
+    restore_match(mut sh, saved)
+    out
+}
+
+/// Runs the code of a style and takes what it left in `$reply`. (C: `evalstyle`)
+priv fn style_reply(mut sh: Shell, code: base.ast.Program) -> Option<Vec<Vec<u8>>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    forget_quietly(mut sh, b"reply")
+    let before = sh.failed
+    sh.enter_context("style")
+    sh.run(code, false)
+    sh.leave_context()
+    let failed = sh.failed
+    sh.failed = before
+    if failed && !before { return .None }
+    let out: Option<Vec<Vec<u8>>> = array_of(sh, "reply")
+    if out is .None && sh.params.get("reply") is .Some(p) && !(p.data is .Hash { .. }) { out = .Some([p.text()]) }
+    forget_quietly(mut sh, b"reply")
+    out
+}
+
+/// `zstyle [-e] pattern style value...`
+priv fn add_style(mut sh: Shell, name: [u8], args: [Vec<u8>], eval: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if args.len() < 2 { sh.warn_from(name, "not enough arguments"); return 1 }
+    let .Some(prog) = text_pattern(mut sh, args[0]) else { sh.warn_from(name, joined("invalid pattern: ", args[0])); return 1 }
+    let rules: Vec<StyleRule> = sh.modules.styles.remove(args[1].clone()) ?? []
+    let values: Vec<Vec<u8>> = [a.clone() for a in args[2..]]
+    let code: Option<base.ast.Program> = .None
+    let good = true
+    if eval {
+        let source = join(values, .Some(b" ".to_vec()), b" ", false)
+        let before = sh.failed
+        code = try { .Some(syntax.parse(source, sh.names, sh.options, std.num.max(sh.line, 1).to_u64())?) } catch {
+            syntax.SyntaxError { messages } => { sh.bad_syntax(messages); good = false; .None },
+        }
+        sh.failed = before
+    }
+    if good {
+        let rule = StyleRule { pattern: args[0].clone(), prog: move prog, weight: style_weight(args[0]), values: move values, code: move code }
+        place_rule(mut rules, move rule)
+    }
+    sh.modules.styles.insert(args[1].clone(), move rules)
+    if good { 0 } else { 1 }
+}
+
+/// Replaces the rule with the same pattern, or puts this one in its place among the others.
+priv fn place_rule(mut rules: Vec<StyleRule>, move rule: StyleRule) {
+    let at = rules.len()
+    for i in 0..rules.len() {
+        if rules[i].pattern == rule.pattern {
+            // It keeps the pattern as it was compiled, with the options of that time.
+            rule.prog = rules[i].prog.clone()
+            rules[i] = move rule
+            return
+        }
+        if at == rules.len() && rules[i].weight < rule.weight { at = i }
+    }
+    rules.push(move rule)
+    let i = rules.len() - 1
+    while i > at { rules.swap(i, i - 1); i -= 1 }
+}
+
+/// Takes the rule for `pattern` away. A style without rules goes too.
+priv fn drop_rule(mut sh: Shell, style: [u8], pattern: [u8]) {
+    let .Some(rules) = sh.modules.styles.remove(style.to_vec()) else { return }
+    let n = rules.len()
+    rules.retain { r => r.pattern != pattern }
+    if rules.len() > 0 || n == 0 { sh.modules.styles.insert(style.to_vec(), move rules) }
+}
+
+priv fn style_names(sh: Shell) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    sh.modules.styles.for_each { k, _ => { out.push(k.clone()) } }
+    out.sort_by { a, b => std.bytes.cmp(a, b) }
+    out
+}
+
+priv fn rules_of(sh: Shell, style: [u8]) -> Vec<StyleRule> { sh.modules.styles.get_cloned(style.to_vec()) ?? [] }
+
+/// `zstyle` and `zstyle -L [pattern [style]]`
+priv fn list_styles(mut sh: Shell, name: [u8], args: [Vec<u8>], as_commands: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if args.len() > 2 { sh.warn_from(name, "too many arguments"); return 1 }
+    let only: Option<pattern.Prog> = .None
+    if args.len() > 0 {
+        only = text_pattern(mut sh, args[0])
+        if only is .None { return 1 }
+    }
+    if args.len() == 2 && !sh.modules.styles.contains(args[1].clone()) { return 1 }
+    let out: Vec<u8> = []
+    let names: Vec<Vec<u8>> = if args.len() == 2 { args[1..].to_vec() } else { style_names(sh) }
+    for style in names {
+        let shown = sh.quoted(style)
+        if !as_commands { out.push_bytes(shown); out.push('\n') }
+        for r in rules_of(sh, style) {
+            if only is .Some(p) && !p.matches(r.pattern, sh.env) { continue }
+            if as_commands {
+                out.push_bytes(if r.code is .Some(_) { "zstyle -e " } else { "zstyle " })
+                out.push_bytes(sh.quoted(r.pattern))
+                out.push(' ')
+                out.push_bytes(shown)
+            } else {
+                out.push_bytes(if r.code is .Some(_) { "(eval)  " } else { "        " })
+                out.push_bytes(base.tok.unmetafy(r.pattern))
+            }
+            for v in r.values { out.push(' '); out.push_bytes(sh.quoted(v)) }
+            out.push('\n')
+        }
+    }
+    show(mut sh, name, out)
+}
+
+priv fn is_yes(v: [u8]) -> bool { v == b"yes" || v == b"true" || v == b"on" || v == b"1" }
+
+priv fn run_zstyle(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = zstyle_status(mut sh, name, args)
+}
+
+priv fn zstyle_status(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if args.len() == 0 { return list_styles(mut sh, name, [], false) }
+    if at_or_0(args[0], 0) != '-' { return add_style(mut sh, name, args, false) }
+    let op = at_or_0(args[0], 1)
+    let rest = args[1..]
+    if op == 0 || op == '-' { return add_style(mut sh, name, rest, false) }
+    if args[0].len() > 2 { sh.warn_from(name, joined("invalid argument: ", args[0])); return 1 }
+    let (least, most): (u64, u64) = match op {
+        'L' => { return list_styles(mut sh, name, rest, true) },
+        'e' => { return add_style(mut sh, name, rest, true) },
+        'd' => (0, 1000000000),
+        's' => (3, 4),
+        'b' | 'a' | 'm' => (3, 3),
+        't' | 'T' => (2, 1000000000),
+        'g' => (1, 3),
+        _ => { sh.warn_from(name, joined("invalid option: ", args[0])); return 1 },
+    }
+    if rest.len() < least { sh.warn_from(name, "not enough arguments"); return 1 }
+    if rest.len() > most { sh.warn_from(name, "too many arguments"); return 1 }
+    if op == 'd' {
+        if rest.len() == 0 { sh.modules.styles = Map.new() }
+        else {
+            let names: Vec<Vec<u8>> = if rest.len() == 1 { style_names(sh) } else { rest[1..].to_vec() }
+            for s in names { drop_rule(mut sh, s, rest[0]) }
+        }
+        return 0
+    }
+    if op == 'g' { return get_styles(mut sh, rest) }
+    let found = find_style(mut sh, rest[0], rest[1])
+    let is_set = found is .Some(_)
+    let values = found ?? []
+    match op {
+        's' => {
+            let sep: Vec<u8> = if rest.len() > 3 { rest[3].clone() } else { b" ".to_vec() }
+            set_named(mut sh, rest[2], .Text { text: join(values, .Some(move sep), b" ", false) })
+            if values.len() > 0 { 0 } else { 1 }
+        },
+        'b' => {
+            let yes = values.len() == 1 && is_yes(values[0])
+            set_named(mut sh, rest[2], .Text { text: if yes { b"yes".to_vec() } else { b"no".to_vec() } })
+            if yes { 0 } else { 1 }
+        },
+        'a' => { set_named(mut sh, rest[2], .Items { items: move values }); if is_set { 0 } else { 1 } },
+        'm' => {
+            let .Some(p) = text_pattern(mut sh, rest[2]) else { return 1 }
+            for v in values { if sh.matches(p, v) { return 0 } }
+            1
+        },
+        _ => {
+            if values.len() == 0 { return if op == 'T' { 0 } else if is_set { 1 } else { 2 } }
+            if rest.len() == 2 { return if is_yes(values[0]) { 0 } else { 1 } }
+            for w in rest[2..] { for v in values { if v == w { return 0 } } }
+            1
+        },
+    }
+}
+
+/// `zstyle -g name [pattern [style]]`
+priv fn get_styles(mut sh: Shell, args: [Vec<u8>]) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<Vec<u8>> = []
+    let status = if args.len() == 3 { 1 } else { 0 }
+    if args.len() == 3 {
+        for r in rules_of(sh, args[2]) { if r.pattern == args[1] { out = r.values.clone(); status = 0 } }
+    } else {
+        // Many styles share few patterns.
+        let seen: Map<Vec<u8>, bool> = Map.new()
+        for s in style_names(sh) {
+            for r in rules_of(sh, s) {
+                if args.len() == 2 { if r.pattern == args[1] { out.push(s.clone()) } }
+                else if !seen.contains(r.pattern.clone()) { seen.insert(r.pattern.clone(), true); out.push(r.pattern.clone()) }
+            }
+        }
+    }
+    set_named(mut sh, args[0], .Items { items: move out })
+    status
+}

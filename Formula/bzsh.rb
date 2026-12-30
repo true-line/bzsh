@@ -18,6 +18,8 @@ class Bzsh < Formula
   def install
     resource("blood").stage do
       blood = Pathname.pwd/"blood"
+      # Homebrew's home is in the build folder, where Blood refuses to put its cache.
+      ENV["BLOOD_CACHE_DIR"] = Pathname.pwd/"cache"
       cd(buildpath) { system blood, "build", "bzsh", "--release", "-o", buildpath/"bzsh-program" }
     end
     bin.install "bzsh-program" => "bzsh"

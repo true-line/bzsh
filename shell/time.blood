@@ -1,0 +1,168 @@
+// Ported from `printtime`, `should_report_time` and `shelltime` in zsh 5.9 `Src/jobs.c`. See LICENSE-zsh.
+namespace shell
+
+const DEFAULT_TIMEFMT: str = "%J  %U user %S system %P cpu %*E total"
+
+/// `time` without a command: what the shell and its children have used so far.
+fn Shell.report_shell_time(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let real = bzsys.clock_us() - sh.started_us
+    let format = time_format(sh)
+    let out: Vec<u8> = []
+    try {
+        push_time(mut out, format, real, bzsys.usage(false)?, b"shell")
+        push_time(mut out, format, real, bzsys.usage(true)?, b"children")
+    } catch { std.os.Errno { code } => { sh.warn(error_text(code)) } }
+    print_times(out)
+}
+
+/// Reports on each process of a job that ended, if `time` or `$REPORTTIME` asks for it.
+fn Shell.report_time(mut sh: Shell, job: jobs.Job) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if job.procs.len() == 0 || !(job.timed || passes_limit(mut sh, job.procs[0].usage)) { return }
+    let format = time_format(sh)
+    let out: Vec<u8> = []
+    for p in job.procs { push_time(mut out, format, p.ended - p.began, p.usage, base.tok.unmetafy(p.text)) }
+    print_times(out)
+}
+
+/// Whether anything may ask for the time of a job that has no `time` in front.
+fn Shell.watches_time(sh: Shell) -> bool {
+    sh.params.get(b"REPORTTIME") is .Some(_) || sh.params.get(b"REPORTMEMORY") is .Some(_)
+}
+
+/// Whether the first process of a job used so much that it is reported without being asked.
+/// zsh compares whole seconds.
+priv fn passes_limit(mut sh: Shell, u: bzsys.Usage) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.watches_time() { return false }
+    let seconds = limit(mut sh, b"REPORTTIME")
+    let memory = limit(mut sh, b"REPORTMEMORY")
+    (seconds >= 0 && (u.user + u.system) / SECOND >= seconds) || (memory >= 0 && report_memory(u) > memory)
+}
+
+/// A limit from a parameter, or -1.
+priv fn limit(mut sh: Shell, name: [u8]) -> i64 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.params.get(name) is .None { return -1 }
+    sh.arith_int(name) ?? -1
+}
+
+const SECOND: i64 = 1000000
+
+/// zsh divides by 1024 what the system calls `ru_maxrss`: bytes on macOS, so this is in kilobytes there.
+priv fn report_memory(u: bzsys.Usage) -> i64 { u.max_rss }
+
+priv fn time_format(sh: Shell) -> Vec<u8> {
+    if sh.params.get(b"TIMEFMT") is .Some(p) { return base.tok.unmetafy(p.text()) }
+    std.bytes.of_str(DEFAULT_TIMEFMT)
+}
+
+/// The `times` builtin.
+priv fn run_times(mut sh: Shell, name: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<u8> = []
+    for children in [false, true] {
+        let u = bzsys.usage(children) catch { std.os.Errno { .. } => { sh.status = 1; return } }
+        push_minutes(mut out, u.user)
+        out.push(' ')
+        push_minutes(mut out, u.system)
+        out.push('\n')
+    }
+    sh.status = 0
+    say(mut sh, name, 1, out)
+}
+
+/// Like `1m2.34s`. zsh takes the seconds modulo 100.
+priv fn push_minutes(mut out: Vec<u8>, us: i64) {
+    let hundredths = us / 10000
+    let rest = hundredths % 6000
+    out.push_bytes("${hundredths / 6000}m${rest / 100}.")
+    out.push('0' + (rest % 100 / 10).to_u8())
+    out.push('0' + (rest % 10).to_u8())
+    out.push('s')
+}
+
+priv fn print_times(out: Vec<u8>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let _ = try { bzsys.write_all(2, out)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// One line for one process. Times are in microseconds. (`printtime`)
+fn push_time(mut out: Vec<u8>, format: [u8], real: i64, u: bzsys.Usage, text: [u8]) {
+    let total = u.user + u.system
+    let i: u64 = 0
+    while i < format.len {
+        let c = format[i]
+        i += 1
+        if c != '%' { out.push(c); continue }
+        if i == format.len { break }
+        let c = format[i]
+        i += 1
+        if c == 'm' || c == 'u' || c == '*' {
+            let next = if i < format.len { format[i] } else { 0 }
+            let .Some(us) = clock_for(next, real, u) else { out.push('%'); out.push(c); continue }
+            i += 1
+            match c {
+                'm' => { push_number(mut out, to_ms(us)); out.push_bytes(b"ms") },
+                'u' => { push_number(mut out, us); out.push_bytes(b"us") },
+                _ => { push_clock(mut out, us) },
+            }
+            continue
+        }
+        if clock_for(c, real, u) is .Some(us) { push_seconds(mut out, us, 2); out.push('s'); continue }
+        match c {
+            'P' => { push_number(mut out, if real > 0 { total * 100 / real } else { 0 }); out.push('%') },
+            'W' => { push_number(mut out, u.swaps) },
+            'X' => { push_number(mut out, per_second(u.shared, total)) },
+            'D' => { push_number(mut out, per_second(u.data + u.stack, total)) },
+            'K' => { push_number(mut out, per_second(u.shared + u.data + u.stack, total)) },
+            'M' => { push_number(mut out, report_memory(u)) },
+            'F' => { push_number(mut out, u.major_faults) },
+            'R' => { push_number(mut out, u.minor_faults) },
+            'I' => { push_number(mut out, u.blocks_in) },
+            'O' => { push_number(mut out, u.blocks_out) },
+            'r' => { push_number(mut out, u.received) },
+            's' => { push_number(mut out, u.sent) },
+            'k' => { push_number(mut out, u.signals) },
+            'w' => { push_number(mut out, u.waits) },
+            'c' => { push_number(mut out, u.preempted) },
+            'J' => { out.push_bytes(text) },
+            '%' => { out.push('%') },
+            _ => { out.push('%'); out.push(c) },
+        }
+    }
+    out.push('\n')
+}
+
+priv fn clock_for(c: u8, real: i64, u: bzsys.Usage) -> Option<i64> {
+    match c { 'E' => .Some(real), 'U' => .Some(u.user), 'S' => .Some(u.system), _ => .None }
+}
+
+priv fn per_second(n: i64, us: i64) -> i64 {
+    if us > 0 { (n.to_f64() / (us.to_f64() / 1000000.0)).to_i64() } else { 0 }
+}
+
+/// Rounds to the nearest, and halves to even, as `printf` does.
+priv fn to_ms(us: i64) -> i64 {
+    let ms = us / 1000
+    let rest = us % 1000
+    if rest > 500 || (rest == 500 && ms % 2 == 1) { ms + 1 } else { ms }
+}
+
+priv fn push_number(mut out: Vec<u8>, n: i64) { out.push_bytes(std.bytes.of_str("$n")) }
+
+priv fn push_seconds(mut out: Vec<u8>, us: i64, decimals: u32) {
+    out.push_bytes(math.float_text(us.to_f64() / 1000000.0, .Fixed { digits: decimals }))
+}
+
+/// Hours and minutes only if there are any. (`printhhmmss`)
+priv fn push_clock(mut out: Vec<u8>, us: i64) {
+    let minutes = us / (60 * SECOND)
+    let hours = minutes / 60
+    if minutes == 0 { push_seconds(mut out, us, 3); return }
+    if hours > 0 {
+        push_number(mut out, hours)
+        out.push(':')
+        if minutes % 60 < 10 { out.push('0') }
+    }
+    push_number(mut out, minutes % 60)
+    out.push(':')
+    let left = us % (60 * SECOND)
+    if to_ms(left) < 9995 { out.push('0') }
+    push_seconds(mut out, left, 2)
+}

@@ -208,6 +208,7 @@ priv fn unary(mut sh: Shell, op: u8, a: [u8], from: Option<Vec<u8>>) -> i32 need
 priv fn run_cond(mut sh: Shell, c: base.ast.Cond) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.in_cond = true
     if sh.traces() { sh.trace_start(); sh.trace_text(b"[[") }
+    sh.around.push(.Cond)
     let r = check(mut sh, c, .None)
     if sh.trace.len() > 0 { sh.trace_text(b" ]]"); sh.trace_end(2) }
     sh.in_cond = false
@@ -249,6 +250,7 @@ priv fn run_test(mut sh: Shell, name: [u8], args: [Vec<u8>]) needs { bzsys.Posix
 
 priv fn run_case(mut sh: Shell, word: [u8], arms: Vec<base.ast.Arm>, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let .Some(text) = sh.expand_text(word) else { sh.status = 1; return }
+    sh.around.push(.Case)
     let any = false
     let running = false
     let before = sh.status

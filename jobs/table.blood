@@ -333,6 +333,13 @@ pub fn Table.job_of(t: Table, pid: i32) -> Option<u64> {
     if t.find_process(pid, false) is .Some((n, _)) { .Some(n) } else { .None }
 }
 
+/// What one process of a job came to, as `$?` would have it. `.None` if it isn't in the job any more.
+pub fn Table.status_of(t: Table, n: u64, pid: i32) -> Option<i32> {
+    if n >= t.jobs.len() { return .None }
+    for p in t.jobs[n].procs { if p.pid == pid { return .Some(p.state.status()) } }
+    .None
+}
+
 /// Whether a process of a job is running or stopped, so that `wait PID` has to wait.
 pub fn Table.is_alive(t: Table, pid: i32) -> bool {
     let .Some((n, k)) = t.find_process(pid, false) else { return false }

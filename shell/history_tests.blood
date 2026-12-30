@@ -1,0 +1,46 @@
+// The expected values for `read -z` are what zsh 5.9 gives.
+namespace shell
+
+test "times of events agree with the C library in any time zone" {
+    provide { bzsys.Posix } {
+        let at: i64 = 951782401
+        for (ours, theirs) in [
+            ("%f.%-m.%Y %H:%M", "%-d.%-m.%Y %H:%M\0"), ("%-m/%f/%Y %H:%M", "%-m/%-d/%Y %H:%M\0"),
+            ("%K|%L|%e|%S|%a", "%-H|%-I|%e|%S|%a\0"),
+        ] {
+            let expected = bzsys.time_text(at, std.bytes.of_str(theirs))
+            assert(expected.len() > 0)
+            assert(event_time(std.bytes.of_str(ours), at) == .Some(move expected))
+        }
+        assert(event_time("", at) == .Some([]))
+    }
+}
+
+test "a time that is too long is left out" {
+    provide { bzsys.Posix } {
+        let long: Vec<u8> = Vec.filled(255, 'a')
+        assert(event_time(long, 0) is .Some(_))
+        long.push('a')
+        assert(event_time(long, 0) is .None)
+    }
+}
+
+test "read -z takes the newest text, and its last word keeps new lines" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let sh = Shell.new("zsh", base.Options.new(.Zsh))
+        sh.buffer.push(b"old".to_vec())
+        sh.buffer.push(b"a b\nc".to_vec())
+        let flags = format.Flags.new()
+        flags.set('z')
+        run_read(mut sh, "read", flags, [b"x".to_vec(), b"y".to_vec()])
+        assert(sh.status == 0)
+        assert(text_of(sh, "x") == b"a".to_vec())
+        assert(text_of(sh, "y") == b"b\nc".to_vec())
+        run_read(mut sh, "read", flags, [b"x".to_vec()])
+        assert(text_of(sh, "x") == b"old".to_vec())
+        run_read(mut sh, "read", flags, [b"x".to_vec()])
+        assert(sh.status == 1)
+        assert(text_of(sh, "x").len() == 0)
+        let _ = move sh.close()
+    }
+}

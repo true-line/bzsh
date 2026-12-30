@@ -164,6 +164,13 @@ priv fn Lines.next(mut l: Lines) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bz
     read_line(l.fd)
 }
 
+/// `$PS1`, or `$PS2` in the middle of a command. (C: `inputline`)
+priv fn show_prompt(mut sh: Shell, first: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let asks = text_of(sh, if first { "PS1" } else { "PS2" })
+    let line = base.tok.unmetafy(sh.expand_prompt(asks))
+    let _ = try { bzsys.write_all(2, line)?; true } catch { std.os.Errno { .. } => false }
+}
+
 /// Reads one command with history, and runs it. False at the end of the input.
 priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let prog = ignored_history(mut sh)
@@ -190,6 +197,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
                 sh.open = if e is .More { open } { open_constructs(open) } else { [] }
                 let again = true
                 while again {
+                    if lines.ready is .None { show_prompt(mut sh, typed.text().len() == 0) }
                     let line = lines.next()
                     if line.len() == 0 { ended = true; parser.close_input(); break }
                     // The list is out of the shell meanwhile, because the answers need the shell.
@@ -243,6 +251,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
         let shown = joined(entered.text, "\n")
         let _ = try { bzsys.write_all(2, base.tok.unmetafy(shown))?; true } catch { std.os.Errno { .. } => false }
     }
+    if entered.edit { sh.buffer.push(entered.text.clone()) }
     if !entered.run || wrong { return !ended }
     if sh.find_function("preexec") is .Some(_) || sh.params.get("preexec_functions") is .Some(_) {
         for p in programs {
@@ -254,7 +263,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
     !ended
 }
 
-/// The commands of an interactive shell, up to the end of standard input. There are no prompts yet.
+/// The commands of an interactive shell, up to the end of standard input. The line editor isn't there yet.
 priv fn run_interactive(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let parser = syntax.Parser.new([], .Lines, 1)
     let lines = Lines { fd: 0, ready: .None }
@@ -474,6 +483,35 @@ priv fn substituted(move s: Vec<u8>, subs: Vec<(Vec<u8>, Vec<u8>)>, mut any: boo
     s
 }
 
+/// How `-t`, `-i`, `-E`, `-f` or `-d` shows the time of an event.
+priv fn event_time_format(flags: format.Flags) -> Option<Vec<u8>> {
+    if flags.value('t') is .Some(f) { return .Some(f.clone()) }
+    for (letter, f) in [("i", "%Y-%m-%d %H:%M"), ("E", "%f.%-m.%Y %H:%M"), ("f", "%-m/%f/%Y %H:%M"), ("d", "%H:%M")] {
+        if flags.has(std.bytes.of_str(letter)[0]) { return .Some(std.bytes.of_str(f)) }
+    }
+    .None
+}
+
+/// The local time `seconds` as real bytes. `.None` if it is longer than C's buffer.
+priv fn event_time(format: [u8], seconds: i64) -> Option<Vec<u8>> needs { bzsys.Posix } {
+    let parts: Vec<i64> = [0]
+    for c in bzsys.time_text(seconds, b"%Y %m %d %H %M %S %w\0") {
+        if c == ' ' { parts.push(0) } else if !is_digit(c) { return .None } else { let k = parts.len() - 1; parts[k] = parts[k] * 10 + (c - '0').to_i64() }
+    }
+    if parts.len() != 7 { return .None }
+    let clock = prompt.Clock {
+        seconds, nanos: 0, year: parts[0], month: (parts[1] - 1).to_u8(), day: parts[2].to_u8(), hour: parts[3].to_u8(),
+        minute: parts[4].to_u8(), second: parts[5].to_u8(), weekday: parts[6].to_u8(),
+    }
+    let out = prompt.time_text(format, clock) { conversion =>
+        let f = base.tok.unmetafy(conversion)
+        f.push(0)
+        base.tok.metafy(bzsys.time_text(seconds, f))
+    }
+    let real = base.tok.unmetafy(out)
+    if real.len() < 256 { .Some(move real) } else { .None }
+}
+
 /// The events from `first` to `last` as real bytes, bare if they are to be run. `.None` after a
 /// message. (C: `fclist`)
 priv fn fc_list(
@@ -485,7 +523,7 @@ priv fn fc_list(
     prog: Option<pattern.Prog>,
     to_run: bool,
 ) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    if !to_run { for c in std.bytes.of_str("dfEit") { if flags.has(c) { sh.unported("fc with times"); return .None } } }
+    let times: Option<Vec<u8>> = if to_run { .None } else { event_time_format(flags) }
     let a = if flags.has('r') { last } else { first }
     let b = if flags.has('r') { first } else { last }
     sh.status = 1
@@ -516,6 +554,10 @@ priv fn fc_list(
                     out.push_bytes(digits)
                     out.push(if ev.foreign { '*' } else { ' ' })
                     out.push(' ')
+                }
+                if times is .Some(format) && event_time(format, ev.start) is .Some(when) {
+                    out.push_bytes(when)
+                    out.push_bytes("  ")
                 }
                 if !to_run && flags.has('D') {
                     let took = if ev.finish != 0 { ev.finish - ev.start } else { 0 }

@@ -81,12 +81,14 @@ priv fn fix_dir(sh: Shell, path: [u8]) -> (Vec<u8>, bool) needs { bzsys.Posix, b
     (out, chase)
 }
 
-priv fn go(path: [u8]) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+/// Changes to `path`. With `strict` (`cd -s`), no part of it may be a link. Gives the error, or 0.
+priv fn go(path: [u8], strict: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if strict { return try { bzsys.chdir_strict(c_string(path)?)?; 0 } catch { std.os.Errno { code } => code } }
     try { bzsys.chdir(c_string(path)?)?; 0 } catch { std.os.Errno { code } => code }
 }
 
 /// Tries `dest` under `under`. Returns where that led. (C: `cd_try_chdir`)
-priv fn try_dir(mut sh: Shell, under: Option<Vec<u8>>, dest: [u8], mut chase: bool, mut code: i32) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn try_dir(mut sh: Shell, under: Option<Vec<u8>>, dest: [u8], strict: bool, mut chase: bool, mut code: i32) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let full: Vec<u8> = []
     let prefix: Vec<u8> = under ?? []
     if prefix.len() == 0 && at_or_0(dest, 0) == '/' { full = dest.to_vec() } else {
@@ -103,10 +105,10 @@ priv fn try_dir(mut sh: Shell, under: Option<Vec<u8>>, dest: [u8], mut chase: bo
         full = move fixed
         links = follow
     }
-    code = go(full)
+    code = go(full, strict)
     if code != 0 {
         if under is .Some(_) || at_or_0(dest, 0) == '/' { return .None }
-        code = go(dest)
+        code = go(dest, strict)
         if code != 0 { return .None }
     }
     if links { chase = true }
@@ -114,12 +116,12 @@ priv fn try_dir(mut sh: Shell, under: Option<Vec<u8>>, dest: [u8], mut chase: bo
 }
 
 /// C: `cd_do_chdir`
-priv fn find_dir(mut sh: Shell, name: [u8], dest: [u8], mut chase: bool, mut tell: i32) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn find_dir(mut sh: Shell, name: [u8], dest: [u8], strict: bool, mut chase: bool, mut tell: i32) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let code: i32 = 0
     let worst = std.os.ENOENT
     let posix = sh.options.is_on(.PosixCd)
     if at_or_0(dest, 0) == '/' {
-        if try_dir(mut sh, .None, dest, mut chase, mut code) is .Some(d) { return .Some(d.clone()) }
+        if try_dir(mut sh, .None, dest, strict, mut chase, mut code) is .Some(d) { return .Some(d.clone()) }
         worst = code
     } else {
         let is_dot = dest == b"." || dest == b".." || (dest.len() > 1 && dest[..2] == b"./") || (dest.len() > 2 && dest[..3] == b"../")
@@ -127,18 +129,18 @@ priv fn find_dir(mut sh: Shell, name: [u8], dest: [u8], mut chase: bool, mut tel
         let has_dot = false
         if !posix { for p in places { if p.len() == 0 || p == b"." { has_dot = true } } }
         if !has_dot && !posix {
-            if try_dir(mut sh, .None, dest, mut chase, mut code) is .Some(d) { return .Some(d.clone()) }
+            if try_dir(mut sh, .None, dest, strict, mut chase, mut code) is .Some(d) { return .Some(d.clone()) }
             if code != std.os.ENOENT { worst = code }
         }
         for p in places {
-            if try_dir(mut sh, .Some(p.clone()), dest, mut chase, mut code) is .Some(d) {
+            if try_dir(mut sh, .Some(p.clone()), dest, strict, mut chase, mut code) is .Some(d) {
                 if if posix { p.len() > 0 } else { p != b"." } { tell += 1 }
                 return .Some(d.clone())
             }
             if code != std.os.ENOENT { worst = code }
         }
         if posix {
-            if try_dir(mut sh, .None, dest, mut chase, mut code) is .Some(d) { return .Some(d.clone()) }
+            if try_dir(mut sh, .None, dest, strict, mut chase, mut code) is .Some(d) { return .Some(d.clone()) }
             if code != std.os.ENOENT { worst = code }
         }
     }
@@ -147,7 +149,7 @@ priv fn find_dir(mut sh: Shell, name: [u8], dest: [u8], mut chase: bool, mut tel
         while end < dest.len() && dest[end] != '/' { end += 1 }
         if sh.params.get(dest[..end]) is .Some(p) && p.data is .Scalar { text: dir } && at_or_0(dir, 0) == '/' {
             let full = joined(dir, dest[end..])
-            if try_dir(mut sh, .None, full, mut chase, mut code) is .Some(d) { tell += 1; return .Some(d.clone()) }
+            if try_dir(mut sh, .None, full, strict, mut chase, mut code) is .Some(d) { tell += 1; return .Some(d.clone()) }
             if code != std.os.ENOENT { worst = code }
         }
     }
@@ -161,7 +163,7 @@ priv fn find_dir(mut sh: Shell, name: [u8], dest: [u8], mut chase: bool, mut tel
 priv fn run_cd(mut sh: Shell, b: Builtin, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.status = 1
     if sh.options.is_on(.Restricted) { sh.warn_from(name, "restricted"); return }
-    if flags.has('s') { sh.unported("cd -s"); return }
+    let strict = flags.has('s')
     let chase = flags.has('P') || (sh.options.is_on(.ChaseLinks) && !flags.has('L'))
     let tell: i32 = 0
     // The stack with the current directory on top, as zsh has it while this runs.
@@ -207,7 +209,7 @@ priv fn run_cd(mut sh: Shell, b: Builtin, name: [u8], flags: format.Flags, args:
             sh.status = 0
             return
         }
-        let .Some(d) = find_dir(mut sh, name, stack[1], mut chase, mut tell) else {
+        let .Some(d) = find_dir(mut sh, name, stack[1], strict, mut chase, mut tell) else {
             let _ = sh.dirs.remove(0) ?? []
             return
         }
@@ -216,7 +218,7 @@ priv fn run_cd(mut sh: Shell, b: Builtin, name: [u8], flags: format.Flags, args:
         let _ = stack.remove(0) ?? []
     } else {
         let want = if chosen is .Some(n) { stack[n].clone() } else { dest.clone() }
-        let .Some(d) = find_dir(mut sh, name, want, mut chase, mut tell) else { return }
+        let .Some(d) = find_dir(mut sh, name, want, strict, mut chase, mut tell) else { return }
         next = move d
         if chosen is .Some(n) {
             if b == .Pushd {
@@ -237,7 +239,7 @@ priv fn run_cd(mut sh: Shell, b: Builtin, name: [u8], flags: format.Flags, args:
     }
     if stat(next) is .None { next = real_cwd() } else if !same_file(next, b".") {
         if chase { next = real_cwd() } else {
-            let code = go(next)
+            let code = go(next, false)
             if code != 0 {
                 let m = joined("unable to chdir(", next)
                 m.push_bytes("): ")

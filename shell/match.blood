@@ -62,8 +62,8 @@ priv fn replace_matches(mut sh: Shell, s: [u8], from: [u8], to: [u8], all: bool)
     let new = mark_again(mut sh, to)?
     let ready = sh.expand_single(marked)?
     let prog = sh.compile(ready)?
-    let fixed: Option<Vec<u8>> = .None
-    if !prog.sets_match() { fixed = .Some(base.tok.unmetafy(sh.expand_text(new)?)) }
+    let fixed: Vec<Vec<u8>> = []
+    if !prog.sets_match() { fixed.push(base.tok.unmetafy(sh.expand_text(new)?)) }
     let out = s.to_vec()
     let m = pattern.Matcher.new()
     let hit = replace_in(mut sh, mut m, prog, mut out, look, new, fixed)?
