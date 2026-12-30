@@ -58,6 +58,28 @@ priv fn print_times(out: Vec<u8>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs }
     let _ = try { bzsys.write_all(2, out)?; true } catch { std.os.Errno { .. } => false }
 }
 
+/// `times`: what this shell used, and what its children used.
+priv fn run_times(mut sh: Shell, name: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<u8> = []
+    try {
+        for children in [false, true] {
+            let u = bzsys.usage(children)?
+            out.push_bytes(minutes_text(u.user))
+            out.push(' ')
+            out.push_bytes(minutes_text(u.system))
+            out.push('\n')
+        }
+    } catch { std.os.Errno { .. } => { sh.status = 1; return } }
+    say(mut sh, name, 1, out)
+}
+
+/// Microseconds as `1m2.03s`.
+priv fn minutes_text(us: i64) -> Vec<u8> {
+    let ticks = us / 10000
+    let parts = ticks % 100
+    std.bytes.of_str("${ticks / 6000}m${ticks / 100 % 60}.${if parts < 10 { "0" } else { "" }}${parts}s")
+}
+
 /// One line for one process. Times are in microseconds. (`printtime`)
 fn push_time(mut out: Vec<u8>, format: [u8], real: i64, u: bzsys.Usage, text: [u8]) {
     let total = u.user + u.system

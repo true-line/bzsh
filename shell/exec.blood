@@ -84,6 +84,8 @@ pub linear struct Shell {
     priv front_text: Option<Vec<u8>>,
     /// A background job changed, and the trap for `CHLD` has not run yet.
     priv child_due: bool,
+    /// How many pipelines are running inside each other.
+    priv depth: u64,
     priv history: history.History,
     /// Text for the line editor to start with, newest last. (C: `bufstack`)
     priv buffer: Vec<Vec<u8>>,
@@ -147,6 +149,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         breaks: 0, continuing: false, loops: 0, returning: false, sourcing: 0, evals: 0, file: name.to_vec(), specials: Specials.new(), look: .{}, screen: Screen.new(), exiting: false, failed: false,
         quiet: false, quiet_until_command: false, item_quiet: false,
         started_us: bzsys.clock_us(), timing: false, front_text: .None, child_due: false,
+        depth: 0,
         jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, trace: [], own_output: false, given_fds: [], functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
     }
@@ -267,9 +270,9 @@ priv fn run_list(mut sh: Shell, list: base.ast.List, last: bool) needs { bzsys.P
         sh.traps.zerr_done = false
         let skipped = false
         if skips { skipped = true } else if item.run == .Wait {
-            skipped = run_chain(mut sh, item.chain, last && i + 1 == n)
+            skipped = run_chain(mut sh, item.chain, .Wait, last && i + 1 == n)
         } else {
-            run_background(mut sh, item.chain)
+            skipped = run_chain(mut sh, item.chain, item.run, false)
         }
         if !until { sh.quiet = outer; sh.quiet_return = outer_return }
         if sh.traps.count > 0 {
@@ -295,83 +298,31 @@ priv fn run_list(mut sh: Shell, list: base.ast.List, last: bool) needs { bzsys.P
     }
 }
 
-/// Returns true when the last pipeline did not run, so `$?` belongs to a condition.
-priv fn run_chain(mut sh: Shell, c: base.ast.Chain, last: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+/// `run` is for the last pipeline only; the others always run in front. Returns true when the last did not
+/// run, so `$?` belongs to a condition.
+priv fn run_chain(mut sh: Shell, c: base.ast.Chain, run: base.ast.Run, last: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let n = c.rest.len()
     let outer = sh.quiet
     let outer_return = sh.quiet_return
-    chain_part(mut sh, c.first, n == 0, last && n == 0)
+    chain_part(mut sh, c.first, n == 0, if n == 0 { run } else { .Wait }, last && n == 0)
     let skipped = false
     for i in 0..n {
         if sh.stops() { return false }
         let link = c.rest[i]
         skipped = (link.join == .And) != (sh.status == 0)
-        if !skipped { sh.quiet = outer; sh.quiet_return = outer_return; chain_part(mut sh, link.pipeline, i + 1 == n, last && i + 1 == n) }
+        if !skipped { sh.quiet = outer; sh.quiet_return = outer_return; chain_part(mut sh, link.pipeline, i + 1 == n, if i + 1 == n { run } else { .Wait }, last && i + 1 == n) }
     }
     skipped
 }
 
-priv fn chain_part(mut sh: Shell, p: base.ast.Pipeline, is_end: bool, last: bool)
+priv fn chain_part(mut sh: Shell, p: base.ast.Pipeline, is_end: bool, run: base.ast.Run, last: bool)
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if p.negate && is_end { sh.item_quiet = true }
     if p.negate || !is_end { sh.quiet = true; sh.quiet_return = true }
-    run_pipeline(mut sh, p, last)
+    if run == .Wait || p.coproc || p.commands.len() == 0 { run_pipeline(mut sh, p, last) }
+    else { run_behind(mut sh, p, Behind { disown: run == .Disown }) }
     // A compound command clears this for what it contains.
     if p.negate && is_end { sh.item_quiet = true }
-}
-
-priv fn run_background(mut sh: Shell, c: base.ast.Chain) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let outer = sh.jobs.this
-    let monitor = sh.options.is_on(.Monitor)
-    let .Some(n) = sh.jobs.begin() else { sh.fail_with(jobs.TABLE_FULL); return }
-    let began = bzsys.clock_us()
-    let side = sh.fork_into(if monitor { .New } else { .Same }, .None, false) catch { std.os.Errno { code } => {
-        sh.drop_job(n, outer)
-        sh.fork_failed(code)
-        return
-    } }
-    match side {
-        .Child => {
-            // Without job control a background command must not eat the script's input.
-            if !monitor {
-                try {
-                    let null = bzsys.open(b"/dev/null\0", .Read)?
-                    bzsys.dup2(null, 0)?
-                } catch { std.os.Errno { code } => {
-                    sh.warn(joined("can't open /dev/null: ", error_text(code)))
-                    bzsys.exit_now(1)
-                } }
-            }
-            if !monitor {
-                for name in ["INT", "QUIT"] {
-                    if trap_place(std.bytes.of_str(name)) is .Some(at) { let _ = set_trap(mut sh, at, Trap { kind: .Ignored, ..Trap.none() }) }
-                }
-            }
-            let _ = run_chain(mut sh, c, true)
-            sh.leave_child(true)
-        },
-        .Parent { pid } => { sh.join_background(n, pid, c.clone(), began, outer) },
-    }
-}
-
-/// Puts a process that was just started in the background into job `n`. `outer` is the job from before.
-fn Shell.join_background(mut sh: Shell, n: u64, pid: i32, move c: base.ast.Chain, began: i64, outer: Option<u64>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    sh.last_background = pid
-    sh.status = 0
-    let text = syntax.job_text(base.ast.List { items: [base.ast.Item { run: .Wait, chain: move c }] })
-    sh.jobs.add(n, pid, move text, began, .None)
-    let out = jobs.Outcome {}
-    sh.jobs.send_back(sh.options, mut out)
-    let fd = report_fd(sh)
-    sh.apply_jobs(move out, [], fd)
-    sh.jobs.this = outer
-}
-
-/// Gives up job `n`, which has no process yet.
-fn Shell.drop_job(mut sh: Shell, n: u64, outer: Option<u64>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let out = jobs.Outcome {}
-    let _ = sh.jobs.delete(n, false, sh.options, mut out)
-    sh.jobs.this = outer
 }
 
 // ---- processes ----
@@ -461,7 +412,7 @@ priv fn run_pipeline(mut sh: Shell, p: base.ast.Pipeline, last: bool) needs { bz
     let wants_text = timed || sh.options.is_on(.Monitor)
     if n == 1 {
         // Others only need a job if they start a program.
-        let ok = (!timed && !holds_lists(p.commands[0])) || sh.need_job() is .Some(_)
+        let ok = if holds_lists(p.commands[0]) { sh.need_number() } else { !timed || sh.need_job() is .Some(_) }
         if ok {
             if timed && sh.jobs.this is .Some(job) { sh.jobs.with_job(job) { mut j => j.timed = true } }
             sh.note_text(p.commands[0], wants_text)
@@ -989,7 +940,7 @@ priv fn run_words(mut sh: Shell, assigns: Vec<base.ast.Assign>, move argv: Vec<V
         return false
     }
     if !how.builtin && !how.command && !(how.exec && posix) && sh.find_function(argv[0]) is .Some(i) {
-        if sh.need_job() is .None { return false }
+        if !sh.need_number() { return false }
         let saved_params = assign_for_now(mut sh, assigns)
         if sh.failed { sh.trace_end(2); undo_assigns(mut sh, move saved_params); return false }
         if sh.traces() { trace_words(mut sh, argv, io) }
