@@ -128,6 +128,12 @@ priv fn put_function(mut sh: Shell, name: [u8], move f: FuncEntry, move def: bas
 /// Defines a function, which may be a trap.
 priv fn define_function(mut sh: Shell, name: [u8], move f: FuncEntry, move def: base.ast.Function) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if trap_function_place(name) is .Some(at) && !set_trap(mut sh, at, Trap { kind: .Function, ..Trap.none() }) { return }
+    // One that defines itself again stays traced.
+    if sh.calls.len() > 0 && sh.calls[sh.calls.len() - 1].kind == .Function && sh.calls[sh.calls.len() - 1].name == name && sh.find_function(name) is .Some(i) {
+        let old = sh.functions.values_view()[i]
+        f.traced = f.traced || old.traced
+        f.traced_local = f.traced_local || old.traced_local
+    }
     put_function(mut sh, name, move f, move def)
 }
 
@@ -164,6 +170,7 @@ priv fn run_function_def(mut sh: Shell, def: base.ast.Function, redirects: Vec<b
         let f = FuncEntry { body: 0, redirects: [], traced_local: def.traced, file: sh.file.clone(), sticky: sh.sticky.clone() }
         call(mut sh, b"(anon)", move args, body, f)
         body.release()
+        if sh.options.is_on(.PrintExitValue) && sh.options.is_on(.ShinStdin) && sh.status != 0 { say_status(mut sh) }
         return
     }
     let .Some(names) = expand_words(mut sh, def.names, false) else { sh.status = 1; return }
@@ -193,7 +200,8 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
     let old_args = std.mem.replace(mut sh.args, move args)
     let old_name = std.mem.replace(mut sh.name, name.to_vec())
     let old_arg0 = sh.arg0.clone()
-    if sh.options.is_on(.FunctionArgzero) { sh.arg0 = name.to_vec() }
+    let called_as = std.mem.replace(mut sh.specials.called_as, .None)
+    if sh.options.is_on(.FunctionArgzero) { sh.arg0 = called_as ?? name.to_vec() }
     let old_line = sh.line
     let old_loops = sh.loops
     let old_options = sh.options.clone()
@@ -212,9 +220,15 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
     }
     let old_traced = std.mem.replace(mut sh.traced_here, f.traced_local || (sh.traced_here && name == b"(anon)"))
     sh.options.set(.PrintExitValue, false)
+    let old_opts = sh.enter_options()
     sh.start_trap_scope()
     if sh.traps.state == .Primed { sh.traps.result = sh.traps.result - 1 }
     sh.params.enter()
+    let quiet_return = std.mem.replace(mut sh.quiet_return, false)
+    let keeps_line = std.mem.replace(mut sh.keeps_line, false)
+    if f.warn_nested { sh.options.set(.WarnNestedVar, true) }
+    else if name != b"(anon)" && sh.nested_here { sh.options.set(.WarnNestedVar, false) }
+    let old_nested = std.mem.replace(mut sh.nested_here, f.warn_nested || (sh.nested_here && name == b"(anon)"))
     let most: i64 = if sh.params.get("FUNCNEST") is .Some(p) && p.data is .Int { value } { value } else { MAX_DEPTH }
     // Where C would crash, running out of stack gives the same message.
     if (most >= 0 && sh.params.level().to_i64() > most) || bzsys.stack_is_low() {
@@ -225,7 +239,10 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
             if sh.find_function(name) is .Some(i) {
                 let at = sh.functions.values_view()[i].body
                 let loaded = sh.bodies[at].share()
-                loaded.with { b => run_list(mut sh, b.body, false) }
+                let own = sh.functions.values_view()[i].redirects.clone()
+                let io = Io.new()
+                if own.len() == 0 || redirect(mut sh, .{}, own, mut io) { loaded.with { b => run_list(mut sh, b.body, false) } } else { sh.status = 1 }
+                restore_fds(move io)
                 loaded.release()
             }
         } else { sh.status = 1 }
@@ -233,6 +250,10 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
         body.with { b => run_list(mut sh, b.body, false) }
     }
     sh.params.leave()
+    sh.leave_options(old_opts)
+    sh.quiet_return = quiet_return
+    sh.keeps_line = keeps_line
+    sh.nested_here = old_nested
     if sh.history.how_many_back(0, sh.params.level().to_i32()) > 0 { end_local_history(mut sh) }
     if sh.returning {
         sh.returning = false
@@ -240,7 +261,8 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
         sh.breaks = 0
     }
     // Without `localloops`, `break` in a function also ends the loop that called it.
-    if sh.options.is_on(.LocalLoops) {
+    sh.line = old_line
+    if old_options.is_on(.LocalLoops) {
         if sh.continuing { sh.warn("`continue' active at end of function scope") }
         if sh.breaks > 0 { sh.warn("`break' active at end of function scope") }
         sh.breaks = 0
@@ -261,7 +283,6 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
         for o in [base.Opt.Xtrace, .PrintExitValue, .LocalOptions, .LocalLoops, .WarnNestedVar] { sh.options.set(o, old_options.is_on(o)) }
     }
     sh.traced_here = old_traced
-    sh.line = old_line
     sh.args = move old_args
     sh.name = move old_name
     sh.arg0 = move old_arg0
@@ -340,6 +361,9 @@ priv fn load_function(mut sh: Shell, name: [u8], f: FuncEntry, style: Option<boo
     sh.name = move old_name
     let .Some(p) = move parsed else { return false }
     let as_ksh = style ?? (if f.ksh_stored { true } else if f.zsh_stored { false } else { sh.options.is_on(.KshAutoload) })
+    if at_or_0(found, 0) != '/' { found = tidy(slashed(real_cwd(), found)) }
+    let n = sh.calls.len()
+    if n > 0 && sh.calls[n - 1].kind == .Function && sh.calls[n - 1].file.len() == 0 { sh.calls[n - 1].file = slashed(found, name) }
     let done = FuncEntry { undefined: false, file: move found, in_dir: true, ..f.clone() }
     if !as_ksh && only_definition(p, name) is .Some(def) {
         put_function(mut sh, name, move done, move def)
@@ -373,6 +397,13 @@ fn Shell.warn_outside(mut sh: Shell, message: [u8]) needs { bzsys.Posix, bzsys.F
 }
 
 // ---- functions, autoload ----
+
+priv fn redirects_text(redirects: Vec<base.ast.Redirect>, expand: i64) -> Vec<u8> {
+    let bare = base.ast.Command { line: 0, redirects: redirects.clone(), kind: .Simple { assigns: [], words: [] } }
+    let pipe = base.ast.Pipeline { negate: false, coproc: false, commands: [move bare] }
+    let list = base.ast.List { items: [base.ast.Item { chain: base.ast.Chain { first: move pipe, rest: [] }, run: .Wait }] }
+    syntax.text_of(list, 0, expand)
+}
 
 /// A function as `functions` and `whence` print it. (C: `printshfuncnode`)
 priv fn function_text(sh: Shell, name: [u8], look: Look, with_body: bool, expand: i64) -> Vec<u8> {
@@ -414,10 +445,7 @@ priv fn function_text(sh: Shell, name: [u8], look: Look, with_body: bool, expand
     }
     out.push_bytes("\n}")
     if f.redirects.len() > 0 {
-        let bare = base.ast.Command { line: 0, redirects: f.redirects.clone(), kind: .Simple { assigns: [], words: [] } }
-        let pipe = base.ast.Pipeline { negate: false, coproc: false, commands: [move bare] }
-        let list = base.ast.List { items: [base.ast.Item { chain: base.ast.Chain { first: move pipe, rest: [] }, run: .Wait }] }
-        out.push_bytes(base.tok.unmetafy(syntax.text_of(list, 0, expand)))
+        out.push_bytes(base.tok.unmetafy(redirects_text(f.redirects, expand)))
     }
     out.push('\n')
     out

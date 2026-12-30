@@ -120,7 +120,7 @@ priv fn answer_history(mut sh: Shell, ask: history.Ask) -> Option<Vec<u8>> needs
             }
             .None
         },
-        .Replace { .. } => { sh.unported("histsubstpattern"); .None },
+        .Replace { text: s, pattern: from, with: to, all } => replace_matches(mut sh, s, from, to, all),
     }
 }
 

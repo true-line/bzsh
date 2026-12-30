@@ -1,0 +1,245 @@
+// Reading keys. Ported from zsh 5.9 `Src/Zle/zle_keymap.c` and `zle_main.c`. See LICENSE-zsh.
+namespace zle
+
+/// What the editor needs from its caller.
+pub enum Ask {
+    /// The next byte that was typed, as the terminal sent it. If `timed`, wait no longer than `$KEYTIMEOUT`.
+    /// Answer `Byte`, `TimedOut`, or `End` if there is no more or the user interrupted.
+    Byte { timed: bool },
+    /// Run a command that isn't in this package. Answer `Status`.
+    Run { command: Command, args: Vec<Vec<u8>> },
+    /// Call a shell function, for a widget or to remove a suffix. Answer `Status`, `Missing`, or `Failed`.
+    Function { name: Vec<u8>, args: Vec<Vec<u8>>, kind: Calling },
+    /// Call the function of a `zle -C` widget. Answer `Status`.
+    Complete { like: Command, function: Vec<u8>, args: Vec<Vec<u8>> },
+    /// The text of an event in the history, as it was last edited. Answer `Text`, or `Missing`.
+    Event { number: i64 },
+    /// Keep what an event was edited to.
+    Edited { event: i64, text: Vec<u8> },
+    /// Show a message below the line. Metafied.
+    Message(Vec<u8>),
+    Beep,
+    Refresh,
+    /// The completion list no longer fits the text.
+    ForgetList,
+    SetParam { name: Vec<u8>, value: Vec<u8> },
+    /// The shell words of the text up to the cursor. Answer `Words`.
+    Words,
+    /// `cs` on the kill ring's text while something else shows.
+    Hold { text: Vec<u8>, cursor: u64 },
+    /// Show these names in columns.
+    List { names: Vec<Vec<u8>> },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Calling { Widget, Suffix }
+
+pub enum Answer {
+    Byte(u8),
+    TimedOut,
+    End,
+    Text(Vec<u8>),
+    /// The words, and which one the cursor is on.
+    Words { words: Vec<Vec<u8>>, at: u64 },
+    Status(i32),
+    /// The function stopped on an error, and the line should be given up.
+    Failed,
+    Missing,
+    Done,
+}
+
+pub struct Input {
+    /// Read before anything new. The last one comes first.
+    priv pushed: Vec<u8> = [],
+    /// The last byte.
+    pub byte: Option<u8> = .None,
+    /// The last whole character, if `is_whole`. `.None` if it was invalid.
+    pub char: Option<u32> = .None,
+    pub is_whole: bool = false,
+    /// `$KEYS`, as real bytes
+    pub keys: Vec<u8> = [],
+}
+
+pub fn Input.new() -> Input { .{} }
+
+/// Puts bytes in front of what is typed next: `zle -U`.
+pub fn Input.push_back(mut i: Input, bytes: [u8]) {
+    let n = bytes.len()
+    while n > 0 {
+        n -= 1
+        i.pushed.push(bytes[n])
+    }
+}
+
+/// Whether something is left that was put back. No need to draw before it is read.
+pub fn Input.has_pushed(i: Input) -> bool { !i.pushed.is_empty() }
+
+@derive(Copy)
+priv enum Got { Byte(u8), TimedOut, End }
+
+/// `getbyte`
+priv fn next_byte(mut e: Editor, timed: bool, ask: (mut Editor, Ask) -> Answer) -> Got {
+    e.input.is_whole = false
+    e.input.byte = .None
+    let b: u8 = 0
+    if e.input.has_pushed() {
+        b = e.input.pushed.pop() ?? 0
+    } else {
+        match ask(mut e, .Byte { timed }) {
+            .Byte(x) => b = x,
+            .TimedOut => return .TimedOut,
+            _ => return .End,
+        }
+    }
+    if e.vi.recording != .No { e.vi.current.keys.push(b) }
+    e.input.byte = .Some(b)
+    .Byte(b)
+}
+
+/// `getfullchar`: reads a character. `.None` if it isn't valid.
+priv fn full_char(mut e: Editor, timed: bool, ask: (mut Editor, Ask) -> Answer) -> Option<u32> {
+    let first: Option<u8> = if next_byte(mut e, timed, ask) is .Byte(b) { .Some(b) } else { .None }
+    let _ = rest_of_char(mut e, first, ask)
+    e.input.char
+}
+
+/// `getrestchar`: reads what follows the first byte of a character. Gives the bytes it read.
+priv fn rest_of_char(mut e: Editor, first: Option<u8>, ask: (mut Editor, Ask) -> Answer) -> Vec<u8> {
+    let more: Vec<u8> = []
+    let c: Option<u32> = .None
+    if first is .Some(b) {
+        let d = prompt.Decoder.new(e.rules.utf8)
+        let step = d.feed(b)
+        while step is .More {
+            match next_byte(mut e, true, ask) {
+                .Byte(x) => { more.push(x); step = d.feed(x) },
+                .TimedOut => { e.input.byte = .Some('?'); step = .Char('?') },
+                .End => step = .Bad,
+            }
+        }
+        if step is .Char(x) { c = .Some(x) } else if !e.rules.utf8 { c = .Some(STRAY + b.to_u32()) }
+    }
+    e.input.char = c
+    e.input.is_whole = true
+    more
+}
+
+/// `getkeymapcmd`: reads the longest key sequence that is bound.
+priv fn read_bind(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> Bind {
+    let map = e.keymaps.current
+    let bind: Bind = .To(undefined())
+    let used: u64 = 0
+    let last = e.input.byte
+    let timed = false
+    e.input.keys = []
+    while next_byte(mut e, timed, ask) is .Byte(b) {
+        e.input.keys.push(b)
+        let keys = e.input.keys.clone()
+        let found: Bind = .To(undefined())
+        let starts = false
+        if e.keymaps.local is .Some(l) {
+            found = e.keymaps.lookup(l, keys)
+            starts = is_start(e.keymaps, l, keys)
+        }
+        if found == .To(undefined()) && !starts { found = e.keymaps.lookup(map, keys) }
+        starts = starts || is_start(e.keymaps, map, keys)
+        if found != .To(undefined()) {
+            used = keys.len()
+            last = .Some(b)
+            // There is no hurry after an operator, which waits for its movement anyway.
+            timed = true
+            if found is .To(t) {
+                if e.vi.operator is .None && e.selection is .None && flags_of(e, t) & OPERATOR != 0 { timed = false }
+                let types = t == Command.SelfInsert.thingy() || t == Command.SelfInsertUnmeta.thingy()
+                if types && !starts {
+                    let more = rest_of_char(mut e, .Some(b), ask)
+                    e.input.keys.push_bytes(more)
+                    used = e.input.keys.len()
+                    last = e.input.byte
+                    // zsh puts in `?` here. This keeps what was typed.
+                    if e.input.char is .None { e.input.char = .Some(STRAY + b.to_u32()) }
+                }
+            }
+            bind = move found
+        }
+        if !starts { break }
+    }
+    if used == 0 { return bind }
+    let whole = e.input.is_whole
+    e.input.byte = last
+    e.input.is_whole = whole
+    if used < e.input.keys.len() {
+        // What came after the longest match is read again.
+        let rest = e.input.keys.view_of()[used..].to_vec()
+        e.input.push_back(rest)
+        if e.vi.recording != .No {
+            let n = e.vi.current.keys.len()
+            e.vi.current.keys.truncate(n - std.num.min(n, rest.len()))
+        }
+        e.input.keys.truncate(used)
+        e.input.is_whole = false
+    }
+    bind
+}
+
+/// `getkeycmd`: reads the next command. `.None` at the end of the input.
+priv fn read_command(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> Option<Thingy> {
+    let hops: u64 = 0
+    loop {
+        let bind = read_bind(mut e, ask)
+        if e.input.keys.is_empty() { return .None }
+        let .To(t) = bind else {
+            if bind is .Send(s) {
+                hops += 1
+                if hops == 20 {
+                    let _ = ask(mut e, .Message(b"string inserting another one too many times".to_vec()))
+                    return .None
+                }
+                e.input.push_back(s)
+            }
+            continue
+        }
+        let last = Command.ExecuteLastNamedCmd.thingy()
+        if t == Command.ExecuteNamedCmd.thingy() && e.status is .None {
+            let named: Option<Thingy> = .Some(t)
+            while named == .Some(Command.ExecuteNamedCmd.thingy()) { named = read_name(mut e, b"execute: ", ask) }
+            t = named ?? undefined()
+            if named is .Some(n) && n != last { e.last_named = .Some(n) }
+        }
+        if t == last { t = e.last_named ?? undefined() }
+        return .Some(t)
+    }
+}
+
+/// `selectkeymap`. False if there is no such map and `fallback` is off.
+priv fn select_map(mut e: Editor, name: [u8], fallback: bool, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let chosen = name.to_vec()
+    let map = e.keymaps.find(name)
+    if map is .None {
+        let _ = ask(mut e, .Message(quoted_name(e, "No such keymap `", name)))
+        if !fallback { return false }
+        chosen = b".safe".to_vec()
+        map = e.keymaps.find(chosen)
+    }
+    if map is .Some(m) { e.keymaps.current = m }
+    if chosen != e.keymaps.selected {
+        let old = std.mem.replace(mut e.keymaps.selected, move chosen)
+        if e.active { call_hook(mut e, b"zle-keymap-select", .Some(move old), ask) }
+    }
+    true
+}
+
+/// Selects another map while editing: `zle -K`. False if there is no such map.
+pub fn Editor.select_keymap(mut e: Editor, name: [u8], ask: (mut Editor, Ask) -> Answer) -> bool {
+    select_map(mut e, name, false, ask)
+}
+
+priv fn select_local(mut e: Editor, map: Option<u32>) { e.keymaps.local = map }
+
+/// ``No such widget `x'``
+priv fn quoted_name(e: Editor, start: str, name: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str(start)
+    out.push_bytes(text.visible(name, e.rules.words, e.rules.options))
+    out.push('\'')
+    out
+}

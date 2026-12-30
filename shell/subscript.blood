@@ -32,12 +32,15 @@ priv struct Lookup {
     inverse: bool,
     /// Before the first element.
     empty: bool,
+    /// `-v` says no to this search in an associative array: nothing matched or, as in zsh, `(I)` or
+    /// `(R)` found only one element.
+    missed: bool,
 }
 
 priv fn whole(name: [u8]) -> Lookup {
     Lookup {
         name: name.to_vec(), own: .None, args: false, attrs: Attrs {}, level: 0, tied: false, unset: false, list: false,
-        at: false, want: Want {}, index_only: false, start: 0, end: -1, inverse: false, empty: false,
+        at: false, want: Want {}, index_only: false, start: 0, end: -1, inverse: false, empty: false, missed: false,
     }
 }
 
@@ -57,29 +60,6 @@ priv fn name_end(s: [u8], at: u64) -> u64 {
 }
 
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
-
-/// Parameters whose value the shell computes.
-fn Shell.computed(sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    if name.len() == 1 {
-        return match name[0] {
-            '?' => .Some(.Int { value: sh.status.to_i64() }),
-            '$' => .Some(.Int { value: sh.pid.to_i64() }),
-            '!' => .Some(.Int { value: sh.last_background.to_i64() }),
-            '#' => .Some(.Int { value: sh.args.len().to_i64() }),
-            '0' => .Some(.Scalar { text: sh.arg0.clone() }),
-            '-' => .Some(.Scalar { text: option_letters(sh.options) }),
-            _ => .None,
-        }
-    }
-    if name == b"status" { return .Some(.Int { value: sh.status.to_i64() }) }
-    if name == b"ARGC" { return .Some(.Int { value: sh.args.len().to_i64() }) }
-    if name == b"LINENO" { return .Some(.Int { value: sh.line.to_i64() }) }
-    if name == b"HISTCMD" { return .Some(.Int { value: sh.history.current() }) }
-    if name == b"ZSH_SUBSHELL" { return .Some(.Int { value: sh.subshell.to_i64() }) }
-    if name == b"terminfo" || name == b"termcap" { return .Some(terminal_table(sh, name == b"termcap")) }
-    if name == b"pipestatus" { return .Some(.Array { items: [int_text(n.to_i64(), 0, .{}) for n in sh.pipe_status] }) }
-    .None
-}
 
 /// `$-`
 priv fn option_letters(o: base.Options) -> Vec<u8> {
@@ -128,6 +108,7 @@ priv fn fetch(mut sh: Shell, s: [u8], mut at: u64, brackets: i32, want: Want, qu
     at = i
     let v = whole(name)
     let is_list = false
+    if sh.modules.stubs.len() > 0 && sh.params.find(name) is .None { let _ = sh.load_param(name) }
     if name == b"*" || name == b"@" || name == b"argv" {
         v.args = true
         v.at = name == b"@"
@@ -138,12 +119,13 @@ priv fn fetch(mut sh: Shell, s: [u8], mut at: u64, brackets: i32, want: Want, qu
         v.level = p.level
         v.tied = p.tied is .Some(_)
         is_list = p.data is .Array { .. } | .Hash { .. }
+        // With a subscript only one key may be wanted; `get_index` sees to that.
+        if p.attrs.live && !(p.data is .Hash { .. } && brackets > 0 && at < s.len() && is_open(s[at])) { sh.freshen(name) }
     } else if sh.computed(name) is .Some(d) {
         is_list = d is .Array { .. } | .Hash { .. }
         v.own = .Some(move d)
-        v.attrs.special = true
-        if name == b"terminfo" || name == b"termcap" { v.attrs.hide = true; v.attrs.hide_value = true }
-        v.attrs.readonly = true
+        v.attrs = computed_attrs(name)
+        v.tied = computed_peer(name) is .Some(_)
     } else { return .None }
     if is_list {
         v.list = true
@@ -202,6 +184,7 @@ priv fn get_index(mut sh: Shell, s: [u8], mut at: u64, mut v: Lookup, quoted: bo
     }
     if w == b"*" || w == b"@" {
         if v.list && w[0] == '@' { v.at = true }
+        if v.attrs.live { sh.freshen(v.name) }
         v.start = 0
         v.end = -1
         return true
@@ -416,6 +399,7 @@ priv fn get_arg(mut sh: Shell, w: [u8], mut pos: u64, mut v: Lookup, second: boo
         let .Some(done) = sh.expand_single(part) else { return Arg { at: 0, inverse } }
         part = move done
     } else if reverse { drop_nulls(mut part) }
+    if reverse && v.attrs.live && hash { sh.freshen(v.name) }
     if reverse { return search(mut sh, move part, mut v, Search {
         second, by_word, index, down, as_pattern, literal, has_from, from, num, sep, hash, inverse, more: pos < w.len(),
     }) }
@@ -423,7 +407,7 @@ priv fn get_arg(mut sh: Shell, w: [u8], mut pos: u64, mut v: Lookup, second: boo
     if hash {
         let key = base.tok.untokenize(part)
         let found: Option<Vec<u8>> = .None
-        if v.own is .Some(d) { if d is .Hash { map } { found = map.get_cloned(key) } } else if sh.params.find(v.name) is .Some(p) {
+        if v.attrs.live { found = live_key(mut sh, v.name, key) } else if v.own is .Some(d) { if d is .Hash { map } { found = map.get_cloned(key) } } else if sh.params.find(v.name) is .Some(p) {
             if p.data is .Hash { map } { found = map.get_cloned(key) }
         }
         v.unset = found is .None
@@ -548,6 +532,7 @@ priv fn search(mut sh: Shell, move part: Vec<u8>, mut v: Lookup, o: Search) -> A
     let miss = Arg { at: if o.down { 0 } else { 1 }, inverse: o.inverse }
     if v.list && o.hash {
         let items = search_hash(mut sh, part, prog, v, o)
+        v.missed = items.len() < if o.down && !o.as_pattern { 2 } else { 1 }
         if items.len() == 0 && !o.down { v.own = .Some(.Scalar { text: [] }); v.list = false; v.args = false; return Arg { at: 0, done: true } }
         v.own = .Some(.Array { items: move items })
         v.args = false

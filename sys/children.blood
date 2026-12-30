@@ -100,3 +100,25 @@ pub fn reap(target: i32, block: bool) -> Option<Reaped> needs { Posix } fails { 
 
 /// How many finished children POSIX has a shell remember.
 pub fn child_max() -> u64 needs { Posix } { Posix.child_max().to_u64() }
+
+// ---- the shell itself ----
+
+/// This process's group.
+pub fn process_group() -> i32 needs { Posix } { Posix.getpgrp() }
+
+/// Stops the group `outer`, which this shell came from, and returns once it is continued. With job
+/// control on `tty`, the shell first goes back to that group, and takes the terminal again afterwards.
+pub fn suspend(tty: Option<i32>, outer: i32) needs { Posix } fails { std.os.Errno } {
+    if tty is .Some(fd) {
+        for s in [Signal.Ttin, .Tstp, .Ttou] { on_signal(s, .Default)? }
+        if outer != Posix.getpgrp() {
+            set_foreground(fd, outer)?
+            let _ = Posix.setpgid(0, outer)?
+        }
+    }
+    kill(-outer, .Tstp)?
+    if tty is .Some(fd) { let _ = take_terminal(fd)? }
+}
+
+/// Changes what `ps` shows for this process, as far as there is room.
+pub fn set_title(title: [u8]) needs { Posix } { Posix.set_title(title) }

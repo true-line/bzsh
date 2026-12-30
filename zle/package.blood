@@ -1,0 +1,7 @@
+/// The core of the line editor: the text being edited, the commands that change it, and the key bindings.
+Package {
+    name: "zle"
+    src: "."
+    caps: []
+    deps: [Dep { name: "base" }, Dep { name: "pattern" }, Dep { name: "prompt" }, Dep { name: "text" }, Dep { name: "format" }]
+}

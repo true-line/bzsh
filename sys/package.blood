@@ -25,13 +25,14 @@ Package {
             "unlink",
         ]
         macos: Link {
-            c_sources: ["bzsys.c", "files.c", "dirs.c", "children.c"]
+            c_sources: ["bzsys.c", "files.c", "dirs.c", "children.c", "modules.c", "regex.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
             libs: ["iconv"]
         }
         linux: Link {
-            c_sources: ["bzsys.c", "files.c", "dirs.c", "children.c"]
+            c_sources: ["bzsys.c", "files.c", "dirs.c", "children.c", "modules.c", "regex.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["m"]
         }
     }
 }

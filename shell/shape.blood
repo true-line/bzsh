@@ -36,6 +36,19 @@ priv fn apply_visible(sh: Shell, mut w: Work) {
     reshape(mut w, { s => text.visible(s, e, sh.options) })
 }
 
+/// `(g)`. False after an error.
+priv fn apply_escapes(mut sh: Shell, how: format.Escapes, mut w: Work) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let bad = false
+    let utf8 = sh.utf8_locale
+    reshape(mut w, { s => {
+        let u = format.unescape(s, how, utf8)
+        if u.out_of_range { bad = true }
+        base.tok.metafy(u.text)
+    } })
+    if bad { sh.fail_with(format.OUT_OF_RANGE) }
+    !bad
+}
+
 priv fn sort_items(sh: Shell, f: Flags, mut items: Vec<Vec<u8>>) {
     let numeric: text.Numeric = if f.signed { .Signed } else if f.numeric { .Unsigned } else { .No }
     let how = text.Order { backwards: f.backwards, ignore_case: f.ignore_case, numeric }
@@ -96,7 +109,8 @@ priv fn modifier_text(s: [u8], at: u64, delim: [u8], utf8: bool, open_end: bool)
     if open_end { .Some((i, i)) } else { .None }
 }
 
-/// Takes quoting marks out of one side of `:s`. `keep` leaves a backslash before `&` and `\`.
+/// Takes quoting marks out of one side of `:s`. `keep`, for the right side, leaves a
+/// backslash before `&` and `\`, and expansions as they are: they run later.
 priv fn plain_side(s: [u8], keep: bool) -> Vec<u8> {
     let out: Vec<u8> = []
     for i in 0..s.len() {
@@ -105,7 +119,7 @@ priv fn plain_side(s: [u8], keep: bool) -> Vec<u8> {
         if !mark { out.push(c); continue }
         if keep && c != base.tok.SNULL && c != base.tok.DNULL && (at_or_0(s, i + 1) == '&' || at_or_0(s, i + 1) == '\\') { out.push('\\') }
     }
-    base.tok.untokenize(out)
+    if keep { out } else { base.tok.untokenize(out) }
 }
 
 /// Applies `:h`, `:s/a/b/` and the like from `s[at]`, a colon, to the value. Stops at the first thing
@@ -161,8 +175,6 @@ priv fn modify(mut sh: Shell, s: [u8], mut at: u64, braces: bool, mut w: Work) -
                 _ => { at = start; return true },
             }
         }
-        if c == 'a' || c == 'A' || c == 'P' || c == 'c' { sh.unported("the :a, :A, :P and :c modifiers"); return false }
-        if c == 's' && sh.options.is_on(.HistSubstPattern) { sh.unported("histsubstpattern"); return false }
         at = i
         let old = Work { text: std.mem.take(mut w.text), items: std.mem.take(mut w.items), list: w.list }
         if old.list != 0 {
@@ -208,6 +220,10 @@ priv fn modify_one(mut sh: Shell, s: [u8], c: u8, count: u64, all: bool, by_word
 
 priv fn modify_text(mut sh: Shell, s: [u8], c: u8, count: u64, all: bool, in_word: bool) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     match c {
+        'a' => .Some(absolute(sh, s)),
+        'A' => .Some(absolute_real(sh, s)),
+        'P' => .Some(real(sh, s)),
+        'c' => .Some(command_path(sh, s)),
         'h' => .Some(text.head(s, count).to_vec()),
         't' => .Some(text.tail(s, count).to_vec()),
         'r' => .Some(text.root(s).to_vec()),
@@ -220,6 +236,12 @@ priv fn modify_text(mut sh: Shell, s: [u8], c: u8, count: u64, all: bool, in_wor
             let _ = unquote(mut sh, mut v, false)
             .Some(v)
         },
-        _ => .Some(text.replace(s, sh.last_from ?? [], sh.last_to, all) ?? s.to_vec()),
+        _ => {
+            let from = sh.last_from.clone() ?? []
+            let to = sh.last_to.clone()
+            if !sh.options.is_on(.HistSubstPattern) { return .Some(text.replace(s, from, to, all) ?? s.to_vec()) }
+            let new = replace_matches(mut sh, s, from, to, all)
+            if sh.failed { .None } else { .Some(new ?? s.to_vec()) }
+        },
     }
 }

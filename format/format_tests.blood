@@ -192,3 +192,10 @@ test "binary keys" {
     let u = unescape(r"^A\M-x^?", .Bindkey, true)
     assert u.text == b"\x01\xf8\x7f"
 }
+
+test "chosen escapes" {
+    let s = r"\101\C-a^A\t"
+    assert unescape(s, .Chosen { keys: false, octal: false, control: false }, true).text == b"\\101\\C-a^A\t"
+    assert unescape(s, .Chosen { keys: true, octal: false, control: false }, true).text == b"\\101\x01^A\t"
+    assert unescape(s, .Chosen { keys: false, octal: true, control: true }, true).text == b"A\\C-a\x01\t"
+}

@@ -1,0 +1,106 @@
+// Ported from the text attributes in zsh 5.9 `Src/zsh.h` and the `ZR_*` helpers in
+// `Src/Zle/zle_refresh.c`. See LICENSE-zsh.
+namespace screen
+
+/// One column. A row of them ends at a cell with `ch` 0.
+@derive(Copy, Eq)
+priv struct Cell {
+    /// A character, `WIDE`, or with `attr.GLYPH` an index into `Screen.glyphs`.
+    ch: u32,
+    /// What to turn on before the character, and what to turn off after it. See `attr`.
+    attr: u64 = 0,
+}
+
+/// The rest of a character that takes more than one column.
+priv const WIDE: u32 = 0xffffffff
+priv const END: Cell = Cell { ch: 0 }
+priv const SPACE: Cell = Cell { ch: 32 }
+
+/// A byte that isn't part of any character is this much plus the byte. zsh starts at U+E000, where
+/// some fonts have symbols.
+pub const BAD_BYTE: u32 = 0x110000
+
+/// The cell at `i`, or the end of the row.
+@inline
+priv fn cell(row: [Cell], i: u64) -> Cell { if i < row.len() { row[i] } else { END } }
+
+/// How many columns are in use.
+priv fn width(row: [Cell]) -> u64 {
+    let n: u64 = 0
+    while n < row.len() && row[n].ch != 0 { n = n + 1 }
+    n
+}
+
+/// Whether two rows start with the same `n` columns.
+priv fn same_start(a: [Cell], b: [Cell], n: u64) -> bool {
+    for i in 0..n {
+        let x = cell(a, i)
+        if x != cell(b, i) { return false }
+        if x.ch == 0 { return true }
+    }
+    true
+}
+
+/// How many columns `old` and `new` have in common from these places on.
+priv fn same_run(old: [Cell], from: u64, new: [Cell], to: u64) -> u64 {
+    let n: u64 = 0
+    while cell(old, from + n).ch != 0 && cell(old, from + n) == cell(new, to + n) { n = n + 1 }
+    n
+}
+
+namespace screen.attr
+
+// Attributes are bits, as in zsh, so that comparing two cells is cheap.
+pub const BOLD: u64 = 1
+pub const STANDOUT: u64 = 2
+pub const UNDERLINE: u64 = 4
+pub const FG: u64 = 8
+pub const BG: u64 = 16
+pub const ON: u64 = 0x1f
+pub const OFF: u64 = 0x3e0
+pub const GLYPH: u64 = 0x400
+pub const FG_RGB: u64 = 0x4000
+pub const BG_RGB: u64 = 0x8000
+pub const FG_VALUE: u64 = 0xffffff0000
+pub const BG_VALUE: u64 = 0xffffff0000000000
+/// Everything about turning on, with the colors.
+pub const LOOK: u64 = ON | FG_RGB | BG_RGB | FG_VALUE | BG_VALUE
+pub const COLOR: u64 = LOOK & ~(BOLD | STANDOUT | UNDERLINE)
+
+/// What turns these off again.
+@inline
+pub fn undo(on: u64) -> u64 { (on & ON) << 5 }
+/// What these turned off.
+@inline
+pub fn undone(off: u64) -> u64 { (off & OFF) >> 5 }
+
+pub fn of(c: prompt.Change) -> u64 {
+    let bits: u64 = 0
+    for (set, bit) in [(c.bold, BOLD), (c.standout, STANDOUT), (c.underline, UNDERLINE)] {
+        if set is .Some(on) { bits = bits | if on { bit } else { undo(bit) } }
+    }
+    bits | paint(c.fg, FG, FG_RGB, 16) | paint(c.bg, BG, BG_RGB, 40)
+}
+
+priv fn paint(p: prompt.Paint, bit: u64, rgb: u64, shift: u32) -> u64 {
+    match p {
+        .Keep => 0,
+        .Default => undo(bit),
+        .To(.Index(n)) => bit | (n.to_u64() << shift),
+        .To(.Rgb { red, green, blue }) => {
+            bit | rgb | ((red.to_u64() << 16 | green.to_u64() << 8 | blue.to_u64()) << shift)
+        }
+    }
+}
+
+/// The color in `bits`, or `.None` if they set the default one.
+pub fn color(bits: u64, foreground: bool) -> Option<prompt.Color> {
+    let (off, rgb, n) = if foreground {
+        (undo(FG), FG_RGB, (bits & FG_VALUE) >> 16)
+    } else {
+        (undo(BG), BG_RGB, (bits & BG_VALUE) >> 40)
+    }
+    if bits & off != 0 { return .None }
+    if bits & rgb == 0 { return .Some(.Index(n.to_u32())) }
+    .Some(.Rgb { red: (n >> 16).to_u8(), green: (n >> 8 & 255).to_u8(), blue: (n & 255).to_u8() })
+}

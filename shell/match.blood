@@ -1,0 +1,80 @@
+// Ported from zsh 5.9: `=~` from `Src/Modules/regex.c`, and `subst` in `Src/hist.c` for
+// `histsubstpattern`. See LICENSE-zsh.
+namespace shell
+
+/// `[[ left =~ right ]]`. Sets `$MATCH` and `$match`, or `$BASH_REMATCH`.
+priv fn match_regex(mut sh: Shell, left: [u8], right: [u8]) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.trace.len() > 0 {
+        // As written, not as expanded.
+        sh.trace_text(b" ")
+        sh.trace_text(base.tok.unmetafy(base.tok.untokenize(left)))
+        sh.trace_text(if sh.options.is_on(.RematchPcre) { b" -pcre-match ".to_vec() } else { b" -regex-match ".to_vec() })
+        sh.trace_text(base.tok.unmetafy(base.tok.untokenize(right)))
+    }
+    if sh.options.is_on(.RematchPcre) { sh.unported("rematchpcre"); return 2 }
+    let .Some(a) = sh.expand_text(left) else { return 2 }
+    let .Some(b) = sh.expand_text(right) else { return 2 }
+    let text = base.tok.unmetafy(a)
+    match bzsys.find_regex(base.tok.unmetafy(b), text, !sh.options.is_on(.CaseMatch)) {
+        .NotFound => 1,
+        // Not an error for the command: the test is false.
+        .BadRegex { text: why } => { sh.warn(joined("failed to compile regex: ", why)); 1 },
+        .Failed { text: why } => { sh.warn(joined("regex matching error: ", why)); 1 },
+        .Found { places } => { set_regex_match(mut sh, text, places); 0 },
+    }
+}
+
+priv fn set_regex_match(mut sh: Shell, text: [u8], places: [Option<bzsys.Place>]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let words: Vec<Vec<u8>> = [match p { .Some(q) => base.tok.metafy(text[q.from..q.to]), .None => [] } for p in places]
+    if sh.options.is_on(.BashRematch) {
+        sh.store(b"BASH_REMATCH", .Items { items: words }, false)
+        return
+    }
+    let first: i64 = if sh.options.is_on(.KshArrays) { 0 } else { 1 }
+    let utf8 = sh.utf8()
+    let begins: Vec<i64> = []
+    let ends: Vec<i64> = []
+    for p in places {
+        let .Some(q) = p else { begins.push(-1); ends.push(-1); continue }
+        let before = char_count(text[..q.from], utf8).to_i64() + first
+        begins.push(before)
+        ends.push(before + char_count(text[q.from..q.to], utf8).to_i64() - 1)
+    }
+    sh.store(b"MATCH", .Text { text: words[0].clone() }, false)
+    sh.store_int(b"MBEGIN", begins[0])
+    sh.store_int(b"MEND", ends[0])
+    if places.len() == 1 { return }
+    sh.store(b"match", .Items { items: [w.clone() for w in words[1..]] }, false)
+    sh.store(b"mbegin", .Items { items: [std.bytes.of_str("$n") for n in begins[1..]] }, false)
+    sh.store(b"mend", .Items { items: [std.bytes.of_str("$n") for n in ends[1..]] }, false)
+}
+
+/// `:s/from/to/` with `histsubstpattern`. `.None` if nothing matched or after an error. `#` in front of
+/// `from` ties it to the start, `%` to the end, and `#%` to both.
+priv fn replace_matches(mut sh: Shell, s: [u8], from: [u8], to: [u8], all: bool) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let pat = if from.len() == 0 { s } else { from }
+    let at_start = at_or_0(pat, 0) == '#'
+    if at_start { pat = pat[1..] }
+    let at_end = at_or_0(pat, 0) == '%'
+    if at_end { pat = pat[1..] }
+    let look = pattern.Look { longest: true, nth: 1, at_start, at_end, anywhere: !at_start && !at_end, every: all && from.len() > 0 }
+    let marked = mark_again(mut sh, pat)?
+    let new = mark_again(mut sh, to)?
+    let ready = sh.expand_single(marked)?
+    let prog = sh.compile(ready)?
+    let fixed: Option<Vec<u8>> = .None
+    if !prog.sets_match() { fixed = .Some(base.tok.unmetafy(sh.expand_text(new)?)) }
+    let out = s.to_vec()
+    let m = pattern.Matcher.new()
+    let hit = replace_in(mut sh, mut m, prog, mut out, look, new, fixed)?
+    sh.keep(ready, move prog)
+    if hit { .Some(out) } else { .None }
+}
+
+/// Reads text that was already substituted as a word again, so that `*` and `$x` mean something.
+/// (C: `parse_subst_string`)
+priv fn mark_again(mut sh: Shell, s: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    try { .Some(syntax.mark_word(s, sh.names, sh.options, sh.line.to_u64())?) } catch {
+        syntax.SyntaxError { messages } => { sh.bad_syntax(messages); .None },
+    }
+}

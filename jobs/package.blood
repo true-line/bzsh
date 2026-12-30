@@ -1,0 +1,8 @@
+/// The job table: which processes belong to which job, what became of them, and how zsh reports it.
+Package {
+    name: "jobs"
+    src: "."
+    caps: []
+    test_caps: [.Env, .Fs]
+    deps: [Dep { name: "base" }, Dep { name: "bzsys", allow_ffi: true }]
+}

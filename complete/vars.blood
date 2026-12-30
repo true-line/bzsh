@@ -1,0 +1,97 @@
+// The parameters that completion functions see: `$PREFIX` and so on, and `$compstate`.
+// Ported from zsh 5.9 `Src/Zle/complete.c`. See LICENSE-zsh.
+namespace complete
+
+@derive(Eq, Show)
+pub enum Value { Unset, Text(Vec<u8>), Number(i64) }
+
+priv fn at_key(key: Key) -> u64 { std.arena.Ordinal.index(key) }
+
+/// The text of a key, whether it is set or not.
+priv fn key_text(c: Completion, key: Key) -> [u8] { c.texts[at_key(key)] }
+
+/// Sets a key from here, not from the function.
+priv fn put_key(mut c: Completion, key: Key, move s: Vec<u8>) {
+    c.texts[at_key(key)] = move s
+    c.is_set[at_key(key)] = true
+}
+
+/// The value of `$compstate[key]`. `ListLines` is up to the code that shows lists; it is 0 here.
+pub fn Completion.get(mut c: Completion, key: Key, e: Env) -> Value {
+    if !c.is_set[at_key(key)] { return .Unset }
+    match key {
+        .Nmatches => {
+            count_matches(mut c, e)
+            .Number(c.new.count.to_i64())
+        },
+        .Ignored => .Number(c.ignored_count),
+        .ListLines => .Number(0),
+        .Unambiguous | .UnambiguousCursor | .UnambiguousPositions | .InsertPositions => {
+            find_common(mut c)
+            match key {
+                .UnambiguousCursor => .Number(c.common_cursor.to_i64() + 1),
+                .Unambiguous => .Text(c.common_text.clone()),
+                .UnambiguousPositions => .Text(c.common_places.clone()),
+                _ => .Text(c.insert_places.clone()),
+            }
+        },
+        .AllQuotes => .Text([std.bytes.of_str(mark_of(q))[0] for q in c.vars.stack]),
+        .Quote => .Text(c.vars.quote.clone()),
+        .Quoting => .Text(c.vars.quoting.clone()),
+        .ListMax => .Number(to_number(key_text(c, key))),
+        _ => .Text(key_text(c, key).to_vec()),
+    }
+}
+
+/// Assigns to a key. The shell refuses this first for those that are read-only.
+pub fn Completion.set(mut c: Completion, key: Key, move s: Vec<u8>) {
+    if key == .PatternMatch { c.pattern_set = true }
+    if key == .List { c.only_explain = explain_only(s) }
+    put_key(mut c, key, move s)
+}
+
+pub fn Completion.unset(mut c: Completion, key: Key) {
+    if key == .PatternMatch { c.pattern_set = true }
+    c.texts[at_key(key)] = []
+    c.is_set[at_key(key)] = false
+}
+
+priv fn explain_only(s: [u8]) -> u8 {
+    (if has_text(s, b"expl") { 1u8 } else { 0u8 }) | (if has_text(s, b"messages") { 2u8 } else { 0u8 })
+}
+
+/// `atoi` in C, without its overflow.
+priv fn to_number(s: [u8]) -> i64 {
+    let i: u64 = 0
+    while i < s.len() && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+    let minus = byte_at(s, i) == '-'
+    if minus || byte_at(s, i) == '+' { i += 1 }
+    let n: i64 = 0
+    while i < s.len() && s[i] >= '0' && s[i] <= '9' {
+        n = std.num.min(n * 10 + (s[i] - '0').to_i64(), 2147483647)
+        i += 1
+    }
+    if minus { -n } else { n }
+}
+
+priv fn number_text(n: i64) -> Vec<u8> { std.bytes.of_str("$n") }
+
+/// What a function called by a completion function gets back at its end.
+pub struct Saved { vars: Vars, restore: Vec<u8>, restore_set: bool }
+
+/// Call this before each function that runs inside completion. `comp_wrapper` in C.
+pub fn Completion.enter(mut c: Completion) -> Saved {
+    let i = at_key(.Restore)
+    let saved = Saved {
+        vars: c.vars.clone(), restore: key_text(c, .Restore).to_vec(), restore_set: c.is_set[i],
+    }
+    c.texts[i] = b"auto".to_vec()
+    saved
+}
+
+/// And this after it. The parameters get their old values unless it changed `$compstate[restore]`.
+pub fn Completion.leave(mut c: Completion, move s: Saved) {
+    if key_text(c, .Restore) == b"auto" { c.vars = move s.vars }
+    c.texts[at_key(.Restore)] = move s.restore
+    c.is_set[at_key(.Restore)] = s.restore_set
+}

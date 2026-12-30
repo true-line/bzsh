@@ -1,0 +1,111 @@
+// `compset -q`: splits the current word as if it were a command line. Ported from zsh 5.9
+// `Src/Zle/compcore.c` (`set_comp_sep`). See LICENSE-zsh.
+//
+// The C code adjusts its places by the quotes that it takes out, once for the whole text. Here each
+// byte of the unquoted text knows where it comes from, so what is before and after the word is right
+// with any mix of quotes.
+namespace complete
+
+/// Text without one level of quotes. `from[i]` is where byte `i` was, with one more for the end.
+priv struct Unquoted { text: Vec<u8>, from: Vec<u64> }
+
+priv fn unquote(s: [u8], how: Quoting, rc: bool) -> Unquoted {
+    let out = Unquoted { text: [], from: [] }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        let next = byte_at(s, i + 1)
+        let skip: u64 = match how {
+            .Backslash => if c == '\\' && i + 1 < s.len() { 1 } else { 0 },
+            .Double => if c == '\\' && (next == '\\' || next == '"') { 1 } else { 0 },
+            .Single => if c != '\'' { 0 }
+                else if rc { if next == '\'' { 1 } else { 0 } }
+                else if next == '\\' && byte_at(s, i + 2) == '\'' && byte_at(s, i + 3) == '\'' { 3 } else { 0 },
+            .Dollars => if c == '\\' && i + 1 < s.len() { 1 } else { 0 },
+        }
+        out.from.push(i)
+        i += skip
+        let b = s[i]
+        i += 1
+        if how == .Dollars && skip > 0 {
+            b = match b { 'n' => '\n', 't' => '\t', 'r' => '\r', 'a' => 7, 'b' => 8, 'f' => 12, 'v' => 11, 'e' | 'E' => 27, _ => b }
+        }
+        out.text.push(b)
+    }
+    out.from.push(s.len())
+    out
+}
+
+priv fn split_word(mut c: Completion, e: Env, ask: Ask -> Answer) -> bool {
+    let how = c.vars.stack[0]
+    let rc = e.options.is_on(.RcQuotes)
+    let s = c.vars.prefix.clone()
+    s.push_bytes(c.vars.suffix)
+    let u = unquote(s, how, rc)
+    // The cursor in the unquoted text.
+    let at: u64 = 0
+    while at < u.text.len() && u.from[at] < c.vars.prefix.len() { at += 1 }
+    let .Lexed(lexed) = ask(.Split { text: u.text.clone(), cursor: at }) else { return false }
+    if lexed.current >= lexed.words.len() { return false }
+    let size = u.text.len()
+    let from = std.num.min(lexed.from, size)
+    let to = std.num.min(std.num.max(lexed.to, from), size)
+    let cursor = std.num.min(std.num.max(at, from), to)
+    let word = u.text[from..to].to_vec()
+    let first = byte_at(word, 0)
+    let quote: Option<Quoting> = if first == '\'' { .Some(.Single) } else if first == '"' { .Some(.Double) }
+        else if first == '$' && byte_at(word, 1) == '\'' { .Some(.Dollars) } else { .None }
+    // Whether the quotes that the word begins with go to its end.
+    let tokens: [u8] = lexed.words[lexed.current]
+    let open = from
+    let close = to
+    if quote is .Some(q) {
+        open += if q == .Dollars { 2 } else { 1 }
+        let mark = if q == .Double { base.tok.DNULL } else { base.tok.SNULL }
+        if to > open && tokens.len() > 1 && tokens[tokens.len() - 1] == mark { close = to - 1 }
+        cursor = std.num.min(std.num.max(cursor, open), close)
+        c.vars.auto_quote = .Some(if c.vars.stack.len() > 1 { [] } else {
+            quote_levels(u.text[from..open], c.vars.stack, true, e.text, e.options)
+        })
+    } else {
+        c.vars.auto_quote = .None
+    }
+    let before = strip_level(s[..u.from[open]], how, rc)
+    let after = strip_level(s[u.from[close]..], how, rc)
+    let stack: Vec<Quoting> = [quote ?? .Backslash]
+    for q in c.vars.stack { stack.push(q) }
+    c.vars.stack = move stack
+    let set = quote is .Some(_)
+    c.vars.quote = if quote is .Some(q) { std.bytes.of_str(mark_of(q)) } else { [] }
+    c.vars.quoting = if quote is .Some(q) { std.bytes.of_str(quote_name(q)) } else { [] }
+    c.is_set[at_key(.Quote)] = set
+    c.is_set[at_key(.Quoting)] = set
+    let left = open
+    if e.options.is_on(.CompleteInWord) {
+        c.vars.prefix = u.text[left..cursor].to_vec()
+        c.vars.suffix = u.text[cursor..close].to_vec()
+    } else {
+        c.vars.prefix = u.text[left..close].to_vec()
+        c.vars.suffix = []
+    }
+    // A backslash at the end quotes nothing yet.
+    let p: [u8] = c.vars.prefix
+    let n = p.len()
+    if n > 1 && p[n - 1] == '\\' && p[n - 2] != '\\' && p[n - 2] != base.tok.META { c.vars.prefix.truncate(n - 1) }
+    c.vars.qiprefix.push_bytes(c.vars.iprefix)
+    c.vars.qiprefix.push_bytes(quote_levels(before, c.vars.stack, true, e.text, e.options))
+    let end = quote_levels(after, c.vars.stack, true, e.text, e.options)
+    end.push_bytes(c.vars.isuffix)
+    end.push_bytes(c.vars.qisuffix)
+    c.vars.qisuffix = move end
+    c.vars.iprefix = []
+    c.vars.isuffix = []
+    c.vars.words = [base.tok.untokenize(w) for w in lexed.words]
+    c.vars.current = lexed.current.to_i64() + 1
+    true
+}
+
+priv fn strip_level(s: [u8], how: Quoting, rc: bool) -> Vec<u8> {
+    // zsh takes the backslashes out for every style but single quotes.
+    unquote(s, if how == .Single { .Single } else { .Backslash }, rc).text
+}
