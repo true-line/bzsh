@@ -78,3 +78,7 @@ jobs:
           brew tap true-line/bzsh "$PWD"
           brew install --HEAD true-line/bzsh/bzsh
           brew test --HEAD true-line/bzsh/bzsh
+      - name: Type into it, with macOS's own zsh first to check the test
+        run: |
+          python3 tests/first_session.py /bin/zsh
+          python3 tests/first_session.py "$(brew --prefix)/bin/bzsh"
