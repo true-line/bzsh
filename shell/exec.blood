@@ -92,6 +92,7 @@ pub linear struct Shell {
     priv child_due: bool,
     /// How many pipelines are running inside each other.
     priv depth: u64,
+    priv front: Front,
     priv history: history.History,
     /// Text for the line editor to start with, newest last. (C: `bufstack`)
     priv buffer: Vec<Vec<u8>>,
@@ -155,7 +156,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         breaks: 0, continuing: false, loops: 0, returning: false, sourcing: 0, evals: 0, file: name.to_vec(), specials: Specials.new(), look: .{}, screen: Screen.new(), exiting: false, failed: false,
         quiet: false, quiet_until_command: false, item_quiet: false, around: [],
         started_us: bzsys.clock_us(), timing: false, front_text: .None, child_due: false,
-        depth: 0,
+        depth: 0, front: Front {},
         jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, trace: [], own_output: false, given_fds: [], functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
     }
@@ -418,13 +419,14 @@ priv fn run_pipeline(mut sh: Shell, p: base.ast.Pipeline, last: bool) needs { bz
         return
     }
     let outer = sh.enter_pipeline()
-    let wants_text = timed || sh.options.is_on(.Monitor)
+    let wants_text = (timed || sh.options.is_on(.Monitor)) && !sh.is_in_function()
     if n == 1 {
         // Others only need a job if they start a program.
         let ok = if holds_lists(p.commands[0]) { sh.need_number() } else { !timed || sh.need_job() is .Some(_) }
         if ok {
             if timed && sh.jobs.this is .Some(job) { sh.jobs.with_job(job) { mut j => j.timed = true } }
             sh.note_text(p.commands[0], wants_text)
+            note_label(mut sh)
             run_command(mut sh, p.commands[0], .{}, last && !p.negate)
         }
         sh.pipe_status = [sh.status]
@@ -459,6 +461,8 @@ priv fn run_pipeline(mut sh: Shell, p: base.ast.Pipeline, last: bool) needs { bz
             sh.jobs.with_job(job) { mut j => j.in_shell = true }
             sh.jobs.feeding = true
             sh.note_text(p.commands[n - 1], wants_text)
+            note_label(mut sh)
+            sh.front.fed = true
             sh.around.push(.Pipe)
             if sh.options.emulation == .Sh { run_last_apart(mut sh, p.commands[n - 1], .{ input }) }
             else { run_command(mut sh, p.commands[n - 1], .{ input }, false) }
@@ -524,7 +528,13 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, ends: Ends, last: bool) 
         .Function { def } => { run_function_def(mut sh, def, c.redirects) },
         .Time { what } => {
             match what {
-                .Some(p) => { sh.timing = true; run_pipeline(mut sh, p.view(), false) },
+                .Some(p) => {
+                    // The timed pipeline takes the place of this one.
+                    sh.timing = true
+                    sh.depth = sh.depth - 1
+                    run_pipeline(mut sh, p.view(), false)
+                    sh.depth = sh.depth + 1
+                },
                 .None => { sh.report_shell_time(); sh.status = 0 },
             }
         },

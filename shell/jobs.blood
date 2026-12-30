@@ -121,7 +121,10 @@ fn Shell.check_jobs(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs 
     while sh.reap_child(false) {}
     note_columns(mut sh)
     let out = jobs.Outcome {}
-    sh.jobs.report(sh.options, sh.pwd, mut out)
+    // Others were reported when they changed.
+    if !sh.options.is_on(.Notify) { sh.jobs.report(sh.options, sh.pwd, mut out) }
+    // A stopped job with a forked shell may still have the terminal. (`hbegin`)
+    sh.jobs.take_tty(sh.options, mut out)
     let fd = report_fd(sh)
     sh.apply_jobs(move out, [], fd)
 }
@@ -218,6 +221,7 @@ priv fn run_on_job(mut sh: Shell, which: JobCommand, name: [u8], n: u64, how: jo
     }
     if which == .Fg {
         let _ = sh.wait_for_job(n, false)
+        sh.status = sh.job_status
         sh.jobs.this = outer
     }
     true

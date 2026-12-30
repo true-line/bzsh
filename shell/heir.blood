@@ -1,0 +1,78 @@
+// A command that runs in this shell, such as a loop, is stopped: a forked shell will go on with it.
+// Ported from the second half of `execpline` in zsh 5.9 `Src/exec.c`. See LICENSE-zsh.
+namespace shell
+
+/// What is known about the pipeline that the user typed, while its parts run.
+priv struct Front {
+    /// Its job, once it has one. (`list_pipe_job`)
+    job: Option<u64> = .None,
+    /// The text of its last command, for a job that a forked shell goes on with. (`list_pipe_text`)
+    label: Vec<u8> = [],
+    /// The part that runs in this shell reads from other processes. (`list_pipe`)
+    fed: bool = false,
+    /// The shell that was forked to go on. This one only unwinds. (`list_pipe_pid` and `nowait`)
+    heir: Option<Heir> = .None,
+    /// This is that shell. (`list_pipe_child`)
+    is_heir: bool = false,
+}
+
+@derive(Copy)
+priv struct Heir {
+    pid: i32,
+    began: i64,
+    /// Everything else in the pipeline had ended.
+    alone: bool,
+    /// `$?` of what was stopped. The loops around it set 1 on their way out.
+    status: i32,
+}
+
+/// Whether a stopped part of the pipeline can go on in a forked shell.
+fn Shell.can_split(sh: Shell) -> bool {
+    sh.depth > 0 && sh.subshell == 0 && sh.options.is_on(.Monitor) && sh.options.is_on(.Interactive)
+        && sh.front.heir is .None && sh.front.job is .Some(_)
+}
+
+/// Job `n`, inside the pipeline, was stopped. Forks a shell that goes on once `n` has ended. False if that
+/// failed and `n` runs again instead. In the forked shell this returns only when that is continued.
+fn Shell.split_off(mut sh: Shell, n: u64) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(first) = sh.front.job else { return true }
+    let stop = bzsys.signal_number(b"STOP") ?? 0
+    let began = bzsys.clock_us()
+    let side = sh.fork_into(.New, .None, false) catch { std.os.Errno { .. } => {
+        let _ = try { bzsys.write_all(2, b"zsh: job can't be suspended\n")?; true } catch { std.os.Errno { .. } => false }
+        sh.jobs.make_running(n)
+        let _ = sh.jobs.signal(n, bzsys.signal_number(b"CONT") ?? 0, sh.options)
+        return false
+    } }
+    match side {
+        .Child => {
+            sh.options.set(.Interactive, false)
+            sh.front.is_heir = true
+            let _ = try { bzsys.kill_number(bzsys.pid(), stop)?; true } catch { std.os.Errno { .. } => false }
+        },
+        .Parent { pid } => {
+            // It must have stopped before anything continues it.
+            let _ = try { bzsys.reap(pid, true)?; true } catch { std.os.Errno { .. } => false }
+            let leader = if sh.jobs.get(first) is .Some(j) { j.leader } else { 0 }
+            sh.front.heir = .Some(Heir { pid, began, alone: leader != 0 && bzsys.is_group_gone(leader), status: sh.status })
+            sh.jobs.split(first, n, pid)
+            if sh.front.fed && leader != 0 && sh.jobs.has_processes(first) {
+                let _ = try { bzsys.kill_number(-leader, stop)?; true } catch { std.os.Errno { .. } => false }
+            }
+        },
+    }
+    true
+}
+
+/// Shows the pipeline as the job that the forked shell goes on with.
+priv fn show_heir(mut sh: Shell, n: u64, heir: Heir) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out = jobs.Outcome {}
+    sh.jobs.adopt(n, heir.pid, std.mem.take(mut sh.front.label), heir.began, heir.alone, sh.options, sh.pwd, mut out)
+    let fd = report_fd(sh)
+    sh.apply_jobs(move out, [], fd)
+    sh.jobs.this = .None
+    sh.status = heir.status
+}
+
+/// Keeps the text of what the typed pipeline runs in this shell.
+priv fn note_label(mut sh: Shell) { if sh.depth == 1 && sh.front_text is .Some(t) { sh.front.label = t.clone() } }
