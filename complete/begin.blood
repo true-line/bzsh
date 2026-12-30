@@ -1,0 +1,468 @@
+// A whole completion: what is set up before the function runs, and what happens after it. Ported from
+// zsh 5.9 `Src/Zle/compcore.c` (`do_completion`, `makecomplist`, `callcompfunc`, `check_param`,
+// `before_complete`). See LICENSE-zsh.
+namespace complete
+
+/// What the editor asked for. `COMP_*` in C.
+@derive(Copy, Eq, Show)
+pub enum Task {
+    Complete,
+    /// Only show the matches.
+    List,
+    /// Complete, and expand if there is something to expand.
+    Expand,
+}
+
+/// What the editor does after `finish`.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Done,
+    /// Ring the bell.
+    Failed,
+    /// Insert the key that was typed.
+    InsertKey,
+}
+
+/// Runs before the word is looked for. True if this was enough, because it went on with menu
+/// completion. `before_complete` in C.
+pub fn Completion.resume(mut c: Completion, task: Task, mut line: Line, e: Env, ask: Ask -> Answer) -> bool {
+    if c.menu.now is .Some(_) && c.in_menu && task != .Expand {
+        if task == .List {
+            c.show_list = true
+        } else {
+            c.next(c.count, mut line, e, ask)
+        }
+        return true
+    }
+    // The last completion put the cursor inside the word.
+    if c.moved_in { line.cursor = std.num.min(c.last_end, line.text.len()) }
+    if c.start_auto && c.ambiguous > 0 && (!e.options.is_on(.BashAutoList) || c.ambiguous == 2) { c.use_menu = .Auto }
+    false
+}
+
+/// Where a parameter's name is in a word. `check_param` in C.
+@derive(Copy)
+priv struct Name {
+    from: u64
+    to: u64
+    /// In `${...}`, and that in another one.
+    braces: bool = false
+    nested: bool = false
+    /// Double quotes in the braces before the name, and after it.
+    quotes_before: u64 = 0
+    quotes_after: u64 = 0
+}
+
+@derive(Copy)
+priv enum InName {
+    No,
+    /// In a parameter, but not in its name.
+    Near { braces: bool },
+    Yes(Name),
+}
+
+/// The place after the closing one, or `None` if it isn't there. `skipparens` in C.
+priv fn skip_group(s: [u8], at: u64, open: u8, close: u8) -> Option<u64> {
+    let level: u64 = 0
+    let i = at
+    while i < s.len() {
+        if s[i] == open { level += 1 } else if s[i] == close {
+            level -= 1
+            if level == 0 { return .Some(i + 1) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn name_end(s: [u8], at: u64, globbing: bool, e: Env) -> u64 {
+    let i = at
+    while i < s.len() {
+        if base.tok.is_token(s[i]) {
+            if !globbing || i == at || (s[i] != base.tok.STAR && s[i] != base.tok.QUEST) { return i }
+            i += 1
+            continue
+        }
+        let ch = text.read_char(s, i, e.text, e.options)
+        let ok = if ch.code < 128 {
+            e.text.classes.is(ch.code.to_u8(), .Ident)
+        } else {
+            !e.options.is_on(.PosixIdentifiers) && (if std.text.Char.check(ch.code) is .Some(x) { std.text.is_alphanumeric(x) } else { false })
+        }
+        if !ok { return i }
+        i += ch.len
+    }
+    i
+}
+
+priv fn is_dollar(c: u8) -> bool { c == base.tok.STRING || c == base.tok.QSTRING }
+
+/// Looks for a parameter's name at `at`, which is inside `s` or at its end.
+priv fn find_name(s: [u8], at: u64, globbing: bool, e: Env) -> InName {
+    let found: Option<u64> = .None
+    let i = at
+    while i > 0 {
+        i -= 1
+        // `$'...'` is only a kind of quote.
+        let next = byte_at(s, i + 1)
+        if is_dollar(s[i]) && !(s[i] == base.tok.STRING && next == base.tok.SNULL) && !(s[i] == base.tok.QSTRING && next == '\'') {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(p) = found else { return .No }
+    let in_quotes = s[p] == base.tok.QSTRING
+    // `$$` is the process number.
+    while p > 0 && is_dollar(s[p - 1]) { p -= 1 }
+    while is_dollar(byte_at(s, p + 1)) && is_dollar(byte_at(s, p + 2)) { p += 2 }
+    let next = byte_at(s, p + 1)
+    if next == base.tok.INPAR || next == base.tok.INBRACK || next == base.tok.SNULL { return .No }
+    let b = p + 1
+    let n = Name { from: 0, to: 0 }
+    if next == base.tok.INBRACE {
+        if skip_group(s, b, base.tok.INBRACE, base.tok.OUTBRACE) is .Some(end) { if end <= at { return .No } }
+        n.braces = true
+        b += 1
+        let (open, close): (u8, u8) = if in_quotes { ('(', ')') } else { (base.tok.INPAR, base.tok.OUTPAR) }
+        if byte_at(s, b) == open {
+            let .Some(end) = skip_group(s, b, open, close) else { return .Near { braces: true } }
+            b = end
+        }
+        if b > at { return .Near { braces: true } }
+        let j = p
+        while j > 1 && s[j - 1] != base.tok.OUTBRACE && s[j - 1] != base.tok.INBRACE { j -= 1 }
+        n.nested = j > 1 && s[j - 1] == base.tok.INBRACE && s[j - 2] == base.tok.STRING
+    }
+    while b < s.len() && (s[b] == '^' || s[b] == base.tok.HAT || s[b] == '=' || s[b] == base.tok.EQUALS || s[b] == '~' || s[b] == base.tok.TILDE) { b += 1 }
+    let c = byte_at(s, b)
+    if c == '#' || c == base.tok.POUND || c == '+' { b += 1 }
+    while byte_at(s, b) == '"' { b += 1; n.quotes_before += 1 }
+    let end = b
+    c = byte_at(s, b)
+    if b < s.len() && (is_dollar(c) || c == base.tok.QUEST || c == base.tok.STAR || c == '?' || c == '*' || c == '$'
+        || c == '-' || c == '!' || c == '@') {
+        end += 1
+    } else if c >= '0' && c <= '9' {
+        while byte_at(s, end) >= '0' && byte_at(s, end) <= '9' { end += 1 }
+    } else {
+        end = name_end(s, b, globbing, e)
+    }
+    if at >= b && at <= end {
+        n.from = b
+        n.to = end
+        let q = end
+        while byte_at(s, q) == '"' && n.quotes_before > 0 { q += 1; n.quotes_before -= 1; n.quotes_after += 1 }
+        return .Yes(n)
+    }
+    // After a colon there may be modifiers.
+    if at > end && byte_at(s, end) == ':' { return .Near { braces: n.braces } }
+    .No
+}
+
+/// The word as `$PREFIX` shows it.
+priv fn as_parameter(s: [u8], in_math: bool, quote: Quoting, e: Env) -> Vec<u8> {
+    base.tok.untokenize(if in_math { s.to_vec() } else { quote_levels(s, [quote], false, e.no_history, e.options) })
+}
+
+priv fn yes_or(on: bool, yes: [u8], no: [u8]) -> Vec<u8> { if on { yes.to_vec() } else { no.to_vec() } }
+
+/// Sets the parameters for the function that makes the matches. `original` is the line as it was, `line`
+/// the one that `w` has places in, and `list_max` the value of `$LISTMAX`. After this the shell runs that
+/// function, and then calls `finish`.
+pub fn Completion.begin(mut c: Completion, w: Word, task: Task, line: Line, original: Line, list_max: i64, e: Env) {
+    let o: view base.Options = e.options
+    let list_ambiguous = o.is_on(.AutoList) && !o.is_on(.BashAutoList)
+    c.insert = if c.would_insert_tab { .Tab } else if task == .List { .Nothing } else { .Common }
+    c.use_exact = o.is_on(.RecExact)
+    c.use_list = if c.insert == .Nothing { .Yes } else if !list_ambiguous { .No }
+        else if o.is_on(.ListAmbiguous) { .Ambiguous } else { .Auto }
+    c.unquoted = false
+    c.force_list = false
+    c.pattern_used = false
+    c.pattern_set = false
+    c.last_prompt = true
+    c.start_auto = o.is_on(.AutoMenu)
+    c.to_end = if line.cursor == w.to || o.is_on(.AlwaysToEnd) { .Match } else { .Single }
+    c.show_list = false
+    c.clear_list = false
+    c.matched = false
+    c.unmatched = false
+    c.shortest = 1000000
+    c.ignored_count = 0
+    c.has_all = false
+    c.original = original.clone()
+    // The list, and what it was made from.
+    c.new = Matches {}
+    c.group = 0
+    c.added = 0
+    c.changed = false
+    c.sorted = false
+    c.explain = .None
+    c.explain_at = .None
+    c.shared = Shared {}
+    c.common_at = .None
+    c.matchers = []
+    c.specs = Map.new()
+    c.work = new_work()
+    c.work.before = w.before.clone()
+    c.work.after = w.after.clone()
+    c.pre = w.pre.clone()
+    c.post = w.post.clone()
+    if !c.has_list { c.ambiguous = 0 }
+    c.chosen = c.count
+    c.add_space = false
+    c.keep_list = false
+    c.keep_insert = false
+    c.in_menu = false
+    c.accepted = 0
+    c.only_explain = 0
+    begin_group(mut c, b"default", Order {})
+    // The part of the word to complete: only the name in `$name`.
+    c.from = w.from
+    c.to = w.to
+    c.in_parameter = 0
+    c.nested = false
+    c.quotes_before = 0
+    c.quotes_after = 0
+    c.parameter_start = .None
+    let word: Vec<u8> = w.text.clone()
+    let at = std.num.min(w.at, word.len())
+    let around: Option<(u64, u64)> = .None
+    match find_name(word, at, c.use_glob, e) {
+        .No => {},
+        .Near { braces } => { c.in_parameter = if braces { 2 } else { 1 } },
+        .Yes(n) => {
+            c.in_parameter = if n.braces { 2 } else { 1 }
+            c.nested = n.nested
+            c.quotes_before = n.quotes_before
+            c.quotes_after = n.quotes_after
+            c.parameter_start = .Some(base.tok.untokenize(word[..n.from]))
+            at -= n.from
+            word = word[n.from..n.to].to_vec()
+            let from = line.cursor - std.num.min(at, line.cursor)
+            around = .Some((from, std.num.min(from + word.len(), line.text.len())))
+        },
+    }
+    set_state(mut c, w, word, list_max, o)
+    let v = Vars { stack: [w.quote ?? .Backslash], auto_quote: w.auto_quote.clone() }
+    let in_math = w.place == .Math
+    let value = c.in_parameter == 0 && !in_math && !w.is_command && w.redirect is .None
+        && (w.place == .Assignment || (w.place == .Nothing && w.command is .None))
+    let skip: u64 = if value { 1 } else { 0 }
+    let words = w.words.clone()
+    let word_at = w.word_at
+    if value && w.place == .Assignment && word_at == 0 {
+        word_at = 1
+        words = [if words.len() > 0 { words[0].clone() } else { [] }, w.text.clone()]
+    }
+    if !in_math || c.in_parameter > 0 {
+        if words.len() > skip { v.words = [base.tok.untokenize(x) for x in words[skip..]] }
+        v.current = word_at.to_i64() + 1 - skip.to_i64()
+    }
+    v.redirections = w.redirections.clone()
+    if w.quote is .Some(q) && q != .Backslash {
+        v.quote = std.bytes.of_str(mark_of(q))
+        v.quoting = std.bytes.of_str(quote_name(q))
+    } else if w.backtick {
+        v.quote = b"`"
+        v.quoting = b"backtick"
+    }
+    let cut = if o.is_on(.CompleteInWord) { at } else { word.len() }
+    v.prefix = as_parameter(word[..cut], in_math, w.quote ?? .Backslash, e)
+    v.suffix = as_parameter(word[cut..], in_math, w.quote ?? .Backslash, e)
+    if around is .Some((from, to)) {
+        v.iprefix = line.text[std.num.min(w.from, from)..from].to_vec()
+        v.isuffix = line.text[to..std.num.max(to, std.num.min(w.to, line.text.len()))].to_vec()
+    }
+    v.qiprefix = w.open_quote.clone()
+    v.qisuffix = w.close_quote.clone()
+    c.prefix_len = v.qiprefix.len() + v.iprefix.len() + v.prefix.len()
+    c.suffix_len = v.qisuffix.len() + v.isuffix.len() + v.suffix.len()
+    c.resized = false
+    let set = v.quote.len() > 0
+    c.is_set[at_key(.Quote)] = set
+    c.is_set[at_key(.Quoting)] = set
+    c.vars = move v
+}
+
+/// Sets `$compstate`.
+priv fn set_state(mut c: Completion, w: Word, word: [u8], list_max: i64, o: base.Options) {
+    for i in 0..26u64 {
+        c.is_set[i] = true
+        c.texts[i] = []
+    }
+    let context: str = "command"
+    let parameter: Option<Vec<u8>> = .None
+    let redirect: Option<Vec<u8>> = .None
+    let name = base.tok.untokenize(w.name.clone() ?? [])
+    if c.in_parameter > 0 {
+        context = if c.in_parameter == 2 { "brace_parameter" } else { "parameter" }
+    } else if w.place == .Parameters {
+        context = "assign_parameter"
+    } else if w.place == .Math {
+        context = if w.in_subscript { "subscript" } else { "math" }
+        if w.in_subscript && w.name is .Some(_) { parameter = .Some(move name) }
+    } else if w.is_command {
+        if w.in_subscript {
+            context = "subscript"
+            parameter = .Some([])
+        }
+    } else if w.redirect is .Some(r) {
+        context = "redirect"
+        redirect = .Some(r.clone())
+    } else if w.place == .Assignment {
+        context = if w.in_array { "array_value" } else { "value" }
+        parameter = .Some(move name)
+    } else if w.place == .Condition {
+        context = "condition"
+    } else if w.command is .None {
+        context = "value"
+        parameter = .Some(if w.words.len() > 0 { base.tok.untokenize(w.words[0]) } else { [] })
+    }
+    put_key(mut c, .Context, std.bytes.of_str(context))
+    put_or_unset(mut c, .Parameter, move parameter)
+    put_or_unset(mut c, .Redirect, move redirect)
+    put_or_unset(mut c, .ExactString, .None)
+    put_or_unset(mut c, .Vared, w.vared.clone())
+    put_or_unset(mut c, .PatternMatch, if c.use_glob { .Some(b"*".to_vec()) } else { .None })
+    put_key(mut c, .PatternInsert, b"menu".to_vec())
+    put_or_unset(mut c, .LastPrompt, if o.is_on(.AlwaysLastPrompt) { .Some(b"yes".to_vec()) } else { .None })
+    put_key(mut c, .ListMax, number_text(list_max))
+    let list: Vec<u8> = std.bytes.of_str(match c.use_list { .No => "", .Yes => "list", .Auto => "autolist", .Ambiguous => "ambiguous" })
+    if o.is_on(.ListPacked) { list.push_bytes(b" packed") }
+    if o.is_on(.ListRowsFirst) { list.push_bytes(b" rows") }
+    put_key(mut c, .List, move list)
+    if c.use_list == .No { c.is_set[at_key(.List)] = false }
+    let how: str = match c.use_menu {
+        .No => if o.is_on(.AutoMenu) { "automenu-unambiguous" } else { "unambiguous" },
+        .Yes => "menu",
+        .Auto => "automenu",
+        .One => "",
+    }
+    let insert: Vec<u8> = if c.insert == .Tab { b"tab ".to_vec() } else { [] }
+    if c.insert != .Nothing { insert.push_bytes(std.bytes.of_str(how)) }
+    put_key(mut c, .Insert, move insert)
+    if c.insert == .Nothing { c.is_set[at_key(.Insert)] = false }
+    put_or_unset(mut c, .Exact, if c.use_exact { .Some(b"accept".to_vec()) } else { .None })
+    put_key(mut c, .ToEnd, yes_or(c.to_end == .Single, b"single", b"match"))
+    let old = c.has_list && c.list.count > 0
+    put_or_unset(mut c, .OldList, if old { .Some(yes_or(c.list_on_screen, b"shown", b"yes")) } else { .None })
+    let number: Option<Vec<u8>> = .None
+    if old && c.menu.now is .Some((g, i)) { number = .Some(number_text(c.list.groups[g].matches[i].number.to_i64())) }
+    put_or_unset(mut c, .OldInsert, move number)
+}
+
+priv fn put_or_unset(mut c: Completion, key: Key, move s: Option<Vec<u8>>) {
+    c.is_set[at_key(key)] = s is .Some(_)
+    c.texts[at_key(key)] = move s ?? []
+}
+
+/// Reads what the function left in `$compstate`.
+priv fn read_state(mut c: Completion, o: base.Options) {
+    c.start_auto = false
+    let list = key_text(c, .List).to_vec()
+    c.use_list = if starts(list, b"list") { .Yes } else if starts(list, b"auto") { .Auto }
+        else if starts(list, b"ambig") { .Ambiguous } else { .No }
+    c.force_list = has_text(list, b"force")
+    c.only_explain = explain_only(list)
+    let insert = key_text(c, .Insert).to_vec()
+    let first = byte_at(insert, 0)
+    if has_text(insert, b"tab") {
+        c.insert = .Tab
+    } else if insert == b"unambig" || insert == b"unambiguous" || insert == b"automenu-unambiguous" {
+        c.insert = .Common
+        c.use_menu = .No
+    } else if insert == b"all" {
+        c.insert = .All
+        c.use_menu = .No
+    } else if first >= '0' && first <= '9' {
+        c.insert = .Common
+        c.use_menu = .One
+        c.chosen = to_number(insert)
+        c.add_space = insert[insert.len() - 1] == ' '
+    } else {
+        c.insert = .Common
+        if starts(insert, b"menu") {
+            c.use_menu = .Yes
+        } else if starts(insert, b"auto") {
+            c.use_menu = .Auto
+        } else {
+            c.insert = .Nothing
+            c.use_menu = .No
+            // Nothing will be inserted, so the next key can begin menu completion.
+            c.start_auto = o.is_on(.AutoMenu)
+            c.ambiguous = if c.start_auto { 1 } else { 0 }
+        }
+        let colon = std.bytes.find_byte(insert, 0, insert.len(), ':')
+        if c.insert == .Common && colon < insert.len() { c.chosen = to_number(insert[colon + 1..]) }
+    }
+    c.start_auto = c.start_auto || insert == b"automenu-unambiguous" || (c.list_first && o.is_on(.AutoMenu) && insert.len() == 0)
+    c.use_exact = key_text(c, .Exact) == b"accept"
+    let end = key_text(c, .ToEnd).to_vec()
+    c.to_end = if end.len() == 0 { .Never } else if end == b"single" { .Single } else if end == b"always" { .Always } else { .Match }
+    let old = c.has_list
+    c.keep_list = old && key_text(c, .OldList) == b"keep"
+    c.keep_insert = old && c.menu.now is .Some(_) && key_text(c, .OldInsert) == b"keep"
+}
+
+/// Ends a completion after its function has run: takes the matches and changes the line. `interrupted` is
+/// for an error or a signal in the function. The second half of `do_completion` in C.
+pub fn Completion.finish(mut c: Completion, mut line: Line, interrupted: bool, e: Env, ask: Ask -> Answer) -> Outcome {
+    let o: view base.Options = e.options
+    read_state(mut c, o)
+    if !c.keep_list {
+        c.list = take_new(mut c, e)
+        if c.list.count == 0 && c.list.messages == 0 || interrupted {
+            line = c.original.clone()
+            c.clear_list = true
+            c.menu.now = .None
+            c.has_list = false
+            return if c.insert == .Tab { .InsertKey } else { .Failed }
+        }
+    }
+    c.has_list = true
+    c.pre = .None
+    c.post = .None
+    if c.pattern_set && key_text(c, .PatternMatch).len() > 0 { c.pattern_used = true }
+    let count = c.list.count
+    let differ = c.list.differ
+    let failed = false
+    if c.insert == .Tab { return .InsertKey }
+    if c.insert == .Nothing && c.use_list != .No {
+        line = c.original.clone()
+        c.show_list = true
+    } else if c.insert == .All && count > 1 {
+        c.menu.now = .None
+        do_all(mut c, mut line, e, ask)
+        c.menu.now = .None
+        if c.force_list { c.show_list = true } else { c.invalidate() }
+    } else if c.insert != .Nothing {
+        if count > 1 && differ {
+            failed = do_ambiguous(mut c, mut line, e, ask)
+        } else if count > 0 {
+            c.menu.now = .None
+            if place_in(c.list, 0) is .Some((g, i)) {
+                let m = c.list.groups[g].matches[i].clone()
+                do_single(mut c, m, mut line, e, ask)
+            }
+            if c.force_list { list_or_clear(mut c) } else { c.invalidate() }
+        } else if c.list.messages > 0 && c.force_list {
+            list_or_clear(mut c)
+        }
+    } else {
+        c.invalidate()
+        c.ambiguous = if o.is_on(.BashAutoList) { 1 } else { 0 }
+        if c.force_list { c.clear_list = true }
+        line = c.original.clone()
+    }
+    // Show at least the explanations.
+    if !c.show_list && c.has_list && c.use_menu != .Auto && c.use_list != .No && (count != 1 || differ)
+        && c.insert != .All && (!c.keep_list || !c.list_on_screen) {
+        c.only_explain = 3
+        c.show_list = true
+    }
+    line.cursor = std.num.min(line.cursor, line.text.len())
+    if failed { .Failed } else { .Done }
+}
+
+priv fn list_or_clear(mut c: Completion) { if c.use_list != .No { c.show_list = true } else { c.clear_list = true } }
