@@ -38,6 +38,12 @@ test "delete-to-char and zap-to-char are there only with their module" {
         let _ = typing(mut e, std.bytes.of_str(keys))
         assert line(e) == want
     }
+    // Here zsh leaves the line as it is.
+    for (keys, want) in [("abc\x01\x06\x1b-\x18da", "bc"), ("abca\x1b-\x1b2\x18da", ""), ("aab\x1b-\x1b2\x18za", "a"), ("aab\x1b-\x1b3\x18da", "aab"), ("abc\x01\x1b-\x18da", "abc")] {
+        e.set_text([], 0)
+        let _ = typing(mut e, std.bytes.of_str(keys))
+        assert line(e) == want
+    }
     e.set_delete_to_char(false)
     assert e.widgets.names().len() == 386
 }

@@ -559,7 +559,7 @@ pub fn Shell.expand_typed(mut sh: Shell, line: [u8], cursor: u64) -> Option<(Vec
         !list.read_line(mut typed, line, bang, opts) { ask => answer_history(mut sh, ask) }?
     } catch { history.Refused { .. } => false }
     sh.history = move list
-    let new = typed.text().to_vec()
+    let new = typed.escaped_text()
     if !worked || new == line { return .None }
     // The cursor stays at the text that it was at.
     let same: u64 = 0
@@ -636,11 +636,12 @@ priv fn complete_once(mut sh: Shell, ask: Completing, takes_tab: bool, move same
     }
     if tab == .Spell {
         put_system(mut sh, move c)
+        if found.needs_quotes { out.status = 1; return out }
         let plain = [x for x in found.typed if x < base.tok.SNULL || x > base.tok.NULARG]
         let (verdict, word) = check_spelling(mut sh, plain, found.word.is_command, false)
         if verdict != .Fix { out.status = 1; return out }
         let new = found.line.text[..found.word.from].to_vec()
-        new.push_bytes(base.tok.untokenize(word))
+        new.push_bytes(typed_name(sh, word, found.word.is_command, s.text))
         out.cursor = new.len()
         new.push_bytes(found.line.text[found.word.to..])
         out.text = move new

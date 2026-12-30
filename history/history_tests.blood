@@ -316,3 +316,11 @@ test "the file is kept short before a line is typed" {
         assert std.sys.Fs.read_text(path)? == "b\nc\n"
     }
 }
+
+test "an expanded line keeps the backslash of a quoted !" {
+    let h = History.new(100, 100)
+    let t = h.begin(100)
+    let _ = h.read_line(mut t, b"echo a\\!b !#", .{}, interactive()) { a => no_shell(a) }?
+    assert t.text() == b"echo a!b echo a!b "
+    assert t.escaped_text() == b"echo a\\!b echo a\\!b "
+}
