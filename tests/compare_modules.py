@@ -23,6 +23,7 @@ disable log; print $?; enable log; TZ=UTC; watch=(all); log; print $?; WATCHFMT=
 zmodload zsh/langinfo; for LC_ALL in C en_US.UTF-8 fr_FR.UTF-8; do print -r -- "${(qqqq@kv)langinfo}"; done
 [[ abc =~ 'b(c)(x)?' ]]; print $? $MATCH $match $mbegin $mend; zmodload | grep regex; [[ abc -regex-match '(' ]]; print $?
 zmodload zsh/net/socket zsh/net/tcp; ztcp -l 45382; l=$REPLY; ztcp 127.0.0.1 45382; c=$REPLY; ztcp -a $l; a=$REPLY; print hello >&$c; read -r x <&$a; print $x; ztcp -a $c; ztcp -c $c; print $?; ztcp -c; zsocket -l /nonexist/x; zsocket /nonexist/x; ztcp nosuch.invalid 80; print $?
+zmodload zsh/attr; f=$(mktemp); zlistattr $f; zsetattr $f user.a 'one two' && zsetattr $f user.b x && zgetattr $f user.a v && zlistattr $f l; print $? $v ${(o)l}; zdelattr $f user.a; print $?; zlistattr $f; zgetattr $f user.a w 2>/dev/null; print $? ${w-unset}
 TERM=xterm-256color; zmodload zsh/nearcolor; for c in '#123456' '#8b8b8b' '#ff8800' '#c0ffee' '#0000ff'; do print -rP "%F{$c}x%K{$c}y"; done
 zmodload zsh/zpty; zpty c 'print $LINENO; stty -a | grep -o ".echo "; nosuch; cat'; zpty -r c v '*found*'; print -r -- $? ${(q)v}; zpty -r c v; zpty -w c 'a b' c; zpty -rm c v '*c'; print -r -- $? ${(q)v}; zpty -w c $'\x04'; zpty -r c; print $?; zpty -d c; zpty -t c
 """

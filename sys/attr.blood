@@ -1,0 +1,55 @@
+// Extended attributes of files, for zsh/attr. `attr.c` has the C side. With `itself`, a symbolic link
+// stands for itself and not for what it points to.
+namespace bzsys
+
+/// The value of an attribute.
+pub fn file_attr(path: [u8], name: [u8], itself: bool) -> Vec<u8> needs { Files } fails { std.os.Errno } {
+    let p = c_bytes(path)?
+    let a = c_bytes(name)?
+    let how: i32 = if itself { 1 } else { 0 }
+    let none: Vec<u8> = []
+    while true {
+        let out: Vec<u8> = Vec.filled(Files.attr_get(p, a, how, mut none)?.to_u64(), 0)
+        if out.len() == 0 { return out }
+        // It may have grown since.
+        let n = Files.attr_get(p, a, how, mut out) catch { std.os.Errno { code } => {
+            if code == std.os.ERANGE { continue }
+            fail std.os.Errno { code }
+        } }
+        out.truncate(n.to_u64())
+        return out
+    }
+    []
+}
+
+/// The names of all attributes.
+pub fn file_attrs(path: [u8], itself: bool) -> Vec<Vec<u8>> needs { Files } fails { std.os.Errno } {
+    let p = c_bytes(path)?
+    let how: i32 = if itself { 1 } else { 0 }
+    let names: Vec<Vec<u8>> = []
+    let none: Vec<u8> = []
+    while true {
+        let out: Vec<u8> = Vec.filled(Files.attr_list(p, how, mut none)?.to_u64(), 0)
+        if out.len() == 0 { return names }
+        let n = Files.attr_list(p, how, mut out) catch { std.os.Errno { code } => {
+            if code == std.os.ERANGE { continue }
+            fail std.os.Errno { code }
+        } }
+        let from: u64 = 0
+        while from < n.to_u64() {
+            let end = std.bytes.find_byte(out, from, n.to_u64(), 0)
+            names.push(out[from..end].to_vec())
+            from = end + 1
+        }
+        return names
+    }
+    names
+}
+
+pub fn set_file_attr(path: [u8], name: [u8], value: [u8], itself: bool) needs { Files } fails { std.os.Errno } {
+    let _ = Files.attr_set(c_bytes(path)?, c_bytes(name)?, if itself { 1 } else { 0 }, value)?
+}
+
+pub fn drop_file_attr(path: [u8], name: [u8], itself: bool) needs { Files } fails { std.os.Errno } {
+    let _ = Files.attr_drop(c_bytes(path)?, c_bytes(name)?, if itself { 1 } else { 0 })?
+}

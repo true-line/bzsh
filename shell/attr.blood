@@ -1,0 +1,50 @@
+// Ported from zsh 5.9 `Src/Modules/attr.c`. See LICENSE-zsh.
+namespace shell
+
+@derive(Copy, Eq)
+priv enum AttrTask { Get, Set, Drop, List }
+
+/// `zgetattr`, `zsetattr`, `zdelattr` and `zlistattr`. `-h` is about a link itself.
+priv fn run_attr(mut sh: Shell, name: [u8], task: AttrTask, flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 0
+    let itself = flags.has('h')
+    let real: Vec<Vec<u8>> = [base.tok.unmetafy(a) for a in args]
+    let problem = try {
+        match task {
+            .Get => {
+                let value = bzsys.file_attr(real[0], real[1], itself)?
+                if args.len() > 2 { give_attr(mut sh, args[2], if value.len() == 0 { .None } else { .Some(.Text { text: base.tok.metafy(value) }) }) }
+                else if value.len() > 0 {
+                    // Like C, this shows no more than the part before a NUL.
+                    value.truncate(std.bytes.find_byte(value, 0, value.len(), 0))
+                    value.push('\n')
+                    say(mut sh, name, 1, value)
+                }
+            },
+            .Set => { bzsys.set_file_attr(real[0], real[1], real[2], itself)? },
+            .Drop => { for a in real[1..] { bzsys.drop_file_attr(real[0], a, itself)? } },
+            .List => {
+                let names = bzsys.file_attrs(real[0], itself)?
+                if args.len() > 1 { give_attr(mut sh, args[1], if names.len() == 0 { .None } else { .Some(.Items { items: [base.tok.metafy(n) for n in names] }) }) }
+                else if names.len() > 0 {
+                    let out: Vec<u8> = []
+                    for n in names { out.push_bytes(n); out.push('\n') }
+                    say(mut sh, name, 1, out)
+                }
+            },
+        }
+        0
+    } catch { std.os.Errno { code } => code }
+    if problem != 0 {
+        sh.warn_from(name, about("", args[0], ": ", error_text(problem), ""))
+        sh.status = 1
+    }
+}
+
+/// Without a value the parameter is unset.
+priv fn give_attr(mut sh: Shell, to: [u8], move value: Option<New>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match move value {
+        .Some(v) => { sh.store(to, move v, false) },
+        .None => { let _ = try { sh.params.unset(to)?; true } catch { Refused { message } => { sh.fail_with(message); false } } },
+    }
+}
