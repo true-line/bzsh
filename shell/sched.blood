@@ -1,0 +1,127 @@
+// Ported from zsh 5.9 `Src/Builtins/sched.c`, and `ttyctl` from `Src/builtin.c`. See LICENSE-zsh.
+namespace shell
+
+/// A command that `sched` will run.
+priv struct Event {
+    at: i64,
+    code: Vec<u8>,
+    /// `-o`: the command prints, so the line editor has to make room.
+    prints: bool,
+}
+
+/// Runs what is due, and tells who came or left if `$watch` asks for it. The shell calls this before each prompt; the line editor should too, once
+/// `Shell.next_event` has come. (C: `checksched`)
+fn Shell.run_events(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    check_logins(mut sh)
+    if sh.modules.events.len() == 0 { return }
+    let now = bzsys.now()
+    while next_due(mut sh, now) is .Some(e) { run_action(mut sh, e.code, "sched") }
+}
+
+priv fn next_due(mut sh: Shell, now: i64) -> Option<Event> {
+    if sh.modules.events.len() == 0 || sh.modules.events[0].at > now { return .None }
+    try { .Some(sh.modules.events.remove(0)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// When the next command is due, in seconds since 1970.
+fn Shell.next_event(sh: Shell) -> Option<i64> { if sh.modules.events.len() > 0 { .Some(sh.modules.events[0].at) } else { .None } }
+
+/// `$zsh_scheduled_events`
+priv fn event_list(sh: Shell) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for e in sh.modules.events {
+        let line = int_text(e.at, 0, .{})
+        line.push_bytes(if e.prints { ":-o:" } else { "::" })
+        line.push_bytes(e.code)
+        out.push(move line)
+    }
+    out
+}
+
+priv fn run_sched(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let prints = false
+    let at: u64 = 0
+    while at < args.len() && at_or_0(args[at], 0) == '-' {
+        let word = args[at][1..]
+        at += 1
+        if is_digit(at_or_0(word, 0)) {
+            let n = int_prefix(word).0
+            if n == 0 { sh.warn_from("sched", "usage for delete: sched -<item#>."); return }
+            if n.to_u64() > sh.modules.events.len() { sh.warn_from("sched", "not that many entries"); return }
+            sh.status = try { let _ = sh.modules.events.remove(n.to_u64() - 1)?; 0 } catch { std.NotFound { .. } => 1 }
+            return
+        }
+        if at_or_0(word, 0) == '-' { break }
+        if word != b"o" { sh.warn_from(name, if word.len() > 0 { joined("bad option: -", word[..1]) } else { b"option expected".to_vec() }); return }
+        prints = true
+    }
+    if at == args.len() { sh.status = show_events(mut sh, name); return }
+    if at + 1 == args.len() { sh.warn_from("sched", "not enough arguments"); return }
+    let .Some(due) = due_time(args[at], bzsys.now()) else { sh.warn_from("sched", "bad time specifier"); return }
+    let e = Event { at: due, code: join(args[at + 1..], .Some(b" ".to_vec()), b" ", false), prints }
+    // An event goes before those of the same time, except the first one.
+    let place: u64 = 0
+    let n = sh.modules.events.len()
+    if n > 0 && due >= sh.modules.events[0].at {
+        place = 1
+        while place < n && sh.modules.events[place].at < due { place += 1 }
+    }
+    sh.modules.events.push(move e)
+    let i = n
+    while i > place { sh.modules.events.swap(i, i - 1); i -= 1 }
+    sh.status = 0
+}
+
+priv fn show_events(mut sh: Shell, name: [u8]) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    sync_time(mut sh, true)
+    for e in sh.modules.events {
+        i += 1
+        out.push_bytes(if i < 10 { "  $i " } else if i < 100 { " $i " } else { "$i " })
+        out.push_bytes(time_as(e.at, 0, false, b"%a %b %e %k:%M:%S") ?? [])
+        out.push(' ')
+        if e.prints { out.push_bytes("-o ") }
+        if at_or_0(e.code, 0) == '-' { out.push_bytes("-- ") }
+        out.push_bytes(base.tok.unmetafy(e.code))
+        out.push('\n')
+    }
+    sync_time(mut sh, false)
+    show(mut sh, name, out)
+}
+
+/// `[+]hh:mm[:ss]` with `a` or `p` after a time of day, `+seconds`, or seconds since 1970.
+priv fn due_time(s: [u8], now: i64) -> Option<i64> needs { bzsys.Files } {
+    let ahead = at_or_0(s, 0) == '+'
+    let rest = if ahead { s[1..] } else { s }
+    let (first, used) = int_prefix(rest)
+    rest = rest[used..]
+    if rest.len() == 0 { return .Some(if ahead { now.wrapping_add(first) } else { first }) }
+    if rest[0] != ':' { return .None }
+    let (minutes, m_end) = int_prefix(rest[1..])
+    rest = rest[1 + m_end..]
+    let seconds: i64 = 0
+    if at_or_0(rest, 0) == ':' {
+        let (n, end) = int_prefix(rest[1..])
+        seconds = n
+        rest = rest[1 + end..]
+    }
+    let offset = first.wrapping_mul(3600).wrapping_add(minutes.wrapping_mul(60)).wrapping_add(seconds)
+    if ahead { return if rest.len() > 0 { .None } else { .Some(now.wrapping_add(offset)) } }
+    if rest.len() > 0 {
+        let half = rest[0] | 32
+        if half != 'a' && half != 'p' { return .None }
+        if half == 'p' { offset = offset.wrapping_add(43200) }
+    }
+    let f = bzsys.time_fields(now, false) catch { std.os.Errno { .. } => return .None }
+    let day = now - (f[7] + f[6] * 60 + f[5] * 3600)
+    let due = day.wrapping_add(offset)
+    .Some(if due < now { due + 86400 } else { due })
+}
+
+/// `ttyctl`
+priv fn run_ttyctl(mut sh: Shell, name: [u8], flags: format.Flags) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if flags.has('f') || flags.has('u') { sh.modules.tty_frozen = flags.has('f'); sh.status = 0; return }
+    sh.status = show(mut sh, name, std.bytes.of_str(if sh.modules.tty_frozen { "tty is frozen\n" } else { "tty is not frozen\n" }))
+}

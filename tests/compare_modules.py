@@ -18,6 +18,9 @@ zmodload zsh/system; sysopen -o cloexec,nofollow,sync,noatime -r -u f /dev/null;
 zmodload zsh/mathfunc; print $(( gamma(5) )) $(( lgamma(10.5) )) $(( erf(.5) )) $(( j0(1) )) $(( yn(2, 3) )) $(( cbrt(27) )) $(( ilogb(1000) )) $(( rint(2.5) )) $(( nextafter(1, 2) )) $(( scalb(1, 4) ))
 RANDOM=42; print $RANDOM $RANDOM $RANDOM; print $OSTYPE $VENDOR $CPUTYPE; print $signals; print $UID $EUID $GID $EGID $USERNAME
 zmodload zsh/zselect; zselect -t 1; print $?
+ulimit -a; limit; limit -h; ulimit -v 99999999; print $?; limit stack 1m; sh -c 'ulimit -s'; ulimit -n 50; ulimit -n; ulimit -N 7
+disable log; print $?; enable log; TZ=UTC; watch=(all); log; print $?; WATCHFMT='%n|%a|%l|%m|%M|%T|%t|%W|%w|%D{%H}|%(l.%(m.<%m>.-).none)'; log; watch=(notme); log
+zmodload zsh/langinfo; for LC_ALL in C en_US.UTF-8 fr_FR.UTF-8 de_DE.ISO8859-1 xx; do print -r -- "${(qqqq@kv)langinfo}"; done
 """
 
 

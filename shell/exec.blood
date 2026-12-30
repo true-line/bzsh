@@ -76,7 +76,8 @@ pub linear struct Shell {
     priv quiet_until_command: bool,
     /// The command that just ran reported its failures itself.
     priv item_quiet: bool,
-    /// What is running around this command, outermost first, for `%_` in prompts.
+    /// What is running around this command, or open in the one being typed, outermost first, for `%_`
+    /// in prompts.
     priv around: Vec<prompt.Construct>,
 
     pub jobs: jobs.Table,
@@ -98,6 +99,16 @@ pub linear struct Shell {
     priv buffer: Vec<Vec<u8>>,
     /// The number of the command line that is running.
     priv typed_event: i64,
+    /// The line editor, from when something first asks for it, such as `bindkey` in `.zshrc`.
+    priv editor: Option<zle.Editor>,
+    /// The terminal settings that commands get. (C: `shttyinfo`)
+    priv tty_mode: Option<bzsys.TtyMode>,
+    /// Above 0 after a warning about jobs, when the next try to leave succeeds. (C: `stopmsg`)
+    priv leave_warned: u32,
+    /// Collects news about jobs while a line is being edited, instead of printing it.
+    priv held_news: Option<Vec<u8>>,
+    /// `.None` until lines are read from a terminal.
+    priv desk: Option<Desk>,
     priv names: NameTable,
     priv traps: Traps,
     /// What `emulate ... -c` runs under. Functions it defines keep that.
@@ -121,6 +132,8 @@ pub linear struct Shell {
     /// Assignments in front of a command don't count for `warncreateglobal`.
     priv warned_off: bool,
     priv functions: Map<Vec<u8>, FuncEntry>,
+    /// The function that `run_owned` is about to define. The tree has only its name.
+    priv moving: Option<base.ast.Function>,
     priv bodies: Vec<Shared<base.ast.Function>>,
     /// Places in `bodies` that nothing uses.
     priv free_bodies: Vec<u64>,
@@ -135,6 +148,7 @@ pub linear struct Shell {
     /// Pattern characters turned off with `disable -p`.
     priv off_patterns: pattern.Disabled,
     priv modules: Modules,
+    priv assist: Assist,
 }
 
 pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
@@ -157,10 +171,15 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         quiet: false, quiet_until_command: false, item_quiet: false, around: [],
         started_us: bzsys.clock_us(), timing: false, front_text: .None, child_due: false, front: Front {},
         depth: 0,
-        jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, trace: [], own_output: false, given_fds: [], functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
+        jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, trace: [], own_output: false, given_fds: [], functions: Map.new(), moving: .None, bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
+        assist: Assist {},
+        editor: .None, desk: .None, tty_mode: .None, leave_warned: 0, held_news: .None,
     }
 }
+
+/// Where macOS keeps the functions of its own zsh, which has the version we port.
+priv const FUNCTION_DIRS: str = "/usr/local/share/zsh/site-functions:/usr/share/zsh/site-functions:/usr/share/zsh/5.9/functions"
 
 /// Parameters that are there from the start. The rest come with what they control.
 priv fn add_specials(mut params: Params, o: base.Options) {
@@ -181,7 +200,9 @@ priv fn add_specials(mut params: Params, o: base.Options) {
             true
         } catch { Refused { .. } => false }
     }
-    let _ = try { params.set_scalar("PATH", b"/bin:/usr/bin:/usr/ucb:/usr/local/bin".to_vec())?; true } catch { Refused { .. } => false }
+    for (name, value) in [("PATH", "/bin:/usr/bin:/usr/ucb:/usr/local/bin"), ("FPATH", FUNCTION_DIRS)] {
+        let _ = try { params.set_scalar(std.bytes.of_str(name), std.bytes.of_str(value))?; true } catch { Refused { .. } => false }
+    }
     add_numbers(mut params)
     for (name, value) in [("HISTSIZE", DEFAULT_HISTSIZE), ("SAVEHIST", 0i64), ("FUNCNEST", MAX_DEPTH)] {
         let attrs = Attrs { special: true, restricted: name != "FUNCNEST", base: 10 }
@@ -202,6 +223,33 @@ pub fn Shell.run(mut sh: Shell, p: base.ast.Program, last: bool) needs { bzsys.P
     run_list(mut sh, p.body, last)
 }
 
+/// `run` for a program that nobody needs afterwards. A script is mostly functions, and this way each
+/// body moves into the table instead of being copied.
+fn Shell.run_owned(mut sh: Shell, move p: base.ast.Program, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    // Traps and job control may show the whole command.
+    if is_definition(p) && sh.traps.count == 0 && !sh.options.is_on(.Monitor) {
+        let commands = std.mem.take(mut p.body.items[0].chain.first.commands)
+        if move commands.try_pop() is .Some(base.ast.Command { line, redirects, kind: .Function { def } }) {
+            let stub = base.ast.Function {
+                names: def.names.clone(), body: base.ast.List { items: [] }, patterns: def.patterns, args: [], traced: def.traced, line: def.line,
+            }
+            commands.push(base.ast.Command { line, redirects, kind: .Function { def: stub } })
+            p.body.items[0].chain.first.commands = move commands
+            sh.moving = .Some(move def)
+        }
+    }
+    sh.run(p, last)
+    sh.moving = .None
+}
+
+/// Whether a program only defines a function.
+priv fn is_definition(p: base.ast.Program) -> bool {
+    if p.body.items.len() != 1 || p.body.items[0].run != .Wait || p.body.items[0].chain.rest.len() > 0 { return false }
+    let first = p.body.items[0].chain.first
+    if first.coproc || first.commands.len() != 1 { return false }
+    match first.commands[0].kind { .Function { def } => def.names.len() > 0, _ => false }
+}
+
 /// Missing from `std.os`; 8 on macOS and Linux.
 priv const ENOEXEC: i32 = 8
 
@@ -212,6 +260,7 @@ pub fn Shell.warn(mut sh: Shell, message: [u8]) needs { bzsys.Posix, bzsys.Files
 
 /// `name:command:line: message`, for a builtin.
 pub fn Shell.warn_from(mut sh: Shell, command: [u8], message: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.assist.muted { return }
     let out: Vec<u8> = []
     let at_prompt = sh.options.is_on(.ShinStdin) && sh.params.level() == 0
     if at_prompt { out.push_bytes(if command.len() > 0 { base.tok.unmetafy(command) } else { b"zsh".to_vec() }); out.push_bytes(": ") } else {
@@ -282,6 +331,11 @@ priv fn run_list(mut sh: Shell, list: base.ast.List, last: bool) needs { bzsys.P
             skipped = run_chain(mut sh, item.chain, item.run, false)
         }
         if !until { sh.quiet = outer; sh.quiet_return = outer_return }
+        // Ctrl-C at a prompt's command that runs in the shell itself.
+        if sh.options.is_on(.Interactive) && bzsys.take_signal(.Int) && !sh.trapped((bzsys.signal_number("INT") ?? 2).to_u64()) {
+            sh.failed = true
+            sh.status = 130
+        }
         if sh.traps.count > 0 {
             run_pending_traps(mut sh)
             if !before { let _ = run_debug_trap(mut sh, .None) }
@@ -552,7 +606,8 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, ends: Ends, last: bool) 
     sh.around.truncate(depth)
     if keep { forget_fds(move io) } else { restore_fds(move io) }
     if sh.substs.len() > first_subst { end_substs(mut sh, first_subst) }
-    if sh.failed && sh.status == 0 { sh.status = 1 }
+    // Refusing to exit is not a failure of the command.
+    if sh.failed && sh.status == 0 && sh.leave_warned < 2 { sh.status = 1 }
     // Compound commands applied `errexit` to what they contain, so it is not applied again to the
     // whole. A function call passes on what its last command left here.
     match c.kind {
@@ -1067,7 +1122,7 @@ priv fn assign_for_now(mut sh: Shell, assigns: Vec<base.ast.Assign>) -> Vec<Befo
     out
 }
 
-priv fn undo_assigns(mut sh: Shell, move saved: Vec<Before>) {
+priv fn undo_assigns(mut sh: Shell, move saved: Vec<Before>) needs { bzsys.Dirs } {
     for b in move saved {
         let Before { name, old } = move b
         sh.params.put_back(name, move old)
@@ -1119,10 +1174,36 @@ priv fn push_env(mut out: Vec<u8>, name: [u8], text: [u8]) {
 /// Runs an external program, or becomes it when `last`.
 priv fn run_program(mut sh: Shell, assigns: Vec<base.ast.Assign>, argv: Vec<Vec<u8>>, last: bool, how: How, trace_to: i32)
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let name = argv[0]
     check_hash(mut sh)
     let own = own_values(mut sh, assigns)
     if sh.failed { sh.trace_end(trace_to); sh.status = 1; return }
+    let changes_user = false
+    for a in assigns { if is_identity(a.name) { changes_user = true } }
+    if !changes_user { launch(mut sh, own, argv, last, how, trace_to); return }
+    // `UID=1 program`: only the program runs as that user, and if that fails it doesn't run at all.
+    if !last {
+        let .Some(job) = sh.need_job() else { return }
+        let place = sh.front_place(job)
+        let began = bzsys.clock_us()
+        match sh.fork_into(place.group, place.tty, false) catch { std.os.Errno { code } => { sh.fork_failed(code); return } } {
+            .Child => {},
+            .Parent { pid } => { sh.run_front(job, pid, began, place); return },
+        }
+    }
+    for a in assigns { if is_identity(a.name) && !sh.failed { sh.assign(a.name.clone(), own.get_cloned(a.name.clone()) ?? []) } }
+    if sh.failed { sh.status = 1; sh.exiting = true } else { launch(mut sh, own, argv, true, how, trace_to) }
+    if !last { sh.leave_child(true) }
+}
+
+/// Assigning to one of these changes who the shell runs as.
+priv fn is_identity(name: [u8]) -> bool {
+    name == b"UID" || name == b"EUID" || name == b"GID" || name == b"EGID" || name == b"USERNAME"
+}
+
+/// The rest of `run_program`: finds the program and starts it.
+priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, last: bool, how: How, trace_to: i32)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let name = argv[0]
     if sh.traces() {
         sh.trace_start()
         for i in 0..argv.len() { if i > 0 { sh.trace_text(b" ") }; sh.trace_quoted(argv[i]) }

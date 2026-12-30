@@ -3,11 +3,11 @@ namespace shell
 
 @derive(Copy, Eq)
 priv enum Builtin {
-    True, False, Echo, Print, Pushln, Printf, Exit, Return, Break, Continue, Exec, Eval, Dot, Let, Test,
+    Bindkey, True, False, Echo, Print, Pushln, Printf, Exit, Return, Break, Continue, Exec, Eval, Dot, Let, Test,
     Set, Shift, Typeset, Setopt, Unsetopt, Emulate, Unset, Cd, Pushd, Popd, Dirs, Pwd, Read, Umask,
     Fc, Again, Alias, Unalias, Unfunction, Functions, Whence, Getopts, Zmodload, Strftime, Stat, Sysread, Syswrite,
-    Sysopen, Sysseek, Syserror, Zsystem, Zselect, Zstyle, Zformat, Zparseopts, Zregexparse, Enable, Disable, Hash, Rehash, Unhash, Trap, Times,
-    Echotc, Echoti,
+    Sysopen, Sysseek, Syserror, Zsystem, Zselect, Zstyle, Zformat, Zparseopts, Zregexparse, Limit, Unlimit, Ulimit, Ttyctl, Sched, Log, Chgrp, Chmod, Chown, Ln, Mkdir, Mv, Rm, Rmdir, Sync, Enable, Disable, Hash, Rehash, Unhash, Trap, Times,
+    Echotc, Echoti, Compadd, Compset,
     Jobs, Fg, Bg, Disown, Wait, Kill, Suspend,
 }
 
@@ -34,7 +34,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 86] = [
+priv const TABLE: [(str, Builtin, Style); 113] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -72,6 +72,7 @@ priv const TABLE: [(str, Builtin, Style); 86] = [
     ("pushd", .Pushd, Style { letters: "qsPL", skip_invalid: true, skip_dash: true, dashes_end: true, most: 2 }),
     ("popd", .Popd, Style { letters: "q", skip_invalid: true, skip_dash: true, dashes_end: true, most: 1 }),
     ("dirs", .Dirs, Style { letters: "clpv" }),
+    ("bindkey", .Bindkey, Style { letters: "evaM:ldDANmrsLRp" }),
     ("echotc", .Echotc, Style { least: 1, in_module: true }),
     ("echoti", .Echoti, Style { least: 1, in_module: true }),
     ("pwd", .Pwd, Style { letters: "rLP", most: 0 }),
@@ -109,11 +110,37 @@ priv const TABLE: [(str, Builtin, Style); 86] = [
     ("sysopen", .Sysopen, Style { letters: "rwau:o:m:", least: 1, most: 1, in_module: true }),
     ("sysseek", .Sysseek, Style { letters: "u:w:", least: 1, most: 1, in_module: true }),
     ("zsystem", .Zsystem, Style { least: 1, in_module: true }),
+    ("compadd", .Compadd, Style { own: true, in_module: true }),
+    ("compset", .Compset, Style { least: 1, most: 3, in_module: true }),
     ("zselect", .Zselect, Style { own: true, in_module: true }),
     ("zstyle", .Zstyle, Style { in_module: true }),
     ("zformat", .Zformat, Style { least: 3, in_module: true }),
     ("zparseopts", .Zparseopts, Style { least: 1, in_module: true }),
     ("zregexparse", .Zregexparse, Style { letters: "c", least: 3, in_module: true }),
+    ("limit", .Limit, Style { letters: "sh", in_module: true }),
+    ("unlimit", .Unlimit, Style { letters: "hs", in_module: true }),
+    ("ulimit", .Ulimit, Style { own: true, in_module: true }),
+    ("sched", .Sched, Style { own: true, in_module: true }),
+    ("log", .Log, Style { most: 0, in_module: true }),
+    ("chgrp", .Chgrp, Style { letters: "hRs", least: 2, in_module: true }),
+    ("chmod", .Chmod, Style { letters: "Rs", least: 2, in_module: true }),
+    ("chown", .Chown, Style { letters: "hRs", least: 2, in_module: true }),
+    ("ln", .Ln, Style { letters: "dfhins", least: 1, in_module: true }),
+    ("mkdir", .Mkdir, Style { letters: "pm:", least: 1, in_module: true }),
+    ("mv", .Mv, Style { letters: "fi", least: 2, in_module: true }),
+    ("rm", .Rm, Style { letters: "dfiRrs", least: 1, in_module: true }),
+    ("rmdir", .Rmdir, Style { least: 1, in_module: true }),
+    ("sync", .Sync, Style { most: 0, in_module: true }),
+    ("zf_chgrp", .Chgrp, Style { letters: "hRs", least: 2, in_module: true }),
+    ("zf_chmod", .Chmod, Style { letters: "Rs", least: 2, in_module: true }),
+    ("zf_chown", .Chown, Style { letters: "hRs", least: 2, in_module: true }),
+    ("zf_ln", .Ln, Style { letters: "dfhins", least: 1, in_module: true }),
+    ("zf_mkdir", .Mkdir, Style { letters: "pm:", least: 1, in_module: true }),
+    ("zf_mv", .Mv, Style { letters: "fi", least: 2, in_module: true }),
+    ("zf_rm", .Rm, Style { letters: "dfiRrs", least: 1, in_module: true }),
+    ("zf_rmdir", .Rmdir, Style { least: 1, in_module: true }),
+    ("zf_sync", .Sync, Style { most: 0, in_module: true }),
+    ("ttyctl", .Ttyctl, Style { letters: "fu", most: 0 }),
     ("jobs", .Jobs, Style { letters: "dlpZrs" }),
     ("fg", .Fg, Style {}),
     ("bg", .Bg, Style {}),
@@ -303,6 +330,8 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Unset => { run_unset(mut sh, name, flags, args) },
         .Getopts => { run_getopts(mut sh, args) },
         .Zmodload => { run_zmodload(mut sh, name, flags, move args) },
+        .Compadd => { run_completion_builtin(mut sh, name, args, true) },
+        .Compset => { run_completion_builtin(mut sh, name, args, false) },
         .Strftime => { run_strftime(mut sh, name, flags, args) },
         .Stat => { run_stat(mut sh, name, args) },
         .Sysread => { run_sysread(mut sh, name, flags, args) },
@@ -316,6 +345,18 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Zformat => { run_zformat(mut sh, name, args) },
         .Zparseopts => { run_zparseopts(mut sh, name, args) },
         .Zregexparse => { run_zregexparse(mut sh, name, flags, args) },
+        .Limit | .Unlimit => { run_limit(mut sh, name, flags, args, b == .Unlimit) },
+        .Ulimit => { run_ulimit(mut sh, name, args) },
+        .Sched => { run_sched(mut sh, name, args) },
+        .Log => { run_log(mut sh, name) },
+        .Chgrp | .Chown => { run_chown(mut sh, name, flags, args, b == .Chgrp) },
+        .Chmod => { run_chmod(mut sh, name, flags, args) },
+        .Ln | .Mv => { run_ln(mut sh, name, flags, args, b == .Mv) },
+        .Mkdir => { run_mkdir(mut sh, name, flags, args) },
+        .Rm => { run_rm(mut sh, name, flags, args) },
+        .Rmdir => { run_rmdir(mut sh, name, args) },
+        .Sync => { bzsys.sync(); sh.status = 0 },
+        .Ttyctl => { run_ttyctl(mut sh, name, flags) },
         .Enable | .Disable => { run_enable(mut sh, name, flags, args, b == .Enable) },
         .Hash => { run_hash(mut sh, name, flags, args) },
         .Rehash => { rehash(mut sh, flags.has('d'), true, flags.has('f')); sh.status = 0 },
@@ -326,6 +367,7 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Disown => { run_jobs(mut sh, .Disown, name, flags, args) },
         .Wait => { run_wait(mut sh, name, args) },
         .Kill => { run_kill(mut sh, name, args) },
+        .Bindkey => { run_bindkey(mut sh, name, flags, args) },
         .Suspend => { run_suspend(mut sh, name, flags) },
         .Exec => {
             if args.len() == 0 { sh.status = 0; return true }
@@ -340,15 +382,23 @@ priv fn run_leave(mut sh: Shell, b: Builtin, name: [u8], args: Vec<Vec<u8>>) nee
     let count: Option<i32> = .None
     if args.len() > 0 { count = .Some((sh.arith_int(args[0]) ?? 0).to_i32()) }
     if b == .Exit {
-        sh.status = count ?? sh.status
-        leave_shell(mut sh)
+        if name == b"logout" && !sh.options.is_on(.Login) {
+            sh.warn_from(name, "not login shell")
+            sh.failed = true
+            sh.status = 1
+            return
+        }
+        let status = count ?? sh.status
+        sh.status = 0
+        if sh.may_leave() { sh.status = status; leave_shell(mut sh) }
         return
     }
     if b == .Return {
         sh.status = count ?? sh.status
         // Outside a function this ends the script.
         sh.note_return(count is .None)
-        if sh.params.level() > 0 || sh.sourcing > 0 { sh.returning = true } else { leave_shell(mut sh) }
+        let typed = sh.options.is_on(.Interactive) && sh.options.is_on(.ShinStdin)
+        if sh.params.level() > 0 || sh.sourcing > 0 || typed { sh.returning = true } else { leave_shell(mut sh) }
         return
     }
     if count is .Some(n) && n <= 0 {

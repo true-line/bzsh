@@ -38,12 +38,30 @@ priv struct Found {
 
 pub fn Shell.utf8(sh: Shell) -> bool { sh.utf8_locale && sh.options.is_on(.Multibyte) }
 
-/// Whether the locale's characters are UTF-8, from the variables that choose it.
-pub fn Shell.find_locale(mut sh: Shell) {
-    let name: Vec<u8> = []
-    for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
-        if name.len() == 0 && sh.params.get(std.bytes.of_str(var)) is .Some(p) { name = p.text() }
+/// Takes over the locale after a variable that chooses it changed.
+fn Shell.find_locale(mut sh: Shell) needs { bzsys.Dirs } {
+    sh.find_encoding()
+    let sorting = sh.locale_for("LC_COLLATE")
+    let letters = sh.locale_for("LC_CTYPE")
+    sorting.push(0)
+    letters.push(0)
+    bzsys.set_locale(sorting, letters)
+}
+
+/// The locale that the parameters give for one category.
+priv fn Shell.locale_for(sh: Shell, category: str) -> Vec<u8> {
+    for var in ["LC_ALL", category.clone(), "LANG"] {
+        if sh.params.get(std.bytes.of_str(var)) is .Some(p) {
+            let name = base.tok.unmetafy(p.text())
+            if name.len() > 0 { return name }
+        }
     }
+    b"C".to_vec()
+}
+
+/// Finds out whether the locale's characters are UTF-8.
+pub fn Shell.find_encoding(mut sh: Shell) {
+    let name = sh.locale_for("LC_CTYPE")
     let low: Vec<u8> = []
     for c in name { if c != '-' { low.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) } }
     let n = low.len()

@@ -86,3 +86,13 @@ test "a hash by name alone under ksharrays" {
         let _ = move sh.close()
     }
 }
+
+test "subscripts in arithmetic" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert expanded("$((n = 1234, n[2]))") == "1234"
+        assert expanded("$((n = 1234, n[2] = 5, n))") == "5"
+        assert expanded("$((list[(i)ac] + list[(I)zz]))") == "2"
+        assert expanded("$((list[(i)ac] = 4, list[2] += 3))") == "7"
+        assert expanded("$((list[2,3] = 6, list[2]))") == "6"
+    }
+}

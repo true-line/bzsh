@@ -218,6 +218,7 @@ priv fn Parser.event_items<N: Names>(mut p: Parser, names: N, end: Tok, mut item
                 }
             },
         }
+        if items.len() == 0 { items = Vec.with_capacity<base.ast.Item>(1) }
         items.push(base.ast.Item { run, chain: c })
         if done { return }
     }
@@ -285,6 +286,7 @@ priv fn Parser.list<N: Names>(mut p: Parser, names: N) -> base.ast.List fails { 
             .AmpBar => .Disown,
             _ => .Wait,
         }
+        if items.len() == 0 { items = Vec.with_capacity<base.ast.Item>(1) }
         items.push(base.ast.Item { run, chain })
         if p.m.tok != .Sep && p.m.tok != .Amp && p.m.tok != .AmpBar { break }
         p.m.cmd_pos = true
@@ -333,6 +335,8 @@ priv fn Parser.negatable<N: Names>(mut p: Parser, names: N) -> Option<base.ast.P
         }
         let both = p.m.tok == .BarAmp
         if both { c.redirects.push(plain_redirect(.MergeOut, 2, b"1")) }
+        // Mostly there is just one, and room for four would be half a kilobyte.
+        if commands.len() == 0 { commands = Vec.with_capacity<base.ast.Command>(1) }
         commands.push(c)
         if p.m.tok != .Bar && !both { break }
         p.open.push(if both { .ErrPipe } else { .Pipe })
@@ -505,6 +509,7 @@ priv fn Parser.words<N: Names>(mut p: Parser, names: N, lines: bool) -> Vec<Vec<
 
 /// Whether the current word can name a parameter or an element of one (`isident`).
 priv fn Parser.is_ident<N: Names>(mut p: Parser, names: N) -> bool {
+    if p.word.len() > 0 && !is_digit(p.word[0]) && ident_end(p.word, 0, p.opts) == p.word.len() { return true }
     let w = p.text()
     if w.len() == 0 { return false }
     let i: u64 = 0

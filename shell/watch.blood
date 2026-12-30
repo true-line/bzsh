@@ -1,0 +1,215 @@
+// Ported from zsh 5.9 `Src/Modules/watch.c`. See LICENSE-zsh.
+namespace shell
+
+/// What the shell knows about who is logged in.
+priv struct Watching {
+    /// Those it has told about; `.None` before the first look.
+    known: Option<Vec<bzsys.Login>> = .None,
+    /// When the system's list had last changed.
+    changed: i64 = 0,
+    /// When we last looked.
+    looked: i64 = 0,
+}
+
+priv fn add_watch(mut sh: Shell, name: [u8]) {
+    let data: Data = if name == b"watch" { .Array { items: [] } } else { .Scalar { text: [] } }
+    let _ = try { sh.params.declare(name, move data, Attrs { special: true }, true)?; true } catch { Refused { .. } => false }
+    sh.params.tie("WATCH", "watch", ':')
+}
+
+/// (C: `boot_`)
+priv fn start_watching(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.params.find("WATCHFMT") is .None { sh.assign("WATCHFMT", WATCHFMT.to_vec()) }
+    if sh.params.find("LOGCHECK") is .None { sh.assign_int("LOGCHECK", 60) }
+}
+
+priv const WATCHFMT: [u8; 21] = b"%n has %a %l from %m."
+
+/// Before a prompt: looks again if `$LOGCHECK` seconds have passed. (C: `checksched`)
+priv fn check_logins(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.modules.is_loaded("zsh/watch") { return }
+    let wait = int_prefix(text_of(sh, "LOGCHECK")).0
+    if bzsys.now() - sh.modules.watching.looked > wait { tell_logins(mut sh) }
+}
+
+/// `log`
+priv fn run_log(mut sh: Shell, name: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.modules.watching.known = .Some([])
+    sh.modules.watching.changed = 0
+    sh.status = 0
+    tell_logins(mut sh)
+}
+
+/// Prints who came and who left since the last time. (C: `dowatch`)
+priv fn tell_logins(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let old = sh.modules.watching.known.clone() ?? bzsys.logins()
+    sh.modules.watching.known = .Some(old.clone())
+    let changed = bzsys.logins_changed() catch { std.os.Errno { .. } => return }
+    if changed <= sh.modules.watching.changed { return }
+    sh.modules.watching.changed = changed
+    let new = bzsys.logins()
+    let format = if sh.params.get("WATCHFMT") is .Some(p) { base.tok.unmetafy(p.text()) } else { WATCHFMT.to_vec() }
+    let wanted = array_of(sh, "watch") ?? []
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while (i < old.len() || j < new.len()) && !sh.failed {
+        let order: std.Ordering = if i == old.len() { .Greater } else if j == new.len() { .Less } else { old[i].order(new[j]) }
+        if order == .Equal { i += 1; j += 1; continue }
+        let left = order == .Less
+        let login = if left { old[i].clone() } else { new[j].clone() }
+        if left { i += 1 } else { j += 1 }
+        if is_wanted(mut sh, login, wanted) { let _ = push_login(mut sh, mut out, login, !left, format, 0, Part {}) }
+    }
+    sh.modules.watching.known = .Some(move new)
+    sh.modules.watching.looked = bzsys.now()
+    let _ = try { bzsys.write_all(1, out)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Whether `$watch` asks for this user. (C: `watchlog`)
+priv fn is_wanted(mut sh: Shell, l: bzsys.Login, wanted: [Vec<u8>]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if l.name.len() == 0 || wanted.len() == 0 { return false }
+    if wanted[0] == b"all" { return true }
+    if wanted[0] == b"notme" && l.name != bzsys.user_name() { return true }
+    for w in wanted {
+        let good = true
+        let i: u64 = 0
+        let c = at_or_0(w, 0)
+        if c != '@' && c != '%' {
+            while i < w.len() && w[i] != '@' && w[i] != '%' { i += 1 }
+            good = login_matches(mut sh, w[..i], l.name)
+        }
+        while i < w.len() {
+            let is_line = w[i] == '%'
+            let from = i + 1
+            i = from
+            while i < w.len() && w[i] != (if is_line { '@' } else { '%' }) { i += 1 }
+            if !login_matches(mut sh, w[from..i], if is_line { l.line } else { l.host }) { good = false }
+        }
+        if good { return true }
+    }
+    false
+}
+
+priv fn login_matches(mut sh: Shell, wanted: [u8], actual: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let text = wanted.to_vec()
+    sh.make_pattern(mut text)
+    match quiet_compile(mut sh, text) { .Some(p) => p.matches(base.tok.metafy(actual), sh.env), .None => wanted == actual }
+}
+
+/// A piece of the format: whether it prints, the character that ends it (0 for none), and how many
+/// conditions it is in.
+@derive(Copy)
+priv struct Part { prints: bool = true, end: u8 = 0, depth: u32 = 0 }
+
+/// Conditions nest by recursion, so there is a limit.
+priv const MAX_CONDITIONS: u32 = 500
+
+/// Adds the text for one user, from `from` in the format. Returns where it stopped. (C: `watchlog2`)
+priv fn push_login(mut sh: Shell, mut out: Vec<u8>, l: bzsys.Login, came: bool, format: [u8], from: u64, part: Part) -> u64 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let i = from
+    while i < format.len() {
+        let c = format[i]
+        i += 1
+        if c == '\\' {
+            if i == format.len() { if part.end != 0 { return i }; break }
+            if part.prints { out.push(format[i]) }
+            i += 1
+            continue
+        }
+        if part.end != 0 && c == part.end { return i }
+        if c != '%' { if part.prints { out.push(c) }; continue }
+        if i == format.len() { if part.prints { out.push('%') }; break }
+        let what = format[i]
+        i += 1
+        if what == '(' {
+            let truth: Option<bool> = match at_or_0(format, i) {
+                'n' => .Some(l.name.len() > 0),
+                'a' => .Some(came),
+                'l' => .Some(short_line(l.line).len() > 0),
+                'm' | 'M' => .Some(l.host.len() > 0),
+                _ => .None,
+            }
+            let sep = at_or_0(format, i + 1)
+            i = std.num.min(i + 2, format.len())
+            if part.depth == MAX_CONDITIONS { return format.len() }
+            let depth = part.depth + 1
+            let shows = part.prints && truth is .Some(_)
+            i = push_login(mut sh, mut out, l, came, format, i, Part { prints: shows && truth == .Some(true), end: sep, depth })
+            i = push_login(mut sh, mut out, l, came, format, i, Part { prints: shows && truth == .Some(false), end: ')', depth })
+            continue
+        }
+        if !part.prints { continue }
+        match what {
+            'n' => { out.push_bytes(l.name) },
+            'a' => { out.push_bytes(if came { "logged on" } else { "logged off" }) },
+            'l' => { out.push_bytes(short_line(l.line)) },
+            'm' => {
+                let end: u64 = 0
+                while end < l.host.len() && (l.host[end] != '.' || is_digit(at_or_0(l.host, end + 1))) { end += 1 }
+                out.push_bytes(l.host[..end])
+            },
+            'M' => { out.push_bytes(l.host) },
+            'T' => { push_login_time(mut sh, mut out, l, came, "%K:%M") },
+            't' | '@' => { push_login_time(mut sh, mut out, l, came, "%l:%M%p") },
+            'W' => { push_login_time(mut sh, mut out, l, came, "%m/%d/%y") },
+            'w' => { push_login_time(mut sh, mut out, l, came, "%a %f") },
+            'D' => {
+                let (own, end) = own_time_format(format, i)
+                i = end
+                push_login_time(mut sh, mut out, l, came, own ?? b"%y-%m-%d".to_vec())
+            },
+            '%' => { out.push('%') },
+            'F' | 'K' => {
+                if at_or_0(format, i) == '{' {
+                    let at = i + 1
+                    let is_color = prompt.read_color(format, mut at) is .To(_)
+                    let code: Vec<u8> = ['%', what, '{']
+                    code.push_bytes(format[i + 1..at])
+                    code.push('}')
+                    i = if at_or_0(format, at) == '}' { at + 1 } else { at }
+                    if is_color { push_look(mut sh, mut out, code) }
+                }
+            },
+            'f' | 'k' | 'S' | 's' | 'B' | 'b' | 'U' | 'u' => { push_look(mut sh, mut out, ['%', what]) },
+            _ => { out.push('%'); out.push(what) },
+        }
+    }
+    if part.prints { out.push('\n') }
+    i
+}
+
+/// A line without the `tty` before it.
+priv fn short_line(line: [u8]) -> Vec<u8> { if std.bytes.starts_with(line, b"tty") { line[3..].to_vec() } else { line.to_vec() } }
+
+/// The format in the braces after `%D`, if they are there, and where it ends.
+priv fn own_time_format(format: [u8], from: u64) -> (Option<Vec<u8>>, u64) {
+    if at_or_0(format, from) != '{' { return (.None, from) }
+    let own: Vec<u8> = []
+    let i = from + 1
+    while i < format.len() && format[i] != '}' {
+        if format[i] == '\\' && i + 1 < format.len() { i += 1 }
+        own.push(format[i])
+        i += 1
+    }
+    if i < format.len() { (.Some(move own), i + 1) } else { (.None, from) }
+}
+
+priv fn push_login_time(mut sh: Shell, mut out: Vec<u8>, l: bzsys.Login, came: bool, format: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let at = if came { l.at } else { bzsys.logout_time(l, sh.modules.watching.looked) catch { std.os.Errno { .. } => bzsys.now() } }
+    sync_time(mut sh, true)
+    let text = base.tok.unmetafy(time_as(at, 0, false, base.tok.metafy(format)) ?? [])
+    sync_time(mut sh, false)
+    out.push_bytes(if at_or_0(text, 0) == ' ' { text[1..] } else { text[..] })
+}
+
+/// Switches a color or another attribute, as in a prompt.
+priv fn push_look(mut sh: Shell, mut out: Vec<u8>, code: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let options = sh.options.clone()
+    sh.options.set(.PromptPercent, true)
+    sh.options.set(.PromptSubst, false)
+    sh.options.set(.PromptBang, false)
+    let text = sh.expand_prompt(code)
+    sh.options = move options
+    out.push_bytes(base.tok.unmetafy(text))
+}

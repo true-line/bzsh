@@ -20,6 +20,8 @@ pub struct NameTable {
     pub off_builtins: Vec<Vec<u8>>,
     /// A function file is read that was marked with `autoload -U`.
     pub no_aliases: bool = false,
+    /// An alias was made with `alias -g`. It stays set if that one is removed.
+    pub any_global: bool = false,
 }
 
 fn NameTable.new() -> NameTable {
@@ -39,6 +41,7 @@ impl syntax.Names for NameTable {
         if all[i].off { return .None }
         .Some(syntax.Alias { text: all[i].text.clone(), global: all[i].global })
     }
+    fn has_global_aliases(n: NameTable) -> bool { n.any_global }
     fn suffix_alias(n: NameTable, suffix: [u8]) -> Option<Vec<u8>> {
         if n.no_aliases { return .None }
         let .Some(i) = n.suffixes.index_of_slice_opt(suffix) else { return .None }
@@ -170,6 +173,7 @@ priv fn run_alias(mut sh: Shell, name: [u8], given: Given, args: Vec<Vec<u8>>) n
         let key = a[..eq].to_vec()
         if eq < a.len() && !list {
             let entry = AliasEntry { text: a[eq + 1..].to_vec(), global }
+            if global { sh.names.any_global = true }
             if suffix { sh.names.suffixes.insert(move key, move entry) } else { sh.names.aliases.insert(move key, move entry) }
             continue
         }

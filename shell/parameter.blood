@@ -16,9 +16,9 @@ priv fn live_kind(name: [u8]) -> (LiveKind, bool) {
         "EPOCHREALTIME" => (.Float, true),
         "dirstack" => (.List, false),
         "epochtime" | "errnos" | "dis_patchars" | "dis_reswords" | "funcfiletrace" | "funcsourcetrace" | "funcstack" | "functrace"
-        | "historywords" | "patchars" | "reswords" => (.List, true),
+        | "historywords" | "patchars" | "reswords" | "zsh_scheduled_events" => (.List, true),
         "aliases" | "commands" | "dis_aliases" | "dis_functions" | "dis_galiases" | "dis_saliases" | "functions" | "galiases"
-        | "nameddirs" | "options" | "saliases" => (.Hash, false),
+        | "langinfo" | "mapfile" | "nameddirs" | "options" | "saliases" => (.Hash, false),
         _ => (.Hash, true),
     }
 }
@@ -71,6 +71,7 @@ priv fn live_list(mut sh: Shell, name: [u8]) -> Vec<Vec<u8>> needs { bzsys.Posix
             [int_text(seconds, 0, .{}), int_text(nanos, 0, .{})]
         },
         "errnos" => bzsys.error_names(),
+        "zsh_scheduled_events" => event_list(sh),
         "dirstack" => sh.dirs.clone(),
         "reswords" => reserved_words(sh, false),
         "dis_reswords" => reserved_words(sh, true),
@@ -94,6 +95,7 @@ priv fn reserved_words(sh: Shell, off: bool) -> Vec<Vec<u8>> {
 priv fn live_pairs(mut sh: Shell, name: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out: Vec<(Vec<u8>, Vec<u8>)> = []
     match word_str(name) {
+        "compstate" => { out = compstate_pairs(mut sh) },
         "options" => {
             for opt in all_options() { out.push((std.bytes.of_str(opt.name()), on_off(sh.options.is_on(opt)))) }
             for other in OTHER_OPTIONS {
@@ -137,6 +139,8 @@ priv fn live_pairs(mut sh: Shell, name: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> needs {
             out.push((b"procsubstpid".to_vec(), b"0".to_vec()))
         },
         "history" => { out = history_pairs(sh) },
+        "langinfo" => { out = language_pairs(sh) },
+        "mapfile" => { for f in names_here() { out.push((f.clone(), [])) } },
         "jobstates" | "jobtexts" | "jobdirs" => {
             for n in 1..=sh.jobs.highest() { if job_value(sh, name, n) is .Some(text) { out.push((int_text(n.to_i64(), 0, .{}), move text)) } }
         },
@@ -269,7 +273,9 @@ priv fn live_key(mut sh: Shell, name: [u8], key: [u8]) -> Option<Vec<u8>> needs 
         "modules" => if sh.modules.table.index_of_slice_opt(key) is .Some(_) { module_state(sh, key) } else { .None },
         "parameters" => param_type(mut sh, key),
         "commands" => { check_hash(mut sh); find_command(sh, key) },
+        "compstate" => compstate_value(mut sh, key),
         "nameddirs" => sh.named_dirs.get_cloned(key.to_vec()),
+        "mapfile" => file_text(key),
         "jobstates" | "jobtexts" | "jobdirs" => {
             // Keys that aren't numbers are names such as `%+` and `%sleep`.
             let n: i64 = plain_int(key) ?? (sh.jobs.find(key, sh.options) catch { jobs.NoJob { message } => { sh.warn(message); return .None } }).to_i64()
@@ -310,11 +316,17 @@ priv fn live_set(mut sh: Shell, name: [u8], key: [u8], move value: Vec<u8>) need
             if sh.options.is_on(.Restricted) { sh.warn(joined("restricted: ", value)); return }
             sh.commands.insert(key.to_vec(), move value)
         },
+        "compstate" => { set_compstate(mut sh, key, move value) },
         "nameddirs" => { sh.named_dirs.insert(key.to_vec(), move value) },
+        // Only its keys are read-only.
+        "langinfo" => { sh.fail_with(joined("read-only variable: ", key)) },
+        // As in zsh, a file that can't be written gives no message.
+        "mapfile" => { let _ = try { bzsys.write_regular(base.tok.unmetafy(key), base.tok.unmetafy(value))?; true } catch { std.os.Errno { .. } => false } },
         "functions" | "dis_functions" => { set_function(mut sh, key, value, name[0] == 'd') },
         _ => {
             if alias_kind(name) is .Some((suffix, global, off)) {
                 let a = AliasEntry { text: move value, global, off }
+                if global { sh.names.any_global = true }
                 if suffix { sh.names.suffixes.insert(key.to_vec(), move a) } else { sh.names.aliases.insert(key.to_vec(), move a) }
             }
         },
@@ -350,9 +362,11 @@ priv fn live_set_all(mut sh: Shell, name: [u8], items: Vec<Vec<u8>>, append: boo
 /// `unset 'name[key]'`
 priv fn live_unset(mut sh: Shell, name: [u8], key: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     match word_str(name) {
+        "compstate" => { unset_compstate(mut sh, key) },
         "options" => { set_live_option(mut sh, key, false) },
         "commands" => { let _ = sh.commands.remove(key.to_vec()) },
         "nameddirs" => { let _ = sh.named_dirs.remove(key.to_vec()) },
+        "mapfile" => { let _ = try { bzsys.remove_at(bzsys.At.here(), base.tok.unmetafy(key), false)?; true } catch { std.os.Errno { .. } => false } },
         "functions" | "dis_functions" => { let _ = drop_function(mut sh, key) },
         _ => { if alias_kind(name) is .Some((suffix, _, _)) { table_remove(mut sh, if suffix { .Suffixes } else { .Aliases }, key) } },
     }
