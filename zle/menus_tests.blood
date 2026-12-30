@@ -1,0 +1,28 @@
+namespace zle
+
+test "a list reads commands with its own keymap" {
+    let e = editor(false)
+    let log: Vec<Vec<u8>> = []
+    e.input.push_back(b"\x1bOB\x01x\x1b[A")
+    assert e.read_for_list(.Scroll) { x, q => reply(mut x, q, mut log) } == .Command(.DownLineOrHistory)
+    // What the list's map doesn't have comes from the current one.
+    assert e.read_for_list(.Scroll) { x, q => reply(mut x, q, mut log) } == .Command(.BeginningOfLine)
+    assert e.input.keys == b"\x01"
+    e.unread_command()
+    assert e.read_for_list(.Select) { x, q => reply(mut x, q, mut log) } == .Command(.BeginningOfLine)
+    assert e.read_for_list(.Select) { x, q => reply(mut x, q, mut log) } == .Command(.SelfInsert)
+    assert e.read_for_list(.Select) { x, q => reply(mut x, q, mut log) } == .Command(.UpLineOrHistory)
+    assert e.read_for_list(.Select) { x, q => reply(mut x, q, mut log) } == .End
+}
+
+test "menu-select is there only with its module" {
+    let e = editor(false)
+    assert e.widgets.names().len() == 386
+    e.set_menus(true)
+    assert e.widgets.names().len() == 388
+    assert bound(mut e, "M", [b"nothing".to_vec()]).2 == 1
+    assert e.keymaps.find(b"menuselect") is .Some(_)
+    e.set_menus(false)
+    assert e.widgets.names().len() == 386
+    assert e.keymaps.find(b"menuselect") is .None && e.keymaps.find(b"listscroll") is .None
+}

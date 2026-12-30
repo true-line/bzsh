@@ -121,6 +121,8 @@ pub struct Editor {
     pub broken: bool = false,
     /// The completion list should go away.
     pub clear_list: bool = false,
+    /// `zsh/complist` is loaded.
+    priv menus: bool = false,
     pub first_line: bool = true,
     /// `ZLRF_HISTORY`: the history can be reached from this line. Off in `vared`.
     pub has_history: bool = true,
