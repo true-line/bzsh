@@ -1023,6 +1023,10 @@ priv fn run_simple(mut sh: Shell, assigns: Vec<base.ast.Assign>, typed: Vec<Vec<
         sh.status = sh.output_status
         return false
     }
+    if rs.len() == 0 && argv.len() == 1 && !how.exec && !how.builtin && sh.options.is_on(.AutoCd) && sh.options.is_on(.ShinStdin) && means_cd(mut sh, argv[0]) {
+        how.command = false
+        argv = [b"cd".to_vec(), b"--".to_vec(), argv[0].clone()]
+    }
     run_words(mut sh, assigns, move argv, last, how, mut io)
 }
 
@@ -1285,7 +1289,7 @@ priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, la
                         .Nothing => {},
                     }
                 }
-                if code != std.os.ENOENT && code != std.os.ENOTDIR { problem = .Some(code) }
+                if (code != std.os.ENOENT && code != std.os.ENOTDIR) || path == name { problem = .Some(code) }
                 false
             } }
             if ran {

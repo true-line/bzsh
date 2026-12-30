@@ -36,6 +36,8 @@ CASES = {
     "several lines": ([b"for i in 1 2; do\r", b"echo $i\r", b"done\r", UP, UP, b"\r"], ""),
     "continuation prompts": ([b"echo 'a\r", b"b'\r", b"if true\r", b"then\r", b"(echo x |\r", b"cat)\r", b"fi\r", b"cat <<E\r", b"x\r", b"E\r"], ""),
     "backslash": ([b"echo a \\\r", b"b\r", UP], ""),
+    "autocd": ([b"usr/lib\r", b"pwd\r", b"..\r", b"pwd\r", b"lib/\r", b"..; pwd\r", b"/nosuch\r", b"d=/usr/lib\r", b"d\r", b"command /\r", b"pwd\r", b"/ x\r"],
+        "cd /; setopt autocd cdablevars"),
     "interrupt": ([b"abc", C, b"echo $?\r", b"echo 'a\r", b"b", C, UP, C], ""),
     "interrupt a command": ([b"sleep 20\r", C, b"echo $?\r"], ""),
     "syntax errors": ([b"echo )\r", b"echo $?\r", b"fi\r", b"echo a; done\r", UP], ""),
