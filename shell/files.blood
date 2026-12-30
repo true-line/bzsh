@@ -42,7 +42,7 @@ priv fn failed_on(mut sh: Shell, name: [u8], path: [u8], code: i32) -> bool need
 
 /// The status of a path, or an error number.
 priv fn look_at(at: bzsys.At, path: [u8], follow: bool) -> Result<bzsys.Status, i32> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    try { .Ok(bzsys.status(at, c_string(path)?, follow)?) } catch { std.os.Errno { code } => .Err(code) }
+    try { .Ok(bzsys.status(at, base.tok.unmetafy(path), follow)?) } catch { std.os.Errno { code } => .Err(code) }
 }
 
 priv fn is_dir(path: [u8], follow: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
@@ -274,7 +274,7 @@ priv fn tree_leaf(mut sh: Shell, name: [u8], at: bzsys.At, shown: [u8], real: [u
 priv fn names_in(at: bzsys.At) -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
     let out: Vec<Vec<u8>> = []
     let buf: Vec<u8> = Vec.filled(65536, 0)
-    let d = bzsys.Dir.open(at, b".\0")?
+    let d = bzsys.Dir.open(at, b".")?
     while true {
         let used = d.read(mut buf) catch { std.os.Errno { .. } => 0 }
         if used == 0 { break }
@@ -319,7 +319,7 @@ priv fn run_chown(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<
         group = if mark < spec.len() { .Some(spec[mark + 1..].to_vec()) } else { .None }
         if mark > 0 || spec.len() == 0 {
             let user = spec[..mark]
-            let known: Option<i64> = if bzsys.user_id(c_name(user)) is .Some(n) { .Some(n) } else { plain_id(user) }
+            let known: Option<i64> = if bzsys.user_id(base.tok.unmetafy(user)) is .Some(n) { .Some(n) } else { plain_id(user) }
             let .Some(id) = known else { sh.warn_from(name, joined(user, ": no such user")); return }
             uid = id
             if group is .Some(g) && g.len() == 0 {
@@ -330,19 +330,12 @@ priv fn run_chown(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<
         }
     }
     if group is .Some(g) {
-        let known: Option<i64> = if bzsys.group_id(c_name(g)) is .Some(n) { .Some(n) } else { plain_id(g) }
+        let known: Option<i64> = if bzsys.group_id(base.tok.unmetafy(g)) is .Some(n) { .Some(n) } else { plain_id(g) }
         let .Some(id) = known else { sh.warn_from(name, joined(g, ": no such group")); return }
         gid = id
     }
     let how = TreeHow { deep: flags.has('R'), safe: flags.has('s'), quiet: false }
     if run_tree(mut sh, name, args[1..], how, .Owner { uid, gid, follow: !flags.has('h') }) { sh.status = 0 }
-}
-
-/// A name as C takes it.
-priv fn c_name(s: [u8]) -> Vec<u8> {
-    let out = base.tok.unmetafy(s)
-    out.push(0)
-    out
 }
 
 // ---- mapfile and langinfo ----

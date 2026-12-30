@@ -341,9 +341,7 @@ priv fn find_definition(mut sh: Shell, name: [u8], dirs: Vec<Vec<u8>>, load: boo
         let path = if d.len() == 0 { name.to_vec() } else { slashed(d, name) }
         if compiled_function(mut sh, d, name, path, load) is .Some(c) { return .Some(FoundIn { dir: d.clone(), compiled: .Some(c) }) }
         if stat(path) is .Some(s) && s.mode & KIND == 0x8000 {
-            let raw = base.tok.unmetafy(path)
-            raw.push(0)
-            if bzsys.may_access(raw, 4) { return .Some(FoundIn { dir: d.clone(), compiled: .None }) }
+            if bzsys.may_access(base.tok.unmetafy(path), 4) { return .Some(FoundIn { dir: d.clone(), compiled: .None }) }
         }
     }
     .None

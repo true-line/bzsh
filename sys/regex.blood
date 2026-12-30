@@ -14,7 +14,7 @@ pub enum RegexResult {
     Failed { text: Vec<u8> },
 }
 
-/// A string for C, which ends at the first NUL.
+/// Text other than a path as C takes it: up to the first NUL, and with one at the end.
 priv fn until_nul(s: [u8]) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(s.len() + 1)
     for c in s { if c == 0 { break }; out.push(c) }

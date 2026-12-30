@@ -219,12 +219,11 @@ priv fn Walk.back_to(mut w: Walk, n: u64) needs { bzsys.Dirs } {
 
 priv fn Walk.at(w: Walk) -> bzsys.At { w.starts[w.starts.len() - 1].at }
 
-/// Adds `name` and a NUL to the path, and returns it from its start on. The caller takes them off
+/// Adds `name` to the path, and returns it from its start on. The caller takes them off
 /// again.
 priv fn Walk.relative(mut w: Walk, name: [u8]) -> [u8] {
     let from = w.starts[w.starts.len() - 1].from
     w.path.push_bytes(name)
-    w.path.push(0)
     w.path[from..]
 }
 
@@ -280,7 +279,7 @@ priv fn Walk.is_directory(mut w: Walk) -> bool needs { bzsys.Dirs } {
 }
 
 priv fn Walk.is_root(mut w: Walk) -> bool needs { bzsys.Dirs } {
-    let .Ok(root) = try bzsys.status(bzsys.At.here(), b"/\0", true) else { return false }
+    let .Ok(root) = try bzsys.status(bzsys.At.here(), b"/", true) else { return false }
     w.status(b"", true) is .Ok(s) && s.ino == root.ino && s.dev == root.dev
 }
 

@@ -437,7 +437,6 @@ priv fn commands_of(sh: Shell, dirs: Vec<Vec<u8>>) -> Vec<(Vec<u8>, Vec<u8>)> ne
     let buf: Vec<u8> = Vec.filled(65536, 0)
     for dir in dirs {
         let path = base.tok.unmetafy(dir)
-        path.push(0)
         let d = bzsys.Dir.open(bzsys.At.here(), path) catch { std.os.Errno { .. } => continue }
         while true {
             let used = d.read(mut buf) catch { std.os.Errno { .. } => 0 }

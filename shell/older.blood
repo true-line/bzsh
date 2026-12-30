@@ -869,7 +869,6 @@ priv struct FileTest {
 priv fn dir_files(mut sh: Shell, dir: [u8], kind: FileKind, look: FileTest) -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out: Vec<Vec<u8>> = []
     let path = base.tok.unmetafy(if dir.len() > 0 { dir } else { b"."[..] })
-    path.push(0)
     let hidden = at_or_0(look.name, 0) == '.' || sh.options.is_on(.GlobDots)
     let d = bzsys.Dir.open(bzsys.At.here(), path) catch { std.os.Errno { .. } => return out }
     let buf: Vec<u8> = Vec.filled(65536, 0)

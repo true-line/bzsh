@@ -2,123 +2,123 @@ namespace bzsys
 
 /// The raw file operations; `main` provides this. Shell code should call the functions below.
 pub extern service Files {
-    fn private_open(@ptr path: [u8], how: i32) -> i32 fails { std.os.Errno } = "bzsys_private_open";
-    fn stat(@ptr path: [u8], follow: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_stat";
-    fn fstat(fd: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_fstat";
-    fn give_owner(fd: i32, uid: i64, gid: i64, mode: i64) -> i32 fails { std.os.Errno } = "bzsys_give_owner";
-    fn try_lock(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_try_lock";
-    fn seek(fd: i32, to: i64) -> i32 fails { std.os.Errno } = "bzsys_seek";
-    fn look_ahead(fd: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_look_ahead";
-    fn skip(fd: i32, n: i64) -> i32 fails { std.os.Errno } = "bzsys_skip";
-    fn now() -> i64 = "bzsys_now";
-    fn nap(ms: i64) = "bzsys_nap";
-    fn cwd(mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_cwd";
-    fn real_path(@ptr path: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_real_path";
-    fn geteuid() -> u32 = "geteuid";
-    fn symlink(@ptr target: [u8], @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlink";
-    fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink";
-    fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename";
+    priv fn private_open(@ptr path: [u8], how: i32) -> i32 fails { std.os.Errno } = "bzsys_private_open";
+    priv fn stat(@ptr path: [u8], follow: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_stat";
+    priv fn fstat(fd: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_fstat";
+    priv fn give_owner(fd: i32, uid: i64, gid: i64, mode: i64) -> i32 fails { std.os.Errno } = "bzsys_give_owner";
+    priv fn try_lock(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_try_lock";
+    priv fn seek(fd: i32, to: i64) -> i32 fails { std.os.Errno } = "bzsys_seek";
+    priv fn look_ahead(fd: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_look_ahead";
+    priv fn skip(fd: i32, n: i64) -> i32 fails { std.os.Errno } = "bzsys_skip";
+    priv fn now() -> i64 = "bzsys_now";
+    priv fn nap(ms: i64) = "bzsys_nap";
+    priv fn cwd(mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_cwd";
+    priv fn real_path(@ptr path: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_real_path";
+    priv fn geteuid() -> u32 = "geteuid";
+    priv fn symlink(@ptr target: [u8], @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlink";
+    priv fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink";
+    priv fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename";
 
     // For the loadable modules; see modules.blood.
-    fn set_zone(@ptr zone: [u8], set: i32) -> i32 fails { std.os.Errno } = "bzsys_set_zone";
-    fn set_time_locale(@ptr name: [u8]) -> i32 fails { std.os.Errno } = "bzsys_set_time_locale";
-    fn time_fields(seconds: i64, gmt: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_time_fields";
-    fn time_text_in(seconds: i64, gmt: i32, @ptr format: [u8], mut buf: [u8]) -> i64 = "bzsys_time_text_in";
-    fn parse_time(@ptr text: [u8], @ptr format: [u8], mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_parse_time";
-    fn time_now(steady: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_time_now";
-    fn sleep_us(us: i64) -> i32 fails { std.os.Errno } = "bzsys_sleep_us";
-    fn stat_full(@ptr path: [u8], fd: i32, follow: i32, mut out: [u64]) -> i32 fails { std.os.Errno } = "bzsys_stat_full";
-    fn read_link(@ptr path: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_read_link";
-    fn id_name(id: u32, group: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_id_name";
-    fn groups(mut out: [u32]) -> i64 fails { std.os.Errno } = "bzsys_groups";
-    fn users_start() = "bzsys_users_start";
-    fn users_next(mut out: [u8]) -> i64 = "bzsys_users_next";
-    fn users_end() = "bzsys_users_end";
-    fn login_name(mut out: [u8]) -> i64 = "bzsys_login_name";
-    fn ppid() -> i32 = "bzsys_ppid";
-    fn id(which: i32) -> i64 = "bzsys_id";
-    fn set_id(which: i32, id: i64) -> i32 fails { std.os.Errno } = "bzsys_set_id";
-    fn become_user(@ptr name: [u8]) -> i32 = "bzsys_become_user";
-    fn seed_random(seed: i64, fresh: i32) = "bzsys_seed_random";
-    fn next_random() -> i64 = "bzsys_next_random";
-    fn fact(which: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_fact";
-    fn tty_idle() -> i64 = "bzsys_tty_idle";
-    fn sys_open(@ptr path: [u8], bits: i32, mode: i32) -> i32 fails { std.os.Errno } = "bzsys_sys_open";
-    fn seek_to(fd: i32, to: i64, whence: i32) -> i64 fails { std.os.Errno } = "bzsys_seek_to";
-    fn close_on_exec(fd: i32, on: i32) -> i32 fails { std.os.Errno } = "bzsys_close_on_exec";
-    fn lock_file(fd: i32, shared: i32, wait: i32) -> i32 fails { std.os.Errno } = "bzsys_lock_file";
-    fn error_name(code: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_error_name";
-    fn error_count() -> i32 = "bzsys_error_count";
-    fn math(which: i32, a: f64, b: f64, n: i64) -> f64 = "bzsys_math";
-    fn ilogb(a: f64) -> i64 = "bzsys_ilogb";
-    fn signgam() -> i64 = "bzsys_signgam";
-    fn rand48(mut seed: [i64]) -> f64 = "bzsys_rand48";
-    fn has_noatime() -> i32 = "bzsys_has_noatime";
-    fn fresh_seed(mut seed: [i64]) = "bzsys_fresh_seed";
-    fn limit_count() -> i32 = "bzsys_limit_count";
-    fn limit_kind(which: i32) -> i32 = "bzsys_limit_kind";
-    fn limit_get(which: i32, wanted: i32, mut out: [u64]) -> i32 fails { std.os.Errno } = "bzsys_limit_get";
-    fn limit_want(which: i32, soft: u64, hard: u64) = "bzsys_limit_want";
-    fn limit_set(which: i32, soft: u64, hard: u64) -> i32 fails { std.os.Errno } = "bzsys_limit_set";
-    fn logins_changed() -> i64 fails { std.os.Errno } = "bzsys_logins_changed";
-    fn logins(mut out: [u8]) -> i64 = "bzsys_logins";
-    fn logout_time(@ptr name: [u8], @ptr line: [u8], at: i64, since: i64) -> i64 = "bzsys_logout_time";
-    fn pcre_version() -> i32 = "bzsys_pcre_version";
-    fn pcre_ready(slot: i32) -> i32 = "bzsys_pcre_ready";
-    fn pcre_compile(slot: i32, @ptr re: [u8], how: i32, mut msg: [u8]) -> i32 = "bzsys_pcre_compile";
-    fn pcre_match(slot: i32, text: [u8], start: i64, mut out: [i64]) -> i64 = "bzsys_pcre_match";
-    fn pty_open(mut name: [u8]) -> i32 fails { std.os.Errno } = "bzsys_pty_open";
-    fn pty_enter(@ptr name: [u8], rows: i32, cols: i32, echo: i32) -> i32 fails { std.os.Errno } = "bzsys_pty_enter";
-    fn no_wait(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_no_wait";
-    fn attr_get(@ptr path: [u8], @ptr name: [u8], itself: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_attr_get";
-    fn attr_list(@ptr path: [u8], itself: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_attr_list";
-    fn attr_set(@ptr path: [u8], @ptr name: [u8], itself: i32, value: [u8]) -> i32 fails { std.os.Errno } = "bzsys_attr_set";
-    fn attr_drop(@ptr path: [u8], @ptr name: [u8], itself: i32) -> i32 fails { std.os.Errno } = "bzsys_attr_drop";
-    fn socket(local: i32) -> i32 fails { std.os.Errno } = "bzsys_socket";
-    fn bind_unix(fd: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_bind_unix";
-    fn bind_inet(fd: i32, addr: i64, port: i32) -> i32 fails { std.os.Errno } = "bzsys_bind_inet";
-    fn listen(fd: i32, most: i32) -> i32 fails { std.os.Errno } = "listen";
-    fn connect_unix(fd: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_connect_unix";
-    fn connect_inet(fd: i32, addr: i64, port: i32) -> i32 fails { std.os.Errno } = "bzsys_connect_inet";
-    fn connect_end(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_connect_end";
-    fn accept(fd: i32, mut from: [i64], mut path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_accept";
-    fn service_port(@ptr name: [u8]) -> i32 = "bzsys_service_port";
-    fn host_addresses(@ptr name: [u8], mut out: [i64]) -> i64 = "bzsys_host_addresses";
-    fn host_name_of(addr: i64, mut out: [u8]) = "bzsys_host_name_of";
+    priv fn set_zone(@ptr zone: [u8], set: i32) -> i32 fails { std.os.Errno } = "bzsys_set_zone";
+    priv fn set_time_locale(@ptr name: [u8]) -> i32 fails { std.os.Errno } = "bzsys_set_time_locale";
+    priv fn time_fields(seconds: i64, gmt: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_time_fields";
+    priv fn time_text_in(seconds: i64, gmt: i32, @ptr format: [u8], mut buf: [u8]) -> i64 = "bzsys_time_text_in";
+    priv fn parse_time(@ptr text: [u8], @ptr format: [u8], mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_parse_time";
+    priv fn time_now(steady: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_time_now";
+    priv fn sleep_us(us: i64) -> i32 fails { std.os.Errno } = "bzsys_sleep_us";
+    priv fn stat_full(@ptr path: [u8], fd: i32, follow: i32, mut out: [u64]) -> i32 fails { std.os.Errno } = "bzsys_stat_full";
+    priv fn read_link(@ptr path: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_read_link";
+    priv fn id_name(id: u32, group: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_id_name";
+    priv fn groups(mut out: [u32]) -> i64 fails { std.os.Errno } = "bzsys_groups";
+    priv fn users_start() = "bzsys_users_start";
+    priv fn users_next(mut out: [u8]) -> i64 = "bzsys_users_next";
+    priv fn users_end() = "bzsys_users_end";
+    priv fn login_name(mut out: [u8]) -> i64 = "bzsys_login_name";
+    priv fn ppid() -> i32 = "bzsys_ppid";
+    priv fn id(which: i32) -> i64 = "bzsys_id";
+    priv fn set_id(which: i32, id: i64) -> i32 fails { std.os.Errno } = "bzsys_set_id";
+    priv fn become_user(@ptr name: [u8]) -> i32 = "bzsys_become_user";
+    priv fn seed_random(seed: i64, fresh: i32) = "bzsys_seed_random";
+    priv fn next_random() -> i64 = "bzsys_next_random";
+    priv fn fact(which: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_fact";
+    priv fn tty_idle() -> i64 = "bzsys_tty_idle";
+    priv fn sys_open(@ptr path: [u8], bits: i32, mode: i32) -> i32 fails { std.os.Errno } = "bzsys_sys_open";
+    priv fn seek_to(fd: i32, to: i64, whence: i32) -> i64 fails { std.os.Errno } = "bzsys_seek_to";
+    priv fn close_on_exec(fd: i32, on: i32) -> i32 fails { std.os.Errno } = "bzsys_close_on_exec";
+    priv fn lock_file(fd: i32, shared: i32, wait: i32) -> i32 fails { std.os.Errno } = "bzsys_lock_file";
+    priv fn error_name(code: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_error_name";
+    priv fn error_count() -> i32 = "bzsys_error_count";
+    priv fn math(which: i32, a: f64, b: f64, n: i64) -> f64 = "bzsys_math";
+    priv fn ilogb(a: f64) -> i64 = "bzsys_ilogb";
+    priv fn signgam() -> i64 = "bzsys_signgam";
+    priv fn rand48(mut seed: [i64]) -> f64 = "bzsys_rand48";
+    priv fn has_noatime() -> i32 = "bzsys_has_noatime";
+    priv fn fresh_seed(mut seed: [i64]) = "bzsys_fresh_seed";
+    priv fn limit_count() -> i32 = "bzsys_limit_count";
+    priv fn limit_kind(which: i32) -> i32 = "bzsys_limit_kind";
+    priv fn limit_get(which: i32, wanted: i32, mut out: [u64]) -> i32 fails { std.os.Errno } = "bzsys_limit_get";
+    priv fn limit_want(which: i32, soft: u64, hard: u64) = "bzsys_limit_want";
+    priv fn limit_set(which: i32, soft: u64, hard: u64) -> i32 fails { std.os.Errno } = "bzsys_limit_set";
+    priv fn logins_changed() -> i64 fails { std.os.Errno } = "bzsys_logins_changed";
+    priv fn logins(mut out: [u8]) -> i64 = "bzsys_logins";
+    priv fn logout_time(@ptr name: [u8], @ptr line: [u8], at: i64, since: i64) -> i64 = "bzsys_logout_time";
+    priv fn pcre_version() -> i32 = "bzsys_pcre_version";
+    priv fn pcre_ready(slot: i32) -> i32 = "bzsys_pcre_ready";
+    priv fn pcre_compile(slot: i32, @ptr re: [u8], how: i32, mut msg: [u8]) -> i32 = "bzsys_pcre_compile";
+    priv fn pcre_match(slot: i32, text: [u8], start: i64, mut out: [i64]) -> i64 = "bzsys_pcre_match";
+    priv fn pty_open(mut name: [u8]) -> i32 fails { std.os.Errno } = "bzsys_pty_open";
+    priv fn pty_enter(@ptr name: [u8], rows: i32, cols: i32, echo: i32) -> i32 fails { std.os.Errno } = "bzsys_pty_enter";
+    priv fn no_wait(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_no_wait";
+    priv fn attr_get(@ptr path: [u8], @ptr name: [u8], itself: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_attr_get";
+    priv fn attr_list(@ptr path: [u8], itself: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_attr_list";
+    priv fn attr_set(@ptr path: [u8], @ptr name: [u8], itself: i32, value: [u8]) -> i32 fails { std.os.Errno } = "bzsys_attr_set";
+    priv fn attr_drop(@ptr path: [u8], @ptr name: [u8], itself: i32) -> i32 fails { std.os.Errno } = "bzsys_attr_drop";
+    priv fn socket(local: i32) -> i32 fails { std.os.Errno } = "bzsys_socket";
+    priv fn bind_unix(fd: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_bind_unix";
+    priv fn bind_inet(fd: i32, addr: i64, port: i32) -> i32 fails { std.os.Errno } = "bzsys_bind_inet";
+    priv fn listen(fd: i32, most: i32) -> i32 fails { std.os.Errno } = "listen";
+    priv fn connect_unix(fd: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_connect_unix";
+    priv fn connect_inet(fd: i32, addr: i64, port: i32) -> i32 fails { std.os.Errno } = "bzsys_connect_inet";
+    priv fn connect_end(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_connect_end";
+    priv fn accept(fd: i32, mut from: [i64], mut path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_accept";
+    priv fn service_port(@ptr name: [u8]) -> i32 = "bzsys_service_port";
+    priv fn host_addresses(@ptr name: [u8], mut out: [i64]) -> i64 = "bzsys_host_addresses";
+    priv fn host_name_of(addr: i64, mut out: [u8]) = "bzsys_host_name_of";
     // See ftp.blood.
-    fn ftp_hosts(@ptr name: [u8], six: i32, mut out: [u8], mut real: [u8]) -> i64 = "bzsys_ftp_hosts";
-    fn ftp_dial(@ptr addr: [u8], port: i32) -> i32 fails { std.os.Errno } = "bzsys_ftp_dial";
-    fn ftp_dialed(fd: i32, ms: i64) -> i32 fails { std.os.Errno } = "bzsys_ftp_dialed";
-    fn ftp_end(fd: i32, other: i32, mut out: [u8]) -> i32 fails { std.os.Errno } = "bzsys_ftp_end";
-    fn ftp_serve(control: i32, mut step: [i64]) -> i32 fails { std.os.Errno } = "bzsys_ftp_serve";
-    fn ftp_accept(fd: i32, control: i32) -> i32 fails { std.os.Errno } = "bzsys_ftp_accept";
-    fn ftp_tune(fd: i32, data: i32) = "bzsys_ftp_tune";
-    fn ftp_send(fd: i32, bytes: [u8], ms: i64, urgent: i32) -> i64 fails { std.os.Errno } = "bzsys_ftp_send";
-    fn ftp_line(fd: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_ftp_line";
+    priv fn ftp_hosts(@ptr name: [u8], six: i32, mut out: [u8], mut real: [u8]) -> i64 = "bzsys_ftp_hosts";
+    priv fn ftp_dial(@ptr addr: [u8], port: i32) -> i32 fails { std.os.Errno } = "bzsys_ftp_dial";
+    priv fn ftp_dialed(fd: i32, ms: i64) -> i32 fails { std.os.Errno } = "bzsys_ftp_dialed";
+    priv fn ftp_end(fd: i32, other: i32, mut out: [u8]) -> i32 fails { std.os.Errno } = "bzsys_ftp_end";
+    priv fn ftp_serve(control: i32, mut step: [i64]) -> i32 fails { std.os.Errno } = "bzsys_ftp_serve";
+    priv fn ftp_accept(fd: i32, control: i32) -> i32 fails { std.os.Errno } = "bzsys_ftp_accept";
+    priv fn ftp_tune(fd: i32, data: i32) = "bzsys_ftp_tune";
+    priv fn ftp_send(fd: i32, bytes: [u8], ms: i64, urgent: i32) -> i64 fails { std.os.Errno } = "bzsys_ftp_send";
+    priv fn ftp_line(fd: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_ftp_line";
     // See curses.blood.
-    fn curses_open() -> i32 = "bzsys_curses_open";
-    fn curses_env(@ptr name: [u8], @ptr value: [u8], set: i32) = "bzsys_curses_env";
-    fn curses_start(mut colors: [i64]) -> i64 = "bzsys_curses_start";
-    fn curses_do(task: i32, window: i64, a: i32, b: i32, c: i32, d: i32) -> i64 = "bzsys_curses_do";
-    fn curses_add(window: i64, text: [u8], one: i32) -> i32 = "bzsys_curses_add";
-    fn curses_key(window: i64, mut out: [u8], mut key: [i64]) -> i64 = "bzsys_curses_key";
-    fn curses_mouse(mut out: [i64]) -> i32 = "bzsys_curses_mouse";
-    fn curses_place(window: i64, mut out: [i64]) -> i32 = "bzsys_curses_place";
-    fn curses_look(window: i64, mut out: [u8], mut facts: [i64]) -> i64 = "bzsys_curses_look";
+    priv fn curses_open() -> i32 = "bzsys_curses_open";
+    priv fn curses_env(@ptr name: [u8], @ptr value: [u8], set: i32) = "bzsys_curses_env";
+    priv fn curses_start(mut colors: [i64]) -> i64 = "bzsys_curses_start";
+    priv fn curses_do(task: i32, window: i64, a: i32, b: i32, c: i32, d: i32) -> i64 = "bzsys_curses_do";
+    priv fn curses_add(window: i64, text: [u8], one: i32) -> i32 = "bzsys_curses_add";
+    priv fn curses_key(window: i64, mut out: [u8], mut key: [i64]) -> i64 = "bzsys_curses_key";
+    priv fn curses_mouse(mut out: [i64]) -> i32 = "bzsys_curses_mouse";
+    priv fn curses_place(window: i64, mut out: [i64]) -> i32 = "bzsys_curses_place";
+    priv fn curses_look(window: i64, mut out: [u8], mut facts: [i64]) -> i64 = "bzsys_curses_look";
     // See fileops.blood.
-    fn enter_real(at: i32, @ptr path: [u8], strict: i32) -> i32 fails { std.os.Errno } = "bzsys_enter_real";
-    fn remove_at(at: i32, @ptr path: [u8], dir: i32) -> i32 fails { std.os.Errno } = "bzsys_remove_at";
-    fn chmod_at(at: i32, @ptr path: [u8], mode: i64, follow: i32) -> i32 fails { std.os.Errno } = "bzsys_chmod_at";
-    fn chown_at(at: i32, @ptr path: [u8], uid: i64, gid: i64, follow: i32) -> i32 fails { std.os.Errno } = "bzsys_chown_at";
-    fn may_write_at(at: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_may_write_at";
-    fn make_dir(@ptr path: [u8], mode: i64) -> i32 fails { std.os.Errno } = "bzsys_make_dir";
-    fn link_or_move(what: i32, @ptr old: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "bzsys_link_or_move";
-    fn sync() = "bzsys_sync";
-    fn main_group(uid: i64) -> i64 = "bzsys_main_group";
-    fn open_regular(@ptr path: [u8], write: i32, mut size: [i64]) -> i32 fails { std.os.Errno } = "bzsys_open_regular";
-    fn cut_file(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "bzsys_cut_file";
-    fn language_fact(which: i32, @ptr names: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_language_fact";
-    fn wait_many(mut items: [i64], ms: i64) -> i32 fails { std.os.Errno } = "bzsys_wait_many";
+    priv fn enter_real(at: i32, @ptr path: [u8], strict: i32) -> i32 fails { std.os.Errno } = "bzsys_enter_real";
+    priv fn remove_at(at: i32, @ptr path: [u8], dir: i32) -> i32 fails { std.os.Errno } = "bzsys_remove_at";
+    priv fn chmod_at(at: i32, @ptr path: [u8], mode: i64, follow: i32) -> i32 fails { std.os.Errno } = "bzsys_chmod_at";
+    priv fn chown_at(at: i32, @ptr path: [u8], uid: i64, gid: i64, follow: i32) -> i32 fails { std.os.Errno } = "bzsys_chown_at";
+    priv fn may_write_at(at: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_may_write_at";
+    priv fn make_dir(@ptr path: [u8], mode: i64) -> i32 fails { std.os.Errno } = "bzsys_make_dir";
+    priv fn link_or_move(what: i32, @ptr old: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "bzsys_link_or_move";
+    priv fn sync() = "bzsys_sync";
+    priv fn main_group(uid: i64) -> i64 = "bzsys_main_group";
+    priv fn open_regular(@ptr path: [u8], write: i32, mut size: [i64]) -> i32 fails { std.os.Errno } = "bzsys_open_regular";
+    priv fn cut_file(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "bzsys_cut_file";
+    priv fn language_fact(which: i32, @ptr names: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_language_fact";
+    priv fn wait_many(mut items: [i64], ms: i64) -> i32 fails { std.os.Errno } = "bzsys_wait_many";
 }
 
 /// In the order `bzsys_private_open` in `files.c` numbers them.
@@ -132,13 +132,12 @@ pub enum PrivateOpen {
     Fresh,
 }
 
-/// A path as C takes it. Fails on a NUL inside.
+/// A path as C takes it. Fails on a NUL inside. Every function that takes a path calls this, so callers
+/// never add the NUL.
 priv fn c_bytes(path: [u8]) -> Vec<u8> fails { std.os.Errno } {
+    if std.bytes.find_byte(path, 0, path.len(), 0) < path.len() { fail std.os.Errno { code: std.os.EINVAL } }
     let out = Vec.with_capacity<u8>(path.len() + 1)
-    for c in path {
-        if c == 0 { fail std.os.Errno { code: std.os.EINVAL } }
-        out.push(c)
-    }
+    out.push_bytes(path)
     out.push(0)
     out
 }
