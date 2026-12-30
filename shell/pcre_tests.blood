@@ -1,0 +1,17 @@
+// Every expected value here is what zsh 5.9 prints for the script.
+namespace shell
+
+test "conditions of zsh/regex" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("[[ a -regex-match a ]]")? == "zsh:1: unknown condition: -regex-match\n=2"
+        assert output("[[ abc =~ 'b(c)(x)?' ]]; print $$? $$MATCH $$#match $$mbegin; zmodload | grep regex; [[ xabx -regex-match 'a(b)' ]]; print $$? $$MATCH $$match")? ==
+            "0 bc 2 3 -1\nzsh/regex\n0 ab b\n=0"
+    }
+}
+
+test "zsh/pcre" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("zmodload zsh/pcre; pcre_match a; pcre_compile 'b(c)?(d)?'; pcre_match -b abd; print $$? $$MATCH $$#match $$ZPCRE_OP; pcre_match -n x a; setopt rematchpcre; [[ xay =~ 'a(b)?(\\w)' ]]; print $$? $$MATCH $$mbegin / $$mend")? ==
+            "zsh:pcre_match:1: no pattern has been compiled\n0 bd 2 1 3\nzsh:pcre_match:1: integer expected: x\n0 ay 1 3 / 0 3\n=0"
+    }
+}

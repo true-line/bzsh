@@ -1,0 +1,64 @@
+// Ported from zsh 5.9 `Src/Modules/pcre.c`. See LICENSE-zsh.
+namespace shell
+
+priv fn warn_of_nul(mut sh: Shell, name: Option<Vec<u8>>, re: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if std.bytes.find_byte(re, 0, re.len(), 0) < re.len() { cond_warn(mut sh, name, "embedded NULs in PCRE pattern terminate pattern") }
+}
+
+/// `text` is real bytes, and `re` metafied. (C: `cond_pcre_match`)
+priv fn match_perl(mut sh: Shell, text: [u8], re: [u8]) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let real = base.tok.unmetafy(re)
+    warn_of_nul(mut sh, .None, real)
+    let any_case = sh.options.is_on(.RematchPcre) && !sh.options.is_on(.CaseMatch)
+    if bzsys.compile_pcre(.Passing, real, .{ any_case, utf8: sh.utf8() }) is .Some(why) {
+        sh.warn(about("failed to compile regexp /", re, "/: ", why, ""))
+        return 1
+    }
+    match bzsys.match_pcre(.Passing, text, 0) {
+        .Ok(places) => {
+            // Unlike with `-regex-match`, a group that took no part is an empty one at the start.
+            let first: i64 = if sh.options.is_on(.KshArrays) { 0 } else { 1 }
+            set_regex_match(mut sh, text, places, (first, first - 1))
+            0
+        },
+        .Err(code) => { if code != -1 { sh.warn("pcre_exec() error [$code]") }; 1 },
+    }
+}
+
+priv fn run_pcre_compile(mut sh: Shell, name: [u8], flags: format.Flags, re: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let real = base.tok.unmetafy(re)
+    warn_of_nul(mut sh, .Some(name.to_vec()), real)
+    let rules = bzsys.PcreRules {
+        anchored: flags.has('a'), any_case: flags.has('i'), multiline: flags.has('m'),
+        extended: flags.has('x'), dot_all: flags.has('s'), utf8: sh.utf8(),
+    }
+    sh.status = 0
+    if bzsys.compile_pcre(.Kept, real, rules) is .Some(why) { sh.warn_from(name, joined("error in regex: ", why)); sh.status = 1 }
+}
+
+priv fn run_pcre_match(mut sh: Shell, name: [u8], flags: format.Flags, subject: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    if !bzsys.pcre_ready(.Kept) { sh.warn_from(name, "no pattern has been compiled"); return }
+    let start: i64 = 0
+    if flags.value('n') is .Some(v) {
+        let (n, used) = int_prefix(v)
+        if used < v.len() || n < 0 { sh.warn_from(name, joined("integer expected: ", v)); return }
+        start = n
+    }
+    let text = base.tok.unmetafy(subject)
+    if start > 0 && start.to_u64() >= text.len() { return }
+    match bzsys.match_pcre(.Kept, text, start) {
+        .Ok(places) => {
+            let words: Vec<Vec<u8>> = [match p { .Some(q) => base.tok.metafy(text[q.from..q.to]), .None => [] } for p in places]
+            sh.status = 0
+            if flags.has('b') && places[0] is .Some(all) {
+                let from = all.from
+                let to = all.to
+                set_named(mut sh, b"ZPCRE_OP", .Text { text: std.bytes.of_str("$from $to") })
+            }
+            set_named(mut sh, flags.value('v') ?? b"MATCH".to_vec(), .Text { text: words[0].clone() })
+            set_named(mut sh, flags.value('a') ?? b"match".to_vec(), .Items { items: [w.clone() for w in words[1..]] })
+        },
+        .Err(code) => { if code != -1 { sh.warn_from(name, "error in pcre_exec [$code]") } },
+    }
+}

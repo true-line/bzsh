@@ -3,7 +3,7 @@
 namespace shell
 
 /// The modules there are, with their features in zsh's order. `zsh/main` has none that can change.
-priv const MODULES: [(str, str); 17] = [
+priv const MODULES: [(str, str); 19] = [
     ("zsh/main", ""),
     ("zsh/complete", "b:compadd b:compset c:after c:between c:prefix c:suffix"),
     ("zsh/datetime", "b:strftime p:EPOCHSECONDS p:EPOCHREALTIME p:epochtime"),
@@ -12,6 +12,8 @@ priv const MODULES: [(str, str); 17] = [
     ("zsh/mapfile", "p:mapfile"),
     ("zsh/mathfunc", "f:abs f:acos f:acosh f:asin f:asinh f:atan f:atanh f:cbrt f:ceil f:copysign f:cos f:cosh f:erf f:erfc f:exp f:expm1 f:fabs f:float f:floor f:fmod f:gamma f:hypot f:ilogb f:int f:j0 f:j1 f:jn f:ldexp f:lgamma f:log f:log10 f:log1p f:log2 f:logb f:nextafter f:rand48 f:rint f:scalb f:signgam f:sin f:sinh f:sqrt f:tan f:tanh f:y0 f:y1 f:yn"),
     ("zsh/parameter", PARAMETER_FEATURES),
+    ("zsh/pcre", "b:pcre_compile b:pcre_match b:pcre_study C:pcre-match"),
+    ("zsh/regex", "C:regex-match"),
     ("zsh/rlimits", "b:limit b:ulimit b:unlimit"),
     ("zsh/sched", "b:sched p:zsh_scheduled_events"),
     ("zsh/stat", "b:stat b:zstat"),
@@ -208,7 +210,7 @@ priv fn load(mut sh: Shell, name: [u8], wishes: Option<Vec<Wish>>, silent: bool)
         sh.modules.change(real) { m => { m.busy = false } }
         if !ok { return 1 }
     }
-    if features_of(real) is .None {
+    if features_of(real) is .None || (real == b"zsh/pcre" && !bzsys.has_pcre()) {
         if !silent { sh.warn(joined("failed to load module: ", real)) }
         return 1
     }
