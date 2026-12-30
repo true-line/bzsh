@@ -104,7 +104,7 @@ priv fn Lexer.or_set(mut lx: Lexer, src: [u8], one: Token, set: Token) -> Token 
 }
 
 /// `End` also stands for a character that no expression can hold; `at` is then left on it.
-priv fn next_token<S: Shell>(mut lx: Lexer, mut sh: S, src: [u8]) -> Token fails { Error } {
+priv fn next_token<S: Shell + ?Discard>(mut lx: Lexer, mut sh: S, src: [u8]) -> Token fails { Error } {
     loop {
         if lx.at >= src.len() { return .End }
         let c = src[lx.at]
@@ -192,7 +192,7 @@ priv fn next_token<S: Shell>(mut lx: Lexer, mut sh: S, src: [u8]) -> Token fails
 }
 
 /// `[16]ff`
-priv fn Lexer.old_base<S: Shell>(mut lx: Lexer, mut sh: S, src: [u8]) -> Number fails { Error } {
+priv fn Lexer.old_base<S: Shell + ?Discard>(mut lx: Lexer, mut sh: S, src: [u8]) -> Number fails { Error } {
     let n = lx.digits(src, 10, false, false)?.to_i32()
     if !lx.take(src, ']') || !is_digit(peek(src, lx.at)) {
         fail Error { message: b"bad base syntax" }
@@ -202,7 +202,7 @@ priv fn Lexer.old_base<S: Shell>(mut lx: Lexer, mut sh: S, src: [u8]) -> Number 
 }
 
 /// `[#16]`, `[##16]`, `[#_3]` or `[#16_3]`, with `at` after the `[`.
-priv fn Lexer.output_format<S: Shell>(mut lx: Lexer, mut sh: S, src: [u8]) fails { Error } {
+priv fn Lexer.output_format<S: Shell + ?Discard>(mut lx: Lexer, mut sh: S, src: [u8]) fails { Error } {
     let bad = !lx.take(src, '#')
     let bare = !bad && lx.take(src, '#')
     let radix: Option<i32> = .None
@@ -231,14 +231,14 @@ priv fn bad_base(radix: i32) -> Error {
     Error { message: std.bytes.of_str("invalid base (must be 2 to 36 inclusive): $radix") }
 }
 
-priv fn set_base<S: Shell>(mut sh: S, radix: i32) {
+priv fn set_base<S: Shell + ?Discard>(mut sh: S, radix: i32) {
     let st = sh.state()
     st.base = radix
     sh.set_state(st)
 }
 
 /// A name, a function call, or anything that starts with `#`.
-priv fn Lexer.word<S: Shell>(mut lx: Lexer, mut sh: S, src: [u8]) -> Token fails { Error } {
+priv fn Lexer.word<S: Shell + ?Discard>(mut lx: Lexer, mut sh: S, src: [u8]) -> Token fails { Error } {
     let hash = lx.take(src, '#')
     if hash && (peek(src, lx.at) == '\\' || peek(src, lx.at) == '#') {
         lx.at += 1
@@ -307,7 +307,7 @@ priv fn name_end(s: [u8], from: u64, o: base.Options) -> u64 {
 }
 
 /// A number that starts with a digit or a point.
-priv fn Lexer.constant<S: Shell>(mut lx: Lexer, mut sh: S, src: [u8]) -> Number fails { Error } {
+priv fn Lexer.constant<S: Shell + ?Discard>(mut lx: Lexer, mut sh: S, src: [u8]) -> Number fails { Error } {
     let force = sh.options().is_on(.ForceFloat)
     let i = lx.at
     if peek(src, i) == '0' {

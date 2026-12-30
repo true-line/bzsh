@@ -157,7 +157,7 @@ priv struct Outcome {
 }
 
 /// One evaluation, inside another or not. (C: `mathevall`)
-priv fn run<P: std.Storable, S: Shell + std.Storable>(
+priv fn run<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     mut sh: S, src: [u8], extent: Extent,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) -> Outcome fails { Error, E } {
@@ -170,7 +170,7 @@ priv fn run<P: std.Storable, S: Shell + std.Storable>(
     r
 }
 
-priv fn finish<S: Shell>(mut sh: S, before: State, last: Number) {
+priv fn finish<S: Shell + ?Discard>(mut sh: S, before: State, last: Number) {
     let st = sh.state()
     st.level = before.level
     st.depth = before.depth
@@ -181,7 +181,7 @@ priv fn finish<S: Shell>(mut sh: S, before: State, last: Number) {
 
 priv fn too_deep(src: [u8]) -> Error { error_with(b"math recursion limit exceeded: ", src) }
 
-priv fn whole_run<P: std.Storable, S: Shell + std.Storable>(
+priv fn whole_run<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     mut sh: S, src: [u8], extent: Extent, depth: u32,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) -> Outcome fails { Error, E } {
@@ -210,7 +210,7 @@ priv fn Eval.order<P>(e: Eval<P>, t: Token) -> u8 {
 }
 
 /// Reads the next token and checks that it may stand here.
-priv fn Eval.advance<P: std.Storable, S: Shell + std.Storable>(
+priv fn Eval.advance<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     mut e: Eval<P>, mut sh: S, src: [u8],
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) fails { Error, E } {
@@ -219,7 +219,7 @@ priv fn Eval.advance<P: std.Storable, S: Shell + std.Storable>(
     e.place_token(src, from)?
 }
 
-priv fn Eval.read_token<P: std.Storable, S: Shell + std.Storable>(
+priv fn Eval.read_token<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     mut e: Eval<P>, mut sh: S, src: [u8],
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) fails { Error, E } {
@@ -262,7 +262,7 @@ priv fn misplaced(src: [u8], from: u64, operand: bool) -> Error {
 }
 
 /// Reads and computes until an operator that binds more loosely than `limit`. (C: `mathparse`)
-priv fn Eval.parse<P: std.Storable, S: Shell + std.Storable>(
+priv fn Eval.parse<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     mut e: Eval<P>, mut sh: S, src: [u8], limit: u8,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) fails { Error, E } {
@@ -278,7 +278,7 @@ priv fn Eval.parse<P: std.Storable, S: Shell + std.Storable>(
     e.depth -= 1
 }
 
-priv fn Eval.climb<P: std.Storable, S: Shell + std.Storable>(
+priv fn Eval.climb<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     mut e: Eval<P>, mut sh: S, src: [u8], limit: u8,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) fails { Error, E } {
@@ -331,7 +331,7 @@ priv fn Eval.climb<P: std.Storable, S: Shell + std.Storable>(
 }
 
 /// `?` and `:`, with the condition on the stack.
-priv fn Eval.choose<P: std.Storable, S: Shell + std.Storable>(
+priv fn Eval.choose<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     mut e: Eval<P>, mut sh: S, src: [u8],
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) fails { Error, E } {
@@ -363,14 +363,14 @@ priv fn Eval.pop<P>(mut e: Eval<P>) -> Slot<P> fails { Error } {
 }
 
 /// Lets an evaluation that the shell starts know how deep this one is.
-priv fn Eval.lend<P: std.Storable, S: Shell + std.Storable>(e: Eval<P>, mut sh: S) {
+priv fn Eval.lend<P: std.Storable, S: Shell + std.Storable + ?Discard>(e: Eval<P>, mut sh: S) {
     let st = sh.state()
     st.depth = e.depth
     sh.set_state(st)
 }
 
 /// Makes sure that the value of slot `i` has been read. (C: `getmathparam`)
-priv fn Eval.load<P: std.Storable, S: Shell + std.Storable>(
+priv fn Eval.load<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     mut e: Eval<P>, mut sh: S, src: [u8], i: u64,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) fails { Error, E } {
@@ -402,7 +402,7 @@ priv fn Eval.load<P: std.Storable, S: Shell + std.Storable>(
 priv fn confused() -> Error { Error { message: b"bad math expression: confused answer" } }
 
 /// `#name` (C: `getcvar`)
-priv fn Eval.char_of<P: std.Storable, S: Shell + std.Storable>(
+priv fn Eval.char_of<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     mut e: Eval<P>, mut sh: S, src: [u8], name: Span,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) -> i64 fails { Error, E } {
@@ -418,7 +418,7 @@ priv fn Eval.char_of<P: std.Storable, S: Shell + std.Storable>(
 }
 
 /// (C: `callmathfunc`)
-priv fn Eval.call<P: std.Storable, S: Shell + std.Storable>(
+priv fn Eval.call<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     mut e: Eval<P>, mut sh: S, src: [u8], span: Span,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) -> Number fails { Error, E } {
@@ -459,7 +459,7 @@ priv fn Eval.call<P: std.Storable, S: Shell + std.Storable>(
 }
 
 /// Assigns `n` to what `s` came from and returns the value of the assignment. (C: `setmathvar`)
-priv fn Eval.store<P: std.Storable, S: Shell + std.Storable>(
+priv fn Eval.store<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     mut e: Eval<P>, mut sh: S, src: [u8], move s: Slot<P>, n: Number,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) -> Number fails { Error, E } {
@@ -487,7 +487,7 @@ priv fn Eval.store<P: std.Storable, S: Shell + std.Storable>(
 }
 
 /// An operator with one operand. (C: the second half of `op`)
-priv fn Eval.one<P: std.Storable, S: Shell + std.Storable>(
+priv fn Eval.one<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     mut e: Eval<P>, mut sh: S, src: [u8], t: Token,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) fails { Error, E } {
@@ -520,7 +520,7 @@ priv fn Eval.one<P: std.Storable, S: Shell + std.Storable>(
 }
 
 /// An operator with two operands. (C: the first half of `op`)
-priv fn Eval.two<P: std.Storable, S: Shell + std.Storable>(
+priv fn Eval.two<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     mut e: Eval<P>, mut sh: S, src: [u8], t: Token,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) fails { Error, E } {

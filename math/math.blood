@@ -114,7 +114,7 @@ pub enum Answer<P> {
 /// except for quotes and dashes, which may stay. (C: `matheval`)
 ///
 /// `ask` gets the shell back while it runs and may have effects and failures of its own.
-pub fn eval<P: std.Storable, S: Shell + std.Storable>(
+pub fn eval<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     mut sh: S,
     text: [u8],
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
@@ -134,7 +134,7 @@ pub fn eval<P: std.Storable, S: Shell + std.Storable>(
 
 /// Evaluates up to a comma or whatever can't be part of an expression, such as `]`, for subscripts.
 /// Returns the value and where it stopped. (C: `mathevalarg`)
-pub fn eval_arg<P: std.Storable, S: Shell + std.Storable>(
+pub fn eval_arg<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     mut sh: S,
     text: [u8],
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,

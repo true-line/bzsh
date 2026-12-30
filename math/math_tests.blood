@@ -365,6 +365,38 @@ test "subscripts are evaluated once" {
     assert show(mut f, " newarray[unset] = 1 ") == "!newarray: assignment to invalid subscript range"
 }
 
+/// The real shell is linear too.
+priv linear struct Owner { fake: Fake }
+
+impl Shell for Owner {
+    fn options(sh: Self) -> view base.Options { sh.fake.options }
+    fn state(sh: Self) -> State { sh.fake.st }
+    fn set_state(mut sh: Self, s: State) { sh.fake.st = s }
+    fn pid(sh: Self) -> i64 { 1 }
+    fn status(sh: Self) -> i64 { 0 }
+    fn arg_count(sh: Self) -> i64 { 0 }
+}
+
+priv fn owner_sum(mut o: Owner) -> (Number, i64) fails { Error } {
+    let n = eval<Spot, Owner>(mut o, b"x = 2, x + sum(1, 2)", { mut o, move ask, name =>
+        answer(mut o.fake, move ask, name)?
+    })?
+    let (i, _) = eval_arg<Spot, Owner>(mut o, b"x + 1]", { mut o, move ask, name =>
+        answer(mut o.fake, move ask, name)?
+    })?
+    (n, i)
+}
+
+test "a shell that can't be dropped" {
+    let o = Owner { fake: fake() }
+    let r = try owner_sum(mut o)
+    let Owner { fake: _ } = move o
+    match r {
+        .Ok((n, i)) => assert number_text(n) == "5." && i == 3,
+        .Err(_) => assert false,
+    }
+}
+
 test "arguments for subscripts" {
     let f = fake()
     let (i, end) = calc_arg(mut f, b" 2 + 3 , 4]")?
