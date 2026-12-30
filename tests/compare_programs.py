@@ -102,7 +102,9 @@ def run(shell, zsh, start, before):
             os.write(fd, bytes([key]))
         read(20, b"<done>")
         type(b"exit\r", None, 0.5)
-        os.write(fd, b"exit\rexit\r")
+        # On macOS that fails once the last shell has ended.
+        try: os.write(fd, b"exit\rexit\r")
+        except OSError: pass
         read(1)
         try: return open(home + "/notes").read()
         except OSError: return "the program did not run\n"
