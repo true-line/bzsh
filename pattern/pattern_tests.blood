@@ -161,6 +161,10 @@ test "multibyte" {
     let greek = "Ἐν ἀρχῇ ἦν ὁ λόγος,"
     assert matches(greek, "[[:upper:]][[:lower:]][[:space:]][[:alpha:]]##[[:space:]]*[[:punct:]]", o)
     assert matches("ß", "[[:lower:]]", o) && matches("ϒ", "[[:upper:]]", o)
+    // As on macOS: a superscript is no digit, a no-break space is not blank, and a titlecase letter has no case.
+    assert !matches("²", "[[:alnum:]]", o) && !matches("\u{a0}", "[[:blank:]]", o) && matches("\u{a0}", "[[:space:]]", o)
+    assert matches("ǅ", "[[:alpha:]]", o) && !matches("ǅ", "[[:upper:][:lower:]]", o) && matches("\u{301}", "[[:WORD:]]", o)
+    assert matches("\u{ad}", "[[:cntrl:]]", o) && !matches("€", "[[:punct:]]", o) && matches("٣", "[[:alnum:]]", o)
 }
 
 test "parts of a file name" {
