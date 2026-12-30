@@ -34,7 +34,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 81] = [
+priv const TABLE: [(str, Builtin, Style); 85] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
