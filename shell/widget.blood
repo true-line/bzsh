@@ -305,6 +305,8 @@ priv fn run_on_line(mut sh: Shell, name: [u8], op: u8, flags: format.Flags, args
             }
         },
     }
+    // Ctrl-C while a widget waited for a key ends the function too.
+    if e.interrupted { sh.failed = true }
     let (counted, count) = (e.modifier.counted, e.modifier.count)
     sh.editor = .Some(move e)
     sh.desk = .Some(move d)

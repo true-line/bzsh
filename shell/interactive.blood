@@ -50,8 +50,10 @@ priv struct Desk {
 
 /// `signals` tells when a signal has come.
 fn Desk.new(tty: i32, signals: i32, utf8: bool) -> Desk {
+    let keys = term.Keys.new(tty, utf8)
+    keys.signals = signals
     Desk {
-        tty, keys: term.Keys.new(tty, utf8), signals, screen: screen.Screen.new(), size: bzsys.TtySize { rows: 24, cols: 80 },
+        tty, keys, signals, screen: screen.Screen.new(), size: bzsys.TtySize { rows: 24, cols: 80 },
         in_use: false, lost_mode: false, looks: [], expands_tabs: false, edits: Map.new(), left: "PS1", right: ["RPROMPT", "RPS1"], before: [],
         near: .None, next_event: .None, next_cursor: .None, inserted: [], inserted_at: 0, inserted_from: 0, took_back: false, vared: .None, own_prompts: .None, status: 0, prompting: 0, gone: false,
     }
@@ -397,8 +399,9 @@ priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, how: Typing) ->
     while turn == .Go {
         turn = e.step { x, q => answer_editor(mut sh, mut d, mut x, q) }
         if sh.exiting { turn = .Broken }
-        // An error message needs the line again below it, even if this was the last key.
-        if turn != .Go && d.screen.needs_prompt() { draw(mut sh, mut d, mut e, false) }
+        // An error message needs the line again below it, and another message above it, even if this was
+        // the last key. What `ignoreeof` says stays.
+        if turn != .Go && (d.screen.needs_prompt() || (d.screen.keep_below && turn != .Eof)) { draw(mut sh, mut d, mut e, false) }
         if turn == .Go && !e.input.has_pushed() { draw(mut sh, mut d, mut e, false) }
     }
     send(d, paste.1)
