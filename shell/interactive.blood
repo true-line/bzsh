@@ -721,7 +721,7 @@ priv fn complete_typed(mut sh: Shell, mut d: Desk, mut e: zle.Editor, c: zle.Com
     let request = Completing {
         tab: tab_of(c), text: t.text.clone(), cursor: t.cursor, before: d.before.clone(), vared: d.vared.clone(), function: function.clone(), args: args.to_vec(),
         count: e.modifier.count, is_plain_tab: e.input.keys == b"\t" && only_blanks_before(e), prefix_only: c == .ExpandOrCompletePrefix,
-        list_on_screen: d.screen.list_place != .None,
+        list_on_screen: d.screen.list_place != .None, widgets: e.widget_names(),
         in_editor: true, counted: e.modifier.counted,
     }
     let had_menu = sh.assist.system is .Some(s) && s.in_menu && s.current() is .Some(_)

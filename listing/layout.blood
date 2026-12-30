@@ -10,6 +10,9 @@ pub struct Page {
     pub utf8: bool = true
     /// `list_types`: mark files with their type.
     pub types: bool = true
+    /// `list_packed` and `list_rows_first`, for lines that `compctl -y` gives.
+    pub packed: bool = false
+    pub across: bool = false
 }
 
 /// Spaces between columns. `CM_SPACE` in C.
@@ -31,6 +34,9 @@ pub struct Shape {
     pub lines: u64 = 0
     /// Of each column, with the space after it.
     pub widths: Vec<u64> = []
+    /// What `compctl -y` shows instead of matches. `at` in `cells` is the place in here. Without cells,
+    /// these are whole lines.
+    pub instead: Vec<Vec<u8>> = []
 }
 
 pub struct Layout {
@@ -64,7 +70,24 @@ pub fn Layout.new(c: complete.Completion, list: complete.Matches, only: u8, all:
         let pack = true
         let (long, short): (i64, i64) = (1, columns)
         let has_file = false
-        if only == 0 {
+        if only == 0 && g.instead is .Some(own) {
+            pack = own.len() == 0 || page.packed
+            s.across = own.len() == 0 || page.across
+            s.instead = own.clone()
+            let whole = own.len() < 2
+            for t in own { whole = whole || plain_width(t, page.utf8).to_i64() >= columns || std.bytes.find_byte(t, 0, t.len(), '\n') < t.len() }
+            for at in 0..own.len() {
+                if whole {
+                    out.lines += whole_lines(own[at], page)
+                    continue
+                }
+                out.count += 1
+                let w = plain_width(own[at], page.utf8)
+                s.cells.push(Cell { at, width: w, modes: Modes {} })
+                long = std.num.max(long, w.to_i64())
+                short = std.num.min(short, w.to_i64())
+            }
+        } else if only == 0 {
             for at in g.places() {
                 let m: view complete.Match = g.matches[at]
                 if m.traits.file { has_file = true }
@@ -138,10 +161,27 @@ pub fn Layout.new(c: complete.Completion, list: complete.Matches, only: u8, all:
     out
 }
 
+/// How many lines of the screen this takes as it is.
+priv fn whole_lines(s: [u8], page: Page) -> u64 {
+    let lines: u64 = 1
+    let from: u64 = 0
+    while from < s.len() {
+        let to = std.bytes.find_byte(s, from, s.len(), '\n')
+        let w = plain_width(s[from..to], page.utf8)
+        lines += (std.num.max(w, 1) - 1) / std.num.max(page.columns, 1)
+        if to < s.len() { lines += 1 }
+        from = to + 1
+    }
+    lines
+}
+
+priv fn plain_width(s: [u8], utf8: bool) -> u64 { prompt.text_width(s, utf8) }
+
 /// Tries to fit more columns in by giving each its own width. The widths, the lines, and the sum of
 /// the widths. `.None` if that doesn't work.
 priv fn squeeze(s: Shape, shortest: i64, columns: i64) -> Option<(Vec<u64>, u64, i64)> {
     // zsh adds the space twice here.
+    let last_gap: u64 = if s.instead.len() > 0 { GAP.to_u64() } else { 0 }
     let n = (columns / (shortest + GAP)).to_u64()
     while n > s.columns {
         let lines = if s.across { 1 } else { (s.cells.len() + n - 1) / n }
@@ -152,7 +192,7 @@ priv fn squeeze(s: Shape, shortest: i64, columns: i64) -> Option<(Vec<u64>, u64,
             if used >= columns { break }
             if !s.across && line == lines { column += 1; line = 0 }
             if column == n { column = 0; lines += 1 }
-            let w = x.width + if column == n - 1 { 0 } else { GAP.to_u64() }
+            let w = x.width + if column == n - 1 { last_gap } else { GAP.to_u64() }
             if w > widths[column] {
                 used += (w - widths[column]).to_i64()
                 widths[column] = w

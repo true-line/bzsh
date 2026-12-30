@@ -1,0 +1,641 @@
+// `compctl`: says what to complete for each command, in the completion system that zsh had before its
+// completion functions. What a definition offers is in `older.blood`. Ported from zsh 5.9
+// `Src/Zle/compctl.c`. See LICENSE-zsh.
+namespace shell
+
+// What a definition offers, by the letter of its option. `CC_*` in C, in the order in which they are listed.
+priv const OFFER_LETTERS: str = "fcqovbAIFpEjrzBRGudeNOZUnQmw/"
+priv const OF_FILES: u32 = 1
+priv const OF_COMMANDS: u32 = 2
+priv const OF_REMOVE: u32 = 4
+priv const OF_OPTIONS: u32 = 8
+priv const OF_VARIABLES: u32 = 0x10
+priv const OF_WIDGETS: u32 = 0x20
+priv const OF_ARRAYS: u32 = 0x40
+priv const OF_INTEGERS: u32 = 0x80
+priv const OF_FUNCTIONS: u32 = 0x100
+priv const OF_PARAMETERS: u32 = 0x200
+priv const OF_EXPORTED: u32 = 0x400
+priv const OF_JOBS: u32 = 0x800
+priv const OF_RUNNING: u32 = 0x1000
+priv const OF_STOPPED: u32 = 0x2000
+priv const OF_BUILTINS: u32 = 0x4000
+priv const OF_ALIASES: u32 = 0x8000
+priv const OF_GLOBAL_ALIASES: u32 = 0x10000
+priv const OF_USERS: u32 = 0x20000
+priv const OF_DISABLED: u32 = 0x40000
+priv const OF_ENABLED: u32 = 0x80000
+priv const OF_READONLY: u32 = 0x200000
+priv const OF_SPECIAL: u32 = 0x400000
+/// `-U`: replace the word.
+priv const OF_WHOLE: u32 = 0x800000
+priv const OF_NAMED_DIRS: u32 = 0x1000000
+/// `-Q`: the matches have their quotes.
+priv const OF_QUOTED: u32 = 0x2000000
+priv const OF_EXTERNAL: u32 = 0x4000000
+priv const OF_WORDS: u32 = 0x8000000
+priv const OF_DIRS: u32 = 0x10000000
+/// `-Y`: expand the explanation.
+priv const OF_EXPANDED: u32 = 0x40000000
+
+/// What to try after this one. `-t`
+@derive(Copy)
+priv struct Retry {
+    /// `+`: the definition after `+`, too.
+    next: bool = false,
+    /// `-`: the other conditions of `-x`.
+    conditions: bool = false,
+    /// `x`: what applies without a condition.
+    plain: bool = false,
+    /// More general definitions, which is the default.
+    general: bool = false,
+}
+
+/// A condition of `-x`.
+priv struct When {
+    /// Its letter, or 0 for an empty one, which is never true.
+    kind: u8,
+    any: Vec<Condition>,
+}
+
+/// The arguments between `[` and `]`.
+priv struct Condition { a: i64 = 0, b: i64 = 0, first: Vec<u8> = [], second: Option<Vec<u8>> = .None }
+
+/// `struct compctl` in C.
+priv struct Rule {
+    offers: u32 = 0,
+    retry: Retry = Retry { general: true },
+    unsorted: bool = false,
+    keep_all: bool = false,
+    drop_next: bool = false,
+    /// `-k`, `-g`, `-s`, `-K`, `-X` or `-Y`, `-y`, `-P`, `-S`, `-l`, `-h`, `-W`, `-J` or `-V`, and `-M`
+    words: Option<Vec<u8>> = .None,
+    glob: Option<Vec<u8>> = .None,
+    text: Option<Vec<u8>> = .None,
+    function: Option<Vec<u8>> = .None,
+    explain: Option<Vec<u8>> = .None,
+    lines: Option<Vec<u8>> = .None,
+    prefix: Option<Vec<u8>> = .None,
+    suffix: Option<Vec<u8>> = .None,
+    command: Option<Vec<u8>> = .None,
+    before: Option<Vec<u8>> = .None,
+    dir: Option<Vec<u8>> = .None,
+    group: Option<Vec<u8>> = .None,
+    matcher: Option<Vec<u8>> = .None,
+    /// `-H`: how many events, and the pattern.
+    events: i64 = 0,
+    history: Option<Vec<u8>> = .None,
+    /// `-x`: what applies with which conditions, each a list of alternatives.
+    special: Vec<(Vec<Vec<When>>, u64)> = [],
+    /// The definition after `+`.
+    next: Option<u64> = .None,
+}
+
+/// The places in `Rules.all` of what `-C`, `-D` and `-T` set.
+priv const FOR_COMMANDS: u64 = 0
+priv const FOR_REST: u64 = 1
+priv const FOR_ALL: u64 = 2
+
+/// All definitions of `compctl`.
+priv struct CompctlRules {
+    all: Vec<Rule>,
+    names: Map<Vec<u8>, u64>,
+    /// The newest first. The patterns have tokens.
+    patterns: Vec<(Vec<u8>, u64)> = [],
+    /// `compctl -M`
+    matchers: Vec<Vec<u8>> = [],
+    /// How many rules there were after unused ones were last removed.
+    kept: u64 = 3,
+}
+
+fn CompctlRules.new() -> CompctlRules {
+    CompctlRules {
+        all: [Rule { offers: OF_COMMANDS, retry: Retry {} }, Rule { offers: OF_FILES, retry: Retry {} }, Rule {}],
+        names: Map.new(),
+    }
+}
+
+/// Removes rules that nothing leads to.
+priv fn CompctlRules.tidy(mut r: CompctlRules) {
+    if r.all.len() < r.kept * 2 + 64 { return }
+    let to: Vec<Option<u64>> = Vec.filled(r.all.len(), .None)
+    let todo: Vec<u64> = [FOR_COMMANDS, FOR_REST, FOR_ALL]
+    r.names.for_each { _, i => { todo.push(i) } }
+    for (_, i) in r.patterns { todo.push(i) }
+    let old = std.mem.take(mut r.all)
+    let at: u64 = 0
+    let order: Vec<u64> = []
+    while at < todo.len() {
+        let i = todo[at]
+        at += 1
+        if to[i] is .Some(_) { continue }
+        to[i] = .Some(order.len())
+        order.push(i)
+        for (_, j) in old[i].special { todo.push(j) }
+        if old[i].next is .Some(j) { todo.push(j) }
+    }
+    for i in order {
+        let x = std.mem.replace(mut old[i], Rule {})
+        for j in 0..x.special.len() { x.special[j].1 = to[x.special[j].1] ?? 0 }
+        if x.next is .Some(n) { x.next = to[n] }
+        r.all.push(move x)
+    }
+    let names: Map<Vec<u8>, u64> = Map.new()
+    r.names.for_each { k, i => { names.insert(k.clone(), to[i] ?? 0) } }
+    r.names = move names
+    for i in 0..r.patterns.len() { r.patterns[i].1 = to[r.patterns[i].1] ?? 0 }
+    r.kept = r.all.len()
+}
+
+/// What is known while the arguments are read. `cclist` in C.
+priv struct Reading {
+    args: Vec<Vec<u8>>,
+    at: u64 = 0,
+    for_commands: bool = false,
+    for_rest: bool = false,
+    for_all: bool = false,
+    lists: bool = false,
+    lists_matchers: bool = false,
+    removes: bool = false,
+}
+
+priv fn Reading.word(r: Reading) -> Option<Vec<u8>> { if r.at < r.args.len() { .Some(r.args[r.at].clone()) } else { .None } }
+priv fn Reading.is_special(r: Reading) -> bool { r.for_commands || r.for_rest || r.for_all }
+
+/// What is wrong with the arguments.
+priv struct BadRule { message: Vec<u8> }
+
+priv fn bad_letter(before: str, c: u8) -> BadRule {
+    let m = std.bytes.of_str(before)
+    m.push(c)
+    BadRule { message: move m }
+}
+
+/// The argument of an option: the rest of the word, or the next one.
+priv fn Reading.argument(mut r: Reading, i: u64, c: u8, what: str) -> Vec<u8> fails { BadRule } {
+    let w = r.args[r.at].clone()
+    if i + 1 < w.len() { return w[i + 1..].to_vec() }
+    if r.at + 1 >= r.args.len() { fail bad_letter("$what expected after -", c) }
+    r.at += 1
+    r.args[r.at].clone()
+}
+
+/// Puts what was read into its place. The first part of a definition may be for `-C`, `-D` or `-T`.
+/// `cc_assign` in C.
+priv fn put_rule(mut all: Vec<Rule>, r: Reading, mut to: u64, rule: Rule, first: bool) fails { BadRule } {
+    if first && !r.lists {
+        let n: i64 = (if r.for_commands { 1 } else { 0 }) + (if r.for_rest { 1 } else { 0 }) + (if r.for_all { 1 } else { 0 })
+        if n > 1 { fail BadRule { message: b"can't set -D, -T, and -C simultaneously".to_vec() } }
+        if n == 1 {
+            to = if r.for_commands { FOR_COMMANDS } else if r.for_rest { FOR_REST } else { FOR_ALL }
+            all[to].next = .None
+        }
+    }
+    let next = all[to].next
+    all[to] = rule.clone()
+    all[to].next = next
+}
+
+/// Reads options into the rule at `to`. `first` is outside of `-x`. `get_compctl` in C.
+priv fn read_rule(mut sh: Shell, name: [u8], mut all: Vec<Rule>, mut r: Reading, target: u64, first: bool, for_rest: bool)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { BadRule } {
+    let to = target
+    let is_rest = for_rest
+    if first && r.word() == .Some(b"+".to_vec()) {
+        let next: Vec<u8> = if r.at + 1 < r.args.len() { r.args[r.at + 1].clone() } else { [] }
+        if !(next.len() > 1 && next[0] == '-') {
+            // `compctl + name`: back to the default.
+            r.at += 1
+            if at_or_0(next, 0) == '-' { r.at += 1 }
+            r.removes = true
+            return
+        }
+    }
+    let x = Rule {}
+    // After a `+`.
+    let again = false
+    // 1 at the end of the part for a condition, and 2 after `-x`.
+    let ready: u8 = 0
+    while ready == 0 && r.at < r.args.len() && at_or_0(r.args[r.at], 0) == '-' && (r.args[r.at].len() > 1 || !first) {
+        if r.args[r.at].len() == 1 { r.args[r.at] = b"-+".to_vec() }
+        let word = r.args[r.at].clone()
+        let i: u64 = 0
+        while ready == 0 && i + 1 < word.len() {
+            i += 1
+            let c = word[i]
+            if c == base.tok.META && i + 1 < word.len() { i += 1; c = word[i] ^ 32 }
+            let simple = std.bytes.find_byte(std.bytes.of_str(OFFER_LETTERS), 0, OFFER_LETTERS.len(), c)
+            if c == 'a' { x.offers = x.offers | OF_ALIASES | OF_GLOBAL_ALIASES; continue }
+            if simple < OFFER_LETTERS.len() { x.offers = x.offers | (1u32 << simple.to_u32()); continue }
+            match c {
+                't' => {
+                    let how = r.argument(i, c, "retry specification")?
+                    x.retry = match at_or_0(how, 0) {
+                        '+' => Retry { next: true },
+                        'n' => Retry {},
+                        '-' => Retry { conditions: true },
+                        'x' => Retry { plain: true },
+                        other => {
+                            let m = bad_letter("invalid retry specification character `", other)
+                            m.message.push('\'')
+                            fail m
+                        },
+                    }
+                    // In C these share their place with how the group is sorted.
+                    x.unsorted = false
+                    x.keep_all = false
+                    x.drop_next = false
+                    if how.len() > 1 { fail BadRule { message: joined(joined("too many retry specification characters: `", how[1..]), "'") } }
+                    break
+                },
+                'k' => { x.words = .Some(r.argument(i, c, "variable name")?); break },
+                'K' => { x.function = .Some(r.argument(i, c, "function name")?); break },
+                'X' | 'Y' => {
+                    x.offers = if c == 'Y' { x.offers | OF_EXPANDED } else { x.offers & ~OF_EXPANDED }
+                    x.explain = .Some(r.argument(i, c, "string")?)
+                    break
+                },
+                'y' => {
+                    // Without one, zsh complains but goes on.
+                    let got: Option<Vec<u8>> = try { .Some(r.argument(i, c, "function/variable")?) } catch { BadRule { message } => {
+                        sh.warn_from(name, message)
+                        .None
+                    } }
+                    if got is .Some(_) { x.lines = move got }
+                    break
+                },
+                'P' => { x.prefix = .Some(r.argument(i, c, "string")?); break },
+                'S' => { x.suffix = .Some(r.argument(i, c, "string")?); break },
+                'g' => { x.glob = .Some(r.argument(i, c, "glob pattern")?); break },
+                's' => { x.text = .Some(r.argument(i, c, "command string")?); break },
+                'l' => { x.command = .Some(r.argument(i, c, "command name")?); break },
+                'h' => { x.before = .Some(r.argument(i, c, "command name")?); break },
+                'W' => { x.dir = .Some(r.argument(i, c, "path")?); break },
+                'J' | 'V' => {
+                    x.group = .Some(r.argument(i, c, "group name")?)
+                    if c == 'V' { x.unsorted = true }
+                    break
+                },
+                '1' => { x.drop_next = true; x.keep_all = false },
+                '2' => { x.keep_all = true; x.drop_next = false },
+                'M' => {
+                    if r.lists { r.lists_matchers = true; continue }
+                    let spec = r.argument(i, c, "matching specification")?
+                    check_spec(mut sh, name, spec)?
+                    x.matcher = .Some(move spec)
+                    break
+                },
+                'H' => {
+                    x.events = std.num.max(leading_int(r.argument(i, c, "number")?), 0)
+                    // zsh shows the letter that it is at, which is that of the number.
+                    if r.at + 1 >= r.args.len() { fail bad_letter("missing pattern after -", if i + 1 < word.len() { c } else { at_or_0(r.args[r.at], 0) }) }
+                    r.at += 1
+                    let p = r.args[r.at].clone()
+                    x.history = .Some(if p == b"*" { [] } else { move p })
+                    break
+                },
+                'C' | 'D' | 'T' => {
+                    if !first || again {
+                        let what = match c { 'C' => "command", 'D' => "default", _ => "first" }
+                        let m = bad_letter("misplaced $what completion (-", c)
+                        m.message.push_bytes(") flag")
+                        fail m
+                    }
+                    if c == 'C' { r.for_commands = true } else if c == 'D' { r.for_rest = true; is_rest = true } else { r.for_all = true }
+                },
+                'L' => {
+                    if !first || again { fail BadRule { message: b"illegal use of -L flag".to_vec() } }
+                    r.lists = true
+                },
+                'x' => {
+                    if r.at + 1 >= r.args.len() { fail bad_letter("condition expected after -", c) }
+                    if !first { fail BadRule { message: b"recursive extended completion not allowed".to_vec() } }
+                    r.at += 1
+                    read_conditions(mut sh, name, mut all, mut r, mut x, is_rest)?
+                    ready = 2
+                },
+                _ => {
+                    if first || !(c == '-' || c == '+') || i + 1 < word.len() { fail bad_letter("bad option: -", c) }
+                    // This ends the part. The caller looks at the word.
+                    r.args[r.at] = word[i - 1..].to_vec()
+                    ready = 1
+                },
+            }
+        }
+        if ready == 0 { r.at += 1 }
+        if !(ready != 1 && r.at < r.args.len() && r.args[r.at] == b"+") { continue }
+        put_rule(mut all, r, mut to, x, first && !again)?
+        again = true
+        ready = 0
+        r.at += 1
+        let next: Vec<u8> = r.word() ?? []
+        if next.len() < 2 || next[0] != '-' || next == b"--" {
+            if is_rest { sh.warn_from(name, "recursive xor'd default completions not allowed") } else { all[to].next = .Some(FOR_REST) }
+        } else {
+            all[to].next = .Some(all.len())
+            to = all.len()
+            all.push(Rule {})
+            x = Rule {}
+        }
+    }
+    if ready == 0 && r.at < r.args.len() && at_or_0(r.args[r.at], 0) == '-' { r.at += 1 }
+    if x.offers & (OF_ENABLED | OF_DISABLED) == 0 { x.offers = x.offers | OF_ENABLED }
+    put_rule(mut all, r, mut to, x, first && !again)?
+}
+
+priv fn check_spec(mut sh: Shell, name: [u8], spec: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { BadRule } {
+    let s = completion_setting(mut sh)
+    let wrong = complete.check_matcher(spec, view_setting(s))
+    if wrong.len() == 0 { return }
+    for m in wrong[..wrong.len() - 1] { sh.warn_from(name, m) }
+    fail BadRule { message: wrong[wrong.len() - 1].clone() }
+}
+
+/// Reads `-x condition options - condition options ... --`. `get_xcompctl` in C.
+priv fn read_conditions(mut sh: Shell, name: [u8], mut all: Vec<Rule>, mut r: Reading, mut x: Rule, for_rest: bool)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { BadRule } {
+    loop {
+        let when = parse_when(r.word() ?? [])?
+        let at = all.len()
+        all.push(Rule {})
+        x.special.push((move when, at))
+        r.at += 1
+        read_rule(mut sh, name, mut all, mut r, at, false, for_rest)?
+        if r.at >= r.args.len() && r.is_special() { return }
+        let last = r.at + 1 >= r.args.len()
+        let w: Vec<u8> = r.word() ?? []
+        if at_or_0(w, 0) != '-' || ((w.len() == 1 || w[1] == '+') && last) { fail BadRule { message: b"missing command names".to_vec() } }
+        r.at += 1
+        if w == b"--" { return }
+        if w == b"-+" && r.args[r.at] == b"--" { r.at += 1; return }
+    }
+}
+
+/// Reads conditions such as `s[-], p[1,2] c[-1,x]`: alternatives, each with conditions that must all be true.
+priv fn parse_when(s: [u8]) -> Vec<Vec<When>> fails { BadRule } {
+    let out: Vec<Vec<When>> = [[]]
+    let i: u64 = 0
+    while i < s.len() {
+        while at_or_0(s, i) == ' ' { i += 1 }
+        let kind = at_or_0(s, i)
+        if std.bytes.find_byte(b"qsSpcCwWnNmrR", 0, 13, kind) == 13 {
+            let m = b"unknown condition code: ".to_vec()
+            if i < s.len() { m.push(kind) }
+            fail BadRule { message: move m }
+        }
+        i += 1
+        if at_or_0(s, i) != '[' { fail bad_letter("expected condition after condition code: ", kind) }
+        let one = When { kind, any: [] }
+        while at_or_0(s, i) == '[' {
+            // Where the text ends, and the commas that aren't in other brackets.
+            let from = i + 1
+            let level: u64 = 1
+            let commas: Vec<u64> = []
+            i += 1
+            while i < s.len() && level > 0 {
+                if s[i] == '\\' && i + 1 < s.len() { i += 1 } else if s[i] == '[' { level += 1 } else if s[i] == ']' { level -= 1 }
+                    else if s[i] == ',' && level == 1 { commas.push(i) }
+                i += 1
+            }
+            if level > 0 { fail bad_letter("error after condition code: ", '[') }
+            let end = i - 1
+            while from < end && s[from] == ' ' { from += 1 }
+            let comma: Option<u64> = if commas.len() > 0 { .Some(commas[0]) } else { .None }
+            let first = s[from..comma ?? end].to_vec()
+            let rest: Option<Vec<u8>> = if comma is .Some(k) { .Some(s[k + 1..end].to_vec()) } else { .None }
+            one.any.push(match kind {
+                'p' | 'm' => {
+                    let a = leading_int(first)
+                    Condition { a, b: if rest is .Some(b) { leading_int(b) } else { a } }
+                },
+                's' | 'S' | 'q' => Condition { first: s[from..end].to_vec() },
+                'r' | 'R' => Condition { first, second: move rest },
+                _ => {
+                    let .Some(text) = move rest else { fail BadRule { message: b"error in condition".to_vec() } }
+                    Condition { a: leading_int(first), first: move text }
+                },
+            })
+        }
+        out[out.len() - 1].push(move one)
+        while at_or_0(s, i) == ' ' { i += 1 }
+        if at_or_0(s, i) == ',' {
+            i += 1
+            out.push([])
+        }
+    }
+    // An empty one is never true.
+    for i in 0..out.len() { if out[i].len() == 0 { out[i].push(When { kind: ' ', any: [] }) } }
+    out
+}
+
+/// The name as the table has it: with tokens if it is a pattern. `compctl_name_pat` in C.
+priv fn rule_name(sh: Shell, name: [u8]) -> (Vec<u8>, bool) {
+    let p = name.to_vec()
+    pattern.tokenize(mut p, pattern.Tokenize {})
+    base.tok.remove_nulls(mut p)
+    if pattern.has_wilds(mut p, pattern.Rules.new(sh.options, sh.off_patterns, sh.utf8())) { return (p, true) }
+    (without_backslashes(name), false)
+}
+
+// ---- printing ----
+
+priv struct RuleList {
+    /// As commands.
+    as_command: bool,
+    /// Only those that offer one of these.
+    only: u32,
+    out: Vec<u8> = [],
+}
+
+priv fn RuleList.option(mut l: RuleList, sh: Shell, letter: u8, value: Option<Vec<u8>>) {
+    let .Some(v) = value else { return }
+    l.out.push_bytes(b" -")
+    l.out.push(letter)
+    l.out.push(' ')
+    l.out.push_bytes(sh.quoted(v))
+}
+
+/// Text inside single quotes. `printqt` in C.
+priv fn RuleList.inner(mut l: RuleList, sh: Shell, s: [u8]) {
+    for c in base.tok.unmetafy(s) {
+        if c == '\'' { l.out.push_bytes(if sh.options.is_on(.RcQuotes) { b"''"[..] } else { b"'\\''"[..] }) } else { l.out.push(c) }
+    }
+}
+
+/// `printcompctl` in C. `name` is what it is for, with tokens for a pattern.
+priv fn RuleList.rule(mut l: RuleList, sh: Shell, name: Option<Vec<u8>>, at: u64, is_pattern: bool) {
+    let x: view Rule = sh.compctls.all[at]
+    let offers = x.offers
+    if offers & OF_DISABLED == 0 { offers = offers & ~OF_ENABLED }
+    if l.only != 0 && offers & l.only == 0 { return }
+    let shown = name ?? []
+    let is_name = at > FOR_ALL
+    if name is .Some(_) {
+        if l.as_command {
+            l.out.push_bytes(b"compctl")
+            l.out.push_bytes(std.bytes.of_str(match at { 0 => " -C", 1 => " -D", 2 => " -T", _ => "" }))
+        } else {
+            l.out.push_bytes(sh.quoted(if is_pattern { base.tok.untokenize(shown) } else { text.quote(shown, .Backslash, sh.text_env(), sh.options) }))
+        }
+    }
+    if offers != 0 || x.drop_next || x.keep_all {
+        l.out.push_bytes(b" -")
+        if offers & OF_ALIASES != 0 && offers & OF_GLOBAL_ALIASES != 0 {
+            l.out.push('a')
+            offers = offers & ~(OF_ALIASES | OF_GLOBAL_ALIASES)
+        }
+        let letters = std.bytes.of_str(OFFER_LETTERS)
+        for i in 0..letters.len() { if (offers >> i.to_u32()) & 1 == 1 { l.out.push(letters[i]) } }
+        if x.drop_next { l.out.push('1') } else if x.keep_all { l.out.push('2') }
+    }
+    if x.retry.next || x.retry.conditions || x.retry.plain {
+        l.out.push_bytes(if x.retry.next { b" -t+" } else if x.retry.conditions { b" -t-" } else { b" -tx" })
+    } else if !x.retry.general { l.out.push_bytes(b" -tn") }
+    l.option(sh, 'M', x.matcher)
+    l.option(sh, if x.unsorted { 'V' } else { 'J' }, x.group)
+    l.option(sh, 'k', x.words)
+    l.option(sh, 'K', x.function)
+    l.option(sh, if x.offers & OF_EXPANDED != 0 { 'Y' } else { 'X' }, x.explain)
+    l.option(sh, 'y', x.lines)
+    l.option(sh, 'P', x.prefix)
+    l.option(sh, 'S', x.suffix)
+    l.option(sh, 'g', x.glob)
+    l.option(sh, 's', x.text)
+    l.option(sh, 'l', x.command)
+    l.option(sh, 'h', x.before)
+    l.option(sh, 'W', x.dir)
+    if x.history is .Some(p) {
+        l.out.push_str(" -H ${x.events} ")
+        l.out.push_bytes(sh.quoted(p))
+    }
+    let only = std.mem.replace(mut l.only, 0)
+    for i in 0..x.special.len() {
+        l.out.push_bytes(if i == 0 { b" -x '"[..] } else { b" - '"[..] })
+        l.when(sh, x.special[i].0)
+        l.out.push('\'')
+        l.rule(sh, .None, x.special[i].1, false)
+    }
+    if x.special.len() > 0 && l.as_command { l.out.push_bytes(b" --") }
+    if x.next is .Some(n) {
+        l.out.push_bytes(b" +")
+        if n != FOR_REST { l.rule(sh, .None, n, false) }
+    }
+    l.only = only
+    if name is .None { return }
+    if l.as_command && is_name {
+        if at_or_0(shown, 0) == '-' || at_or_0(shown, 0) == '+' { l.out.push_bytes(b" -") }
+        l.out.push(' ')
+        let plain = base.tok.untokenize(shown)
+        l.out.push_bytes(sh.quoted(if is_pattern { plain } else { text.quote(plain, .Backslash, sh.text_env(), sh.options) }))
+    }
+    l.out.push('\n')
+}
+
+priv fn RuleList.when(mut l: RuleList, sh: Shell, when: [Vec<When>]) {
+    for i in 0..when.len() {
+        if i > 0 { l.out.push_bytes(b" , ") }
+        for j in 0..when[i].len() {
+            if j > 0 { l.out.push(' ') }
+            let w: view When = when[i][j]
+            l.out.push(w.kind)
+            for c in w.any {
+                l.out.push('[')
+                match w.kind {
+                    'p' | 'm' => { l.out.push_str("${c.a},${c.b}") },
+                    's' | 'S' | 'q' => l.inner(sh, c.first),
+                    'r' | 'R' => {
+                        l.inner(sh, c.first)
+                        // zsh always prints the comma, and crashes if there is nothing after it.
+                        if c.second is .Some(t) { l.out.push(','); l.inner(sh, t) }
+                    },
+                    _ => { l.out.push_str("${c.a},"); l.inner(sh, c.first) },
+                }
+                l.out.push(']')
+            }
+        }
+    }
+}
+
+priv fn RuleList.global(mut l: RuleList, sh: Shell) {
+    if sh.compctls.matchers.len() == 0 { return }
+    l.out.push_bytes(if l.as_command { b"compctl -M"[..] } else { b"MATCH"[..] })
+    for m in sh.compctls.matchers {
+        l.out.push_bytes(b" '")
+        l.out.push_bytes(base.tok.unmetafy(m))
+        l.out.push('\'')
+    }
+    l.out.push('\n')
+}
+
+// ---- the builtins ----
+
+priv fn run_compctl(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 0
+    if args.len() > 0 && args[0] == b"-M" {
+        let plain = true
+        for a in args[1..] { if at_or_0(a, 0) == '-' { plain = false } }
+        if plain {
+            // The status is 1 in zsh, too.
+            sh.status = 1
+            try { for a in args[1..] { check_spec(mut sh, name, a)? } } catch { BadRule { message } => { sh.warn_from(name, message); return } }
+            sh.compctls.matchers = args[1..].to_vec()
+            return
+        }
+    }
+    let r = Reading { args: args.clone() }
+    let all = std.mem.take(mut sh.compctls.all)
+    let at = all.len()
+    all.push(Rule { offers: 0 })
+    let fine = try { if args.len() > 0 { read_rule(mut sh, name, mut all, mut r, at, true, false)? }; true } catch { BadRule { message } => {
+        sh.warn_from(name, message)
+        false
+    } }
+    let only = all[at].offers
+    if only & OF_DISABLED == 0 { only = only & ~OF_ENABLED }
+    let names = r.args[std.num.min(r.at, r.args.len())..].to_vec()
+    sh.compctls.all = move all
+    if !fine { sh.status = 1; return }
+    let l = RuleList { as_command: r.lists, only }
+    if names.len() == 0 && !r.is_special() && !r.lists_matchers {
+        for (p, i) in sh.compctls.patterns.clone() { l.rule(sh, .Some(p.clone()), i, true) }
+        for n in sorted_names(sh.compctls.names) { l.rule(sh, .Some(n.clone()), sh.compctls.names.get_cloned(n.clone()) ?? 0, false) }
+        l.rule(sh, .Some(b"COMMAND".to_vec()), FOR_COMMANDS, false)
+        l.rule(sh, .Some(b"DEFAULT".to_vec()), FOR_REST, false)
+        l.rule(sh, .Some(b"FIRST".to_vec()), FOR_ALL, false)
+        l.global(sh)
+        say(mut sh, name, 1, l.out)
+        return
+    }
+    if r.lists {
+        l.only = 0
+        let missing: Vec<Vec<u8>> = []
+        for n in names {
+            let (key, is_pattern) = rule_name(sh, n)
+            let found: Option<u64> = .None
+            if is_pattern { for (p, i) in sh.compctls.patterns { if p == key && found is .None { found = .Some(i) } } }
+                else { found = sh.compctls.names.get_cloned(key.clone()) }
+            if found is .Some(i) { l.rule(sh, .Some(key), i, is_pattern) } else { missing.push(move key) }
+        }
+        if r.for_commands { l.rule(sh, .Some([]), FOR_COMMANDS, false) }
+        if r.for_rest { l.rule(sh, .Some([]), FOR_REST, false) }
+        if r.for_all { l.rule(sh, .Some([]), FOR_ALL, false) }
+        if r.lists_matchers { l.global(sh) }
+        say(mut sh, name, 1, l.out)
+        for m in missing { sh.warn_from(name, joined("no compctl defined for ", base.tok.untokenize(m))); sh.status = 1 }
+        return
+    }
+    if names.len() == 0 { return }
+    if r.is_special() { sh.warn_from(name, "extraneous commands ignored"); return }
+    for n in names {
+        let (key, is_pattern) = rule_name(sh, n)
+        if is_pattern {
+            sh.compctls.patterns.retain { p => p.0 != key }
+            if r.removes { continue }
+            let all: Vec<(Vec<u8>, u64)> = [(move key, at)]
+            all.append_move(std.mem.take(mut sh.compctls.patterns))
+            sh.compctls.patterns = move all
+        } else if r.removes { let _ = sh.compctls.names.remove(key) } else { sh.compctls.names.insert(move key, at) }
+    }
+    // The rules in use keep their places while a key is handled.
+    if !sh.assist.busy { sh.compctls.tidy() }
+}

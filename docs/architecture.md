@@ -36,6 +36,8 @@ asks its caller for keys, widgets that are functions, history and completion thr
 `shell/complete.blood` answers `complete`: the line editor gives it a line and a key
 (`Shell.complete_line`) and gets the new line back. `tests/compare_tab.py` compares it with zsh, and
 `tests/compare_computil.py` does the same for the builtins that zsh's completion functions are made of.
+`tests/compare_compctl.py` does it for `compctl`, and for Tab when nothing is set up: `shell/compctl.blood` keeps
+the definitions, `shell/older.blood` finds what they offer, and `complete/older.blood` adds it to the matches.
 `Shell.show_matches` gives the bytes of the list, or the question to ask before a long one.
 `tests/compare_list.py` compares those bytes with zsh's.
 
