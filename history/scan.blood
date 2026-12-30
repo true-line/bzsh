@@ -1,0 +1,801 @@
+// Ported from the parts of zsh 5.9 `Src/lex.c` that drive the history. See LICENSE-zsh.
+namespace history
+
+// zsh expands `!` while it lexes, because only the lexer knows what is quoted. Here a line is expanded
+// before it is parsed, so this file follows the lexer just far enough to know where words end and where
+// `!` is an ordinary character. It works on the whole command so far and has no state between calls.
+
+/// The options that change how a line is cut up.
+@derive(Copy)
+priv struct Syntax {
+    comments: bool,
+    rc_quotes: bool,
+    csh_quotes: bool,
+    sh_glob: bool,
+    ksh_glob: bool,
+    ignore_braces: bool,
+    /// Write `>|` for `>`, so that a recalled line overwrites.
+    clobber: bool,
+}
+
+priv fn syntax_of(o: base.Options) -> Syntax {
+    Syntax {
+        comments: o.is_on(.InteractiveComments),
+        rc_quotes: o.is_on(.RcQuotes),
+        csh_quotes: o.is_on(.CshJunkieQuotes),
+        sh_glob: o.is_on(.ShGlob),
+        ksh_glob: o.is_on(.KshGlob),
+        ignore_braces: o.is_on(.IgnoreBraces),
+        clobber: o.is_on(.HistAllowClobber),
+    }
+}
+
+/// What the scan should stop at.
+@derive(Copy)
+priv struct Watch {
+    bang: u8,
+    /// Everything before this has been dealt with.
+    from: u64,
+    /// Text before this came from the history, where only `\!` is special.
+    given: u64,
+    /// Where a `^` starts the line.
+    hat: Option<u64>,
+    /// After `!"`, a `!` is always an ordinary character.
+    literal: bool,
+}
+
+/// How deeply `$(...)` and the like may nest before the rest of the line counts as plain text.
+priv const MAX_DEPTH: u32 = 200
+
+priv struct Scan {
+    syntax: Syntax,
+    watch: Option<Watch> = .None,
+    pos: u64 = 0,
+    /// Ran out of text, or came to what `watch` looks for.
+    end: bool = false,
+    stop: Option<u64> = .None,
+    /// Above 0 where `!` is quoted.
+    quiet: u32 = 0,
+    /// Above 0 inside a word, whose parts aren't words themselves.
+    inner: u32 = 0,
+    depth: u32 = 0,
+    words: Vec<Span> = [],
+    /// The start of the word that `stop` is in.
+    partial: Option<u64> = .None,
+    /// Where a `|` belongs in the history but not in the command.
+    clobbers: Vec<u64> = [],
+    comment: bool = false,
+    lex: Lex = Lex {},
+}
+
+/// The state that a `$(...)` starts afresh.
+priv struct Lex {
+    command: bool = true,
+    typeset: bool = false,
+    redirect: bool = false,
+    /// `command` before the redirection.
+    before: bool = true,
+    /// 1 right after `[[`, `(`, `&&` and so on inside it, 2 elsewhere inside it.
+    cond: u8 = 0,
+    /// `for` was the last word.
+    after_for: bool = false,
+    /// How many parts of `for ((;;))` are left.
+    for_parts: u8 = 0,
+    pending: Vec<Heredoc> = [],
+    /// `<<` or `<<-` waits for its marker.
+    want_marker: Option<bool> = .None,
+    open: Vec<Open> = [],
+}
+
+@derive(Copy, Eq)
+priv enum Open { Paren, Array, CaseWord, CasePattern, CaseBody }
+
+priv struct Heredoc { marker: Vec<u8>, strip: bool, quoted: bool }
+
+@derive(Copy, Eq)
+priv enum Token { End, Bad, Newline, Word, Assign, Array, Math, Semi, CaseEnd, Join, Open, Close, OpenClose, Redirect }
+
+/// Cuts up a whole command.
+priv fn scan(text: [u8], syntax: Syntax, watch: Option<Watch>) -> Scan {
+    let s = Scan { syntax, watch }
+    let _ = commands(text, mut s, false)
+    s
+}
+
+// ---- characters ----
+
+priv fn next(text: [u8], mut s: Scan) -> u8 {
+    if s.end || s.pos >= text.len() { s.end = true; return ' ' }
+    let c = text[s.pos]
+    if s.quiet == 0 && s.watch is .Some(w) {
+        if s.pos >= w.from {
+            let escaped = c == '\\' && !w.literal && s.pos + 1 < text.len() && text[s.pos + 1] == w.bang
+            if (c == w.bang && s.pos >= w.given) || escaped || w.hat == .Some(s.pos) {
+                s.stop = .Some(s.pos)
+                s.end = true
+                return ' '
+            }
+        }
+    }
+    s.pos += 1
+    c
+}
+
+/// Takes back the last character read. After the end it only clears the end, which then comes again.
+priv fn back(mut s: Scan) { if s.end { s.end = false } else { s.pos -= 1 } }
+
+/// Reads `c` if it comes next.
+priv fn eat(text: [u8], mut s: Scan, c: u8) -> bool {
+    if next(text, mut s) == c && !s.end { return true }
+    back(mut s)
+    false
+}
+
+priv fn eat_bang_or_bar(text: [u8], mut s: Scan) -> bool { eat(text, mut s, '!') || eat(text, mut s, '|') }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// What follows a `<` is a range like `1-9>`.
+priv fn is_range(text: [u8], from: u64) -> bool {
+    let i = from
+    while i < text.len() && is_digit(text[i]) { i += 1 }
+    if i >= text.len() || text[i] != '-' { return false }
+    i += 1
+    while i < text.len() && is_digit(text[i]) { i += 1 }
+    i < text.len() && text[i] == '>'
+}
+
+// ---- commands ----
+
+/// Up to the end, or to the `)` that closes this `$(`. False if that `)` never came.
+priv fn commands(text: [u8], mut s: Scan, nested: bool) -> bool {
+    loop {
+        let start = s.pos
+        let token = tokenize(text, mut s, mut start)
+        if token == .End || token == .Bad {
+            // A word cut off by the end of the text still counts.
+            if token == .Bad {
+                if s.stop is .None { s.record(start) } else if s.inner == 0 { s.partial = .Some(start) }
+            }
+            return false
+        }
+        if token == .Close && nested && s.lex.open.is_empty() { return true }
+        s.record(start)
+        if token == .Newline { heredocs(text, mut s) }
+        s.follow(text, token, start)
+    }
+}
+
+priv fn Scan.record(mut s: Scan, start: u64) {
+    if s.inner == 0 && s.pos > start { s.words.push(Span { from: start.to_u32(), to: s.pos.to_u32() }) }
+}
+
+priv fn Lex.top(l: Lex) -> Option<Open> {
+    if l.open.is_empty() { .None } else { .Some(l.open[l.open.len() - 1]) }
+}
+
+priv fn Lex.close(mut l: Lex) {
+    if !l.open.is_empty() { l.open.truncate(l.open.len() - 1) }
+}
+
+/// Works out from the token just read what the next one can be.
+priv fn Scan.follow(mut s: Scan, text: [u8], token: Token, start: u64) {
+    let word = text[start..s.pos]
+    if token == .Word && s.lex.want_marker is .Some(strip) {
+        s.lex.pending.push(marker_of(word, strip))
+    }
+    if token != .Redirect { s.lex.want_marker = .None }
+    let was_command = s.lex.command
+    let was_for = s.lex.after_for
+    s.lex.after_for = false
+    match token {
+        .Semi | .Newline | .Join => { s.lex.command = true; s.lex.typeset = false },
+        .CaseEnd => {
+            s.lex.command = true
+            if s.lex.top() == .Some(.CaseBody) {
+                s.lex.close()
+                s.lex.open.push(.CasePattern)
+                s.lex.command = false
+            }
+        },
+        .Open => { s.lex.command = true; s.lex.open.push(.Paren) },
+        .OpenClose => { s.lex.command = true },
+        .Close => {
+            let top = s.lex.top()
+            s.lex.close()
+            if top == .Some(.CasePattern) { s.lex.open.push(.CaseBody) }
+            s.lex.command = top == .Some(.CasePattern) || top == .Some(.Array)
+        },
+        .Array => { s.lex.command = false; s.lex.open.push(.Array) },
+        .Assign | .Math => {},
+        .Word => s.follow_word(word, was_command),
+        .Redirect | .End | .Bad => {},
+    }
+    if s.lex.cond > 0 && token != .Redirect {
+        s.lex.cond = if token == .Join || token == .Open || word == b"[[" || word == b"!" { 1 } else { 2 }
+    }
+    if token == .Redirect || (was_command && !was_for && s.lex.after_for) {
+        if !s.lex.redirect { s.lex.before = if token == .Redirect { was_command } else { false } }
+        s.lex.redirect = true
+        s.lex.command = false
+    } else if s.lex.redirect {
+        s.lex.redirect = false
+        if token == .Word { s.lex.command = s.lex.before }
+    }
+}
+
+priv fn Scan.follow_word(mut s: Scan, word: [u8], was_command: bool) {
+    let top = s.lex.top()
+    if s.lex.cond > 0 {
+        if word == b"]]" { s.lex.cond = 0 }
+        s.lex.command = false
+        return
+    }
+    if top == .Some(.CaseWord) && word == b"in" {
+        s.lex.close()
+        s.lex.open.push(.CasePattern)
+        s.lex.command = false
+        return
+    }
+    if word == b"esac" && (top == .Some(.CasePattern) || (top == .Some(.CaseBody) && was_command)) {
+        s.lex.close()
+        s.lex.command = false
+        return
+    }
+    if top == .Some(.CasePattern) {
+        // `(pattern)`
+        let whole = word[0] == '(' && word[word.len() - 1] == ')'
+        if whole { s.lex.close(); s.lex.open.push(.CaseBody) }
+        s.lex.command = whole
+        return
+    }
+    if !was_command { s.lex.command = false; return }
+    match word {
+        _ if one_of(word, "do then elif else { if while until ! time coproc nocorrect always") => {},
+        _ if word == b"[[" => { s.lex.cond = 1; s.lex.command = false },
+        _ if word == b"for" => { s.lex.after_for = true; s.lex.command = false },
+        _ if word == b"case" => { s.lex.open.push(.CaseWord); s.lex.command = false },
+        _ if one_of(word, "typeset declare local export readonly integer float") => {
+            s.lex.typeset = true
+            s.lex.command = false
+        },
+        _ => { s.lex.command = false },
+    }
+}
+
+/// Whether `word` is one of the words in `list`, which has single spaces between them.
+priv fn one_of(word: [u8], list: str) -> bool {
+    let from: u64 = 0
+    for i in 0..=list.len() {
+        if i == list.len() || list.byte(i) == ' ' {
+            if i - from == word.len() && find_bytes(word, std.bytes.of_str(list[from..i]), 0) == .Some(0) { return true }
+            from = i + 1
+        }
+    }
+    false
+}
+
+/// Reads one token. `start` becomes its first character.
+priv fn tokenize(text: [u8], mut s: Scan, mut start: u64) -> Token {
+    let c: u8 = ' '
+    let joined = false
+    loop {
+        c = next(text, mut s)
+        // zsh starts a word at a joined line, which shows when an expansion fails right after it.
+        if s.end { return if joined && s.stop is .Some(_) { .Bad } else { .End } }
+        if c == ' ' || c == '\t' { continue }
+        if c != '\\' { break }
+        // A backslash and a newline are nothing at all.
+        if !eat(text, mut s, '\n') { break }
+        joined = true
+        start = s.pos - 2
+    }
+    start = s.pos - 1
+    if s.lex.for_parts > 0 {
+        back(mut s)
+        let last = s.lex.for_parts == 1
+        s.lex.for_parts -= 1
+        if !math(text, mut s, if last { ')' } else { ';' }) { s.lex.for_parts = 0; return .Bad }
+        if last && !eat(text, mut s, ')') { return .Bad }
+        return .Math
+    }
+    if c == '#' && s.syntax.comments {
+        // Inside a `$(...)`, zsh forgets the word that the `$(...)` is in. Not so here.
+        s.comment = true
+        // The lexer reads a comment without looking for `!`.
+        s.quiet += 1
+        loop {
+            c = next(text, mut s)
+            if s.end || c == '\n' { break }
+        }
+        s.quiet -= 1
+        // The comment itself is not a word.
+        start = if s.end { s.pos } else { s.pos - 1 }
+        return if s.end { .End } else { .Newline }
+    }
+    // `2>file`
+    let begin = s.pos
+    if is_digit(c) {
+        let d = next(text, mut s)
+        if !s.end && (d == '<' || d == '>') {
+            if !(s.pos < text.len() && text[s.pos] == '(') && !(d == '<' && is_range(text, s.pos)) {
+                return redirect(text, mut s, d)
+            }
+        } else if !s.end && d == '&' && eat(text, mut s, '>') {
+            return redirect_both(text, mut s)
+        }
+        s.end = false
+        s.pos = begin
+        return string(text, mut s, c)
+    }
+    match c {
+        '\n' => .Newline,
+        ';' => {
+            if eat(text, mut s, ';') || eat(text, mut s, '&') || eat(text, mut s, '|') { .CaseEnd } else { .Semi }
+        },
+        '&' => {
+            if eat(text, mut s, '&') || eat_bang_or_bar(text, mut s) { return .Join }
+            if eat(text, mut s, '>') { return redirect_both(text, mut s) }
+            .Semi
+        },
+        '|' => {
+            let in_pattern = s.lex.top() == .Some(.CasePattern)
+            let _ = (!in_pattern && eat(text, mut s, '|')) || eat(text, mut s, '&')
+            if in_pattern { .Redirect } else { .Join }
+        },
+        '(' => {
+            if eat(text, mut s, '(') {
+                if s.lex.after_for { s.lex.for_parts = 3; return .Math }
+                if s.lex.command || (s.syntax.sh_glob && !s.syntax.ksh_glob) {
+                    match command_or_math(text, mut s) {
+                        .Math => { return .Math },
+                        .Command => { return .Open },
+                        .Unfinished => { return .Bad },
+                    }
+                }
+                back(mut s)
+            } else if eat(text, mut s, ')') {
+                return .OpenClose
+            }
+            if s.syntax.sh_glob || s.lex.cond == 1 || s.lex.command { .Open } else { string(text, mut s, c) }
+        },
+        ')' => .Close,
+        '<' | '>' => {
+            let more = s.pos < text.len() && text[s.pos] == '('
+            if more || (c == '<' && is_range(text, s.pos)) { string(text, mut s, c) } else { redirect(text, mut s, c) }
+        },
+        _ => string(text, mut s, c),
+    }
+}
+
+/// The rest of an operator that starts with `<` or `>`.
+priv fn redirect(text: [u8], mut s: Scan, c: u8) -> Token {
+    if c == '<' {
+        if eat(text, mut s, '>') || eat(text, mut s, '&') { return .Redirect }
+        if !eat(text, mut s, '<') { return .Redirect }
+        if s.pos < text.len() && text[s.pos] == '(' { back(mut s); return .Redirect }
+        if eat(text, mut s, '<') { return .Redirect }
+        s.lex.want_marker = .Some(eat(text, mut s, '-'))
+        return .Redirect
+    }
+    if eat(text, mut s, '&') { let _ = eat_bang_or_bar(text, mut s); return .Redirect }
+    if eat_bang_or_bar(text, mut s) { return .Redirect }
+    if eat(text, mut s, '>') {
+        if eat(text, mut s, '&') { let _ = eat_bang_or_bar(text, mut s); return .Redirect }
+        if eat_bang_or_bar(text, mut s) { return .Redirect }
+        if s.pos < text.len() && text[s.pos] == '(' { back(mut s); return .Redirect }
+        if s.syntax.clobber { s.clobbers.push(s.pos) }
+        return .Redirect
+    }
+    if s.lex.cond == 0 && s.syntax.clobber { s.clobbers.push(s.pos) }
+    .Redirect
+}
+
+/// After `&>`.
+priv fn redirect_both(text: [u8], mut s: Scan) -> Token {
+    if !eat_bang_or_bar(text, mut s) && eat(text, mut s, '>') { let _ = eat_bang_or_bar(text, mut s) }
+    .Redirect
+}
+
+@derive(Copy, Eq)
+priv enum Inside { Math, Command, Unfinished }
+
+/// After `((`: tries arithmetic, and if that isn't what it is, goes back to after the first `(`.
+priv fn command_or_math(text: [u8], mut s: Scan) -> Inside {
+    let begin = s.pos
+    if math(text, mut s, ')') && eat(text, mut s, ')') { return .Math }
+    if s.end { return .Unfinished }
+    s.pos = begin - 1
+    .Command
+}
+
+/// After `$(`.
+priv fn substitution(text: [u8], mut s: Scan) -> bool {
+    if eat(text, mut s, '(') {
+        match command_or_math(text, mut s) {
+            .Math => { return true },
+            .Unfinished => { return false },
+            .Command => {},
+        }
+    }
+    nested(text, mut s)
+}
+
+/// Commands up to a `)`.
+priv fn nested(text: [u8], mut s: Scan) -> bool {
+    if s.depth >= MAX_DEPTH { s.pos = text.len(); s.end = true; return false }
+    let outer = std.mem.replace(mut s.lex, Lex {})
+    s.inner += 1
+    s.depth += 1
+    let ok = commands(text, mut s, true)
+    s.inner -= 1
+    s.depth -= 1
+    s.lex = move outer
+    ok
+}
+
+// ---- strings ----
+
+/// Single quotes, from after the first one.
+priv fn single(text: [u8], mut s: Scan, dollar: bool) -> bool {
+    loop {
+        s.quiet += 1
+        let c: u8 = 0
+        loop {
+            c = next(text, mut s)
+            if s.end || c == '\'' { break }
+            if dollar && c == '\\' { let _ = next(text, mut s) }
+            if c == '\n' && s.syntax.csh_quotes && text[s.pos - 2] != '\\' { break }
+        }
+        s.quiet -= 1
+        if s.end || c != '\'' { return false }
+        if dollar || !s.syntax.rc_quotes || !eat(text, mut s, '\'') { return true }
+    }
+}
+
+/// The rest of a word that starts with `c`.
+priv fn string(text: [u8], mut s: Scan, first: u8) -> Token {
+    let c = first
+    let start = s.pos - 1
+    // Depths of `{`, `(` and `[`, and the depth of `{` at which a `${` began.
+    let braces: u64 = 0
+    let parens: u64 = 0
+    let brackets: u64 = 0
+    let param: u64 = 0
+    let dollar = false
+    let quoted = false
+    // The word so far ends in a `}` that closes nothing.
+    let stray = false
+    let result: Token = .Word
+    let assigned = false
+    loop {
+        let blank = is_blank(c)
+        if blank && param == 0 && parens == 0 { break }
+        let was_dollar = dollar
+        dollar = false
+        stray = false
+        match c {
+            ')' if param == 0 => {
+                if parens == 0 { break }
+                parens -= 1
+            },
+            ')' => {},
+            '|' if parens == 0 && param == 0 => { break },
+            ';' | '&' if param == 0 => { break },
+            '$' => {
+                dollar = true
+                if s.pos + 1 < text.len() && text[s.pos] == '\\' && text[s.pos + 1] == '\n' { s.pos += 2 }
+                let e = next(text, mut s)
+                if s.end { back(mut s) } else if e == '[' {
+                    if !dquote(text, mut s, ']') { return .Bad }
+                    dollar = false
+                } else if e == '(' {
+                    if !substitution(text, mut s) { return .Bad }
+                    dollar = false
+                } else if e == '{' {
+                    braces += 1
+                    if param == 0 { param = braces }
+                    dollar = false
+                } else {
+                    back(mut s)
+                }
+            },
+            '[' => { if param == 0 { brackets += 1 } },
+            ']' => { if param == 0 && brackets > 0 { brackets -= 1 } },
+            '(' if s.syntax.sh_glob && param > 0 => {},
+            '(' if param == 0 => {
+                if s.syntax.sh_glob && !s.syntax.ksh_glob && s.pos - 1 > start { break }
+                if s.pos < text.len() && text[s.pos] == ')' && s.pos - 1 > start { break }
+                parens += 1
+            },
+            '{' if !s.syntax.ignore_braces || param > 0 => {
+                if s.pos - 1 == start && s.lex.command { return .Word }
+                braces += 1
+            },
+            '}' if braces > 0 => {
+                if braces == param { param = 0 }
+                braces -= 1
+            },
+            '}' => { stray = true },
+            '>' if param == 0 => {
+                if !eat(text, mut s, '(') { break }
+                if !nested(text, mut s) { return .Bad }
+            },
+            '<' => {
+                if param == 0 && eat(text, mut s, '(') {
+                    if !nested(text, mut s) { return .Bad }
+                } else if is_range(text, s.pos) {
+                    while next(text, mut s) != '>' && !s.end { }
+                } else if param == 0 {
+                    break
+                }
+            },
+            '=' => {
+                if s.pos - 1 == start || (assigned && text[s.pos - 2] == '=' && !quoted) {
+                    if s.pos < text.len() && text[s.pos] == '(' {
+                        s.pos += 1
+                        if !nested(text, mut s) { return .Bad }
+                    }
+                } else if !assigned && (s.lex.command || s.lex.typeset) && braces == 0 && brackets == 0
+                    && is_name(text[start..s.pos - 1]) {
+                    if eat(text, mut s, '(') { return .Array }
+                    assigned = true
+                    result = .Assign
+                }
+            },
+            '\\' => {
+                let _ = next(text, mut s)
+                if s.end { return .Bad }
+            },
+            '\'' => { if !single(text, mut s, was_dollar) { return .Bad } },
+            '"' => { if !dquote(text, mut s, '"') { return .Bad } },
+            '`' => { if !backquote(text, mut s) { return .Bad } },
+            _ => {},
+        }
+        quoted = c == '\'' || c == '"' || c == '\\'
+        c = next(text, mut s)
+        if s.end { return if s.stop is .None { result } else { .Bad } }
+    }
+    back(mut s)
+    // `{ foo}` closes the group.
+    if stray && !s.syntax.ignore_braces && s.pos - start > 1 && result == .Word { back(mut s) }
+    result
+}
+
+/// `name`, `name[...]` or either with a `+`: what may stand before an `=`.
+priv fn is_name(word: [u8]) -> bool {
+    let i: u64 = 0
+    if i < word.len() && is_digit(word[0]) {
+        while i < word.len() && is_digit(word[i]) { i += 1 }
+    } else {
+        while i < word.len() && (is_digit(word[i]) || is_letter(word[i])) { i += 1 }
+    }
+    if i > 0 && i < word.len() && word[i] == '[' {
+        let depth: u64 = 0
+        while i < word.len() {
+            if word[i] == '[' { depth += 1 }
+            if word[i] == ']' { depth -= 1 }
+            i += 1
+            if depth == 0 { break }
+        }
+    }
+    if i > 0 && i < word.len() && word[i] == '+' { i += 1 }
+    i > 0 && i == word.len()
+}
+
+priv fn is_letter(c: u8) -> bool { c == '_' || ((c | 32) >= 'a' && (c | 32) <= 'z') || c >= 0x80 }
+
+/// Backquotes outside double quotes.
+priv fn backquote(text: [u8], mut s: Scan) -> bool {
+    let quoted = false
+    let ok = false
+    loop {
+        let c = next(text, mut s)
+        if s.end { break }
+        if c == '`' { ok = true; break }
+        if c == '\\' { let _ = next(text, mut s); continue }
+        if c == '\n' && s.syntax.csh_quotes { break }
+        if c == '\'' {
+            quoted = !quoted
+            if quoted { s.quiet += 1 } else { s.quiet -= 1 }
+        }
+    }
+    if quoted { s.quiet -= 1 }
+    ok
+}
+
+priv fn math(text: [u8], mut s: Scan, close: u8) -> bool { dquote(text, mut s, close) }
+
+/// Up to `close`: the inside of double quotes, or arithmetic if `close` is anything else. False if it
+/// never came, or if arithmetic turned out to be something else.
+priv fn dquote(text: [u8], mut s: Scan, close: u8) -> bool {
+    if s.depth >= MAX_DEPTH { s.pos = text.len(); s.end = true; return false }
+    s.depth += 1
+    let ok = dquote_inner(text, mut s, close)
+    s.depth -= 1
+    ok
+}
+
+priv fn dquote_inner(text: [u8], mut s: Scan, close: u8) -> bool {
+    let is_math = close != '"'
+    let parens: i64 = 0
+    let brackets: i64 = 0
+    let braces: u64 = 0
+    // 1 inside backquotes, 2 inside single quotes within them.
+    let tick: u8 = 0
+    let ok = false
+    loop {
+        let c = next(text, mut s)
+        if s.end { break }
+        if c == close && braces == 0 && tick == 0 && !(is_math && (parens > 0 || brackets > 0)) { ok = true; break }
+        match c {
+            '\\' => {
+                let d = next(text, mut s)
+                if s.end { break }
+                let taken = d == '\n' || d == '$' || d == '\\' || d == '`' || d == close
+                    || (d == '}' && tick == 0 && braces > 0) || (close == ']' && one_of([d], "[ ] ( ) { }"))
+                if !taken { back(mut s) }
+            },
+            '\n' => { if s.syntax.csh_quotes && close == '"' { break } },
+            '$' if tick == 0 => {
+                let d = next(text, mut s)
+                if s.end { break }
+                if d == '(' {
+                    if !substitution(text, mut s) { break }
+                } else if d == '[' {
+                    if !dquote(text, mut s, ']') { break }
+                } else if d == '{' {
+                    braces += 1
+                } else if d != '$' {
+                    back(mut s)
+                }
+            },
+            '}' => { if tick == 0 && braces > 0 { braces -= 1 } },
+            '`' => {
+                if tick == 2 { s.quiet -= 1 }
+                tick = if tick == 0 { 1 } else { 0 }
+            },
+            '\'' if tick == 1 => { tick = 2; s.quiet += 1 },
+            '\'' if tick == 2 => { tick = 1; s.quiet -= 1 },
+            '(' if !is_math || braces == 0 => { parens += 1 },
+            ')' if is_math && braces == 0 => {
+                if parens == 0 { back(mut s); break }
+                parens -= 1
+            },
+            '[' if !is_math || braces == 0 => { brackets += 1 },
+            ']' if is_math && braces == 0 => {
+                if brackets == 0 { back(mut s); break }
+                brackets -= 1
+            },
+            '"' if tick == 0 && (close == '"' || braces > 0) => {
+                if braces == 0 || !dquote(text, mut s, '"') { break }
+            },
+            _ => {},
+        }
+    }
+    if tick == 2 { s.quiet -= 1 }
+    ok
+}
+
+// ---- here-documents ----
+
+/// The end marker without its quotes.
+priv fn marker_of(word: [u8], strip: bool) -> Heredoc {
+    let marker = unquote(word)
+    let quoted = marker.view_of() != word
+    if strip {
+        let i: u64 = 0
+        while i < marker.len() && marker[i] == '\t' { i += 1 }
+        marker = marker.view_of()[i..marker.len()].to_vec()
+    }
+    Heredoc { marker: move marker, strip, quoted }
+}
+
+priv fn heredocs(text: [u8], mut s: Scan) {
+    let docs = std.mem.take(mut s.lex.pending)
+    for d in docs {
+        let start = s.pos
+        s.quiet += 1
+        heredoc(text, mut s, d)
+        s.quiet -= 1
+        s.record(start)
+    }
+}
+
+priv fn heredoc(text: [u8], mut s: Scan, d: Heredoc) {
+    while s.pos < text.len() {
+        let line: Vec<u8> = []
+        while d.strip && s.pos < text.len() && text[s.pos] == '\t' { s.pos += 1 }
+        while s.pos < text.len() && text[s.pos] != '\n' {
+            if !d.quoted && text[s.pos] == '\\' && s.pos + 1 < text.len() {
+                s.pos += 1
+                if text[s.pos] == '\n' { s.pos += 1; continue }
+                line.push('\\')
+            }
+            line.push(text[s.pos])
+            s.pos += 1
+        }
+        if s.pos < text.len() { s.pos += 1 }
+        if line == d.marker { break }
+    }
+}
+
+/// `text` as one word with a level of quoting taken off, for the `:Q` modifier. A quote that never ends
+/// leaves it all as it is.
+priv fn unquote(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let double = false
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        i += 1
+        if c == '"' { double = !double; continue }
+        if c == '\\' && i < text.len() {
+            let d = text[i]
+            if !double || d == '$' || d == '\\' || d == '`' || d == '"' {
+                i += 1
+                if d != '\n' { out.push(d) }
+                continue
+            }
+        }
+        if c == '\'' && !double {
+            let dollar = i >= 2 && text[i - 2] == '$'
+            while i < text.len() && text[i] != '\'' {
+                if dollar && text[i] == '\\' && i + 1 < text.len() {
+                    if text[i + 1] != '\\' && text[i + 1] != '\'' { out.push('\\') }
+                    i += 1
+                }
+                out.push(text[i])
+                i += 1
+            }
+            if i >= text.len() { return text.to_vec() }
+            i += 1
+            continue
+        }
+        // Whatever is in `$(...)`, `${...}` or backquotes keeps its quotes.
+        let from = i - 1
+        let to = from
+        if c == '`' || (c == '$' && i < text.len() && (text[i] == '(' || text[i] == '[')) {
+            let s = Scan { syntax: Syntax.plain(), pos: i }
+            let ok = if c == '`' { backquote(text, mut s) } else {
+                s.pos = i + 1
+                if text[i] == '(' { substitution(text, mut s) } else { dquote(text, mut s, ']') }
+            }
+            to = if ok { s.pos } else { text.len() }
+        }
+        if to > from {
+            for b in text[from..to] { out.push(b) }
+            i = to
+        } else {
+            out.push(c)
+        }
+    }
+    if double { return text.to_vec() }
+    out
+}
+
+priv fn Syntax.plain() -> Syntax {
+    Syntax {
+        comments: false,
+        rc_quotes: false,
+        csh_quotes: false,
+        sh_glob: false,
+        ksh_glob: false,
+        ignore_braces: false,
+        clobber: false,
+    }
+}
+
+/// Words separated by white space, as for lines read from a history file.
+pub fn split_words(text: [u8]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if is_blank(text[i]) { i += 1; continue }
+        if text[i] == '\\' && i + 1 < text.len() && text[i + 1] == '\n' { i += 2; continue }
+        let from = i
+        while i < text.len() && !is_blank(text[i]) { i += 1 }
+        out.push(Span { from: from.to_u32(), to: i.to_u32() })
+    }
+    out
+}
