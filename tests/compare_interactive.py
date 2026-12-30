@@ -17,6 +17,11 @@ LONG = b"echo " + b"abcdefghi " * 9
 
 FPATH = ""
 EVENTS = "".join(f"print -s {e!r}\n" for e in ["echo one", "echo two", "ls one two", "echo one", "Echo One", "echo three one", "cat x", "echo two one; ls", "true"]) + "unsetopt flowcontrol\n"
+WIDGETS = r"""
+show() { zle -M "[$BUFFER|$LBUFFER|$RBUFFER|$CURSOR|$MARK|$WIDGET|$LASTWIDGET|$KEYS|$KEYMAP|${NUMERIC-none}|$HISTNO|$CONTEXT|$PREBUFFER|$CUTBUFFER|$REGION_ACTIVE|$ZLE_STATE|$#]" }
+zle -N show; bindkey '^Xs' show
+w() { zle -N $1; bindkey $2 $1 }
+"""
 FILES = "touch 'one file' two1 two2; mkdir dir; touch dir/a dir/b\n"
 COMPINIT = "autoload -Uz compinit; compinit -u -D\n"
 
@@ -102,6 +107,35 @@ CASES = {
     "last word of a list": ([b"echo x;\r", b"echo \x1b.", b"\x1b-1\x1b.", b"\x1b0\x1b."], EVENTS),
     "hold a line": ([b"echo hold it\x02\x1bq", b"echo now\r", b"\r", b"echo again\x1ba", b"\r", b"a\x1bq\x1bqb\x1bg", b"\r"], EVENTS),
     "hold several lines": ([b"if true\r", b"then x\x02\x1bq", b"fi\r", b"\r", C, b"echo 'a\r", b"b'\x18p", b"\r", b"echo 'c\r", b"d'\x18i", b"e'\r", b"\r", b"\x1b[A"], EVENTS + "bindkey '^Xp' push-line-or-edit; bindkey '^Xi' push-input"),
+    "widget parameters": ([b"echo a b\x18s", b"\x02\x02\x18s", b"\x1b5\x18s", b"\x17\x18s", b"\x00\x05\x18s", b"\r", b"echo 'x\r", b"y\x18s", b"'\r", b"\x1b[A\x18s"], WIDGETS),
+    "widgets that change the line": ([b"one two\x02\x18a", b"\x18b", b"\x18c", b"\x18d", b"\x18e", b"\x1f", b"\x1f", b"\x19", b"\r"], WIDGETS + r"""
+a() { BUFFER="echo $BUFFER"; CURSOR=5 }; w a '^Xa'; b() { LBUFFER+=X; RBUFFER=${RBUFFER/o/0}Y }; w b '^Xb'
+c() { CURSOR=99; (( CURSOR -= 2 )); BUFFER[1]=E }; w c '^Xc'; d() { CUTBUFFER=cut; MARK=2; REGION_ACTIVE=1; zle kill-region }; w d '^Xd'; e() { POSTDISPLAY=" <post>"; PREDISPLAY="pre " }; w e '^Xe'"""),
+    "widgets that call widgets": ([b"abc def\x18a", b"\x18b", b"\x18c", b"\x18s", b"\x18d", b"\x18e", b"\x18f", b"\x18g", b"\r"], WIDGETS + r"""
+a() { zle backward-word; zle -U XY }; w a '^Xa'; b() { zle forward-char -n 2; zle self-insert -K vicmd q; zle show 1 2 }; w b '^Xb'
+c() { zle .kill-word -N; zle nosuch; zle -M "$? $+NUMERIC" }; w c '^Xc'; d() { zle -K vicmd; zle -K nope; zle -M $? }; w d '^Xd'
+e() { zle -R status; read -k 1 -t 0; zle -M "$?" }; w e '^Xe'; f() { zle -f kill bad; }; w f '^Xf'; g() { zle beep -z; zle beep -n; zle beep -f x; zle -K main }; w g '^Xg'"""),
+    "widgets that fail": ([b"ab\x18a", b"echo $?\r", b"ab\x18b", b"x\r", b"cd\x18c", b"\r", b"q\x18d", b"\r", b"ls\x18e"], WIDGETS + r"""
+a() { : ${x?message} }; w a '^Xa'; b() { nosuchcommand 2>&-; print -u2 oops }; w b '^Xb'; zle -N c nofunction; bindkey '^Xc' c; d() { return 3 }; w d '^Xd'; e() { exit 4 }; w e '^Xe'"""),
+    "widgets that take the place of commands": ([b"ab cd\r", b"echo hi\r", b"abc\x7f", C], WIDGETS + r"""
+accept-line() { BUFFER="echo [$BUFFER]"; zle .accept-line }; zle -N accept-line; self-insert() { zle .self-insert; LBUFFER=${LBUFFER/ab/AB} }; zle -N self-insert; backward-delete-char() { zle .backward-delete-char; LBUFFER+=! }; zle -N backward-delete-char"""),
+    "output of widgets": ([b"echo x\x18a", b"\x18b", b"\x18c", b"y\r", b"echo z\x18d", b"\r"], WIDGETS + r"""
+a() { zle -I; print one; print two }; w a '^Xa'; b() { print -n here; zle reset-prompt }; w b '^Xb'; c() { zle -I; (sleep 0.1; cat; echo done) }; w c '^Xc'; d() {
+  BUFFER+=" $(echo sub; zle -M no; echo $?)$(echo $CURSOR)" }; w d '^Xd'"""),
+    "hooks of the editor": ([b"echo ab", b"\x02c", b"\r", b"echo 'x\r", b"'\r", C, b"\x1b[A", b"\r"], WIDGETS + r"""
+zle-line-init() { BUFFER=:; zle end-of-line; RPS1=$WIDGET }; zle -N zle-line-init; zle-line-finish() { BUFFER+=" #$WIDGET"; zle -R }; zle -N zle-line-finish
+zle-line-pre-redraw() { POSTDISPLAY=" ${#BUFFER}" }; zle -N zle-line-pre-redraw; setopt interactivecomments; zle-history-line-set() { zle -M "set $HISTNO $1" }; zle -N zle-history-line-set"""),
+    "status after giving up": ([b"ab\x07", b"echo $?\r", b"(exit 3)\r", b"ab\x07", b"echo $?\r", b"(exit 3)\r", b"ab\x18a", b"echo $?\r", b"(exit 3)\r", b"\x18b", b"\x18c", b"\r", b"echo $?\r"], WIDGETS + "a() { : ${x?no} }; w a '^Xa'; b() { zle -M $?; false }; w b '^Xb'; c() { zle send-break }; w c '^Xc'"),
+    "keymap hook": ([b"ab\x1b", b"i", b"c\r"], "bindkey -v; zle-keymap-select() { PS1=\"$KEYMAP $1> \"; zle reset-prompt }; zle -N zle-keymap-select"),
+    "change in vi mode": ([b"one two three\x1b0", b"Q", b"w.", b"w3.", b"u", b"\r"], "bindkey -v; q() { zle -f vichange; zle -U \"${NUMERIC-n}\"; zle vi-replace-chars }; zle -N q; bindkey -a Q q"),
+    "history from a widget": ([b"x\x18a", b"\x18b", b"\x18s", b"\r"], EVENTS + WIDGETS + "a() { HISTNO=3 }; w a '^Xa'; b() { zle history-search-backward ec; zle -M \"$? $HISTNO\" }; w b '^Xb'"),
+    "kill ring and registers": ([b"a b c d e\x17\x02\x17\x02\x17\x18a", b"\x18b", b"\x19", b"\x1by", b"\x18c", b"\x18d", b"\r"], WIDGETS + r"""
+a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=(k1 k2 k3) }; w b '^Xb'; c() { registers[a]=reg; zle vi-set-buffer a; zle vi-put-after; zle -M "$registers[a] ${#registers}" }; w c '^Xc'; d() { registers[AA]=1 }; w d '^Xd'"""),
+    "undo from a widget": ([b"ab\x18a", b"\x18b", b"\r"], WIDGETS + "a() { n=$UNDO_CHANGE_NO; BUFFER+=x; zle split-undo; BUFFER+=y }; w a '^Xa'; b() { zle undo $n; zle -M \"$UNDO_CHANGE_NO\" }; w b '^Xb'"),
+    "incremental widget": ([b"abc\x18a", b"x", b"y", b"\r", b"z\r"], WIDGETS + "a() { local k; while read -k k; [[ $k != $'\\n' && $k != $'\\r' ]]; do LBUFFER+=\"<$k>\"; zle -R \"got $k\"; done }; w a '^Xa'"),
+    "prompt from a trap": ([b"ab", b"", b"kill -USR1 $$\r", b"x\x18a", b""], WIDGETS + "trap 'n=1$n; zle && { zle reset-prompt; zle -M trap }' USR1; setopt promptsubst; PS1='$n> '; a() { (sleep 0.1; kill -USR1 $$; sleep 9) & }; w a '^Xa'"),
+    "scheduled while typing": ([b"ab", *WAIT, *WAIT, b"c\r"], WIDGETS + "zmodload zsh/sched; sched +1 'zle -I; echo now'"),
+    "watched descriptors": ([b"ab", *WAIT, b"c\r", b"zle -F\r", b"zle -F $fd h; zle -F $fd; zle -F 99; zle -F x\r"], WIDGETS + "h() { read -r -u $1 l && { zle -I; print got $l $2 }; [[ -n $2 ]] && { zle -F $1; exec {fd}<&- } }; exec {fd}< <(sleep 1; echo line); zle -F $fd h"),
     "history file": ([b"echo new\r", UP, UP, UP, C, b"exit\r"], "HISTFILE=~/h; HISTSIZE=100; SAVEHIST=100; echo 'echo old' >~/h"),
     "login shell": ([b"logout\r"], ""),
     "stop and fg": ([b"sleep 2\r", Z, b"jobs\r", b"fg\r", *WAIT, b"", b"echo $?\r"], ""),

@@ -1,0 +1,397 @@
+// Widgets that are shell functions, and the parts of the `zle` builtin that work on the line. Ported
+// from zsh 5.9 `Src/Zle/zle_params.c`, `zle_thingy.c` and `execzlefunc` in `zle_main.c`. See
+// LICENSE-zsh.
+//
+// While keys are read, the editor and the terminal are out of the shell: the loop holds them. Before a
+// function runs, `lend` puts them back, so that `$BUFFER` and `zle` find them, and `take_back` ends that.
+namespace shell
+
+@derive(Copy, Eq)
+priv enum Shown { Text, Number, List, Table }
+
+/// The parameters of a widget: `(name, kind, read-only)`.
+priv const WIDGET_PARAMS: [(str, Shown, bool); 38] = [
+    ("BUFFER", .Text, false), ("BUFFERLINES", .Number, true), ("CONTEXT", .Text, true), ("CURSOR", .Number, false),
+    ("CUTBUFFER", .Text, false), ("HISTNO", .Number, false), ("KEYMAP", .Text, true), ("KEYS", .Text, true),
+    ("KEYS_QUEUED_COUNT", .Number, true), ("killring", .List, false), ("LASTABORTEDSEARCH", .Text, true),
+    ("LASTSEARCH", .Text, true), ("LASTWIDGET", .Text, true), ("LBUFFER", .Text, false), ("MARK", .Number, false),
+    ("NUMERIC", .Number, false), ("PENDING", .Number, true), ("POSTDISPLAY", .Text, false), ("PREBUFFER", .Text, true),
+    ("PREDISPLAY", .Text, false), ("RBUFFER", .Text, false), ("REGION_ACTIVE", .Number, false), ("UNDO_CHANGE_NO", .Number, true),
+    ("UNDO_LIMIT_NO", .Number, false), ("WIDGET", .Text, true), ("WIDGETFUNC", .Text, true), ("WIDGETSTYLE", .Text, true),
+    ("YANK_START", .Number, false), ("YANK_END", .Number, false), ("YANK_ACTIVE", .Number, true), ("ISEARCHMATCH_START", .Number, false),
+    ("ISEARCHMATCH_END", .Number, false), ("ISEARCHMATCH_ACTIVE", .Number, true), ("SUFFIX_START", .Number, false),
+    ("SUFFIX_END", .Number, false), ("SUFFIX_ACTIVE", .Number, true), ("ZLE_RECURSIVE", .Number, true), ("ZLE_STATE", .Text, true),
+]
+
+/// A descriptor that `zle -F` watches while a line is typed.
+priv struct Watcher { fd: i32, function: Vec<u8>, is_widget: bool }
+
+// ---- lending ----
+
+priv fn lend(mut sh: Shell, mut d: Desk, mut e: zle.Editor) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let spare = sh.spare_editors.try_pop() ?? zle.Editor.stand_in(editor_rules(sh))
+    sh.editor = .Some(std.mem.replace(mut e, move spare))
+    sh.desk = .Some(std.mem.replace(mut d, Desk.new(-1, -1, false)))
+}
+
+priv fn take_back(mut sh: Shell, mut d: Desk, mut e: zle.Editor) {
+    if std.mem.replace(mut sh.editor, .None) is .Some(real) { sh.spare_editors.push(std.mem.replace(mut e, move real)) }
+    if std.mem.replace(mut sh.desk, .None) is .Some(real) { d = move real }
+}
+
+/// Whether `zle` can work on a line now: one is being typed, and this isn't a subshell.
+priv fn has_line(sh: Shell) -> bool { sh.editing && sh.subshell == 0 && sh.editor is .Some(_) && sh.desk is .Some(_) }
+
+/// Moves below the text, so that a message doesn't run into it. The line comes back after it. (C: `trashzle`)
+fn Shell.make_room(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !has_line(sh) { return }
+    let .Some(e) = std.mem.replace(mut sh.editor, .None) else { return }
+    if std.mem.replace(mut sh.desk, .None) is .Some(d) {
+        draw(mut sh, mut d, e, true)
+        sh.desk = .Some(move d)
+    }
+    sh.editor = .Some(move e)
+}
+
+/// Runs what isn't a key, such as a trap, while a line is typed, and draws the line again if that needs it.
+priv fn while_typing(mut sh: Shell, mut d: Desk, mut e: zle.Editor, what: Meanwhile) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let status = sh.status
+    lend(mut sh, mut d, mut e)
+    match what {
+        .Traps => run_pending_traps(mut sh),
+        .Events => { sh.run_events(); sh.status = status },
+        .Ready { function, args } => {
+            if sh.find_function(function) is .Some(i) { call_function(mut sh, i, function, args.clone()) }
+            sh.status = status
+        },
+    }
+    take_back(mut sh, mut d, mut e)
+    if d.screen.reset && !sh.stops() { draw(mut sh, mut d, e, false) }
+}
+
+priv enum Meanwhile { Traps, Events, Ready { function: Vec<u8>, args: Vec<Vec<u8>> } }
+
+// ---- calling a function ----
+
+/// Runs the function of a widget. (C: the end of `execzlefunc`)
+priv fn call_widget(mut sh: Shell, mut d: Desk, mut e: zle.Editor, name: [u8], args: [Vec<u8>], kind: zle.Calling) -> zle.Answer
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(i) = sh.find_function(name) else { return .Missing }
+    let status = sh.status
+    let counted = e.modifier.counted
+    lend(mut sh, mut d, mut e)
+    let io = Io.new()
+    let traced = sh.options.is_on(.Xtrace)
+    let is_widget = kind == .Widget
+    if is_widget {
+        // Keys are for the editor, so commands get nothing to read.
+        save_fd(mut io, 0)
+        let _ = try { let null = bzsys.open(b"/dev/null", .Read)?; bzsys.dup2(null, 0)?; bzsys.close(null)?; true } catch { std.os.Errno { .. } => false }
+        sh.options.set(.Xtrace, false)
+    }
+    let outer = std.mem.replace(mut sh.in_widget, is_widget)
+    sh.params.enter()
+    declare_widget_params(mut sh, counted)
+    call_function(mut sh, i, name, args.to_vec())
+    if sh.params.leave() { sh.find_locale() }
+    sh.in_widget = outer
+    if is_widget { sh.options.set(.Xtrace, traced) }
+    restore_fds(move io)
+    take_back(mut sh, mut d, mut e)
+    if sh.exiting { return .Status(sh.status) }
+    let result = std.mem.replace(mut sh.status, status)
+    if sh.failed { sh.failed = false; return .Failed }
+    .Status(result)
+}
+
+/// C: `makezleparams`
+priv fn declare_widget_params(mut sh: Shell, counted: bool) {
+    let _ = try {
+        for (name, kind, readonly) in WIDGET_PARAMS {
+            let data: Data = match kind { .Text => .Scalar { text: [] }, .Number => .Int { value: 0 }, .List => .Array { items: [] }, .Table => .Hash { map: std.OrderedMap.new() } }
+            sh.params.declare_local(std.bytes.of_str(name), move data, Attrs { special: true, live: true, readonly, base: if kind == .Number { 10 } else { 0 } }, name != "NUMERIC" || counted)?
+        }
+        sh.params.declare_local(b"registers", .Hash { map: std.OrderedMap.new() }, Attrs { special: true, live: true }, true)?
+        true
+    } catch { Refused { .. } => false }
+}
+
+// ---- the parameters ----
+
+/// The value of a widget's parameter. `.None` if it is no such parameter or there is no line.
+priv fn widget_data(mut sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.editing { return .None }
+    if name == b"UNDO_CHANGE_NO" {
+        let .Some(e) = std.mem.replace(mut sh.editor, .None) else { return .None }
+        let n = e.change_number()
+        sh.editor = .Some(move e)
+        return .Some(.Int { value: n })
+    }
+    let .Some(e) = sh.editor else { return .None }
+    let .Some(d) = sh.desk else { return .None }
+    let known = word_str(name)
+    let number: Option<i64> = match known {
+        "BUFFERLINES" => .Some(d.screen.lines.to_i64()),
+        "CURSOR" => .Some(e.cursor),
+        "HISTNO" => .Some(e.event),
+        "KEYS_QUEUED_COUNT" => .Some(e.input.waiting()),
+        "MARK" => .Some(e.mark),
+        "NUMERIC" => .Some(e.modifier.count),
+        "PENDING" => .Some(if bzsys.ready(d.tty, 0) { 1 } else { 0 }),
+        "REGION_ACTIVE" => .Some(match e.selection { .None => 0, .Chars => 1, .Lines => 2 }),
+        "UNDO_LIMIT_NO" => .Some(e.undo.limit),
+        "YANK_START" => .Some(e.pasted_from),
+        "YANK_END" => .Some(e.pasted_to),
+        "YANK_ACTIVE" => .Some(e.yank_state()),
+        "ISEARCHMATCH_START" => .Some(if e.found is .Some(r) { r.start.to_i64() } else { 0 }),
+        "ISEARCHMATCH_END" => .Some(if e.found is .Some(r) { r.end.to_i64() } else { 0 }),
+        "ISEARCHMATCH_ACTIVE" => .Some(if e.found is .Some(_) { 1 } else { 0 }),
+        "SUFFIX_START" => .Some(e.cursor - e.suffix.len),
+        "SUFFIX_END" => .Some(e.cursor),
+        "SUFFIX_ACTIVE" => .Some(e.suffix.len),
+        "ZLE_RECURSIVE" => .Some(0),
+        _ => .None,
+    }
+    if number is .Some(value) { return .Some(.Int { value }) }
+    let text: Vec<u8> = match known {
+        "BUFFER" => zle.encode(e.line),
+        "LBUFFER" => e.halves().0,
+        "RBUFFER" => e.halves().1,
+        "PREBUFFER" => d.before.clone(),
+        "PREDISPLAY" => zle.encode(e.before),
+        "POSTDISPLAY" => zle.encode(e.after),
+        "CONTEXT" => if d.before.len() > 0 { b"cont".to_vec() } else { b"start".to_vec() },
+        "CUTBUFFER" => e.cut_buffer(),
+        "KEYMAP" => e.keymaps.selected.clone(),
+        "KEYS" => base.tok.metafy(e.input.keys),
+        "LASTSEARCH" => e.searches.last.clone(),
+        "LASTABORTEDSEARCH" => e.searches.last_aborted.clone(),
+        "WIDGET" => if e.running is .Some(w) { e.widgets.name(w).to_vec() } else { [] },
+        "LASTWIDGET" => if e.previous is .Some(w) { e.widgets.name(w).to_vec() } else { [] },
+        "WIDGETFUNC" => e.running_function().0,
+        "WIDGETSTYLE" => e.running_function().1,
+        "ZLE_STATE" => std.bytes.of_str("${if e.skips_foreign { "localhistory" } else { "globalhistory" }} ${if e.inserting { "insert" } else { "overwrite" }}"),
+        "killring" => return .Some(.Array { items: e.kill_ring() }),
+        "registers" => {
+            let map = std.OrderedMap.new<Vec<u8>, Vec<u8>>()
+            for (k, v) in e.registers() { map.insert(k.clone(), v.clone()) }
+            return .Some(.Hash { map: move map })
+        },
+        _ => return .None,
+    }
+    .Some(.Scalar { text: move text })
+}
+
+/// Acts on a new value of a widget's parameter. False if it is no such parameter.
+priv fn widget_wrote(mut sh: Shell, name: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.editing { return false }
+    let known = word_str(name)
+    let .Some(p) = sh.params.get(name) else { return false }
+    let n: i64 = 0
+    let text: Vec<u8> = []
+    let items: Vec<Vec<u8>> = []
+    match p.data {
+        .Int { value } => { n = value },
+        .Scalar { text: t } => { text = t.clone() },
+        .Array { items: all } => { items = all.clone() },
+        _ => return false,
+    }
+    let .Some(e) = std.mem.replace(mut sh.editor, .None) else { return false }
+    let ours = true
+    match known {
+        "BUFFER" => e.set_buffer(text),
+        "LBUFFER" => e.set_left(text),
+        "RBUFFER" => e.set_right(text),
+        "PREDISPLAY" => { e.before = zle.decode(text, sh.utf8()) },
+        "POSTDISPLAY" => { e.after = zle.decode(text, sh.utf8()) },
+        "CUTBUFFER" => e.set_cut_buffer(text),
+        "killring" => e.set_kill_ring(items),
+        "CURSOR" => e.set_cursor(n),
+        "MARK" => e.set_mark(n),
+        "NUMERIC" => e.set_count(.Some(n)),
+        "REGION_ACTIVE" => { e.selection = if n != 0 { .Chars } else { .None } },
+        "UNDO_LIMIT_NO" => { e.undo.limit = n },
+        "YANK_START" => { e.pasted_from = n },
+        "YANK_END" => { e.pasted_to = n },
+        "HISTNO" => {
+            if std.mem.replace(mut sh.desk, .None) is .Some(d) {
+                if event_near(sh, n, 0, false) is .Some(_) { let _ = e.show_event(n) { x, q => answer_editor(mut sh, mut d, mut x, q) } }
+                sh.desk = .Some(move d)
+            }
+        },
+        _ => { ours = false },
+    }
+    sh.editor = .Some(move e)
+    ours
+}
+
+/// `registers[key]=text`
+priv fn set_register(mut sh: Shell, key: [u8], text: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(e) = std.mem.replace(mut sh.editor, .None) else { return }
+    let ok = e.set_register(key, text)
+    sh.editor = .Some(move e)
+    if !ok { sh.fail_with(joined("invalid zle register: ", key)) }
+}
+
+/// `unset` took a widget's parameter away.
+priv fn widget_unset(mut sh: Shell, name: [u8]) {
+    if !sh.editing { return }
+    let .Some(e) = std.mem.replace(mut sh.editor, .None) else { return }
+    match word_str(name) {
+        "NUMERIC" => e.set_count(.None),
+        "CUTBUFFER" => { e.cuts.main = .None },
+        "killring" => e.set_kill_ring([]),
+        _ => {},
+    }
+    sh.editor = .Some(move e)
+}
+
+// ---- zle ----
+
+/// The operations of `zle` that need a line, in a function that has one.
+priv fn run_on_line(mut sh: Shell, name: [u8], op: u8, flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if op == 'I' { sh.make_room(); sh.restore_tty_for_output(); sh.status = 0; return }
+    let .Some(e) = std.mem.replace(mut sh.editor, .None) else { return }
+    let .Some(d) = std.mem.replace(mut sh.desk, .None) else { sh.editor = .Some(move e); return }
+    let problem: Option<Vec<u8>> = .None
+    let status: i32 = 0
+    match op {
+        'M' => {
+            show_message(mut sh, mut d, e, args[0])
+            if !sh.in_widget { draw(mut sh, mut d, e, false) }
+        },
+        'U' => e.input.push_back(base.tok.unmetafy(args[0])),
+        'K' => { status = if e.select_keymap(args[0], { x, q => answer_editor(mut sh, mut d, mut x, q) }) { 0 } else { 1 } },
+        'R' => {
+            let old = e.status.clone()
+            e.status = if args.len() > 0 && args[0].len() > 0 { .Some(zle.decode(args[0], sh.utf8())) } else { .None }
+            if flags.has('c') { d.screen.clear_list = true }
+            draw(mut sh, mut d, e, false)
+            e.status = move old
+        },
+        'f' => for a in args {
+            if !e.give_flag(a) { problem = .Some(joined(joined("invalid flag `", a), "' given to zle -f")); status = 1 }
+        },
+        _ => {
+            match read_call(args) {
+                .Err(m) => { problem = .Some(m); status = 1 },
+                .Ok(c) => { status = call_from_function(mut sh, mut d, mut e, args[0], c) },
+            }
+        },
+    }
+    let (counted, count) = (e.modifier.counted, e.modifier.count)
+    sh.editor = .Some(move e)
+    sh.desk = .Some(move d)
+    if op == 'f' && counted && sh.is_widget_param("NUMERIC") { sh.params.refill("NUMERIC", .Int { value: count }) }
+    if problem is .Some(m) { sh.warn_from(name, m) }
+    sh.status = status
+}
+
+fn Shell.is_widget_param(sh: Shell, name: str) -> bool { sh.params.find(name) is .Some(p) && p.attrs.live }
+
+/// The options after the name in `zle widget ...`.
+priv struct WidgetCall {
+    args: Vec<Vec<u8>> = [],
+    how: zle.Call = .{},
+    /// `-n`, or `.Some(.None)` for `-N`.
+    count: Option<Option<i64>> = .None,
+    keymap: Option<Vec<u8>> = .None,
+}
+
+/// Reads them. (C: the start of `bin_zle_call`)
+priv fn read_call(args: Vec<Vec<u8>>) -> Result<WidgetCall, Vec<u8>> {
+    let c = WidgetCall {}
+    let at: u64 = 1
+    while at < args.len() && at_or_0(args[at], 0) == '-' {
+        let word = args[at].clone()
+        at += 1
+        if word.len() == 1 || word[1] == '-' { break }
+        let i: u64 = 1
+        while i < word.len() {
+            let letter = word[i]
+            i += 1
+            if letter == 'w' { c.how.sets_widget = true; continue }
+            if letter == 'N' { c.count = .Some(.None); continue }
+            if letter != 'f' && letter != 'n' && letter != 'K' { return .Err(joined("unknown option: ", word.view_of()[i - 1..])) }
+            let value: Option<Vec<u8>> = .None
+            if i < word.len() { value = .Some(word.view_of()[i..].to_vec()) } else if at < args.len() { value = .Some(args[at].clone()); at += 1 }
+            i = word.len()
+            if letter == 'f' {
+                if value != .Some(b"nolast".to_vec()) { return .Err(b"'nolast' expected after -f".to_vec()) }
+                c.how.keeps_last = true
+                continue
+            }
+            let .Some(v) = value else { return .Err(std.bytes.of_str(if letter == 'n' { "number expected after -n" } else { "keymap expected after -K" })) }
+            if letter == 'n' { c.count = .Some(.Some(leading_int(v))) } else { c.keymap = .Some(v.clone()) }
+        }
+    }
+    c.args = args.view_of()[at..].to_vec()
+    .Ok(move c)
+}
+
+/// C's `atoi`
+priv fn leading_int(s: [u8]) -> i64 {
+    let i: u64 = 0
+    while i < s.len() && (s[i] == ' ' || s[i] == '\t') { i += 1 }
+    let negative = at_or_0(s, i) == '-'
+    if negative || at_or_0(s, i) == '+' { i += 1 }
+    let n: i64 = 0
+    while i < s.len() && is_digit(s[i]) { n = std.num.min(n * 10 + (s[i] - '0').to_i64(), 2147483647); i += 1 }
+    if negative { -n } else { n }
+}
+
+priv fn call_from_function(mut sh: Shell, mut d: Desk, mut e: zle.Editor, name: [u8], c: WidgetCall) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let modifier = e.modifier
+    let keymap = e.keymaps.selected.clone()
+    if c.count is .Some(n) {
+        e.modifier.count = n ?? 1
+        e.modifier.counted = n is .Some(_)
+    }
+    if c.keymap is .Some(k) && !(e.select_keymap(k, { x, q => answer_editor(mut sh, mut d, mut x, q) })) { return 1 }
+    let status = e.run_widget(name, c.args, c.how) { x, q => answer_editor(mut sh, mut d, mut x, q) }
+    if c.count is .Some(_) { e.modifier = modifier }
+    if c.keymap is .Some(_) { let _ = e.select_keymap(keymap) { x, q => answer_editor(mut sh, mut d, mut x, q) } }
+    status
+}
+
+/// Commands that `zle -I` made room for get the usual settings of the terminal. The next key brings the
+/// editor's back.
+fn Shell.restore_tty_for_output(mut sh: Shell) needs { bzsys.Posix } {
+    let .Some(d) = std.mem.replace(mut sh.desk, .None) else { return }
+    if sh.tty_mode is .Some(m) { let _ = try { bzsys.restore_mode(d.tty, m)?; true } catch { std.os.Errno { .. } => false } }
+    d.lost_mode = true
+    sh.desk = .Some(move d)
+}
+
+/// `zle -F`
+priv fn run_watch(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let fd: i64 = 0
+    if args.len() > 0 {
+        fd = plain_int(args[0]) ?? -1
+        if fd < 0 { sh.warn_from(name, joined("Bad file descriptor number for -F: ", args[0])); return }
+    }
+    if flags.has('L') || args.len() == 0 {
+        if args.len() > 1 { sh.warn_from(name, "too many arguments for -FL"); return }
+        let out: Vec<u8> = []
+        for w in sh.watchers {
+            if args.len() > 0 && w.fd.to_i64() != fd { continue }
+            out.push_str("zle -F ${if w.is_widget { "-w " } else { "" }}${w.fd} ")
+            out.push_bytes(base.tok.unmetafy(w.function))
+            out.push('\n')
+        }
+        sh.status = if args.len() > 0 && out.len() == 0 { 1 } else { 0 }
+        say(mut sh, name, 1, out)
+        return
+    }
+    let had = sh.watchers.len()
+    let at: Option<u64> = .None
+    for i in 0..had { if sh.watchers[i].fd.to_i64() == fd { at = .Some(i) } }
+    if args.len() > 1 {
+        let w = Watcher { fd: fd.to_i32(), function: args[1].clone(), is_widget: flags.has('w') }
+        if at is .Some(i) { sh.watchers[i] = move w } else { sh.watchers.push(move w) }
+    } else {
+        if at is .None { sh.warn_from(name, "No handler installed for fd $fd"); return }
+        sh.watchers.retain { w => w.fd.to_i64() != fd }
+    }
+    sh.status = 0
+}

@@ -111,6 +111,12 @@ pub linear struct Shell {
     priv leave_warned: u32,
     /// A line is being typed. `editor` and `desk` are out of the shell then.
     priv editing: bool,
+    /// The function of a widget is running.
+    priv in_widget: bool,
+    /// For the next time that a function gets the real editor.
+    priv spare_editors: Vec<zle.Editor>,
+    /// `zle -F`
+    priv watchers: Vec<Watcher>,
     /// Collects news about jobs while a line is being edited, instead of printing it.
     priv held_news: Option<Vec<u8>>,
     /// `.None` until lines are read from a terminal.
@@ -184,7 +190,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, trace: [], own_output: false, capture: .None, given_fds: [], functions: Map.new(), moving: .None, bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, contents: [], commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
         assist: Assist {},
-        editor: .None, desk: .None, tty_mode: .None, leave_warned: 0, editing: false, held_news: .None,
+        editor: .None, desk: .None, tty_mode: .None, leave_warned: 0, editing: false, in_widget: false, spare_editors: [], watchers: [], held_news: .None,
     }
 }
 
@@ -281,6 +287,7 @@ pub fn Shell.warn_from(mut sh: Shell, command: [u8], message: [u8]) needs { bzsy
     }
     format.push_nice(mut out, base.tok.unmetafy(message), .{ utf8: sh.utf8_locale, eight_bit: sh.options.is_on(.PrintEightBit) })
     out.push('\n')
+    if sh.editing && bzsys.is_tty(2) { sh.make_room() }
     // There is nowhere left to report that standard error is closed.
     let _ = try { bzsys.write_all(2, out)?; true } catch { std.os.Errno { .. } => false }
 }

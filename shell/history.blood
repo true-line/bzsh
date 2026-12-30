@@ -206,6 +206,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
                             .End => [],
                             .Broken => {
                                 sh.failed = true
+                                if sh.status == 0 { sh.status = 1 }
                                 wrong = true
                                 if sh.desk is .Some(d) && d.took_back { typed = sh.history.begin(bzsys.now()) }
                                 break
