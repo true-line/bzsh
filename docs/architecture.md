@@ -31,6 +31,7 @@ can be ported at the same time and tested without a shell. `glob` reads director
 and runs shell code in qualifiers through a closure from its caller. `zle` works on an `Editor` and
 asks its caller for keys, widgets that are functions, history and completion through one closure
 (`Ask` and `Answer`), so it can be tested without a terminal. `complete` asks its caller the same way.
+`shell/interactive.blood` answers `zle` and draws with `screen`; it has the loop of an interactive shell.
 
 ## Shared rules
 
