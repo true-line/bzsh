@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Compares the modules with a real zsh where the answer depends on the system.
+
+    tests/compare_modules.py BZSH ZSH
+"""
+import subprocess
+import sys
+
+SCRIPTS = r"""
+zmodload zsh/datetime; TZ=UTC; for f in %400d %5Y %-d %e %k %l %N %6. %. %s %E %Oy %Q %; do strftime $f 86399; print $?; done
+zmodload zsh/datetime; TZ=UTC; strftime -r %Y-%m-%d 1970-01-02; strftime -r '%Y %H' '1970 x'; print $?; strftime -r %s 12; strftime -r '%d %b %Y %T' '3 Feb 2020 04:05:06'
+zmodload zsh/datetime; TZ=America/New_York; strftime -r '%F %T' '2024-07-01 12:00:00'; strftime '%F %T %Z %z' 1719849600
+zmodload -F zsh/stat b:zstat; zstat /nonexist; print $?; zstat -L /nonexist; print $?; zstat +mode /dev/null; zstat -s +mode /; zstat -n +size /dev/null
+zmodload -F zsh/stat b:zstat; zstat -l; zstat -H h /; print ${(ok)h}
+zmodload zsh/system; print $#errnos $errnos; syserror 200; print $?; syserror EBADF; syserror ENOTCAPABLE; print $?
+zmodload zsh/system; sysopen -r -u 7 /etc/passwd; sysread -i 7 -s 4 v; print -r $? $v; sysopen -r -u 7 /nonexist; print $?; sysread -i 77 v; print $?
+zmodload zsh/system; sysopen -o cloexec,nofollow,sync,noatime -r -u f /dev/null; print $?; sysseek -u 0 5; print $?
+zmodload zsh/mathfunc; print $(( gamma(5) )) $(( lgamma(10.5) )) $(( erf(.5) )) $(( j0(1) )) $(( yn(2, 3) )) $(( cbrt(27) )) $(( ilogb(1000) )) $(( rint(2.5) )) $(( nextafter(1, 2) )) $(( scalb(1, 4) ))
+RANDOM=42; print $RANDOM $RANDOM $RANDOM; print $OSTYPE $VENDOR $CPUTYPE; print $signals; print $UID $EUID $GID $EGID $USERNAME
+zmodload zsh/zselect; zselect -t 1; print $?
+"""
+
+
+def run(shell, script):
+    p = subprocess.run([shell, "-fc", script], capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+    text = (p.stdout + b"--\n" + p.stderr).decode(errors="replace")
+    return f"{text}={p.returncode}\n".replace(shell, "zsh").replace("bzsh:", "zsh:")
+
+
+def main():
+    bzsh, zsh = sys.argv[1:]
+    scripts = SCRIPTS.strip().splitlines()
+    bad = 0
+    for script in scripts:
+        want, got = run(zsh, script), run(bzsh, script)
+        if want != got:
+            bad += 1
+            print(f"--- {script}\nzsh prints:\n{want}bzsh prints:\n{got}")
+    print(f"{bad} of {len(scripts)} scripts differ")
+    return bad > 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

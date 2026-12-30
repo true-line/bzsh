@@ -15,6 +15,8 @@ pub linear struct Shell {
     priv env_chars: Vec<u8>,
     /// Patterns that may come back.
     priv patterns: pattern.Cache,
+    /// The working memory of the last search, for the next one.
+    priv matcher: Option<pattern.Matcher>,
     /// The status of the last command substitution.
     pub output_status: i32,
     /// `$PWD` and `$OLDPWD`, whatever happens to the parameters, and the directory stack.
@@ -32,6 +34,8 @@ pub linear struct Shell {
     pub args: Vec<Vec<u8>>,
     /// `$?`
     pub status: i32,
+    /// `$_`: the last word of the command before.
+    priv last_word: Vec<u8>,
     /// `$pipestatus`
     pub pipe_status: Vec<i32>,
     /// `$!`
@@ -72,6 +76,8 @@ pub linear struct Shell {
     priv quiet_until_command: bool,
     /// The command that just ran reported its failures itself.
     priv item_quiet: bool,
+    /// What is running around this command, outermost first, for `%_` in prompts.
+    priv around: Vec<prompt.Construct>,
 
     pub jobs: jobs.Table,
     /// The status of the last job that ended or stopped, in front or not.
@@ -141,11 +147,11 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
     Shell {
         params: move params, utf8_locale: false,
         buffer: [],
-        env: pattern.Env.new(base.tok.DEFAULT_IFS, base.tok.DEFAULT_WORDCHARS, options), env_ifs: move ifs, env_chars: std.bytes.of_str(base.tok.DEFAULT_WORDCHARS), patterns: pattern.Cache.new(), pwd: [], old_pwd: [], dirs: [], last_from: .None, last_to: [], options: options.clone(), pid: bzsys.pid(),
+        env: pattern.Env.new(base.tok.DEFAULT_IFS, base.tok.DEFAULT_WORDCHARS, options), env_ifs: move ifs, env_chars: std.bytes.of_str(base.tok.DEFAULT_WORDCHARS), patterns: pattern.Cache.new(), matcher: .None, last_word: [], pwd: [], old_pwd: [], dirs: [], last_from: .None, last_to: [], options: options.clone(), pid: bzsys.pid(),
         quiet_return: false, keeps_line: false, nested_here: false, trace_to: -1, warned_off: false, math: math.State.new(), name: name.to_vec(), arg0: name.to_vec(), args: [],
         status: 0, output_status: 0, pipe_status: [], last_background: 0, line: 0, subshell: 0, fork_level: 0,
         breaks: 0, continuing: false, loops: 0, returning: false, sourcing: 0, evals: 0, file: name.to_vec(), specials: Specials.new(), look: .{}, screen: Screen.new(), exiting: false, failed: false,
-        quiet: false, quiet_until_command: false, item_quiet: false,
+        quiet: false, quiet_until_command: false, item_quiet: false, around: [],
         started_us: bzsys.clock_us(), timing: false, front_text: .None, child_due: false,
         jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, trace: [], own_output: false, given_fds: [], functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
@@ -302,12 +308,15 @@ priv fn run_chain(mut sh: Shell, c: base.ast.Chain, last: bool) -> bool needs { 
     let outer_return = sh.quiet_return
     chain_part(mut sh, c.first, n == 0, last && n == 0)
     let skipped = false
+    let depth = sh.around.len()
     for i in 0..n {
-        if sh.stops() { return false }
+        if sh.stops() { sh.around.truncate(depth); return false }
         let link = c.rest[i]
         skipped = (link.join == .And) != (sh.status == 0)
+        sh.around.push(if link.join == .And { .CmdAnd } else { .CmdOr })
         if !skipped { sh.quiet = outer; sh.quiet_return = outer_return; chain_part(mut sh, link.pipeline, i + 1 == n, last && i + 1 == n) }
     }
+    sh.around.truncate(depth)
     skipped
 }
 
@@ -472,7 +481,9 @@ priv fn run_pipeline(mut sh: Shell, p: base.ast.Pipeline, last: bool) needs { bz
         sh.jobs.with_job(job) { mut j => j.timed = timed }
         sh.pipe_status = []
         let input: Option<i32> = .None
+        let depth = sh.around.len()
         for i in 0..n - 1 {
+            if i > 0 { sh.around.push(.Pipe) }
             try {
                 let next = bzsys.pipe()?
                 let subshell = p.commands[i].kind is .Subshell { .. }
@@ -497,9 +508,11 @@ priv fn run_pipeline(mut sh: Shell, p: base.ast.Pipeline, last: bool) needs { bz
             sh.jobs.with_job(job) { mut j => j.in_shell = true }
             sh.jobs.feeding = true
             sh.note_text(p.commands[n - 1], wants_text)
+            sh.around.push(.Pipe)
             if sh.options.emulation == .Sh { run_last_apart(mut sh, p.commands[n - 1], .{ input }) }
             else { run_command(mut sh, p.commands[n - 1], .{ input }, false) }
         } else if input is .Some(fd) { close_quietly(fd) }
+        sh.around.truncate(depth)
     }
     sh.leave_pipeline(move outer)
     if p.negate && !sh.failed { sh.status = if sh.status == 0 { 1 } else { 0 } }
@@ -536,14 +549,21 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, ends: Ends, last: bool) 
         end_substs(mut sh, first_subst)
         return
     }
+    match c.kind {
+        .Simple { .. } | .Function { .. } => {},
+        .Cond { .. } | .Arith { .. } => { if c.redirects.len() > 0 { sh.last_word.clear() } },
+        .Typeset { words, .. } => { sh.last_word = if words.len() > 0 { base.tok.untokenize(words[words.len() - 1]) } else { [] } },
+        _ => { sh.last_word.clear() },
+    }
     let keep = false
+    let depth = sh.around.len()
     match c.kind {
         .Simple { assigns, words } => { keep = run_simple(mut sh, assigns, words, c.redirects, last, ends, mut io) },
         .Subshell { body } => { run_subshell(mut sh, body, last) },
         .Group { body, always } => {
             match always {
                 .Some(after) => { run_always(mut sh, body, after) },
-                .None => { run_list(mut sh, body, last && io.saved.len() == 0 && sh.substs.len() == 0) },
+                .None => { sh.around.push(.Cursh); run_list(mut sh, body, last && io.saved.len() == 0 && sh.substs.len() == 0) },
             }
         },
         .If { arms, otherwise } => { run_if(mut sh, arms, otherwise) },
@@ -568,6 +588,7 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, ends: Ends, last: bool) 
         .ForArith { init, cond, step, body } => { run_for_arith(mut sh, init, cond, step, body) },
         .Select { name, over, body } => { run_select(mut sh, name, over, body) },
     }
+    sh.around.truncate(depth)
     if keep { forget_fds(move io) } else { restore_fds(move io) }
     if sh.substs.len() > first_subst { end_substs(mut sh, first_subst) }
     if sh.failed && sh.status == 0 { sh.status = 1 }
@@ -613,7 +634,11 @@ priv fn set_number(mut sh: Shell, name: str, value: i64) {
 
 /// `{ body } always { after }`
 priv fn run_always(mut sh: Shell, body: base.ast.List, after: base.ast.List) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let depth = sh.around.len()
+    sh.around.push(.Cursh)
     run_list(mut sh, body, false)
+    sh.around.truncate(depth)
+    sh.around.push(.Always)
     let status = if sh.status != 0 { sh.status } else if sh.failed { 1 } else { 0 }
     let failed = sh.failed
     let returning = sh.returning
@@ -648,20 +673,26 @@ priv fn run_always(mut sh: Shell, body: base.ast.List, after: base.ast.List) nee
 priv fn run_if(mut sh: Shell, arms: Vec<base.ast.Branch>, otherwise: Option<base.ast.List>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let outer = sh.quiet
     let outer_return = sh.quiet_return
+    let depth = sh.around.len()
+    let first = true
     for arm in arms {
         sh.quiet = true
         sh.quiet_return = true
+        sh.around.push(if first { .If } else { .Elif })
         run_list(mut sh, arm.cond, false)
+        sh.around.truncate(depth)
         sh.quiet = outer
         sh.quiet_return = outer_return
         if sh.stops() { return }
         if sh.status == 0 {
+            sh.around.push(if first { .Then } else { .ElifThen })
             run_list(mut sh, arm.body, false)
             return
         }
+        first = false
     }
     match otherwise {
-        .Some(body) => { run_list(mut sh, body, false) },
+        .Some(body) => { sh.around.push(.Else); run_list(mut sh, body, false) },
         .None => { sh.status = 0 },
     }
 }
@@ -681,6 +712,7 @@ priv fn run_while(mut sh: Shell, until: bool, cond: base.ast.List, body: base.as
     let outer = sh.quiet
     let outer_return = sh.quiet_return
     let result: i32 = 0
+    sh.around.push(if until { .Until } else { .While })
     sh.loops = sh.loops + 1
     while true {
         sh.quiet = true
@@ -710,6 +742,7 @@ priv fn run_for(mut sh: Shell, names: Vec<Vec<u8>>, over: base.ast.Over, body: b
         },
     }
     if values.len() == 0 { sh.status = 0 }
+    sh.around.push(.For)
     sh.loops = sh.loops + 1
     let at: u64 = 0
     while at < values.len() {
@@ -729,6 +762,7 @@ priv fn run_for(mut sh: Shell, names: Vec<Vec<u8>>, over: base.ast.Over, body: b
 priv fn run_repeat(mut sh: Shell, count: [u8], body: base.ast.List) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let .Some(n) = sh.arith_int(sh.expand_text(count) ?? []) else { sh.status = 1; return }
     sh.status = 0
+    sh.around.push(.Repeat)
     sh.loops = sh.loops + 1
     while n > 0 {
         n = n - 1
@@ -746,22 +780,6 @@ pub const MAX_DEPTH: i64 = 700
 /// `name=value` with zsh's message if it is refused.
 pub fn Shell.assign(mut sh: Shell, name: [u8], move value: Vec<u8>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.store(name, .Text { text: move value }, false)
-}
-
-priv fn Shell.assign_one(mut sh: Shell, a: base.ast.Assign) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    match a.value {
-        .Scalar { word } => {
-            let .Some(text) = expand_assigned(mut sh, word) else { return }
-            if sh.traces() { trace_assign(mut sh, a.name, a.append, .Text { text: text.clone() }) }
-            sh.store(a.name, .Text { text: move text }, a.append)
-        },
-        .Array { words } => {
-            let .Some(items) = expand_elements(mut sh, words) else { return }
-            if sh.traces() { trace_assign(mut sh, a.name, a.append, .Items { items: items.clone() }) }
-            sh.store(a.name, .Items { items: move items }, a.append)
-        },
-        .Absent => {},
-    }
 }
 
 /// What words such as `command` in front of a command change.
@@ -913,6 +931,10 @@ priv fn run_simple(mut sh: Shell, assigns: Vec<base.ast.Assign>, typed: Vec<Vec<
         let .Some(more) = move got else { drop_ends(ends); sh.status = 1; return false }
         argv.append_move(move more)
     }
+    if argv.len() > 0 {
+        sh.last_word.clear()
+        sh.last_word.push_bytes(argv[argv.len() - 1])
+    }
     if argv.len() > 0 || how.tell {
         if !redirect(mut sh, ends, rs, mut io) {
             sh.status = 1
@@ -939,6 +961,7 @@ priv fn run_simple(mut sh: Shell, assigns: Vec<base.ast.Assign>, typed: Vec<Vec<
         }
         if how.exec {
             sh.status = 0
+            sh.last_word.clear()
             if sh.options.is_on(.PosixBuiltins) { for a in assigns { sh.assign_one(a) } }
             else if assigns.len() > 0 { undo_assigns(mut sh, assign_for_now(mut sh, assigns)) }
             sh.trace_end(trace_fd(io))
@@ -952,6 +975,7 @@ priv fn run_simple(mut sh: Shell, assigns: Vec<base.ast.Assign>, typed: Vec<Vec<
             sh.assign_one(a)
             if sh.failed { sh.trace_end(2); sh.status = 1; return false }
         }
+        sh.last_word.clear()
         sh.trace_end(trace_fd(io))
         // Substitutions decide the status, if there were any. Until here `$?` is the previous one.
         sh.status = sh.output_status
@@ -1083,6 +1107,7 @@ priv fn undo_assigns(mut sh: Shell, move saved: Vec<Before>) {
     for b in move saved {
         let Before { name, old } = move b
         sh.params.put_back(name, move old)
+        if names_locale(name) { sh.find_locale() }
     }
 }
 

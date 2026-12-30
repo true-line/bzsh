@@ -54,6 +54,30 @@ priv fn time_format(sh: Shell) -> Vec<u8> {
     std.bytes.of_str(DEFAULT_TIMEFMT)
 }
 
+/// The `times` builtin.
+priv fn run_times(mut sh: Shell, name: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<u8> = []
+    for children in [false, true] {
+        let u = bzsys.usage(children) catch { std.os.Errno { .. } => { sh.status = 1; return } }
+        push_minutes(mut out, u.user)
+        out.push(' ')
+        push_minutes(mut out, u.system)
+        out.push('\n')
+    }
+    sh.status = 0
+    say(mut sh, name, 1, out)
+}
+
+/// Like `1m2.34s`. zsh takes the seconds modulo 100.
+priv fn push_minutes(mut out: Vec<u8>, us: i64) {
+    let hundredths = us / 10000
+    let rest = hundredths % 6000
+    out.push_bytes("${hundredths / 6000}m${rest / 100}.")
+    out.push('0' + (rest % 100 / 10).to_u8())
+    out.push('0' + (rest % 10).to_u8())
+    out.push('s')
+}
+
 priv fn print_times(out: Vec<u8>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let _ = try { bzsys.write_all(2, out)?; true } catch { std.os.Errno { .. } => false }
 }

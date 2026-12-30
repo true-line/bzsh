@@ -44,6 +44,8 @@ pub struct Attrs {
     pub special: bool = false,
     /// It shows a table of the shell, and `Shell.freshen` must run before its value is read.
     pub live: bool = false,
+    /// It was declared without a value, with `typesettounset`: it is unset but keeps its type.
+    pub declared: bool = false,
     pub pad: Pad = .None,
     pub case: Case = .Asis,
     /// Field width for `pad`; 0 means the length of the first value.
@@ -60,7 +62,7 @@ pub struct Param {
     pub level: u32,
     /// The other half of a `typeset -T` pair.
     pub tied: Option<Vec<u8>>,
-    /// What joins the array into the scalar of such a pair; 0 for nothing.
+    /// What joins the array into the scalar of such a pair. An empty string means NUL.
     pub join: u8,
     /// The one this hides until its function returns.
     priv hidden: Option<Box<Param>>,
@@ -86,9 +88,12 @@ pub fn Params.level(p: Params) -> u32 { p.locals.len().to_u32() }
 pub fn Params.enter(mut p: Params) { p.locals.push([]) }
 
 /// Ends a function: its locals go, and what they hid comes back.
-pub fn Params.leave(mut p: Params) {
+/// Gives whether the locale may have changed.
+pub fn Params.leave(mut p: Params) -> bool {
     let names = p.locals.pop() ?? []
+    let locale = false
     for name in move names {
+        if names_locale(name) { locale = true }
         if p.table.remove(name) is .Some(old) {
             let Param { hidden, .. } = move old
             match move hidden {
@@ -100,11 +105,18 @@ pub fn Params.leave(mut p: Params) {
             }
         }
     }
+    locale
 }
+
+/// `$LANG`, `$LC_ALL` and the like.
+fn names_locale(name: [u8]) -> bool { name.len() > 3 && (name[..3] == b"LC_" || name == b"LANG") }
 
 /// Brings the other half of a tied pair up to date with `name`, which has just changed. Both halves
 /// keep their own copy of the value.
-pub fn Params.follow(mut p: Params, name: [u8]) {
+pub fn Params.follow(mut p: Params, name: [u8]) { p.follow_value(name, false) }
+
+/// `given` is for a scalar that was just assigned: an empty one is one empty element then.
+fn Params.follow_value(mut p: Params, name: [u8], given: bool) {
     let .Some(i) = p.table.index_of_slice_opt(name) else { return }
     let all: [Param] = p.table.values_view()
     let .Some(other) = all[i].tied else { return }
@@ -115,7 +127,7 @@ pub fn Params.follow(mut p: Params, name: [u8]) {
     let items: Vec<Vec<u8>> = []
     match all[i].data {
         .Array { items: from } => { items = from.clone() },
-        _ => { if is_set { items = split_tied(all[i].text(), join) } },
+        _ => { if is_set { items = split_tied(all[i].text(), join, given) } },
     }
     let unique = all[i].attrs.unique || all[j].attrs.unique
     if unique { keep_first(mut items) }
@@ -131,19 +143,19 @@ pub fn Params.follow(mut p: Params, name: [u8]) {
 priv fn join_tied(items: Vec<Vec<u8>>, join: u8) -> Vec<u8> {
     let out: Vec<u8> = []
     for i in 0..items.len() {
-        if i > 0 && join != 0 { out.push_bytes(base.tok.metafy([join])) }
+        if i > 0 { out.push_bytes(base.tok.metafy([join])) }
         out.push_bytes(items[i])
     }
     out
 }
 
-/// C: `colonsplit`. Nothing at all is no element.
-priv fn split_tied(text: [u8], join: u8) -> Vec<Vec<u8>> {
-    if text.len() == 0 { return [] }
+/// C: `colonsplit`.
+priv fn split_tied(text: [u8], join: u8, given: bool = false) -> Vec<Vec<u8>> {
+    if text.len() == 0 && !given { return [] }
     let out: Vec<Vec<u8>> = [[]]
     let real = base.tok.unmetafy(text)
     for c in real {
-        if c == join && join != 0 { out.push([]) } else { let n = out.len() - 1; out[n].push(c) }
+        if c == join { out.push([]) } else { let n = out.len() - 1; out[n].push(c) }
     }
     for i in 0..out.len() { out[i] = base.tok.metafy(out[i]) }
     out
@@ -158,6 +170,18 @@ pub fn Params.tie(mut p: Params, scalar: [u8], array: [u8], join: u8) {
     q[i].join = join
     q[j].tied = .Some(scalar.to_vec())
     q[j].join = join
+}
+
+/// Gives a tied pair another join character. The scalar is joined with it and split again.
+pub fn Params.rejoin(mut p: Params, scalar: [u8], array: [u8], join: u8) {
+    let .Some(i) = p.table.index_of_slice_opt(scalar) else { return }
+    let .Some(j) = p.table.index_of_slice_opt(array) else { return }
+    let q = p.table.values_view_mut()
+    if q[i].join == join { return }
+    q[i].join = join
+    q[j].join = join
+    if q[j].data is .Array { items } { q[i].data = .Scalar { text: join_tied(items, join) } }
+    p.follow_value(scalar, true)
 }
 
 /// Ties one half only, for a local copy of a special parameter.
@@ -251,6 +275,31 @@ pub fn Params.find(p: Params, name: [u8]) -> Option<view Param> {
     .Some(all[i])
 }
 
+/// Every parameter, also those without a value, in the order zsh lists them.
+pub fn Params.all_names(p: Params) -> Vec<Vec<u8>> {
+    let out = [n.clone() for n in p.table.keys_view()]
+    out.sort()
+    out
+}
+
+/// Gives `name` an empty value if it is unset, even when it is read-only.
+pub fn Params.set_empty(mut p: Params, name: [u8]) {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return }
+    let q = p.table.values_view_mut()
+    q[i].is_set = true
+    q[i].attrs.declared = false
+}
+
+/// Something is assigned to `name`: if it was only declared, it now has an empty value of its type.
+pub fn Params.wake(mut p: Params, name: [u8]) {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return }
+    let all: [Param] = p.table.values_view()
+    if all[i].is_set || !all[i].attrs.declared || all[i].attrs.readonly { return }
+    let q = p.table.values_view_mut()
+    q[i].is_set = true
+    q[i].attrs.declared = false
+}
+
 /// Every parameter that has a value, in the order zsh lists them.
 pub fn Params.names(p: Params) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = []
@@ -333,7 +382,7 @@ pub fn Params.set_scalar(mut p: Params, name: [u8], move text: Vec<u8>) fails { 
     if q[i].attrs.pad != .None && q[i].attrs.width == 0 { q[i].attrs.width = text.len().to_u32() }
     q[i].data = .Scalar { text: move text }
     q[i].is_set = true
-    if q[i].tied is .Some(_) { p.follow(name) }
+    if q[i].tied is .Some(_) { p.follow_value(name, true) }
 }
 
 pub fn Params.set_int(mut p: Params, name: [u8], value: i64) fails { Refused } {
@@ -532,6 +581,15 @@ pub fn Params.unset(mut p: Params, name: [u8]) fails { Refused } {
     let .Some(i) = p.table.index_of_slice_opt(name) else { return }
     let level = p.table.values_view()[i].level
     p.check(name, p.table.values_view()[i])?
+    if p.table.values_view()[i].tied is .Some(other) && p.table.values_view()[i].attrs.special {
+        // Both halves of a special pair stay what they are, and come back when either is assigned.
+        let q = p.table.values_view_mut()
+        q[i].is_set = false
+        q[i].attrs.declared = false
+        q[i].data = if q[i].data is .Array { .. } { .Array { items: [] } } else { .Scalar { text: [] } }
+        p.follow(name)
+        return
+    }
     if p.table.values_view()[i].tied is .Some(other) {
         let partner = other.clone()
         let mine = p.table.values_view_mut()
@@ -547,6 +605,7 @@ pub fn Params.unset(mut p: Params, name: [u8]) fails { Refused } {
     if level > 0 || p.table.values_view()[i].attrs.special {
         let q = p.table.values_view_mut()
         q[i].is_set = false
+        q[i].attrs.declared = false
         if !q[i].attrs.live && !(q[i].attrs.special && q[i].data is .Int { .. }) { q[i].data = .Scalar { text: [] } }
         return
     }

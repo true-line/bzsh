@@ -6,7 +6,7 @@ priv enum Builtin {
     True, False, Echo, Print, Pushln, Printf, Exit, Return, Break, Continue, Exec, Eval, Dot, Let, Test,
     Set, Shift, Typeset, Setopt, Unsetopt, Emulate, Unset, Cd, Pushd, Popd, Dirs, Pwd, Read, Umask,
     Fc, Again, Alias, Unalias, Unfunction, Functions, Whence, Getopts, Zmodload, Strftime, Stat, Sysread, Syswrite,
-    Sysopen, Sysseek, Syserror, Zsystem, Zselect, Enable, Disable, Hash, Rehash, Unhash, Trap,
+    Sysopen, Sysseek, Syserror, Zsystem, Zselect, Zstyle, Zformat, Zparseopts, Zregexparse, Enable, Disable, Hash, Rehash, Unhash, Trap, Times,
     Echotc, Echoti,
     Jobs, Fg, Bg, Disown, Wait, Kill, Suspend,
 }
@@ -34,7 +34,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 81] = [
+priv const TABLE: [(str, Builtin, Style); 86] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -83,6 +83,7 @@ priv const TABLE: [(str, Builtin, Style); 81] = [
     ("r", .Again, Style { letters: "IlLnr" }),
     ("logout", .Exit, Style { most: 1 }),
     ("trap", .Trap, Style {}),
+    ("times", .Times, Style { most: 0 }),
     ("alias", .Alias, Style { letters: "Lgmrs", plus: true }),
     ("unalias", .Unalias, Style { letters: "ams" }),
     ("functions", .Functions, Style { letters: "ckmMstTuUWx:z", plus: true }),
@@ -109,6 +110,10 @@ priv const TABLE: [(str, Builtin, Style); 81] = [
     ("sysseek", .Sysseek, Style { letters: "u:w:", least: 1, most: 1, in_module: true }),
     ("zsystem", .Zsystem, Style { least: 1, in_module: true }),
     ("zselect", .Zselect, Style { own: true, in_module: true }),
+    ("zstyle", .Zstyle, Style { in_module: true }),
+    ("zformat", .Zformat, Style { least: 3, in_module: true }),
+    ("zparseopts", .Zparseopts, Style { least: 1, in_module: true }),
+    ("zregexparse", .Zregexparse, Style { letters: "c", least: 3, in_module: true }),
     ("jobs", .Jobs, Style { letters: "dlpZrs" }),
     ("fg", .Fg, Style {}),
     ("bg", .Bg, Style {}),
@@ -120,8 +125,33 @@ priv const TABLE: [(str, Builtin, Style); 81] = [
 
 /// The place of a name in `TABLE`, there or not; `Shell.find_builtin` tells that.
 priv fn find_builtin(name: [u8]) -> Option<u64> {
-    for i in 0..TABLE.len() { if std.bytes.of_str(TABLE[i].0) == name { return .Some(i) } }
+    if name.len() == 0 { return .None }
+    let at = slot_of(name)
+    while SLOTS[at] != EMPTY {
+        let i = SLOTS[at].to_u64()
+        if std.bytes.of_str(TABLE[i].0) == name { return .Some(i) }
+        at = (at + 1) % 256
+    }
     .None
+}
+
+/// Where each name in `TABLE` is, so that a command that isn't a builtin costs one look.
+priv const SLOTS: [u8; 256] = fill_slots()
+priv const EMPTY: u8 = 255
+
+priv fn fill_slots() -> [u8; 256] {
+    let out: [u8; 256] = [255; 256]
+    for i in 0..TABLE.len() {
+        let at = slot_of(std.bytes.of_str(TABLE[i].0))
+        while out[at] != 255 { at = (at + 1) % 256 }
+        out[at] = i.to_u8()
+    }
+    out
+}
+
+priv fn slot_of(name: [u8]) -> u64 {
+    let n = name.len()
+    (name[0].to_u64() * 7 + name[n - 1].to_u64() * 31 + name[n / 2].to_u64() * 3 + n) % 256
 }
 
 /// What was asked for with `-x` and, for the builtins that care, `+x`.
@@ -240,6 +270,7 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Printf => { run_print(mut sh, name, .Printf, move flags, move args) },
         .Exit | .Return | .Break | .Continue => { run_leave(mut sh, b, name, args) },
         .Trap => { run_trap_builtin(mut sh, name, args) },
+        .Times => { run_times(mut sh, name) },
         .Eval => { run_eval(mut sh, args) },
         .Dot => { run_source(mut sh, name, args) },
         .Test => { run_test(mut sh, name, args) },
@@ -281,6 +312,10 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Syserror => { run_syserror(mut sh, name, flags, args) },
         .Zsystem => { run_zsystem(mut sh, name, move args) },
         .Zselect => { run_zselect(mut sh, name, args) },
+        .Zstyle => { run_zstyle(mut sh, name, args) },
+        .Zformat => { run_zformat(mut sh, name, args) },
+        .Zparseopts => { run_zparseopts(mut sh, name, args) },
+        .Zregexparse => { run_zregexparse(mut sh, name, flags, args) },
         .Enable | .Disable => { run_enable(mut sh, name, flags, args, b == .Enable) },
         .Hash => { run_hash(mut sh, name, flags, args) },
         .Rehash => { rehash(mut sh, flags.has('d'), true, flags.has('f')); sh.status = 0 },

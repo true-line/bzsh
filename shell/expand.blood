@@ -17,7 +17,10 @@ priv struct Mode {
     no_split_params: bool = false,
     /// Directly inside `${...}`.
     nested: bool = false,
+    /// Between the parentheses of `name=( ... )`.
     assign: bool = false,
+    /// Words that become empty stay, as in a list with `[key]=value` in it.
+    keep_empty: bool = false,
 }
 
 /// What expansion tells its caller besides the words. (`MULTSUB_*` and `LF_ARRAY`)
@@ -144,18 +147,51 @@ priv fn expand_as(mut sh: Shell, words: Vec<Vec<u8>>, mode: Mode) -> Option<Vec<
     if words.len() == 0 { return .Some([]) }
     let out = Vec.with_capacity<Vec<u8>>(words.len())
     let tally = glob.Tally {}
+    let how = mode
+    if mode.assign { for w in words { if w.len() > 0 && w[0] == base.tok.INBRACK && key_end(w) is .Some(_) { how.keep_empty = true } } }
     for w in words {
         if !base.tok.has_token(w) { out.push(w.clone()); continue }
+        if mode.assign && w[0] == base.tok.INBRACK && key_end(w) is .Some(end) {
+            // Neither the key nor the value is split, or stands for files. (C: `keyvalpairelement`)
+            let adds = w[end + 1] == '+'
+            let .Some(key) = sh.expand_text(w[1..end]) else { return .None }
+            let .Some(value) = sh.expand_text(w[end + (if adds { 3 } else { 2 })..]) else { return .None }
+            out.push(if adds { [base.tok.MARKER, '+'] } else { [base.tok.MARKER] })
+            out.push(move key)
+            out.push(move value)
+            continue
+        }
         let found = Found {}
-        let .Some(list) = expand_list(mut sh, [w.clone()], mode, mut found) else { return .None }
+        let .Some(list) = expand_list(mut sh, [w.clone()], how, mut found) else { return .None }
         for x in move list {
             if !base.tok.has_token(x) { out.push(move x); continue }
+            if only_dashes(x) { out.push(base.tok.untokenize(x)); continue }
             let .Some(files) = glob_word(mut sh, x, mut tally) else { return .None }
             out.append_move(move files)
         }
     }
     if tally == (glob.Tally { failed: true }) { sh.fail_with("no match"); return .None }
     .Some(out)
+}
+
+/// Whether the only tokens in `w` are dashes, as in `-r`. They mean something only inside brackets.
+priv fn only_dashes(w: [u8]) -> bool {
+    let i: u64 = 0
+    while i < w.len() {
+        if w[i] == base.tok.META { i += 2; continue }
+        if base.tok.is_token(w[i]) && w[i] != base.tok.DASH { return false }
+        i += 1
+    }
+    true
+}
+
+/// The value of a word that is one plain `$name`, quoted or not. It needs nothing else done to it.
+priv fn lone_param(sh: Shell, w: [u8]) -> Option<Vec<u8>> {
+    if w.len() < 2 || (w[0] != base.tok.STRING && w[0] != base.tok.QSTRING) || sh.options.is_on(.ShWordSplit) { return .None }
+    match plain_param(sh, w, 0) {
+        .Some((value, end)) => if end == w.len() { .Some(move value) } else { .None },
+        .None => .None,
+    }
 }
 
 /// File names for words that are expanded otherwise.
@@ -174,14 +210,13 @@ priv fn glob_words(mut sh: Shell, move words: Vec<Vec<u8>>) -> Option<Vec<Vec<u8
 /// Expands one word to one word and leaves its tokens, for patterns. (`singsub`)
 pub fn Shell.expand_single(mut sh: Shell, word: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !base.tok.has_token(word) { return .Some(word.to_vec()) }
+    if lone_param(sh, word) is .Some(value) { return .Some(move value) }
     if is_fixed(word) {
         let same = word.to_vec()
         drop_nulls(mut same)
         return .Some(same)
     }
-    let found = Found {}
-    let .Some(list) = expand_list(mut sh, [word.to_vec()], Mode { single: true }, mut found) else { return .None }
-    .Some(list.pop() ?? [])
+    expand_one(mut sh, word.to_vec(), Mode { single: true })
 }
 
 /// Whether there is nothing to expand, though there may be quotes and wildcards.
@@ -196,16 +231,21 @@ priv fn is_fixed(w: [u8]) -> bool {
 
 /// The same as plain text, as for `x=word`.
 pub fn Shell.expand_text(mut sh: Shell, word: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    match sh.expand_single(word) { .Some(w) => .Some(base.tok.untokenize(w)), .None => .None }
+    let .Some(w) = sh.expand_single(word) else { return .None }
+    .Some(if is_plain(w) { w } else { base.tok.untokenize(w) })
 }
 
 /// The value of `name=word`: `~` counts after `=` and `:`.
 priv fn expand_assigned(mut sh: Shell, word: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !base.tok.has_token(word) { return .Some(word.to_vec()) }
-    let found = Found {}
-    let .Some(list) = expand_list(mut sh, [word.to_vec()], Mode { single: true, assign: true }, mut found) else { return .None }
-    let one = list.pop() ?? []
-    .Some(base.tok.untokenize(one))
+    if lone_param(sh, word) is .Some(value) { return .Some(move value) }
+    let .Some(one) = expand_assigned_word(mut sh, word) else { return .None }
+    .Some(if is_plain(one) { one } else { base.tok.untokenize(one) })
+}
+
+/// The same with its tokens left in, for `globassign`.
+priv fn expand_assigned_word(mut sh: Shell, word: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    expand_one(mut sh, word.to_vec(), Mode { single: true, assign: true })
 }
 
 // ---- words ----
@@ -216,10 +256,6 @@ priv fn expand_list(mut sh: Shell, move words: Vec<Vec<u8>>, mode: Mode, mut fou
     let early = sh.options.is_on(.ShFileExpansion)
     let nodes: Vec<Vec<u8>> = []
     for w in move words {
-        if mode.assign && !mode.single && w.len() > 0 && w[0] == base.tok.INBRACK && has_key(w) {
-            sh.unported("[key]=value elements")
-            return .None
-        }
         if early && !expand_tilde(mut sh, mut w, mode) { return .None }
         let .Some(got) = expand_node(mut sh, move w, 0, Mode { assign: false, ..mode }, mut found) else { return .None }
         nodes.append_move(move got)
@@ -227,7 +263,7 @@ priv fn expand_list(mut sh: Shell, move words: Vec<Vec<u8>>, mode: Mode, mut fou
     let out = Vec.with_capacity<Vec<u8>>(nodes.len())
     for w in move nodes {
         if w.len() == 0 {
-            if mode.single { out.push(move w) }
+            if mode.single || mode.keep_empty { out.push(move w) }
             continue
         }
         drop_nulls(mut w)
@@ -245,14 +281,29 @@ priv fn expand_list(mut sh: Shell, move words: Vec<Vec<u8>>, mode: Mode, mut fou
     .Some(out)
 }
 
-priv fn has_key(w: [u8]) -> bool {
-    for i in 1..w.len() {
-        if w[i] == base.tok.OUTBRACK {
-            return i + 1 < w.len() && (w[i + 1] == base.tok.EQUALS
-                || (w[i + 1] == '+' && i + 2 < w.len() && w[i + 2] == base.tok.EQUALS))
-        }
+/// `expand_list` for one word that stays one word.
+priv fn expand_one(mut sh: Shell, move word: Vec<u8>, mode: Mode) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let early = sh.options.is_on(.ShFileExpansion)
+    let found = Found {}
+    if early && !expand_tilde(mut sh, mut word, mode) { return .None }
+    let .Some(got) = expand_node(mut sh, move word, 0, Mode { assign: false, ..mode }, mut found) else { return .None }
+    let last: Vec<u8> = []
+    for w in move got {
+        drop_nulls(mut w)
+        if !early && !expand_tilde(mut sh, mut w, mode) { return .None }
+        last = move w
     }
-    false
+    .Some(last)
+}
+
+/// Where the `]` of a word like `[key]=value` or `[key]+=value` is.
+priv fn key_end(w: [u8]) -> Option<u64> {
+    for i in 1..w.len() {
+        if w[i] != base.tok.OUTBRACK { continue }
+        let is_pair = at_or_0(w, i + 1) == base.tok.EQUALS || (at_or_0(w, i + 1) == '+' && at_or_0(w, i + 2) == base.tok.EQUALS)
+        return if is_pair { .Some(i) } else { .None }
+    }
+    .None
 }
 
 priv fn has_brace(w: [u8]) -> bool {
@@ -291,10 +342,16 @@ priv fn expand_node(mut sh: Shell, move s: Vec<u8>, at: u64, mode: Mode, mut fou
                     return .None
                 }
                 // `$((` and `))` are two characters each, with only one of them marked.
-                let inner = if next == base.tok.INBRACK { s[i + 2..end].to_vec() } else { s[i + 3..end - 1].to_vec() }
-                let .Some(text) = sh.expand_text(inner) else { return .None }
+                let inner: [u8] = if next == base.tok.INBRACK { s[i + 2..end] } else { s[i + 3..end - 1] }
+                let expanded: Vec<u8> = []
+                let plain = !base.tok.has_token(inner)
+                if !plain {
+                    let .Some(text) = sh.expand_text(inner) else { return .None }
+                    expanded = move text
+                }
                 let shown: Vec<u8> = []
                 if sh.options.is_on(.Exec) {
+                    let text: [u8] = if plain { inner } else { expanded }
                     let .Some(n) = sh.arith(text) else { return .None }
                     shown = number_text(n, sh.math.radix, sh.int_style(sh.math.group))
                 }
@@ -308,7 +365,7 @@ priv fn expand_node(mut sh: Shell, move s: Vec<u8>, at: u64, mode: Mode, mut fou
             if next == base.tok.SNULL {
                 let text: Vec<u8> = []
                 let (end, ok) = syntax.dollar_quoted(s, i + 2, sh.options.is_on(.PosixStrings), mut text)
-                if !ok { sh.fail_with("character not in range"); return .None }
+                if !ok || (!sh.utf8_locale && syntax.dollar_needs_utf8(s, i + 2, end)) { sh.fail_with("character not in range"); return .None }
                 if i == 0 && end >= s.len() && text.len() == 0 { text.push(base.tok.NULARG) }
                 let rest = s[end..].to_vec()
                 s.truncate(i)
@@ -403,7 +460,7 @@ priv fn expand_node(mut sh: Shell, move s: Vec<u8>, at: u64, mode: Mode, mut fou
 priv fn plain_param(sh: Shell, s: [u8], at: u64) -> Option<(Vec<u8>, u64)> {
     let braces = at + 1 < s.len() && s[at + 1] == base.tok.INBRACE
     let from = if braces { at + 2 } else { at + 1 }
-    let to = name_end(s, from)
+    let to = name_end(s, from, sh.wide_names())
     if to == from || is_digit(s[from]) || sh.options.is_on(.GlobSubst) { return .None }
     let end = to
     if braces {
@@ -464,6 +521,8 @@ priv fn output_of(mut sh: Shell, cmd: [u8]) -> Option<Vec<u8>> needs { bzsys.Pos
                 } catch { std.os.Errno { .. } => { bzsys.exit_now(1) } }
                 sh.loops = 0
                 sh.enter_context("cmdsubst")
+                sh.around.push(.CmdSubst)
+                sh.trace.clear()
                 sh.run(p, true)
                 sh.leave_child(true)
                 .None

@@ -8,6 +8,8 @@ pub extern service Files {
     fn give_owner(fd: i32, uid: i64, gid: i64, mode: i64) -> i32 fails { std.os.Errno } = "bzsys_give_owner";
     fn try_lock(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_try_lock";
     fn seek(fd: i32, to: i64) -> i32 fails { std.os.Errno } = "bzsys_seek";
+    fn look_ahead(fd: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_look_ahead";
+    fn skip(fd: i32, n: i64) -> i32 fails { std.os.Errno } = "bzsys_skip";
     fn now() -> i64 = "bzsys_now";
     fn nap(ms: i64) = "bzsys_nap";
     fn cwd(mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_cwd";
@@ -118,6 +120,15 @@ pub fn give_owner(fd: i32, like: FileInfo) needs { Files } fails { std.os.Errno 
 pub fn try_lock(fd: i32) needs { Files } fails { std.os.Errno } { let _ = Files.try_lock(fd)? }
 
 pub fn seek(fd: i32, to: i64) needs { Files } fails { std.os.Errno } { let _ = Files.seek(fd, to)? }
+
+/// Reads what comes next in a regular file and stays where it is, so that another reader of the same
+/// open file misses nothing. Fails with `ESPIPE` on a pipe or terminal.
+pub fn look_ahead(fd: i32, mut out: Vec<u8>) -> u64 needs { Files } fails { std.os.Errno } {
+    Files.look_ahead(fd, mut out)?.to_u64()
+}
+
+/// Moves on by `n` bytes.
+pub fn skip(fd: i32, n: u64) needs { Files } fails { std.os.Errno } { let _ = Files.skip(fd, n.to_i64())? }
 
 /// Seconds since 1970.
 pub fn now() -> i64 needs { Files } { Files.now() }
