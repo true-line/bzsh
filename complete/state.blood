@@ -308,6 +308,8 @@ pub struct Completion {
     /// list is on the screen.
     pub use_menu: UseMenu = .No
     pub use_glob: bool = false
+    /// The word is in a brace that isn't closed.
+    priv in_braces: bool = false
     pub would_insert_tab: bool = false
     pub count: i64 = 1
     pub list_on_screen: bool = false
