@@ -444,6 +444,7 @@ priv fn fc_push(mut sh: Shell, local: bool, args: Vec<Vec<u8>>) needs { bzsys.Po
 
 /// `fc`, `history` and `r`.
 priv fn run_fc(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<Vec<u8>>, again: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if args.len() > 0 && (flags.has('p') || flags.has('W') || flags.has('A')) && sh.is_restricted(name) { return }
     if flags.has('p') { fc_push(mut sh, flags.has('a'), args); return }
     if flags.has('P') {
         if args.len() > 0 { fc_refuse(mut sh, "fc", "too many arguments"); return }

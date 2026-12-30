@@ -196,29 +196,36 @@ priv fn run_tree(mut sh: Shell, name: [u8], paths: [Vec<u8>], how: TreeHow, work
     for path in paths {
         if sh.failed { break }
         let real = base.tok.unmetafy(path)
-        if !how.safe { if !tree_part(mut sh, name, bzsys.At.here(), path, real, how, work) { good = false }; continue }
+        if !how.safe { if !tree_part(mut sh, name, bzsys.At.here(), path, real, how, work, true) { good = false }; continue }
         // Safe mode takes the way to the last part apart, and lets no link lead elsewhere.
         while real.len() > 1 && real[real.len() - 1] == '/' { real.truncate(real.len() - 1) }
         let last = last_part(real)
         let front = real[..real.len() - last.len()]
-        if front.len() == 0 || last.len() == 0 { if !tree_part(mut sh, name, bzsys.At.here(), path, real, how, work) { good = false }; continue }
+        if front.len() == 0 || last.len() == 0 { if !tree_part(mut sh, name, bzsys.At.here(), path, real, how, work, true) { good = false }; continue }
         let at = bzsys.At.here().enter_real(front, true) catch { std.os.Errno { code } => {
             if !how.quiet { let _ = failed_on(mut sh, name, path, code) }
             good = false
             continue
         } }
-        if !tree_part(mut sh, name, at, path, last, how, work) { good = false }
+        if !tree_part(mut sh, name, at, path, last, how, work, true) { good = false }
         at.leave()
     }
     good
 }
 
-/// One file or tree. `shown` is its path in messages, metafied, and `real` its path from `at`.
-priv fn tree_part(mut sh: Shell, name: [u8], at: bzsys.At, shown: [u8], real: [u8], how: TreeHow, work: TreeWork) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let is_tree = how.deep && look_at(at, real, false) is .Ok(st) && st.kind() == .Dir
-    if !is_tree { return tree_leaf(mut sh, name, at, shown, real, work) }
+/// One file or tree. `shown` is its path in messages, metafied, and `real` its path from `at`. `named` is
+/// for one that the user gave, not one found in a tree.
+priv fn tree_part(mut sh: Shell, name: [u8], at: bzsys.At, shown: [u8], real: [u8], how: TreeHow, work: TreeWork, named: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let kind: Option<bzsys.Kind> = if how.deep && look_at(at, real, false) is .Ok(st) { .Some(st.kind()) } else { .None }
+    let is_tree = kind == .Some(.Dir)
+    // A link in a tree may lead out of it. Like the system's own commands, and unlike zsh, leave what it
+    // points to alone.
+    if !named && kind == .Some(.Link) && !(work is .Remove { .. } | .Owner { follow: false, .. }) { return true }
+    // What was no link a moment ago must not be followed as one.
+    let follow = named && !is_tree
+    if !is_tree { return tree_leaf(mut sh, name, at, shown, real, work, follow) }
     let good = true
-    if !(work is .Remove { .. }) { good = tree_leaf(mut sh, name, at, shown, real, work) }
+    if !(work is .Remove { .. }) { good = tree_leaf(mut sh, name, at, shown, real, work, follow) }
     let inside = at.enter_real(real, false) catch { std.os.Errno { code } => { if !how.quiet { let _ = failed_on(mut sh, name, shown, code) }; return false } }
     let names = try { names_in(inside)? } catch { std.os.Errno { code } => {
         if !how.quiet { let _ = failed_on(mut sh, name, shown, code) }
@@ -227,7 +234,7 @@ priv fn tree_part(mut sh: Shell, name: [u8], at: bzsys.At, shown: [u8], real: [u
     } }
     for n in names {
         if sh.failed { break }
-        if !tree_part(mut sh, name, inside, joined(joined(shown, "/"), base.tok.metafy(n)), n, how, work) { good = false }
+        if !tree_part(mut sh, name, inside, joined(joined(shown, "/"), base.tok.metafy(n)), n, how, work, false) { good = false }
     }
     inside.leave()
     if work is .Remove { force, ask, .. } {
@@ -239,7 +246,7 @@ priv fn tree_part(mut sh: Shell, name: [u8], at: bzsys.At, shown: [u8], real: [u
 }
 
 /// (C: `rm_leaf`, `chmod_dochmod` and `chown_dochown`)
-priv fn tree_leaf(mut sh: Shell, name: [u8], at: bzsys.At, shown: [u8], real: [u8], work: TreeWork) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn tree_leaf(mut sh: Shell, name: [u8], at: bzsys.At, shown: [u8], real: [u8], work: TreeWork, may_follow: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let force_all = false
     if work is .Remove { force, ask, unlink_dirs } {
         force_all = force
@@ -254,8 +261,8 @@ priv fn tree_leaf(mut sh: Shell, name: [u8], at: bzsys.At, shown: [u8], real: [u
     let code = try {
         match work {
             .Remove { .. } => { bzsys.remove_at(at, real, false)? },
-            .Mode { mode } => { bzsys.chmod_at(at, real, mode)? },
-            .Owner { uid, gid, follow } => { bzsys.chown_at(at, real, uid, gid, follow)? },
+            .Mode { mode } => { bzsys.chmod_at(at, real, mode, may_follow)? },
+            .Owner { uid, gid, follow } => { bzsys.chown_at(at, real, uid, gid, follow && may_follow)? },
         }
         0
     } catch { std.os.Errno { code } => code }

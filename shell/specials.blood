@@ -308,11 +308,13 @@ priv fn change_id(mut sh: Shell, which: bzsys.Id, n: i64, message: str) needs { 
     if problem != 0 { sh.fail_with(joined(message, error_text(problem))) }
 }
 
-/// `USERNAME=name`: a user that doesn't exist, or is this one already, changes nothing.
+/// `USERNAME=name`. For root a failure is an error, where zsh only warns or says nothing: what comes next
+/// was not meant to run as root. Others can't change anyway, and may use the name for something else.
 priv fn become_user(mut sh: Shell, name: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let (step, problem) = bzsys.become_user(base.tok.unmetafy(name)) catch { std.os.Errno { .. } => return }
-    if step == .Group { sh.warn(joined("failed to change group ID: ", error_text(problem))) }
-    if step == .User { sh.warn(joined("failed to change user ID: ", error_text(problem))) }
+    if step == .Done { return }
+    let m = joined(if step == .Group { "failed to change group ID: " } else { "failed to change user ID: " }, if problem == std.os.ENOENT { b"no such user".to_vec() } else { error_text(problem) })
+    if bzsys.effective_user() == 0 { sh.fail_with(m) } else { sh.warn(m) }
 }
 
 // ---- local ones ----

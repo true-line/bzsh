@@ -108,7 +108,7 @@ pub extern service Files {
     // See fileops.blood.
     fn enter_real(at: i32, @ptr path: [u8], strict: i32) -> i32 fails { std.os.Errno } = "bzsys_enter_real";
     fn remove_at(at: i32, @ptr path: [u8], dir: i32) -> i32 fails { std.os.Errno } = "bzsys_remove_at";
-    fn chmod_at(at: i32, @ptr path: [u8], mode: i64) -> i32 fails { std.os.Errno } = "bzsys_chmod_at";
+    fn chmod_at(at: i32, @ptr path: [u8], mode: i64, follow: i32) -> i32 fails { std.os.Errno } = "bzsys_chmod_at";
     fn chown_at(at: i32, @ptr path: [u8], uid: i64, gid: i64, follow: i32) -> i32 fails { std.os.Errno } = "bzsys_chown_at";
     fn may_write_at(at: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_may_write_at";
     fn make_dir(@ptr path: [u8], mode: i64) -> i32 fails { std.os.Errno } = "bzsys_make_dir";

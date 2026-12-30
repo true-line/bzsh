@@ -263,9 +263,10 @@ priv fn typeset_one(mut sh: Shell, job: Job, move item: Item) -> bool needs { bz
         sh.failed = true
         return false
     }
+    // Also for `local -h PATH`, which zsh allows because it looks for programs elsewhere.
+    if old_attrs.restricted && sh.params.restricted { return typeset_error(mut sh, job, name, ": restricted") }
     let start = Attrs {}
     if fresh_special {
-        if old_attrs.restricted && sh.params.restricted { return typeset_error(mut sh, job, name, ": restricted") }
         if has_value && bits & READONLY != 0 { sh.fail_with(joined("read-only variable: ", name)); return false }
         start.special = true
         start.live = old_attrs.live

@@ -420,6 +420,16 @@ priv fn Params.check(p: Params, name: [u8], q: Param) fails { Refused } {
     if q.attrs.restricted && p.restricted { fail refuse("", name, ": restricted") }
 }
 
+/// Restricted mode will keep the parameter as it is, or unset.
+pub fn Params.restrict(mut p: Params, name: [u8]) {
+    if p.table.index_of_slice_opt(name) is .None {
+        p.table.insert(name.to_vec(), Param { data: .Scalar { text: [] }, attrs: Attrs {}, is_set: false, level: 0, tied: .None, join: ':', hidden: .None })
+    }
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return }
+    let q = p.table.values_view_mut()
+    q[i].attrs.restricted = true
+}
+
 /// Fails if the parameter is read-only.
 pub fn Params.may_change(p: Params, name: [u8]) fails { Refused } {
     if p.table.index_of_slice_opt(name) is .Some(i) { p.check(name, p.table.values_view()[i])? }

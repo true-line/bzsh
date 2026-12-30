@@ -431,6 +431,8 @@ pub enum Open {
     Append,
     /// Like `Append`, but the file must exist.
     AppendExisting,
+    /// Like `Fresh`, but an empty file counts as new.
+    FreshOrEmpty,
 }
 
 /// Opens a file on a close-on-exec descriptor numbered 10 or higher. `path` ends in NUL.

@@ -241,6 +241,7 @@ int bzsys_open(const char *path, int mode) {
         O_WRONLY | O_CREAT | O_EXCL,
         O_WRONLY | O_CREAT | O_APPEND,
         O_WRONLY | O_APPEND,
+        O_WRONLY | O_CREAT | O_EXCL,
     };
     if (mode < 0 || (size_t)mode >= sizeof flags / sizeof *flags) {
         errno = EINVAL;
@@ -248,12 +249,12 @@ int bzsys_open(const char *path, int mode) {
     }
     int common = O_NOCTTY | O_CLOEXEC;
     int fd = open(path, flags[mode] | common, 0666);
-    if (fd < 0 && mode == 3) {
+    if (fd < 0 && (mode == 3 || mode == 6)) {
         /* Refusing to overwrite only protects regular files, so /dev/null still works. */
         int saved = errno;
         struct stat st;
         fd = open(path, O_WRONLY | common);
-        if (fd >= 0 && (fstat(fd, &st) != 0 || S_ISREG(st.st_mode))) {
+        if (fd >= 0 && (fstat(fd, &st) != 0 || (S_ISREG(st.st_mode) && !(mode == 6 && st.st_size == 0)))) {
             close(fd);
             fd = -1;
         }
