@@ -75,6 +75,8 @@ pub struct Modules {
     priv hashed_path: Vec<u8>,
     /// The commands that were given a path with `hash name=path`.
     priv hashed: Set<Vec<u8>>,
+    /// How many directories of `$PATH` belong in the table of commands as a whole.
+    priv hashed_dirs: u64 = 0,
     /// The seed of `rand48()`.
     priv seed: Vec<i64>,
     /// The rules of each style, the most specific first and older before newer.

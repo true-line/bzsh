@@ -660,6 +660,7 @@ priv fn show_one(sh: Shell, mut out: Vec<u8>, name: [u8], p: Param, how: Listing
 /// `typeset` as a reserved word: assignments after it are not split.
 priv fn typeset_word(mut sh: Shell, words: Vec<Vec<u8>>, args: Vec<base.ast.Assign>, trace_to: i32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let .Some(argv) = expand_words(mut sh, words, false) else { sh.status = 1; return }
+    if argv.len() > 0 { sh.last_word = argv[argv.len() - 1].clone() }
     let items: Vec<Item> = []
     for a in args {
         match a.value {
