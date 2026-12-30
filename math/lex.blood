@@ -290,7 +290,6 @@ priv fn Lexer.word<S: Shell + ?Discard>(mut lx: Lexer, mut sh: S, src: [u8]) -> 
 
 /// (C: `itype_end` with `IIDENT`)
 priv fn name_end(s: [u8], from: u64, o: base.Options) -> u64 {
-    let wide = o.is_on(.Multibyte) && !o.is_on(.PosixIdentifiers)
     let i = from
     while i < s.len() {
         let c = s[i]
@@ -298,7 +297,7 @@ priv fn name_end(s: [u8], from: u64, o: base.Options) -> u64 {
             i += 1
             continue
         }
-        if c < 0x80 || !wide { break }
+        if c < 0x80 || !o.is_on(.Multibyte) || o.is_on(.PosixIdentifiers) { break }
         let .Some((code, len)) = decode(s, i) else { break }
         if !std.text.is_alphanumeric(std.text.Char(code)) { break }
         i += len
@@ -332,10 +331,22 @@ priv fn Lexer.constant<S: Shell + ?Discard>(mut lx: Lexer, mut sh: S, src: [u8])
             }
         }
     }
+    // Nearly every number is short and plain decimal.
+    let n: i64 = 0
+    let from = i
+    while i < src.len() && is_digit(src[i]) && i - from < 18 {
+        n = n * 10 + (src[i] - '0').to_i64()
+        i += 1
+    }
+    let plain = i > from || i > lx.at
+    if plain && (i == src.len() || ends_number(src[i])) {
+        lx.at = i
+        return whole(n, force)
+    }
     i = skip_digits(src, i)
     let c = peek(src, i)
     if c == '.' || c == 'e' || c == 'E' { return lx.float(src, i)? }
-    let n = lx.digits(src, 10, true, false)?
+    n = lx.digits(src, 10, true, false)?
     if lx.take(src, '#') {
         let radix = n.to_i32()
         set_base(mut sh, radix)
@@ -346,6 +357,12 @@ priv fn Lexer.constant<S: Shell + ?Discard>(mut lx: Lexer, mut sh: S, src: [u8])
         n = lx.digits(src, radix, true, minus)?
     }
     whole(n, force)
+}
+
+/// `c` can't continue a number that began as decimal.
+@inline
+priv fn ends_number(c: u8) -> bool {
+    !(is_digit(c) || c == '_' || c == '.' || c == '#' || (c | 32) == 'e')
 }
 
 priv fn whole(n: i64, force: bool) -> Number { if force { .Float(n.to_f64()) } else { .Int(n) } }
