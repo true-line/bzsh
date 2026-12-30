@@ -1,0 +1,31 @@
+/// `bzsys`: the only package in bzsh that talks to the operating system for processes, job control,
+/// signals, descriptors and terminals. `bzsys.c` holds what needs C headers or must be
+/// async-signal-safe; everything else is declared straight against libc.
+Package {
+    name: "bzsys"
+    src: "."
+    caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: [
+            "bzsys_*",
+            "_exit",
+            "access",
+            "close",
+            "getpgrp",
+            "getpid",
+            "isatty",
+            "kill",
+            "setpgid",
+            "tcgetpgrp",
+        ]
+        macos: Link {
+            c_sources: ["bzsys.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+        linux: Link {
+            c_sources: ["bzsys.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+    }
+}
