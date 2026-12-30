@@ -473,7 +473,10 @@ int64_t bzsys_fact(int which, char *out, size_t n) {
 #ifdef __APPLE__
     if (which == 2) {
         char os[sizeof u.release + 8] = "darwin";
+        /* Apple's zsh was built on the first release of each system, and says so. */
+        u.release[strcspn(u.release, ".")] = 0;
         strlcat(os, u.release, sizeof os);
+        strlcat(os, ".0", sizeof os);
         return give(os, out, n);
     }
     return give(which == 3 ? "apple" : u.machine, out, n);

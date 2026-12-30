@@ -114,7 +114,9 @@ priv fn run_sysopen(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Ve
                 "creat" | "create" => { bits.push(.Create) },
                 "truncate" | "trunc" => { bits.push(.Truncate) },
                 _ => {
-                    sh.warn_from(name, about("unsupported option: ", if word.len() + 2 == one.len() { one[2..].to_vec() } else { one.clone() }, "\n", [], ""))
+                    sh.warn_from(name, about("unsupported option: ", if word.len() + 2 == one.len() { one[2..].to_vec() } else { one.clone() }, "", [], ""))
+                    // zsh's own message ends in an empty line.
+                    say(mut sh, name, 2, "\n")
                     return
                 },
             }
