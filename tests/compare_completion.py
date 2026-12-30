@@ -237,7 +237,7 @@ def run_part(zsh, cases, d):
         env = dict(PATH='/usr/bin:/bin', TERM='xterm', LC_ALL='C.UTF-8', HOME=d, CTXFILE=d + '/ctx', COUT=d + '/out', CERR=d + '/err')
         os.execve(zsh, [zsh, '-f', '-i'], env)
     os.write(fd, b'source %s/run.zsh; CASES=(%s/c/*)\n' % (d.encode(), d.encode()))
-    seen = b''; end = time.time() + 60; size = 0; sent = False
+    seen = b''; end = time.time() + 60; sent = False
     while time.time() < end and not os.path.exists(d + '/out.done'):
         if select.select([fd], [], [], .05)[0]:
             try: seen += os.read(fd, 65536)
@@ -245,7 +245,7 @@ def run_part(zsh, cases, d):
         if not sent and seen.count(b'READY') >= 1:
             time.sleep(.3); os.write(fd, b'\x18'); sent = True
     try: os.write(fd, b'\x03exit\n\x04')
-    except OSError: pass
+    except OSError: pass  # zsh has already gone
     os.close(fd)
     os.kill(pid, 9); os.waitpid(pid, 0)
     return Path(d + '/ctx').read_bytes().split(b'\n')[:-1], Path(d + '/out').read_bytes()

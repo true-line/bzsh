@@ -13,7 +13,7 @@ compares random `bindkey` commands and their listings.
 
 zsh reads past its line in places. Built with `-fsanitize=address`, it stops there, and few differences
 are left that come from zsh itself."""
-import os, pty, random, re, select, subprocess, sys, tempfile, time
+import os, pty, random, re, select, subprocess, sys, tempfile
 from pathlib import Path
 
 LEFT_OUT = """accept-and-hold accept-and-infer-next-history accept-and-menu-complete accept-line
@@ -294,7 +294,7 @@ def shrink(zsh, ours, steps, at):
 
 def ztst(path):
     """The key sequences in zsh's own tests, with the setup commands left out."""
-    for line in open(path, encoding="utf-8", errors="surrogateescape"):
+    for line in Path(path).read_text(encoding="utf-8", errors="surrogateescape").splitlines():
         m = re.match(r"\s+zletest (.*)$", line)
         if m: yield m.group(1)
 

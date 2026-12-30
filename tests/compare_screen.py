@@ -147,7 +147,7 @@ def run_zsh(zsh, script, s, term):
     try:
         os.kill(pid, 9)
     except ProcessLookupError:
-        pass
+        pass  # it has already ended
     os.waitpid(pid, 0)
     os.close(fd)
     return out.split(b"\x1e")[:-1]

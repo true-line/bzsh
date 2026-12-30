@@ -324,7 +324,7 @@ def run(shell, case, quiet):
     if alive:
         os.close(fd)
         try: os.kill(pid, 9)
-        except ProcessLookupError: pass
+        except ProcessLookupError: pass  # it has already ended
         os.waitpid(pid, 0)
         status = "running"
     else:
