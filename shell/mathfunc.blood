@@ -1,0 +1,83 @@
+// Ported from zsh 5.9 `Src/Modules/mathfunc.c`, and `math_systell` in `Src/Modules/system.c`. See
+// LICENSE-zsh.
+namespace shell
+
+/// The functions in the order of their numbers in `bzsys.math_call`.
+priv const MATH: [(str, u32, u32); 47] = [
+    ("abs", 1, 1), ("acos", 1, 1), ("acosh", 1, 1), ("asin", 1, 1), ("asinh", 1, 1), ("atan", 1, 2), ("atanh", 1, 1),
+    ("cbrt", 1, 1), ("ceil", 1, 1), ("copysign", 2, 2), ("cos", 1, 1), ("cosh", 1, 1), ("erf", 1, 1), ("erfc", 1, 1),
+    ("exp", 1, 1), ("expm1", 1, 1), ("fabs", 1, 1), ("float", 1, 1), ("floor", 1, 1), ("fmod", 2, 2), ("gamma", 1, 1),
+    ("hypot", 2, 2), ("ilogb", 1, 1), ("int", 1, 1), ("j0", 1, 1), ("j1", 1, 1), ("jn", 2, 2), ("ldexp", 2, 2),
+    ("lgamma", 1, 1), ("log", 1, 1), ("log10", 1, 1), ("log1p", 1, 1), ("log2", 1, 1), ("logb", 1, 1), ("nextafter", 2, 2),
+    ("rand48", 0, 1), ("rint", 1, 1), ("scalb", 2, 2), ("signgam", 0, 0), ("sin", 1, 1), ("sinh", 1, 1), ("sqrt", 1, 1),
+    ("tan", 1, 1), ("tanh", 1, 1), ("y0", 1, 1), ("y1", 1, 1), ("yn", 2, 2),
+]
+priv const ATAN2: i32 = 47
+
+/// What a function takes, if a module has it. Loads the module when that is asked for.
+priv fn math_takes(mut sh: Shell, name: [u8]) -> Option<math.Function> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.modules.is_on(feature_name('f', name)) && !autoload_now(mut sh, 'f', name, "math function") { return .None }
+    if name == b"systell" { return .Some(math.Function { min: 1, max: .Some(1), text: false }) }
+    if name == b"rand48" { return .Some(math.Function { min: 0, max: .Some(1), text: true }) }
+    for (known, min, max) in MATH { if std.bytes.of_str(known) == name { return .Some(math.Function { min, max: .Some(max), text: false }) } }
+    .None
+}
+
+priv fn call_math(mut sh: Shell, name: [u8], args: Vec<math.Number>) -> math.Number needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if name == b"systell" {
+        let fd = args[0].to_int()
+        if fd < 0 || fd > 2147483647 { sh.fail_with("file descriptor out of range"); return .Int { value: 0 } }
+        return .Int { value: bzsys.seek_to(fd.to_i32(), 0, 1) catch { std.os.Errno { code } => { note(mut sh, "ERRNO", code.to_i64()); -1 } } }
+    }
+    let which: i32 = 0
+    for i in 0..MATH.len() { if std.bytes.of_str(MATH[i].0) == name { which = i.to_i32() } }
+    if name == b"signgam" { return .Int { value: bzsys.signgam() } }
+    let first = args[0]
+    if name == b"abs" {
+        return match first {
+            .Int { value } => .Int { value: if value < 0 { (0i64).wrapping_sub(value) } else { value } },
+            .Float { value } => .Float { value: std.f64.abs(value) },
+        }
+    }
+    if name == b"int" { return .Int { value: first.to_int() } }
+    if name == b"ilogb" { return .Int { value: bzsys.ilogb(first.to_float()) } }
+    let a = first.to_float()
+    let b: f64 = 0.0
+    let n: i64 = 0
+    if args.len() > 1 {
+        b = args[1].to_float()
+        if name == b"atan" { which = ATAN2 }
+        n = if name == b"jn" || name == b"yn" { first.to_int() } else { args[1].to_int() }
+    }
+    .Float { value: bzsys.math_call(which, a, b, n.to_i32().to_i64()) }
+}
+
+/// `rand48(name)`: the seed is in a parameter, as 12 hexadecimal digits.
+priv fn call_math_text(mut sh: Shell, typed: [u8]) -> math.Number needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let from: u64 = 0
+    let to = typed.len()
+    while from < to && (typed[from] == ' ' || typed[from] == '\t') { from += 1 }
+    while to > from && (typed[to - 1] == ' ' || typed[to - 1] == '\t') { to -= 1 }
+    let var = typed[from..to].to_vec()
+    let seed: Vec<i64> = if var.len() == 0 { sh.modules.seed.clone() } else if sh.params.get(var) is .Some(p) { seed_from(p.text()) } else { [] }
+    if seed.len() == 0 { seed = bzsys.fresh_seed() }
+    let value = bzsys.rand48(mut seed)
+    if var.len() == 0 { sh.modules.seed = move seed } else {
+        let text: Vec<u8> = []
+        for n in seed { for k in 0..4i64 { text.push(b"0123456789abcdef"[((n >> (12 - 4 * k)) & 15).to_u64()]) } }
+        sh.assign(var, move text)
+    }
+    .Float { value }
+}
+
+/// Three 16-bit numbers, or nothing if it isn't a seed.
+priv fn seed_from(text: [u8]) -> Vec<i64> {
+    if text.len() < 12 { return [] }
+    let out: Vec<i64> = [0, 0, 0]
+    for i in 0..12u64 {
+        let c = text[i]
+        let d = if is_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return [] }
+        out[i / 4] = out[i / 4] * 16 + d.to_i64()
+    }
+    out
+}

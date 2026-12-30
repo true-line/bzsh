@@ -1,0 +1,102 @@
+// Ported from `bin_getopts` in zsh 5.9 `Src/builtin.c`. See LICENSE-zsh.
+namespace shell
+
+priv fn opt_index(sh: Shell) -> i64 {
+    match sh.params.get("OPTIND") { .Some(p) => match p.data { .Int { value } => value, _ => plain_int(p.text()) ?? 0 }, .None => 0 }
+}
+
+/// Sets `$OPTIND`, `$ERRNO` and such, unless the parameter is gone or may not change.
+priv fn note(mut sh: Shell, name: str, value: i64) {
+    if sh.params.find(name) is .None { return }
+    let _ = try { sh.params.set_int(name, value)?; true } catch { Refused { .. } => false }
+}
+
+/// Function calls start `getopts` afresh. Returns what `leave_options` puts back.
+fn Shell.enter_options(mut sh: Shell) -> (i64, u64) {
+    let old = (opt_index(sh), sh.modules.opt_at)
+    if !sh.options.is_on(.PosixBuiltins) {
+        note(mut sh, "OPTIND", 1)
+        sh.modules.opt_at = 0
+    }
+    old
+}
+
+/// Comes after the function's own parameters are gone, since `OPTIND` may be one of them.
+fn Shell.leave_options(mut sh: Shell, old: (i64, u64)) {
+    if sh.options.is_on(.PosixBuiltins) { return }
+    note(mut sh, "OPTIND", old.0)
+    sh.modules.opt_at = old.1
+}
+
+priv fn run_getopts(mut sh: Shell, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let index = opt_index(sh)
+    let at = sh.modules.opt_at
+    let words = if args.len() > 2 { args[2..].to_vec() } else { sh.args.clone() }
+    let more = next_option(mut sh, base.tok.unmetafy(args[0]), args[1], words, mut index, mut at)
+    note(mut sh, "OPTIND", index)
+    sh.modules.opt_at = at
+    sh.status = if more && !sh.failed { 0 } else { 1 }
+}
+
+/// Finds the next option in `words`. False if there are no more.
+priv fn next_option(mut sh: Shell, typed: [u8], var: [u8], words: Vec<Vec<u8>>, mut index: i64, mut at: u64) -> bool
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if index < 1 {
+        index = 1
+        at = 0
+    }
+    let count = words.len().to_i64()
+    if count < index { return false }
+    // With a leading `:` there are no messages.
+    let quiet = at_or_0(typed, 0) == ':'
+    let known = if quiet { typed[1..] } else { typed }
+    let word = base.tok.unmetafy(words[index.to_u64() - 1])
+    if word.len() == 0 { return false }
+    if at >= word.len() {
+        at = 0
+        index += 1
+        if index > count { return false }
+        word = base.tok.unmetafy(words[index.to_u64() - 1])
+    }
+    if at == 0 {
+        if word.len() < 2 || (word[0] != '-' && word[0] != '+') { return false }
+        if word == b"--" { index += 1; return false }
+        at = 1
+    }
+    let letter = word[at]
+    at += 1
+    let plus = word[0] == '+'
+    let name: Vec<u8> = if plus { ['+', letter] } else { [letter] }
+    let shown: Vec<u8> = [if plus { '+' } else { '-' }, letter]
+    let posix = sh.options.is_on(.PosixBuiltins)
+    let place = std.bytes.find_byte(known, 0, known.len(), letter)
+    if letter == ':' || place == known.len() {
+        // Right even if the script goes on after the mistake.
+        if posix { at = 0; index += 1 }
+        sh.assign(var, b"?".to_vec())
+        if quiet { sh.assign("OPTARG", base.tok.metafy(name)) } else {
+            sh.warn(joined("bad option: ", base.tok.metafy(shown)))
+            sh.assign("OPTARG", [])
+        }
+        return true
+    }
+    let value: Vec<u8> = []
+    if at_or_0(known, place + 1) == ':' {
+        if at == word.len() {
+            if index >= count {
+                if posix { at = 0; index += 1 }
+                sh.assign(var, if quiet { b":".to_vec() } else { b"?".to_vec() })
+                sh.assign("OPTARG", if quiet { base.tok.metafy(name) } else { [] })
+                if !quiet { sh.warn(joined("argument expected after ", joined(base.tok.metafy(shown), " option"))) }
+                return true
+            }
+            value = words[index.to_u64()].clone()
+            index += 1
+        } else { value = base.tok.metafy(word[at..]) }
+        at = 0
+        index += 1
+    }
+    sh.assign("OPTARG", move value)
+    sh.assign(var, base.tok.metafy(name))
+    true
+}
