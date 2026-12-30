@@ -1,0 +1,300 @@
+// Cases from zsh 5.9 `Test/D02glob.ztst`, and others whose answers come from running zsh 5.9. See
+// LICENSE-zsh.
+namespace glob
+
+/// Stands in for the shell. It knows just the code and modifiers used here.
+priv struct Shell { asked: Vec<str> = [], stop: bool = false }
+
+@derive(Copy, Show)
+priv struct Stopped {}
+
+priv fn number(s: [u8], mut i: u64) -> i64 {
+    let minus = peek(s, i) == '-'
+    if minus { i += 1 }
+    let n: i64 = 0
+    while is_digit(peek(s, i)) {
+        n = n * 10 + (s[i] - '0').to_i64()
+        i += 1
+    }
+    if minus { -n } else { n }
+}
+
+priv fn base_name(name: [u8]) -> [u8] {
+    let i = name.len()
+    while i > 0 && name[i - 1] != '/' { i -= 1 }
+    name[i..]
+}
+
+priv fn answer(mut sh: Shell, ask: Ask) -> Answer fails { Stopped } {
+    match ask {
+        .Continue => {
+            if sh.stop { fail Stopped {} }
+            .Done
+        }
+        .Test { code, name } => {
+            let short = base_name(name).to_vec()
+            if code == b"twice" { .Tested { ok: true, names: .Some([short.clone(), move short]) } }
+            else if code == b"none" { .Tested { ok: true, names: .Some([]) } }
+            else if code == b"is a" { .Tested { ok: short == b"a", names: .None } }
+            else { .Refused }
+        }
+        // The last character, or a failure for names that have only one.
+        .SortKey { name, .. } => {
+            let short = base_name(name)
+            if short.len() > 1 { .Text { text: short[short.len() - 1..].to_vec() } } else { .Refused }
+        }
+        .Modify { mods, name } => {
+            sh.asked.push(std.text.from_utf8_slice(mods) ?? "")
+            .Text { text: base_name(name).to_vec() }
+        }
+        .Subscript { text } => {
+            let i: u64 = 1
+            let first = number(text, mut i)
+            let last = first
+            if peek(text, i) == ',' {
+                i += 1
+                last = number(text, mut i)
+            }
+            if peek(text, i) != base.tok.OUTBRACK { return .Refused }
+            .Subscript { first, last, used: i + 1 }
+        }
+        .Warn { .. } | .WarnText { .. } => .Done,
+    }
+}
+
+priv fn setup(on: [base.Opt], off: [base.Opt]) -> Setup {
+    let o = base.Options.new(.Zsh)
+    o.set(.ExtendedGlob, true)
+    for opt in on { o.set(opt, true) }
+    for opt in off { o.set(opt, false) }
+    let env = pattern.Env.new(base.tok.DEFAULT_IFS, base.tok.DEFAULT_WORDCHARS, o)
+    Setup { options: move o, disabled: pattern.Disabled.new(), env: move env, utf8: true }
+}
+
+priv fn tokens(word: str) -> Vec<u8> {
+    let w = base.tok.metafy(word)
+    pattern.tokenize(mut w, pattern.Tokenize {})
+    base.tok.remove_nulls(mut w)
+    w
+}
+
+/// The words with `dir` taken off, joined by spaces, or the message.
+priv fn run(mut sh: Shell, dir: str, word: str, set: Setup, mut tally: Tally) -> str needs { bzsys.Files } fails { Stopped } {
+    // Flags must stay in front of the directory.
+    let flags = if word.starts_with("(#") && word.byte(2) != 'q' { (word.find(")") ?? 0) + 1 } else { 0 }
+    let full = tokens("${word[..flags]}$dir/${word[flags..]}")
+    try {
+        let out: Vec<str> = []
+        for w in expand<Shell>(mut sh, full, set, mut tally, { mut sh, a => answer(mut sh, a)? })? {
+            out.push((std.text.from_utf8(base.tok.unmetafy(w)) ?? "?").replace("$dir/", ""))
+        }
+        std.text.join(out, " ")
+    } catch {
+        Error { message } => (std.text.from_utf8(message) ?? "?").replace("$dir/", ""),
+        _ => ?,
+    }
+}
+
+priv fn glob_in(dir: str, word: str) -> str needs { bzsys.Files } fails { Stopped } {
+    let sh = Shell {}
+    let tally = Tally {}
+    run(mut sh, dir, word, setup([], []), mut tally)?
+}
+
+/// Runs a shell script in a new directory. Everything it makes goes away with the directory.
+priv fn tree(script: str) -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let t = std.r#test.TempDir.with_prefix("bzglob")?
+    errdefer std.r#test.TempDir.close_quiet(move t)
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-c", "cd \"$$1\" || exit; $script", "sh", t.path()]
+    let _ = std.sys.Process.run(c)?
+    t
+}
+
+priv const FILES: str = "mkdir -p dir1 dir2 dir3/subdir dir4 .h; touch a b c dir1/a dir1/b dir1/c dir2/a dir2/b dir2/c .h/x x10 x9; ln -s dir1 ln; ln -s none gone; printf 12345 > b"
+
+test "what zsh gives" {
+    provide { std.sys.Host, bzsys.Files } {
+        let t = tree(FILES)?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let wrong: Vec<str> = []
+        for c in CASES {
+            let got = glob_in(t.path(), c.0)?
+            if got != c.1 { wrong.push("${c.0}: $got") }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+priv const CASES: [(str, str); 50] = [
+    ("*(/)", "dir1 dir2 dir3 dir4"),
+    ("*(.)", "a b c x10 x9"),
+    ("*(-/)", "dir1 dir2 dir3 dir4 ln"),
+    ("*(@)", "gone ln"),
+    ("*(-@)", "gone"),
+    ("*(F)", "dir1 dir2 dir3"),
+    ("*(^F)", "a b c dir4 gone ln x10 x9"),
+    ("*(/^F)", "dir4"),
+    ("**/*~*/dir3(/*|(#e))(/)", "dir1 dir2 dir4"),
+    ("**/", " dir1/ dir2/ dir3/ dir3/subdir/ dir4/"),
+    ("***/a", "a dir1/a dir2/a ln/a"),
+    ("dir*/a", "dir1/a dir2/a"),
+    ("(dir*/)#a", "a dir1/a dir2/a"),
+    ("(dir*/)##a", "dir1/a dir2/a"),
+    ("**/*(D.)", ".h/x a b c dir1/a dir1/b dir1/c dir2/a dir2/b dir2/c x10 x9"),
+    (".*", ".h"),
+    (".*/x", ".h/x"),
+    ("*(L5)", "b"),
+    ("*(L+0)", "b dir1 dir2 dir3 dir4 gone ln"),
+    ("*(.OL[1])", "b"),
+    ("*(.L-1)", "a c x10 x9"),
+    ("*([2,3])", "b c"),
+    ("*([-1])", "x9"),
+    ("*(T)", "a  b  c  dir1/ dir2/ dir3/ dir4/ gone@ ln@ x10  x9 "),
+    ("*(-T)", "a  b  c  dir1/ dir2/ dir3/ dir4/ gone@ ln/ x10  x9 "),
+    ("*(-M)", "a b c dir1/ dir2/ dir3/ dir4/ gone ln/ x10 x9"),
+    ("*(.on)", "a b c x10 x9"),
+    ("*(.On)", "x9 x10 c b a"),
+    ("x*", "x10 x9"),
+    ("x*(n)", "x9 x10"),
+    ("*/", "dir1/ dir2/ dir3/ dir4/ ln/"),
+    ("*/(M)", "dir1// dir2// dir3// dir4// ln//"),
+    ("(#i)DIR1/A", "dir1/a"),
+    ("(#a1)dir9/a", "dir1/a dir2/a"),
+    ("*(P:-f:[1])", "-f a"),
+    ("*(^P:end:[1])", "a end"),
+    ("*(P:one word:P:two:[1])", "one word two a"),
+    ("*(.,@)", "a b c gone ln x10 x9"),
+    ("*(#q/)(#q^F)", "dir4"),
+    ("*(.)(N)", ""),
+    ("dir?/subdir(NY1)", "dir3/subdir"),
+    ("**/a(Y1)", "a"),
+    ("ln/", "ln/"),
+    ("gone/(N)", ""),
+    ("b/(N)", ""),
+    ("a*(#qN)", "a"),
+    ("zz*(N)", ""),
+    ("*(l1.)", "a b c x10 x9"),
+    ("*(.oLon)", "a c x10 x9 b"),
+    ("*(#q@,/^F)", "dir4 gone ln"),
+]
+
+test "errors" {
+    provide { std.sys.Host, bzsys.Files } {
+        let t = tree("touch a")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let wrong: Vec<str> = []
+        for c in ERRORS {
+            let got = glob_in(t.path(), c.0)?
+            if got != c.1 { wrong.push("${c.0}: $got") }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+priv const ERRORS: [(str, str); 19] = [
+    ("*(zz)", "unknown file attribute: z"),
+    ("*(L+)", "number expected"),
+    ("*(oq)", "unknown sort specifier"),
+    ("*(oLoL)", "doubled sort specifier"),
+    ("*(oe:x:oe:x:oe:x:oe:x:oe:x:oe:x:oe:x:oe:x:oe:x:oe:x:oe:x:oe:x:oe:x:)", "too many glob sort specifiers"),
+    ("*(e:x)", "missing end of string"),
+    ("*(+)", "missing identifier after `+'"),
+    ("*(u:nosuch user:)", "unknown username 'nosuch user'"),
+    ("*(u:x)", "missing delimiter for 'u' glob qualifier"),
+    ("*(g:x)", "missing delimiter for 'g' glob qualifier"),
+    ("*(g:nosuch:)", "unknown group"),
+    ("*(f9)", "invalid mode specification"),
+    ("*(f:z:)", "invalid mode specification"),
+    ("*(Y3000000000/)", "value too big: Y3000000000/"),
+    ("*([)", "invalid subscript"),
+    ("*([)N)", "bad pattern: *([)N)"),
+    ("**/(", "bad pattern: **/("),
+    ("a(b/c)*", "bad pattern: a(b/c)*"),
+    ("zz*", "no matches found: zz*"),
+]
+
+test "code, modifiers and stopping" {
+    provide { std.sys.Host, bzsys.Files } {
+        let t = tree(FILES)?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path()
+        assert glob_in(d, "*(.e:twice:)")? == "a a b b c c x10 x10 x9 x9"
+        assert glob_in(d, "*(Ne:none:)")? == ""
+        assert glob_in(d, "**/*(.e{is a})")? == "a dir1/a dir2/a"
+        assert glob_in(d, "**/*(.^e{is a}[1])")? == "b"
+        assert glob_in(d, "*(e:broken:)")? == "no matches found: *(e:broken:)"
+        assert glob_in(d, "x*(oe:last:)")? == "x10 x9"
+        assert glob_in(d, "x*(Oe:last:)")? == "x9 x10"
+        // A file has to exist before code is asked about it.
+        assert glob_in(d, "dir*/a(e:twice:)")? == "a a a a"
+        let sh = Shell {}
+        let tally = Tally {}
+        let set = setup([], [])
+        assert run(mut sh, d, "dir1/*(#q:t)(#q:r)", set, mut tally)? == "a b c"
+        assert sh.asked[0] == ":t:r"
+        assert tally == Tally { matched: true }
+        sh.stop = true
+        assert (try run(mut sh, d, "*", set, mut tally)).is_err()
+    }
+}
+
+test "options" {
+    provide { std.sys.Host, bzsys.Files } {
+        let t = tree(FILES)?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path()
+        let sh = Shell {}
+        let tally = Tally {}
+        assert run(mut sh, d, "zz*", setup([.NullGlob], []), mut tally)? == ""
+        assert run(mut sh, d, "zz*", setup([.CshNullGlob], []), mut tally)? == ""
+        assert tally == Tally { failed: true }
+        tally = Tally {}
+        assert run(mut sh, d, "zz*([2])", setup([], [.Nomatch]), mut tally)? == "zz*([2])"
+        assert run(mut sh, d, "zz*(P:w:)", setup([], [.Nomatch]), mut tally)? == "w zz*(P:w:)"
+        assert run(mut sh, d, "a(b", setup([], [.BadPattern]), mut tally)? == "a(b"
+        assert run(mut sh, d, "a*", setup([], [.Glob]), mut tally)? == "a*"
+        assert run(mut sh, d, "x*", setup([.NumericGlobSort], []), mut tally)? == "x9 x10"
+        assert run(mut sh, d, "?(#qN)", setup([.GlobDots], [.BareGlobQual]), mut tally)? == "a b c"
+        assert run(mut sh, d, "*h", setup([.GlobDots, .MarkDirs], []), mut tally)? == ".h/"
+        assert run(mut sh, d, "**a", setup([.GlobStarShort], []), mut tally)? == "a dir1/a dir2/a"
+        assert run(mut sh, d, "DIR1/A*", setup([], [.CaseGlob]), mut tally)? == "dir1/a"
+        assert run(mut sh, d, "@(#i)A*", setup([.KshGlob], []), mut tally)? == "a"
+        let set = setup([], [])
+        set.prefix = b"x"
+        set.suffix = b"0"
+        assert run(mut sh, d, "*", set, mut tally)? == "x10"
+    }
+}
+
+test "zsh gets these wrong" {
+    provide { std.sys.Host, bzsys.Files } {
+        let t = tree("mkdir -p a/foo b/foo; touch a/bar b/bar a/foo/bar b/foo/bar; chmod 755 a/bar; chmod 600 b/bar")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path()
+        // `##` turned into `#` after its first use.
+        assert glob_in(d, "*/(foo/)##bar")? == "a/foo/bar b/foo/bar"
+        // Octal permissions in delimiters.
+        assert glob_in(d, "*/bar(f{755})")? == "a/bar"
+        assert glob_in(d, "*/bar(f:600,u-x:)")? == "b/bar"
+        // An empty alternative dropped the qualifiers in the other set.
+        assert glob_in(d, "*(#q.,)(#q/)")? == "a b"
+        // A bad pattern after `(dir/)#` went unnoticed.
+        assert glob_in(d, "(a/)#(")? == "bad pattern: (a/)#("
+    }
+}
+
+test "deep trees" {
+    provide { std.sys.Host, bzsys.Files } {
+        // 60 levels of 40 characters is longer than macOS allows in one path.
+        let t = tree("n=0123456789012345678901234567890123456789; i=0; while [ $$i -lt 60 ]; do mkdir $$n && cd $$n || exit; i=$$((i+1)); done; touch end")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let sh = Shell {}
+        let tally = Tally {}
+        let found = expand<Shell>(mut sh, tokens("${t.path()}/**/end(.)"), setup([], []), mut tally, { mut sh, a => answer(mut sh, a)? })?
+        assert found.len() == 1 && found[0].len() == t.path().len() + 60 * 41 + 4
+        let c = std.sys.command("/bin/rm")
+        c.args = ["-rf", t.path()]
+        let _ = std.sys.Process.run(c)?
+    }
+}

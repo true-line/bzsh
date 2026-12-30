@@ -1,0 +1,501 @@
+// Walks directories and tests files. Ported from zsh 5.9 `Src/glob.c`. See LICENSE-zsh.
+namespace glob
+
+// C calls itself for each directory. This keeps its own list of what is left to do, in the order C
+// does it, so a deep tree can't overflow the stack. Directory entries already say what kind of file
+// they are, so `**/` and qualifiers such as `(/)` don't ask for each file's status as C does.
+
+/// Relative paths are kept shorter than this, by starting them from a directory further down. It is
+/// `PATH_MAX` on macOS and less than that on Linux.
+priv const LONG_PATH: u64 = 1024
+
+priv const DOT: [u8] = b"."
+
+/// Longer than any real path. It ends a walk that goes round and round through a symbolic link.
+priv const MAX_PATH: u64 = 1 << 20
+
+priv struct Match {
+    /// Metafied.
+    name: Vec<u8>
+    /// Real bytes and a NUL; only filled in to sort by, and only if `name` alone won't do.
+    raw: Vec<u8> = []
+    /// Part of `name`, for sorting.
+    key: u64 = 0
+    /// For each sort by a number, that number, or seconds and nanoseconds.
+    numbers: Vec<(i64, i64)> = []
+    /// For each sort by code, what it gave, as `raw`.
+    texts: Vec<Vec<u8>> = []
+}
+
+/// A directory to do, together with the parts of the path from `part` on.
+priv struct Todo {
+    part: u64
+    /// How much of the path so far leads up to it, and its name after that unless it is empty.
+    keep: u64
+    name: Vec<u8> = []
+    /// How many of `Walk.starts` were in use.
+    starts: u64
+    /// Errors made by approximate matching so far.
+    errors: u8
+    /// This part has matched at least once.
+    again: bool = false
+    /// Going on without matching this part has been tried.
+    skipped: bool = false
+}
+
+@derive(Copy)
+priv struct Start { at: bzsys.At, from: u64 }
+
+@derive(Copy)
+priv struct Hit { kind: bzsys.Kind, from: u64, to: u64 }
+
+priv struct Walk {
+    /// Real bytes. A directory ends in `/`.
+    path: Vec<u8>
+    /// Where relative paths start from, and how much of `path` leads there.
+    starts: Vec<Start>
+    todo: Vec<Todo> = []
+    found: Vec<Match> = []
+    matcher: pattern.Matcher
+    /// Names from the directory being read, as `hits` says.
+    names: Vec<u8> = []
+    hits: Vec<Hit> = []
+    /// Whether the directory at `path` lets us look at what is in it, once that is known.
+    searchable: Option<bool> = .None
+    now: i64
+    /// Whether tests or modifiers run code, which should not see our open directory.
+    runs_code: bool
+}
+
+/// Finds the files, in the order of their directories. (C: `scanner`)
+priv fn scan<S: std.Storable + ?Discard>(
+    mut sh: S,
+    path: Path,
+    q: Qualifiers,
+    set: Setup,
+    ask: (mut S, Ask) -> Answer fails E,
+) -> Vec<Match> needs { bzsys.Files } fails { E } {
+    let runs_code = q.mods.len() > 0
+    for group in q.tests { for t in group { if t.check is .Code { .. } { runs_code = true } } }
+    let begin: Vec<u8> = if path.absolute { b"/" } else { b"" }
+    let w = Walk {
+        path: begin,
+        starts: [Start { at: bzsys.At.here(), from: 0 }],
+        matcher: pattern.Matcher.new(),
+        now: bzsys.now(),
+        runs_code,
+    }
+    w.todo.push(Todo { part: 0, keep: w.path.len(), starts: 1, errors: 0 })
+    let buf: Vec<u8> = Vec.filled(32 * 1024, 0)
+    errdefer w.back_to(1)
+    while !is_full(w, q) && (try w.todo.pop()).ok() is .Some(t) { visit<S>(mut sh, mut w, path.parts, t, q, set, mut buf, ask)? }
+    w.back_to(1)
+    std.mem.take(mut w.found)
+}
+
+priv fn is_full(w: Walk, q: Qualifiers) -> bool { q.limit > 0 && w.found.len() >= q.limit }
+
+priv fn visit<S: std.Storable + ?Discard>(
+    mut sh: S,
+    mut w: Walk,
+    parts: [Part],
+    t: Todo,
+    q: Qualifiers,
+    set: Setup,
+    mut buf: Vec<u8>,
+    ask: (mut S, Ask) -> Answer fails E,
+) needs { bzsys.Files } fails { E } {
+    w.back_to(t.starts)
+    w.path.truncate(t.keep)
+    if t.name.len() > 0 {
+        w.path.push_bytes(t.name)
+        w.path.push('/')
+    }
+    w.searchable = .None
+    let keep = w.path.len()
+    let part = parts[t.part]
+    if part.repeat != .Once && !t.skipped && (part.repeat == .Any || t.again) {
+        w.todo.push(Todo { part: t.part, keep, starts: t.starts, errors: t.errors, again: t.again, skipped: true })
+        w.todo.push(Todo { part: t.part + 1, keep, starts: t.starts, errors: t.errors })
+        return
+    }
+    let last = t.part + 1 == parts.len()
+    let next = if part.repeat == .Once { t.part + 1 } else { t.part }
+    if part.prog.literal() is .Some(text) {
+        if !w.make_room(text.len()) { return }
+        if last {
+            add<S>(mut sh, mut w, q, text, .Unknown, false, ask)?
+            return
+        }
+        if part.repeat != .Once && keep > 0 {
+            if text == b"." { return }
+            if text == b".." && w.is_root() { return }
+        }
+        w.path.push_bytes(text)
+        w.path.push('/')
+        if part.repeat != .Once && !w.is_directory() { return }
+        w.todo.push(Todo { part: next, keep: w.path.len(), starts: w.starts.len(), errors: t.errors, again: part.repeat != .Once })
+        return
+    }
+
+    let _ = ask(mut sh, .Continue)?
+    let dir = w.open(b"")
+    let .Some(dir) = dir else { return }
+    defer dir.close()
+    w.names.clear()
+    w.hits.clear()
+    let how = pattern.How { hide_dots: q.hide_dots, errors: t.errors }
+    let below: Vec<Todo> = []
+    let at_once = last && q.limit > 0 && !w.runs_code
+    while true {
+        let used = dir.read(mut buf) ?? 0
+        if used == 0 { break }
+        let entries = bzsys.Entries.new()
+        while entries.next(buf, used) is .Some(e) {
+            if last && q.mods.len() == 0 && !is_wanted(buf[e.from..e.to], set) { continue }
+            let whole: [u8] = if part.prog.needs_path { w.path } else { b"" }
+            let .Some(errors) = match_name(mut w.matcher, part.prog, whole, buf[e.from..e.to], how, set.env, last) else { continue }
+            if last {
+                w.hits.push(Hit { kind: e.kind, from: w.names.len(), to: w.names.len() + e.to - e.from })
+                w.names.push_bytes(buf[e.from..e.to])
+                continue
+            }
+            let name = buf[e.from..e.to].to_vec()
+            if part.repeat != .Once && !can_enter<S>(mut sh, mut w, name, e.kind, part.follow, ask)? { continue }
+            if keep + name.len() > MAX_PATH || !w.make_room(name.len()) { continue }
+            below.push(Todo { part: next, keep, name: move name, starts: w.starts.len(), errors, again: part.repeat != .Once })
+        }
+        if at_once {
+            add_hits<S>(mut sh, mut w, q, ask)?
+            if is_full(w, q) { return }
+        }
+    }
+    // The list is worked through from its end.
+    while (try below.pop()).ok() is .Some(one) { w.todo.push(move one) }
+    if last { add_hits<S>(mut sh, mut w, q, ask)? }
+}
+
+priv fn add_hits<S: std.Storable + ?Discard>(
+    mut sh: S,
+    mut w: Walk,
+    q: Qualifiers,
+    ask: (mut S, Ask) -> Answer fails E,
+) needs { bzsys.Files } fails { E } {
+    let names = std.mem.take(mut w.names)
+    let hits = std.mem.take(mut w.hits)
+    for h in hits {
+        if is_full(w, q) { return }
+        let name = names[h.from..h.to]
+        if w.make_room(name.len()) { add<S>(mut sh, mut w, q, name, h.kind, true, ask)? }
+    }
+}
+
+/// What completion has typed on either side of the pattern.
+priv fn is_wanted(name: [u8], set: Setup) -> bool {
+    name.starts_with(set.prefix) && name.ends_with(set.suffix)
+}
+
+/// The errors made in all if the name matches.
+priv fn match_name(mut m: pattern.Matcher, p: pattern.Prog, path: [u8], name: [u8], how: pattern.How, env: pattern.Env, last: bool) -> Option<u8> {
+    if !m.run_path(p, path, name, how, env) { return .None }
+    let made = m.errors
+    // The first way that matches may make more errors than are needed, and leave too few for the
+    // rest of the path.
+    while !last && made > how.errors {
+        if !m.run_path(p, path, name, pattern.How { max_errors: .Some(made - 1), ..how }, env) { break }
+        made = m.errors
+    }
+    .Some(made)
+}
+
+// ---- paths ----
+
+/// Goes back to the first `n` starts.
+priv fn Walk.back_to(mut w: Walk, n: u64) needs { bzsys.Files } {
+    while w.starts.len() > n {
+        if (try w.starts.pop()).ok() is .Some(s) { s.at.leave() }
+    }
+}
+
+priv fn Walk.at(w: Walk) -> bzsys.At { w.starts[w.starts.len() - 1].at }
+
+/// Adds `name` and a NUL to the path, and returns it from its start on. The caller takes them off
+/// again.
+priv fn Walk.relative(mut w: Walk, name: [u8]) -> [u8] {
+    let from = w.starts[w.starts.len() - 1].from
+    w.path.push_bytes(name)
+    w.path.push(0)
+    w.path[from..]
+}
+
+/// Moves the start if a name of this length would make the path too long.
+priv fn Walk.make_room(mut w: Walk, len: u64) -> bool needs { bzsys.Files } {
+    let keep = w.path.len()
+    let from = w.starts[w.starts.len() - 1].from
+    if keep - from + len + 2 < LONG_PATH { return true }
+    if keep == from { return len + 2 < LONG_PATH }
+    let at = try w.at().enter(w.relative(b""))
+    w.path.truncate(keep)
+    let .Ok(at) = at else { return false }
+    w.starts.push(Start { at, from: keep })
+    len + 2 < LONG_PATH
+}
+
+/// The status of `name` in the directory at `path`, or of that directory if it is empty. (C:
+/// `statfullpath`)
+priv fn Walk.status(mut w: Walk, name: [u8], follow: bool) -> Result<bzsys.Status, std.os.Errno> needs { bzsys.Files } {
+    let keep = w.path.len()
+    let whole = name.len() == 0 && keep > 0
+    let r = try bzsys.status(w.at(), w.relative(if whole { DOT } else { name }), follow || whole)
+    w.path.truncate(keep)
+    r
+}
+
+/// For a file that can be seen but whose directory can't be searched. C sorts it by whatever its
+/// buffer held.
+priv fn Walk.status_outside(mut w: Walk, name: [u8]) -> bzsys.Status needs { bzsys.Files } {
+    let keep = w.path.len()
+    let r = try bzsys.status(w.at(), w.relative(name), true)
+    w.path.truncate(keep)
+    r.ok() ?? bzsys.Status {}
+}
+
+/// Opens the directory `name`, or the one at `path` if that is empty. A `.` after the path would ask
+/// for permission to search it.
+priv fn Walk.open(mut w: Walk, name: [u8]) -> Option<bzsys.Dir> needs { bzsys.Files } {
+    let keep = w.path.len()
+    let here = name.len() == 0 && w.starts[w.starts.len() - 1].from == keep
+    let r = try bzsys.Dir.open(w.at(), w.relative(if here { DOT } else { name }))
+    w.path.truncate(keep)
+    r.ok()
+}
+
+/// Whether `path`, which ends in `/`, is a directory. This works without permission to search it.
+priv fn Walk.is_directory(mut w: Walk) -> bool needs { bzsys.Files } {
+    let keep = w.path.len()
+    if w.starts[w.starts.len() - 1].from == keep { return true }
+    let r = try bzsys.status(w.at(), w.relative(b""), true)
+    w.path.truncate(keep)
+    r is .Ok(s) && s.kind() == .Dir
+}
+
+priv fn Walk.is_root(mut w: Walk) -> bool needs { bzsys.Files } {
+    let .Ok(root) = try bzsys.status(bzsys.At.here(), b"/\0", true) else { return false }
+    w.status(b"", true) is .Ok(s) && s.ino == root.ino && s.dev == root.dev
+}
+
+/// The kind a directory entry gave, if we may rely on it: C asks for the status, and that fails
+/// without permission to search the directory.
+priv fn Walk.trusted(mut w: Walk, kind: bzsys.Kind) -> bzsys.Kind needs { bzsys.Files } {
+    if kind == .Unknown { return kind }
+    let ok = w.searchable ?? {
+        let keep = w.path.len()
+        let r = try bzsys.status(w.at(), w.relative(b"."), true)
+        w.path.truncate(keep)
+        r.is_ok()
+    }
+    w.searchable = .Some(ok)
+    if ok { kind } else { .Unknown }
+}
+
+/// Whether a repeated part such as `**/` goes into this entry.
+priv fn can_enter<S: std.Storable + ?Discard>(
+    mut sh: S,
+    mut w: Walk,
+    name: [u8],
+    kind: bzsys.Kind,
+    follow: bool,
+    ask: (mut S, Ask) -> Answer fails E,
+) -> bool needs { bzsys.Files } fails { E } {
+    let known = w.trusted(kind)
+    if known != .Unknown && !(known == .Link && follow) { return known == .Dir }
+    if !w.make_room(name.len()) { return false }
+    match w.status(name, follow) {
+        .Ok(s) => s.kind() == .Dir,
+        .Err(e) => {
+            if e.code != std.os.ENOENT && e.code != std.os.EINTR && e.code != std.os.ENOTDIR {
+                let _ = ask(mut sh, .Warn { code: e.code, name: base.tok.metafy(name) })?
+            }
+            false
+        }
+    }
+}
+
+// ---- one file ----
+
+/// What we have found out about a file.
+priv struct Look {
+    /// As the directory entry has it, if we may rely on that.
+    kind: bzsys.Kind
+    own: Option<bzsys.Status> = .None
+    target: Option<bzsys.Status> = .None
+}
+
+priv fn Walk.own_status(mut w: Walk, name: [u8], mut l: Look) -> Option<bzsys.Status> needs { bzsys.Files } {
+    if l.own is .None { l.own = w.status(name, false).ok() }
+    l.own.clone()
+}
+
+/// What a link points to, or the link if that is missing.
+priv fn Walk.target_status(mut w: Walk, name: [u8], mut l: Look) -> Option<bzsys.Status> needs { bzsys.Files } {
+    if l.target is .None {
+        let own = w.own_status(name, mut l)?
+        let there: Result<bzsys.Status, std.os.Errno> = if own.kind() == .Link { w.status(name, true) } else { .Ok(own.clone()) }
+        l.target = .Some(there.ok() ?? own)
+    }
+    l.target.clone()
+}
+
+priv fn Walk.status_of(mut w: Walk, name: [u8], mut l: Look, follow: bool) -> Option<bzsys.Status> needs { bzsys.Files } {
+    if follow { w.target_status(name, mut l) } else { w.own_status(name, mut l) }
+}
+
+priv fn Walk.kind_of(mut w: Walk, name: [u8], mut l: Look, follow: bool) -> Option<bzsys.Kind> needs { bzsys.Files } {
+    if l.kind != .Unknown && !(follow && l.kind == .Link) { return .Some(l.kind) }
+    .Some(w.status_of(name, mut l, follow)?.kind())
+}
+
+/// Adds a file if it passes the tests. `exists` says it needn't be looked for. (C: `insert`)
+priv fn add<S: std.Storable + ?Discard>(
+    mut sh: S,
+    mut w: Walk,
+    q: Qualifiers,
+    name: [u8],
+    kind: bzsys.Kind,
+    exists: bool,
+    ask: (mut S, Ask) -> Answer fails E,
+) needs { bzsys.Files } fails { E } {
+    let look = Look { kind: if q.tests.len() > 0 || q.mark_dirs || q.mark_types { w.trusted(kind) } else { .Unknown } }
+    let raw = Vec.with_capacity<u8>(w.path.len() + name.len() + 2)
+    raw.push_bytes(w.path)
+    raw.push_bytes(name)
+    if q.mark_types {
+        let .Some(s) = w.status_of(name, mut look, q.mark_follow) else { return }
+        raw.push(type_mark(s))
+    } else if q.mark_dirs {
+        let .Some(k) = w.kind_of(name, mut look, q.mark_follow) else { return }
+        if k == .Dir { raw.push('/') }
+    } else if !exists {
+        // Without tests `dir/` only has to be a directory, not one that we may search.
+        if q.tests.len() == 0 && name.len() == 0 && w.path.len() > 0 {
+            if !w.is_directory() { return }
+        } else if w.own_status(name, mut look) is .None {
+            return
+        }
+    }
+    let full = if has_meta(raw) { base.tok.metafy(raw) } else { move raw }
+    let names: Option<Vec<Vec<u8>>> = .None
+    if q.tests.len() > 0 {
+        let passed = false
+        for group in q.tests {
+            passed = true
+            for t in group {
+                let ok = if t.check is .Code { code } {
+                    match ask(mut sh, .Test { code, name: full })? {
+                        .Tested { ok, names: instead } => {
+                            names = move instead
+                            ok
+                        }
+                        _ => false,
+                    }
+                } else {
+                    let .Some(ok) = w.check(name, mut look, t) else { return }
+                    ok
+                }
+                if ok == t.negate {
+                    passed = false
+                    break
+                }
+            }
+            if passed { break }
+        }
+        if !passed { return }
+    }
+    let list = names ?? [move full]
+    let numbers = w.sort_numbers(name, mut look, q.sorts)
+    for one in move list {
+        let final = one
+        if q.mods.len() > 0 {
+            if ask(mut sh, .Modify { mods: q.mods, name: final })? is .Text { text } { final = move text }
+        }
+        w.found.push(Match { name: move final, numbers: numbers.clone() })
+    }
+}
+
+/// `.None` if the file has gone or can't be looked at.
+priv fn Walk.check(mut w: Walk, name: [u8], mut l: Look, t: Test) -> Option<bool> needs { bzsys.Files } {
+    match t.check {
+        .Is { kind } => return .Some(w.kind_of(name, mut l, t.follow)? == kind),
+        .IsDevice => {
+            let kind = w.kind_of(name, mut l, t.follow)?
+            return .Some(kind == .Block || kind == .Char)
+        }
+        _ => {}
+    }
+    let s = w.status_of(name, mut l, t.follow)?
+    let ok = match t.check {
+        .IsProgram => s.kind() == .Regular && s.mode & 0o111 != 0,
+        .AnyPerm { bits } => s.perms() & bits != 0,
+        .Perms { on, off } => s.perms() & on == on && s.perms() & off == 0,
+        .OnDevice { dev } => s.dev == dev,
+        .Owner { uid } => s.uid == uid,
+        .OwnerGroup { gid } => s.gid == gid,
+        .Links { range } => in_range(s.links, range),
+        .Size { unit, range } => in_range(s.size / unit + (if s.size % unit > 0 { 1 } else { 0 }), range),
+        .Age { time, unit, range } => in_range((w.now - time_of(s, time).0) / unit, range),
+        .NotEmpty => s.kind() == .Dir && (s.links > 2 || w.has_entries(name)),
+        .Is { .. } | .IsDevice | .Code { .. } => false,
+    }
+    .Some(ok)
+}
+
+priv fn time_of(s: bzsys.Status, t: Time) -> (i64, i64) {
+    match t {
+        .Access => (s.atime, s.atime_ns),
+        .Change => (s.mtime, s.mtime_ns),
+        .Inode => (s.ctime, s.ctime_ns),
+    }
+}
+
+priv fn Walk.has_entries(mut w: Walk, name: [u8]) -> bool needs { bzsys.Files } {
+    let .Some(dir) = w.open(name) else { return false }
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let used = dir.read(mut buf) ?? 0
+    dir.close()
+    used > 0
+}
+
+/// Most names have nothing to metafy, so they needn't be copied.
+priv fn has_meta(s: [u8]) -> bool {
+    for c in s { if base.tok.is_meta(c) { return true } }
+    false
+}
+
+/// The mark `ls -F` puts after a name. (C: `file_type`)
+priv fn type_mark(s: bzsys.Status) -> u8 {
+    match s.kind() {
+        .Block => '#',
+        .Char => '%',
+        .Dir => '/',
+        .Fifo => '|',
+        .Link => '@',
+        .Regular => if s.mode & 0o111 != 0 { '*' } else { ' ' },
+        .Socket => '=',
+        .Unknown => '?',
+    }
+}
+
+priv fn Walk.sort_numbers(mut w: Walk, name: [u8], mut l: Look, sorts: [Sort]) -> Vec<(i64, i64)> needs { bzsys.Files } {
+    let out: Vec<(i64, i64)> = []
+    for s in sorts {
+        if !(s.by is .Size | .Links | .Time { .. }) { continue }
+        let st = w.status_of(name, mut l, s.follow) ?? w.status_outside(name)
+        out.push(match s.by {
+            .Size => (st.size, 0),
+            .Links => (st.links, 0),
+            .Time { time } => time_of(st, time),
+            _ => (0, 0),
+        })
+    }
+    out
+}
