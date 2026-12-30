@@ -165,12 +165,33 @@ priv fn expand_as(mut sh: Shell, words: Vec<Vec<u8>>, mode: Mode) -> Option<Vec<
         let .Some(list) = expand_list(mut sh, [w.clone()], how, mut found) else { return .None }
         for x in move list {
             if !base.tok.has_token(x) { out.push(move x); continue }
+            if only_dashes(x) { out.push(base.tok.untokenize(x)); continue }
             let .Some(files) = glob_word(mut sh, x, mut tally) else { return .None }
             out.append_move(move files)
         }
     }
     if tally == (glob.Tally { failed: true }) { sh.fail_with("no match"); return .None }
     .Some(out)
+}
+
+/// Whether the only tokens in `w` are dashes, as in `-r`. They mean something only inside brackets.
+priv fn only_dashes(w: [u8]) -> bool {
+    let i: u64 = 0
+    while i < w.len() {
+        if w[i] == base.tok.META { i += 2; continue }
+        if base.tok.is_token(w[i]) && w[i] != base.tok.DASH { return false }
+        i += 1
+    }
+    true
+}
+
+/// The value of a word that is one plain `$name`, quoted or not. It needs nothing else done to it.
+priv fn lone_param(sh: Shell, w: [u8]) -> Option<Vec<u8>> {
+    if w.len() < 2 || (w[0] != base.tok.STRING && w[0] != base.tok.QSTRING) || sh.options.is_on(.ShWordSplit) { return .None }
+    match plain_param(sh, w, 0) {
+        .Some((value, end)) => if end == w.len() { .Some(move value) } else { .None },
+        .None => .None,
+    }
 }
 
 /// File names for words that are expanded otherwise.
@@ -189,6 +210,7 @@ priv fn glob_words(mut sh: Shell, move words: Vec<Vec<u8>>) -> Option<Vec<Vec<u8
 /// Expands one word to one word and leaves its tokens, for patterns. (`singsub`)
 pub fn Shell.expand_single(mut sh: Shell, word: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !base.tok.has_token(word) { return .Some(word.to_vec()) }
+    if lone_param(sh, word) is .Some(value) { return .Some(move value) }
     if is_fixed(word) {
         let same = word.to_vec()
         drop_nulls(mut same)
@@ -217,6 +239,7 @@ pub fn Shell.expand_text(mut sh: Shell, word: [u8]) -> Option<Vec<u8>> needs { b
 /// The value of `name=word`: `~` counts after `=` and `:`.
 priv fn expand_assigned(mut sh: Shell, word: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !base.tok.has_token(word) { return .Some(word.to_vec()) }
+    if lone_param(sh, word) is .Some(value) { return .Some(move value) }
     match expand_assigned_word(mut sh, word) { .Some(w) => .Some(base.tok.untokenize(w)), .None => .None }
 }
 
@@ -306,10 +329,16 @@ priv fn expand_node(mut sh: Shell, move s: Vec<u8>, at: u64, mode: Mode, mut fou
                     return .None
                 }
                 // `$((` and `))` are two characters each, with only one of them marked.
-                let inner = if next == base.tok.INBRACK { s[i + 2..end].to_vec() } else { s[i + 3..end - 1].to_vec() }
-                let .Some(text) = sh.expand_text(inner) else { return .None }
+                let inner: [u8] = if next == base.tok.INBRACK { s[i + 2..end] } else { s[i + 3..end - 1] }
+                let expanded: Vec<u8> = []
+                let plain = !base.tok.has_token(inner)
+                if !plain {
+                    let .Some(text) = sh.expand_text(inner) else { return .None }
+                    expanded = move text
+                }
                 let shown: Vec<u8> = []
                 if sh.options.is_on(.Exec) {
+                    let text: [u8] = if plain { inner } else { expanded }
                     let .Some(n) = sh.arith(text) else { return .None }
                     shown = number_text(n, sh.math.radix, sh.int_style(sh.math.group))
                 }
