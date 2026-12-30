@@ -141,3 +141,13 @@ test "a hostile prompt" {
     assert shown(deep) == b""
     assert shown(b"%99999999999G%99999999999>x>ok") == b"ok"
 }
+
+test "a color outside a prompt gives the same bytes" {
+    let t = xterm()
+    assert t.color(.Some(.Index(2)), true, { _, _ => b"own".to_vec() }) == b"own"
+    let none = Terminal.dumb(80, true)
+    assert none.color(.Some(.Index(2)), true, { _, _ => [] }) == b"\x1b[32m"
+    assert none.color(.Some(.Index(200)), false, { _, _ => [] }) == b"\x1b[48;5;200m"
+    assert none.color(.None, true, { _, _ => [] }) == b"\x1b[39m"
+    assert t.color(.Some(.Rgb { red: 1, green: 2, blue: 3 }), true, { _, _ => [] }) == b"\x1b[38;2;1;2;3m"
+}

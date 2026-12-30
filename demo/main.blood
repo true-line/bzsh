@@ -1,5 +1,5 @@
 /// Enough of a shell to prove `bzsys`: pipelines, subshells and job control on a real terminal.
-/// Words split on spaces; `|` separates commands. Builtins: jobs, fg, sub, key, exit.
+/// Words split on spaces; `|` separates commands. Builtins: jobs, fg, sub, key, edit, exit.
 namespace bzdemo
 
 priv const TTY: i32 = 0
@@ -120,6 +120,28 @@ priv fn subshell(line: str) -> i32 needs { bzsys.Posix, std.sys.Env } fails { st
     job.status
 }
 
+/// Shows what is typed in the line editor's mode, up to `q`.
+priv fn edit(mode: bzsys.TtyMode) needs { bzsys.Posix } fails { std.os.Errno } {
+    let m = bzsys.edit_mode(TTY, mode, false)?
+    let keys = term.Keys.new(TTY, true)
+    say("editing, eof ${m.eof}")?
+    while true {
+        let first: u8 = match keys.next(-1, [])? {
+            .Byte(c) => c,
+            .Interrupted => { let _ = bzsys.take_signals(); say("interrupted")?; continue },
+            _ => break,
+        }
+        let rest: Vec<u8> = []
+        match keys.finish(first, 100, mut rest)? {
+            .Char(c) => { say("char $c")?; if c == 113 { break } },
+            .Bad => say("bad")?,
+            .Partial => say("partial")?,
+            _ => break,
+        }
+    }
+    bzsys.restore_mode(TTY, mode)?
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, bzsys.Posix } {
         try { shell()? } catch { std.os.Errno { code } => {
@@ -170,6 +192,7 @@ priv fn shell() -> u8 needs { bzsys.Posix, std.sys.Env } fails { std.os.Errno } 
                 bzsys.restore_mode(TTY, mode)?
                 say("read $got byte(s), first ${buf[0]}")?
             },
+            "edit" => { edit(mode)? },
             "fg" => {
                 let .Some(job) = (try jobs.pop()).ok() else {
                     say("fg: no job")?
