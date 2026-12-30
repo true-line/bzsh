@@ -142,6 +142,18 @@ def main(path):
     sh.send(b"\x03")
     st, out = sh.prompt()
     check("raw mode reads Ctrl-C as a byte", b"first 3" in out, out)
+    sh.send(b"edit\n")
+    sh.until(re.compile(rb"editing, eof 4\r\n"))
+    now = termios.tcgetattr(sh.slave)
+    check("the editor's mode keeps Ctrl-C a signal", now[3] & termios.ISIG and not now[3] & (termios.ICANON | termios.ECHO), now)
+    for typed, shown in [(b"\r", b"char 13"), (b"\n", b"char 10"), (b"\xc3\xa9", b"char 233"), (b"\xf0\x9f\x98\x80", b"char 128512"),
+                         (b"\xe2\x82", b"partial"), (b"\xff", b"bad"), (b"\x1a", b"char 26"), (b"\x03", b"interrupted")]:
+        sh.send(typed)
+        _, out = sh.until(re.compile(rb"(char \d+|partial|bad|interrupted)\r\n"))
+        check(f"typing {typed!r}", out.strip().endswith(shown), out)
+    sh.send(b"q")
+    sh.prompt()
+    check("leaving the editor's mode", termios.tcgetattr(sh.slave) == sh.before)
     st, out = sh.run(b"stty -echo -icanon")
     check("a job's terminal changes do not leak", termios.tcgetattr(sh.slave) == sh.before)
 

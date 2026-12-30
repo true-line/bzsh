@@ -1,0 +1,177 @@
+namespace term
+
+priv fn put_short(mut out: Vec<u8>, n: i32) {
+    let v = n.to_i64() & 0xffff
+    out.push((v & 255).to_u8())
+    out.push((v >> 8).to_u8())
+}
+
+/// A compiled description with these texts, `am`, 80 columns and the extra capabilities `Tc` and `Xs`.
+priv fn compiled(texts: [(str, [u8])]) -> Vec<u8> {
+    let table: Vec<u8> = []
+    let places: Vec<i32> = Vec.filled(414, -1)
+    for (name, text) in texts {
+        if find_name(TEXTS, std.bytes.of_str(name), false) is .Some(n) {
+            places[n] = table.len().to_i32()
+            table.push_bytes(text)
+            table.push(0)
+        }
+    }
+    let out: Vec<u8> = []
+    for n in [0o432i32, 5, 2, 1, 414, table.len().to_i32()] { put_short(mut out, n) }
+    out.push_bytes(b"x|yz\0")
+    out.push_bytes(b"\0\x01")
+    out.push(0)
+    put_short(mut out, 80)
+    for p in places { put_short(mut out, p) }
+    out.push_bytes(table)
+    if out.len() & 1 == 1 { out.push(0) }
+    for n in [1i32, 0, 1, 3, 9] { put_short(mut out, n) }
+    out.push_bytes(b"\x01\0")
+    for n in [0i32, 0, 3] { put_short(mut out, n) }
+    out.push_bytes(b"hi\0Tc\0Xs\0")
+    out
+}
+
+priv fn info(texts: [(str, [u8])]) -> Info { Info.read(compiled(texts)) ?? Info { names: [], flags: [], numbers: [], texts: [], extra: [], plain: [] } }
+
+priv fn number_args(all: [i32]) -> Vec<Arg> { [Arg.Number(n) for n in all] }
+
+test "a description is read by both kinds of name" {
+    let i = info([("clear", b"\x1b[H"), ("cuu1", b"\x1b[A")])
+    assert i.names == b"x|yz"
+    assert i.terminfo("clear") == .Some(.Text(b"\x1b[H"))
+    assert i.termcap("cl") == .Some(.Text(b"\x1b[H"))
+    // ncurses looks at two bytes only.
+    assert i.termcap("clx") == .Some(.Text(b"\x1b[H"))
+    assert i.terminfo("am") == .Some(.Flag(true))
+    assert i.terminfo("bw") == .Some(.Flag(false))
+    assert i.termcap("co") == .Some(.Number(80))
+    assert i.terminfo("lines") is .None
+    assert i.terminfo("Tc") == .Some(.Flag(true))
+    assert i.terminfo("Xs") == .Some(.Text(b"hi"))
+    assert i.terminfo("nope") is .None
+    assert i.terminfo("el") is .None
+}
+
+test "damaged descriptions are refused or cut short, never followed" {
+    let good = compiled([("clear", b"\x1b[H"), ("sgr0", b"\x1b[m")])
+    for n in 0..good.len() { let _ = Info.read(good[..n]) }
+    let seed: u64 = 7
+    for _ in 0..20000u64 {
+        let bad = good.clone()
+        for _ in 0..3u64 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            bad[seed / 7 % bad.len()] = (seed / 64 % 256).to_u8()
+        }
+        let _ = Info.read(bad)
+    }
+    assert Info.read([]) is .None
+    assert Info.read(b"not a description at all") is .None
+}
+
+// Expected values from ncurses 6.4.
+test "parameters" {
+    assert fill(b"\x1b[%i%p1%d;%p2%dH", number_args([3, 4])) == b"\x1b[4;5H"
+    let color = b"\x1b[%?%p1%{8}%<%t3%p1%d%e%p1%{16}%<%t9%p1%{8}%-%d%e38;5;%p1%d%;m"
+    assert fill(color, number_args([2])) == b"\x1b[32m"
+    assert fill(color, number_args([10])) == b"\x1b[92m"
+    assert fill(color, number_args([200])) == b"\x1b[38;5;200m"
+    assert fill(b"%p1%02d|%p1%:-4d|%p1%4.3d|%p2%x|%p2%#X|%%", number_args([7, 255])) == b"07|7   | 007|ff|0XFF|%"
+    assert fill(b"%p1%' '%+%c", number_args([1])) == b"!"
+    assert fill(b"%d,%d", number_args([1, 2])) == b"1,2"
+    assert fill(b"%p1%{0}%/%d%p1%{0}%m%d", number_args([5])) == b"00"
+    assert fill(b"%p1%l%d:%p1%s", [.Text(b"abc")]) == b"3:abc"
+    assert fill(b"%p1%Pa%ga%ga%*%d", number_args([12])) == b"144"
+    // Unfinished ones stop quietly.
+    for s in ["%", "%p", "%'", "%{12", "%?%p1%t", "%P", "%g", "%:-"] { let _ = fill(std.bytes.of_str(s), []) }
+}
+
+test "delays" {
+    let p = pieces(b"\x1b[?5h$<100/>\x1b[?5l")
+    assert p.len() == 2 && p[0].wait_ms == 100 && p[0].bytes == b"\x1b[?5h" && p[1].bytes == b"\x1b[?5l"
+    assert plain(b"a$<2>b$<3.5*>c$x$<d>") == b"abc$x$<d>"
+}
+
+test "the line editor's strings" {
+    let c = Caps.of(info([("cuu1", b"\x1b[A"), ("cuu", b"\x1b[%p1%dA"), ("cud1", b"\n"), ("sc", b"\x1b7"), ("setaf", b"\x1b[3%p1%dm")]))
+    assert c.usable && c.auto_margin && c.columns == 80
+    assert !c.has(.Down) && !c.has(.SaveCursor)
+    assert c.text(.Left) == b"\x08" && c.text(.ClearScreen) == b"\x0c"
+    let out: Vec<u8> = []
+    assert c.put_many(mut out, .Up, .MultUp, 2)
+    assert out == b"\x1b[A\x1b[A"
+    out.clear()
+    assert c.put_many(mut out, .Up, .MultUp, 3)
+    assert out == b"\x1b[3A"
+    assert !c.put_many(mut out, .Down, .MultDown, 3)
+    assert c.color(5, true) == b"\x1b[35m" && c.color(5, false).len() == 0
+    assert !Caps.of(info([])).usable && !Caps.none().known
+}
+
+test "me leaves the character set alone" {
+    let sgr = b"%?%p9%t\x1b(0%e\x1b(B%;\x1b[0%?%p6%t;1%;m"
+    let i = info([("sgr0", b"\x1b(B\x1b[m"), ("sgr", sgr), ("rmacs", b"\x1b(B")])
+    assert i.termcap("me") == .Some(.Text(b"\x1b[0m"))
+    assert i.terminfo("sgr0") == .Some(.Text(b"\x1b(B\x1b[m"))
+}
+
+priv fn said(e: Echo) -> str {
+    match e {
+        .Print(all) => { let out: Vec<u8> = []; for p in all { out.push_bytes(p.bytes) }; std.text.from_utf8_lossy(out) },
+        .Fail(m) => { let m = m.clone(); std.text.from_utf8_lossy(joined("! ", m)) },
+    }
+}
+
+test "echotc and echoti" {
+    let i = info([("cup", b"\x1b[%i%p1%d;%p2%dH"), ("el", b"\x1b[K")])
+    assert said(i.echotc([b"cm", b"1", b"2"])) == "\x1b[2;3H"
+    assert said(i.echotc([b"cm", b"1"])) == "! not enough arguments"
+    assert said(i.echotc([b"ce", b"1"])) == "! too many arguments"
+    assert said(i.echotc([b"xx"])) == "! no such capability: xx"
+    assert said(i.echotc([b"co"])) == "80\n"
+    assert said(i.echotc([b"bw"])) == "no\n"
+    assert said(i.echoti([b"cup", b"3", b"4"])) == "\x1b[4;5H"
+    assert said(i.echoti([b"cup"])) == "\x1b[%i%p1%d;%p2%dH"
+    assert said(i.echoti([b"nope"])) == "! no such terminfo capability: nope"
+    assert said(i.echoti([b"am"])) == "yes\n"
+}
+
+test "this system's own descriptions" {
+    provide { bzsys.Posix } {
+        for name in ["vt100", "xterm-256color"] {
+            let .Some(i) = load(std.bytes.of_str(name), Places {}) else { assert false; continue }
+            let c = Caps.of(i)
+            assert c.usable && c.has(.ClearEol) && c.has(.MultUp) && c.has(.Bold)
+        }
+        assert load(b"no-such-terminal", Places {}) is .None
+        assert load(b"../x/xterm", Places {}) is .None
+    }
+}
+
+test "typed bytes and characters" {
+    provide { bzsys.Posix } {
+        let p = bzsys.pipe()?
+        let other = bzsys.pipe()?
+        let k = Keys.new(p.r, true)
+        assert k.next(0, [])? == .TimedOut
+        bzsys.write_all(p.w, b"\r\n\xc3\xa9\xe0\x80")?
+        assert k.next(0, [other.r])? == .Byte('\n')
+        assert k.next(-1, [])? == .Byte('\r')
+        k.give_back(b"ab")
+        assert k.has_held()
+        assert k.next(0, [])? == .Byte('a')
+        assert k.next(0, [])? == .Byte('b')
+        let rest: Vec<u8> = []
+        assert k.next(0, [])? == .Byte(0xc3)
+        assert k.finish(0xc3, 0, mut rest)? == .Char(0xe9)
+        assert k.next(0, [])? == .Byte(0xe0)
+        assert k.finish(0xe0, 0, mut rest)? == .Bad
+        assert k.finish(0xe2, 0, mut rest)? == .Partial
+        bzsys.write_all(other.w, b"x")?
+        assert k.next(-1, [other.r])? == .Watched { index: 0, state: bzsys.READY }
+        bzsys.close(p.w)?
+        assert k.next(-1, [])? == .End
+        for fd in [p.r, other.r, other.w] { bzsys.close(fd)? }
+    }
+}

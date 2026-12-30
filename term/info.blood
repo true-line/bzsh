@@ -1,0 +1,311 @@
+// Reads compiled terminfo files, which zsh leaves to the curses library. The answers follow
+// `Src/Modules/terminfo.c` and `Src/Modules/termcap.c` in zsh 5.9 and what ncurses tells them.
+// See LICENSE-zsh.
+namespace term
+
+/// The description of one kind of terminal.
+pub struct Info {
+    /// Its names, with `|` between them.
+    pub names: Vec<u8>,
+    priv flags: Vec<bool>,
+    /// Below 0 if there is none.
+    priv numbers: Vec<i32>,
+    /// Empty if there is none.
+    priv texts: Vec<Vec<u8>>,
+    /// Capabilities that only some programs know, such as `Tc`.
+    priv extra: Vec<Extra>,
+    /// termcap's `me`: `sgr0` that leaves the character set alone.
+    priv plain: Vec<u8>,
+}
+
+priv struct Extra { name: Vec<u8>, value: Value }
+
+@derive(Eq)
+pub enum Value {
+    Flag(bool),
+    Number(i32),
+    /// Raw bytes. They may hold parameters for `fill` and delays for `pieces`.
+    Text(Vec<u8>),
+}
+
+/// Where to look for descriptions. A privileged shell should leave the variables out.
+pub struct Places {
+    /// `$TERMINFO`
+    pub first: Vec<u8> = [],
+    pub home: Vec<u8> = [],
+    /// `$TERMINFO_DIRS`
+    pub more: Vec<u8> = [],
+}
+
+/// What macOS and Linux systems use, and Homebrew.
+priv const USUAL: [str; 6] = [
+    "/etc/terminfo", "/lib/terminfo", "/usr/share/terminfo", "/usr/lib/terminfo", "/usr/local/share/terminfo",
+    "/opt/homebrew/share/terminfo",
+]
+
+/// No description is larger.
+priv const MOST: u64 = 65536
+
+/// Finds and reads the description of the terminal `name`, which is `$TERM`.
+pub fn load(name: [u8], places: Places) -> Option<Info> needs { bzsys.Posix } {
+    if name.len() == 0 || name == b"." || name == b".." { return .None }
+    for c in name { if c == '/' || c == 0 { return .None } }
+    let dirs: Vec<Vec<u8>> = []
+    if places.first.len() > 0 { dirs.push(places.first.clone()) }
+    if places.home.len() > 0 { dirs.push(joined(places.home, "/.terminfo")) }
+    if places.more.len() > 0 {
+        let at: u64 = 0
+        while at <= places.more.len() {
+            let end = std.bytes.find_byte(places.more, at, places.more.len(), ':')
+            // An empty entry stands for the usual places, which follow anyway.
+            if end > at { dirs.push(places.more[at..end].to_vec()) }
+            at = end + 1
+        }
+    }
+    for d in USUAL { dirs.push(std.bytes.of_str(d)) }
+    let hex = b"0123456789abcdef"
+    for d in dirs {
+        // The subdirectory is the first letter, or on macOS its code.
+        for sub in [[name[0]].to_vec(), [hex[(name[0] >> 4).to_u64()], hex[(name[0] & 15).to_u64()]].to_vec()] {
+            let path = joined(d, "/")
+            path.push_bytes(sub)
+            path.push('/')
+            path.push_bytes(name)
+            path.push(0)
+            if read_file(path) is .Some(data) && Info.read(data) is .Some(i) { return .Some(move i) }
+        }
+    }
+    .None
+}
+
+priv fn joined(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = a.to_vec()
+    out.push_bytes(b)
+    out
+}
+
+priv fn read_file(path: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix } {
+    let fd = try { bzsys.open(path, .Read)? } catch { std.os.Errno { .. } => return .None }
+    let out: Vec<u8> = []
+    let buf: Vec<u8> = Vec.filled(8192, 0)
+    let good = true
+    while good && out.len() <= MOST {
+        let n = try { bzsys.read(fd, mut buf)? } catch { std.os.Errno { code } => {
+            if code == std.os.EINTR { continue }
+            good = false
+            0
+        } }
+        if n == 0 { break }
+        out.push_bytes(buf[..n])
+    }
+    let _ = try { bzsys.close(fd)?; true } catch { std.os.Errno { .. } => false }
+    if good && out.len() <= MOST { .Some(out) } else { .None }
+}
+
+/// A place in a file. Anything past the end makes `bad` true and reads as 0.
+priv struct Reader { data: Vec<u8>, at: u64 = 0, bad: bool = false }
+
+priv fn Reader.take(mut r: Reader, n: u64) -> Vec<u8> {
+    if n > r.data.len() - r.at { r.bad = true; return [] }
+    let from = r.at
+    r.at = from + n
+    r.data[from..from + n].to_vec()
+}
+
+/// A signed little-endian number of `size` bytes, 2 or 4.
+priv fn Reader.number(mut r: Reader, size: u64) -> i32 {
+    let b = r.take(size)
+    if r.bad { return 0 }
+    let low = b[0].to_i32() | (b[1].to_i32() << 8)
+    if size == 2 { return if low >= 0x8000 { low - 0x10000 } else { low } }
+    let high = b[2].to_i32() | (b[3].to_i32() << 8)
+    low | ((if high >= 0x8000 { high - 0x10000 } else { high }) << 16)
+}
+
+/// A count or size, which can't be negative.
+priv fn Reader.count(mut r: Reader) -> u64 {
+    let n = r.number(2)
+    if n < 0 { r.bad = true; return 0 }
+    n.to_u64()
+}
+
+/// Numbers start at even places.
+priv fn Reader.even(mut r: Reader) { if r.at & 1 == 1 && r.at < r.data.len() { r.at = r.at + 1 } }
+
+/// The text at `at` in a table, up to its NUL.
+priv fn text_at(table: [u8], at: i32) -> Vec<u8> {
+    if at < 0 || at.to_u64() >= table.len() { return [] }
+    let from = at.to_u64()
+    let end = std.bytes.find_byte(table, from, table.len(), 0)
+    if end == table.len() { return [] }
+    table[from..end].to_vec()
+}
+
+/// Reads a compiled description.
+pub fn Info.read(data: [u8]) -> Option<Info> {
+    let r = Reader { data: data.to_vec() }
+    let magic = r.number(2)
+    let size: u64 = if magic == 0o432 { 2 } else if magic == 0o1036 { 4 } else { return .None }
+    let name_size = r.count()
+    let flag_count = r.count()
+    let number_count = r.count()
+    let text_count = r.count()
+    let table_size = r.count()
+    if r.bad || flag_count > 44 || number_count > 39 || text_count > 414 { return .None }
+    let names = text_at(joined(r.take(name_size), [0u8]), 0)
+    let flags = [b == 1 for b in r.take(flag_count)]
+    r.even()
+    let numbers = [r.number(size) for _ in 0..number_count]
+    let places = [r.number(2) for _ in 0..text_count]
+    let table = r.take(table_size)
+    if r.bad { return .None }
+    let i = Info { names, flags, numbers, texts: [text_at(table, p) for p in places], extra: [], plain: [] }
+    r.even()
+    // The rest is optional, and no reason to refuse what came before.
+    if r.at < r.data.len() { i.extra = read_extra(mut r, size) }
+    i.add_old()
+    i.plain = plain_text(i)
+    .Some(move i)
+}
+
+priv fn read_extra(mut r: Reader, size: u64) -> Vec<Extra> {
+    let flag_count = r.count()
+    let number_count = r.count()
+    let text_count = r.count()
+    let _ = r.count()
+    let table_size = r.count()
+    if r.bad { return [] }
+    let flags = r.take(flag_count)
+    r.even()
+    let numbers: Vec<i32> = []
+    for _ in 0..number_count { if r.bad { return [] }; numbers.push(r.number(size)) }
+    let places: Vec<i32> = []
+    for _ in 0..flag_count + number_count + text_count * 2 { if r.bad { return [] }; places.push(r.number(2)) }
+    let table = r.take(table_size)
+    if r.bad { return [] }
+    let values: Vec<Value> = []
+    for b in flags { values.push(.Flag(b == 1)) }
+    for n in numbers { values.push(.Number(n)) }
+    // The names follow the last text.
+    let names_from: u64 = 0
+    for p in places[..text_count] {
+        let t = text_at(table, p)
+        if p >= 0 { names_from += t.len() + 1 }
+        values.push(.Text(move t))
+    }
+    if names_from > table.len() { return [] }
+    let out: Vec<Extra> = []
+    let k = text_count
+    for v in move values {
+        let name = text_at(table[names_from..], places[k])
+        k += 1
+        if name.len() > 0 { out.push(Extra { name, value: move v }) }
+    }
+    out
+}
+
+/// Without the first `part` in it.
+priv fn without(s: [u8], part: [u8]) -> Vec<u8> {
+    for at in 0..s.len() {
+        if part.len() > 0 && at + part.len() <= s.len() && s[at..at + part.len()] == part { return joined(s[..at], s[at + part.len()..]) }
+    }
+    s.to_vec()
+}
+
+/// `sgr0` often switches back from the line-drawing characters too. termcap programs don't expect that,
+/// so for `me` ncurses uses `sgr` with everything off instead, less the part that switches back.
+priv fn plain_text(i: Info) -> Vec<u8> {
+    let all = i.text(b"sgr0")
+    let sgr = i.text(b"sgr")
+    if all.len() == 0 || sgr.len() == 0 { return all }
+    let off = fill(sgr, [])
+    let rmacs = i.text(b"rmacs")
+    if rmacs.len() == 0 { return all }
+    let short_off = without(off, rmacs)
+    let short_all = without(all, rmacs)
+    if short_off == off { short_off = without(off, b";10"); short_all = without(all, b";10") }
+    // Only if both do the same: `[m` and `[0m` do.
+    if without(plain(short_off), b"0") == without(plain(short_all), b"0") { short_off } else { all }
+}
+
+/// Fills in the old termcap codes that `tgetent` derives from others.
+priv fn Info.add_old(mut i: Info) {
+    while i.flags.len() < 44 { i.flags.push(false) }
+    while i.numbers.len() < 39 { i.numbers.push(-1) }
+    while i.texts.len() < 414 { i.texts.push([]) }
+    let left = i.text(b"cub1")
+    if left.len() > 0 {
+        i.set_flag(b"OTbs", left == b"\x08")
+        if left != b"\x08" { i.set_text(b"OTbc", left) }
+    }
+    if i.text(b"OTi2").len() == 0 && i.text(b"is3").len() > 0 { i.set_text(b"OTi2", i.text(b"is3")); i.set_text(b"is3", []) }
+    if i.text(b"OTrs").len() == 0 && i.text(b"rs2").len() > 0 && i.text(b"rs1").len() == 0 && i.text(b"rs3").len() == 0 {
+        i.set_text(b"OTrs", i.text(b"rs2"))
+        i.set_text(b"rs2", [])
+    }
+    // `xmc` and `OTug`.
+    if i.numbers[33] < 0 && i.numbers[4] >= 0 && i.text(b"smul").len() > 0 { i.numbers[33] = i.numbers[4] }
+    i.set_flag(b"OTNL", i.text(b"nel") == b"\n")
+}
+
+priv fn Info.set_text(mut i: Info, name: [u8], move t: Vec<u8>) { if find_name(TEXTS, name, false) is .Some(n) { i.texts[n] = move t } }
+priv fn Info.set_flag(mut i: Info, name: [u8], on: bool) { if find_name(FLAGS, name, false) is .Some(n) { i.flags[n] = on } }
+
+priv fn Info.flag_at(i: Info, n: u64) -> bool { n < i.flags.len() && i.flags[n] }
+priv fn Info.number_at(i: Info, n: u64) -> i32 { if n < i.numbers.len() { i.numbers[n] } else { -1 } }
+priv fn Info.text_of(i: Info, n: u64) -> Vec<u8> { if n < i.texts.len() { i.texts[n].clone() } else { [] } }
+
+/// The text of a terminfo name, or nothing.
+pub fn Info.text(i: Info, name: [u8]) -> Vec<u8> { match i.terminfo(name) { .Some(.Text(t)) => t, _ => [] } }
+
+/// Says how large the terminal really is, as the curses library does.
+pub fn Info.resize(mut i: Info, rows: i32, columns: i32) {
+    if columns > 0 { i.numbers[0] = columns } else if i.numbers[0] <= 0 { i.numbers[0] = 80 }
+    if rows > 0 { i.numbers[2] = rows } else if i.numbers[2] <= 0 { i.numbers[2] = 24 }
+}
+
+/// `$terminfo[name]`, and what `echoti` looks at. A known flag that is off is `Flag(false)`.
+pub fn Info.terminfo(i: Info, name: [u8]) -> Option<Value> { i.look_up(name, false) }
+
+/// `$termcap[name]`, and what `echotc` looks at.
+pub fn Info.termcap(i: Info, name: [u8]) -> Option<Value> { i.look_up(name, true) }
+
+priv fn Info.look_up(i: Info, name: [u8], code: bool) -> Option<Value> {
+    if find_name(NUMBERS, name, code) is .Some(n) && i.number_at(n) >= 0 { return .Some(.Number(i.number_at(n))) }
+    if i.other(name, code) is .Some(v) && v is .Number(n) && n >= 0 { return .Some(.Number(n)) }
+    if find_name(FLAGS, name, code) is .Some(n) {
+        return .Some(.Flag(i.flag_at(n)))
+    }
+    if i.other(name, code) is .Some(v) && v is .Flag(on) { return .Some(.Flag(on)) }
+    if find_name(TEXTS, name, code) is .Some(n) {
+        let t = if code && name[..2] == b"me" { i.plain.clone() } else { i.text_of(n) }
+        return if t.len() > 0 { .Some(.Text(move t)) } else { .None }
+    }
+    if i.other(name, code) is .Some(v) && v is .Text(t) && t.len() > 0 { return .Some(.Text(t.clone())) }
+    .None
+}
+
+priv fn Info.other(i: Info, name: [u8], code: bool) -> Option<Value> {
+    for e in i.extra {
+        if (!code && e.name == name) || (code && e.name.len() == 2 && name.len() >= 2 && e.name == name[..2]) {
+            return .Some(match e.value { .Flag(b) => .Flag(b), .Number(n) => .Number(n), .Text(t) => .Text(t.clone()) })
+        }
+    }
+    .None
+}
+
+/// Everything that is known, in zsh's order: `$termcap` if `code`, else `$terminfo`.
+pub fn Info.all(i: Info, code: bool) -> Vec<(Vec<u8>, Value)> {
+    let out: Vec<(Vec<u8>, Value)> = []
+    let k: u64 = 0
+    for name in move all_names(FLAGS, code) { out.push((move name, .Flag(i.flag_at(k)))); k += 1 }
+    k = 0
+    for name in move all_names(NUMBERS, code) {
+        if i.number_at(k) >= 0 { out.push((move name, .Number(i.number_at(k)))) }
+        k += 1
+    }
+    for name in move all_names(TEXTS, code) {
+        if i.look_up(name, code) is .Some(.Text(t)) { out.push((move name, .Text(t))) }
+    }
+    out
+}
