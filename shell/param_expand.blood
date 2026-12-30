@@ -562,8 +562,13 @@ priv fn type_name(sh: Shell, v: Lookup) -> Vec<u8> {
     if v.args { out.push_bytes("array") } else if v.own is .Some(d) { out.push_bytes(kind_name(d)) } else if sh.params.find(v.name) is .Some(p) {
         out.push_bytes(kind_name(p.data))
     }
-    let a = v.attrs
-    if v.level > 0 { out.push_bytes("-local") }
+    add_attr_words(mut out, v.attrs, v.level, v.tied)
+    if v.args && !v.attrs.special { out.push_bytes("-special") }
+    out
+}
+
+priv fn add_attr_words(mut out: Vec<u8>, a: Attrs, level: u32, tied: bool) {
+    if level > 0 { out.push_bytes("-local") }
     if a.pad is .Left | .LeftNoZero { out.push_bytes("-left") }
     if a.pad is .RightBlank { out.push_bytes("-right_blanks") }
     if a.pad is .RightZero | .LeftNoZero { out.push_bytes("-right_zeros") }
@@ -571,13 +576,12 @@ priv fn type_name(sh: Shell, v: Lookup) -> Vec<u8> {
     if a.case is .Upper { out.push_bytes("-upper") }
     if a.readonly { out.push_bytes("-readonly") }
     if a.tagged { out.push_bytes("-tag") }
-    if v.tied { out.push_bytes("-tied") }
+    if tied { out.push_bytes("-tied") }
     if a.exported { out.push_bytes("-export") }
     if a.unique { out.push_bytes("-unique") }
     if a.hide { out.push_bytes("-hide") }
     if a.hide_value { out.push_bytes("-hideval") }
-    if a.special || v.args { out.push_bytes("-special") }
-    out
+    if a.special { out.push_bytes("-special") }
 }
 
 /// Reads `(...)`, with `i` at its parenthesis.
@@ -893,6 +897,8 @@ priv fn combine(mut sh: Shell, ident: [u8], body: [u8], unset: i32, mut w: Work)
     let name = base.tok.untokenize(body[i..])
     if name_end(name, 0) != name.len() { sh.fail_with(joined("not an identifier: ", name)); return false }
     if unset > 0 && !sh.options.is_on(.Unset) { let _ = not_set(mut sh, ident); return false }
+    if sh.params.find(name) is .None { let _ = sh.load_param(name) }
+    sh.freshen(name)
     let other: Option<Vec<Vec<u8>>> = if name == b"argv" { .Some(sh.args.clone()) } else {
         match sh.params.get(name) {
             .Some(p) => if p.data is .Array { items } { .Some(items.clone()) } else if op == '^' { .Some([p.text()]) } else { .None },
