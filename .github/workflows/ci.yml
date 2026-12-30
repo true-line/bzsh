@@ -74,10 +74,14 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           "$RUNNER_TEMP/venv/bin/python" tests/compare_plugins.py "$RUNNER_TEMP/bzsh" /bin/zsh "$RUNNER_TEMP/plugins"
+      - name: Compare completion with compctl
+        if: ${{ !cancelled() }}
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" tests/compare_compctl.py "$RUNNER_TEMP/bzsh" /bin/zsh
   # What people run to install it.
   brew:
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       HOMEBREW_BZSH_BRANCH: ${{ github.head_ref || 'main' }}
       HOMEBREW_NO_AUTO_UPDATE: 1
