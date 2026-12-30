@@ -12,8 +12,8 @@ completion.
   `term/`, `zle/`, `screen/`, `listing/`, `complete/`: parts of zsh that work on their own.
 - `jobs/`: the job table, for scripts and terminals. `tools/jobcheck/` is a tiny shell that tests it.
 - `sys/` (`bzsys`): processes, job control, signals, descriptors and terminals. The rest of the shell
-  goes through it and never calls the OS for these directly. `bzsys.c` holds the parts that need C
-  headers or run between `fork` and `exec`.
+  goes through it and never calls the OS for these directly. Most calls go from Blood straight to
+  the C library. The C files hold what runs between `fork` and `exec` or needs C headers.
 - `demo/` (`bzdemo`): a throwaway job-control shell that proves `bzsys` on a real terminal.
 
 [docs/architecture.md](docs/architecture.md) has the plan and the rules the port follows. Code ported
