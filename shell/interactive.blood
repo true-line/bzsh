@@ -328,9 +328,9 @@ priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, first: bool) ->
     }
     sh.note_hangup()
     if sh.hung_up { return .End }
+    set_menus(sh.modules, mut e)
     let _ = bzsys.take_signals()
     e.rules = editor_rules(sh)
-    set_menus(sh.modules, mut e)
     e.first_line = first
     e.ignore_eof = sh.options.is_on(.IgnoreEof)
     e.login = sh.options.is_on(.Login)
