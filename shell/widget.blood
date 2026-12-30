@@ -182,6 +182,17 @@ priv fn widget_data(mut sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Pos
     .Some(.Scalar { text: move text })
 }
 
+/// Gives the line back what a function hid with `local BUFFER` and the like, once it has returned.
+priv fn restore_line(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let level = sh.params.level()
+    let names: Vec<Vec<u8>> = []
+    while sh.covered.try_pop() is .Some((at, name)) {
+        if at <= level { sh.covered.push((at, name.clone())); break }
+        names.push(name.clone())
+    }
+    for i in 0..names.len() { let _ = widget_wrote(mut sh, names[names.len() - 1 - i]) }
+}
+
 /// Acts on a new value of a widget's parameter. False if it is no such parameter.
 priv fn widget_wrote(mut sh: Shell, name: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !sh.editing { return false }
