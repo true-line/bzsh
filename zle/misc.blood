@@ -1,0 +1,364 @@
+// Ported from zsh 5.9 `Src/Zle/zle_misc.c`. See LICENSE-zsh.
+namespace zle
+
+/// `doinsert`: puts text in as if it was typed, as often as the count says. False if it is too much.
+pub fn Editor.type_text(mut e: Editor, typed: [u32], ask: (mut Editor, Ask) -> Answer) -> bool {
+    if typed.len() == 0 { return true }
+    let copies = std.num.max(e.modifier.count, -e.modifier.count)
+    let size = typed.len().to_i64()
+    if copies > (MAX_LINE - len(e)) / size { return false }
+    e.remove_suffix(.Some(typed[0]), false, ask)
+    let _ = ask(mut e, .ForgetList)
+    let total = copies * size
+    if e.inserting || here(e) == '\n' {
+        gap(mut e, total)
+    } else {
+        // Each character that shows takes the place of one, up to the end of the line.
+        let shown: i64 = 0
+        for c in typed { if !is_combining(c) { shown += copies } }
+        let at = e.cursor
+        while at < len(e) && char(e, at) != '\n' && shown > 0 { at = next(e, at); shown -= 1 }
+        let extra = at - e.cursor - total
+        let from = e.cursor
+        if extra < 0 { gap(mut e, -extra) } else if extra > 0 { cut_out(mut e, from, extra) }
+    }
+    let from = e.cursor
+    for _ in 0..copies {
+        fill(mut e, e.cursor, typed)
+        e.cursor += size
+    }
+    // A negative count inserts after the cursor.
+    if e.modifier.count < 0 { e.cursor = from }
+    settle(mut e)
+    true
+}
+
+priv fn self_insert(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    if !e.input.is_whole {
+        let last = e.input.byte
+        let _ = rest_of_char(mut e, last, ask)
+    }
+    let .Some(c) = e.input.char else { return false }
+    e.type_text([c], ask)
+}
+
+/// `fixunmeta`: what Meta and a key inserts is the key.
+priv fn drop_meta(mut e: Editor) {
+    let c = (e.input.byte ?? 0) & 0x7f
+    if c == '\r' { c = '\n' }
+    e.input.byte = .Some(c)
+    e.input.char = .Some(c.to_u32())
+    e.input.is_whole = true
+}
+
+priv fn quoted_insert(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    if full_char(mut e, false, ask) is .None { return false }
+    self_insert(mut e, ask)
+}
+
+priv fn delete_char(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, backward_delete_char) }
+    let from = e.cursor
+    for _ in 0..e.modifier.count {
+        if e.cursor >= len(e) { return false }
+        right(mut e)
+    }
+    let n = e.cursor - from
+    delete_left(mut e, n)
+    true
+}
+
+priv fn backward_delete_char(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, delete_char) }
+    let n = reach_left(e, e.modifier.count)
+    delete_left(mut e, n)
+    true
+}
+
+/// Changes places of the text before and after `middle`.
+priv fn swap_parts(mut e: Editor, start: i64, middle: i64, end: i64) {
+    let all: [u32] = e.line
+    let new = all[middle.to_u64()..end.to_u64()].to_vec()
+    new.append_copy(all[start.to_u64()..middle.to_u64()].to_vec())
+    fill(mut e, start, new)
+}
+
+priv fn gosmacs_transpose_chars(mut e: Editor) -> bool {
+    let c = e.cursor
+    if c < 2 || char(e, c - 1) == '\n' || char(e, c - 2) == '\n' {
+        let twice = c == 0 || char(e, c - 1) == '\n'
+        if c == len(e) || here(e) == '\n' { return false }
+        right(mut e)
+        if twice {
+            if e.cursor == len(e) || here(e) == '\n' { return false }
+            right(mut e)
+        }
+    }
+    let middle = prev(e, e.cursor)
+    let start = prev(e, middle)
+    if start < 0 { return false }
+    let end = e.cursor
+    swap_parts(mut e, start, middle, end)
+    true
+}
+
+priv fn transpose_chars(mut e: Editor) -> bool {
+    let back = e.modifier.count < 0
+    for _ in 0..std.num.max(e.modifier.count, -e.modifier.count) {
+        let at = e.cursor
+        if at == 0 || char(e, at - 1) == '\n' {
+            if len(e) == at || char(e, at) == '\n' { return false }
+            if !back { right(mut e) }
+            at = next(e, at)
+        }
+        if back {
+            if e.cursor != 0 && char(e, e.cursor - 1) != '\n' {
+                left(mut e)
+                if at > 1 && char(e, at - 2) != '\n' { at = prev(e, at) }
+            }
+        } else if e.cursor != len(e) && here(e) != '\n' {
+            right(mut e)
+        }
+        if at == len(e) || char(e, at) == '\n' { at = prev(e, at) }
+        if at < 1 || char(e, at - 1) == '\n' { return false }
+        let start = prev(e, at)
+        let end = next(e, at)
+        swap_parts(mut e, start, at, end)
+    }
+    true
+}
+
+/// Puts a `#` before each line, or takes them away if the first has one.
+priv fn pound_insert(mut e: Editor) -> bool {
+    e.cursor = 0
+    let _ = vi_first_non_blank(mut e)
+    let add = here(e) != '#'
+    loop {
+        if add { insert_one(mut e, '#') } else if here(e) == '#' { delete_right(mut e, reach_right(e, 1)) }
+        e.cursor = eol(e)
+        if e.cursor == len(e) { break }
+        e.cursor += 1
+        let _ = vi_first_non_blank(mut e)
+    }
+    e.done = true
+    true
+}
+
+/// What the terminal pastes, up to its end mark, in real bytes.
+priv fn pasted_bytes(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> Vec<u8> {
+    let mark: [u8] = b"\x1b[201~"
+    let out: Vec<u8> = []
+    let matched: u64 = 0
+    let most = MAX_LINE.to_u64()
+    while matched < mark.len() {
+        let .Byte(b) = next_byte(mut e, true, ask) else { break }
+        matched = if matched > 0 && b == mark[matched] { matched + 1 } else if b == mark[0] { 1 } else { 0 }
+        // Reads on, or the rest would run as commands.
+        if out.len() < most || matched > 0 { out.push(if b == '\r' { '\n' } else { b }) }
+    }
+    out.truncate(out.len() - matched)
+    out
+}
+
+/// `name` is the parameter to set instead of inserting.
+priv fn bracketed_paste(mut e: Editor, name: Option<Vec<u8>>, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let text = base.tok.metafy(pasted_bytes(mut e, ask))
+    if name is .Some(n) {
+        let _ = ask(mut e, .SetParam { name: n.clone(), value: move text })
+        return true
+    }
+    if e.modifier.count != 1 { text = quote_paste(e, text) }
+    let new = decode(text, e.rules.utf8)
+    keep(mut e, new, .Replace)
+    if e.modifier.buffer is .Some(_) { return true }
+    e.yank_ring = .None
+    e.yank_from = .Some(.Main)
+    e.modifier.count = 1
+    if e.selection != .None { let _ = kill_region(mut e) }
+    e.yank_cursor = e.cursor
+    e.pasted_from = e.cursor
+    let ok = e.type_text(new, ask)
+    e.pasted_to = e.cursor
+    ok
+}
+
+priv fn quote_paste(e: Editor, s: [u8]) -> Vec<u8> { text.quote_whole(s, .Minimal, e.rules.words, e.rules.options) }
+
+priv fn what_cursor_position(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let out: Vec<u8> = []
+    let c = here(e)
+    if e.cursor == len(e) {
+        out.push_str("EOF")
+    } else {
+        out.push_str("Char: ")
+        match c {
+            ' ' => out.push_str("SPC"),
+            '\t' => out.push_str("TAB"),
+            '\n' => out.push_str("LFD"),
+            _ => out.push_bytes(encode([c])),
+        }
+        let n = (if c >= STRAY { c - STRAY } else { c }).to_u64()
+        out.push_str(" (0")
+        push_base(mut out, n, 8)
+        out.push_str(", $n, 0x")
+        push_base(mut out, n, 16)
+        out.push(')')
+    }
+    let part = if len(e) == 0 { 0 } else { 100 * e.cursor / len(e) }
+    let column = e.cursor - bol(e)
+    out.push_str("  point ${e.cursor + 1} of ${len(e) + 1}($part%)  column $column")
+    let _ = ask(mut e, .Message(move out))
+    true
+}
+
+priv fn push_base(mut out: Vec<u8>, n: u64, by: u64) {
+    if n >= by { push_base(mut out, n / by, by) }
+    let d = (n % by).to_u8()
+    out.push(if d < 10 { '0' + d } else { 'a' + (d - 10) })
+}
+
+/// The largest count, as in zsh's `int`. zsh's wraps round after it.
+priv const MOST: i64 = 2147483647
+
+priv fn digit_of(e: Editor, c: u8) -> Option<i64> {
+    let d = if c >= '0' && c <= '9' { (c - '0').to_i64() }
+        else if c >= 'a' && c <= 'z' { (c - 'a').to_i64() + 10 }
+        else if c >= 'A' && c <= 'Z' { (c - 'A').to_i64() + 10 }
+        else { return .None }
+    if d < e.modifier.base { .Some(d) } else { .None }
+}
+
+priv fn digit_argument(mut e: Editor) -> bool {
+    let .Some(c) = e.input.byte else { return false }
+    let .Some(d) = digit_of(e, c) else { return false }
+    let signed = if e.modifier.count < 0 { -d } else { d }
+    if !e.modifier.is_typing { e.modifier.typing = 0 }
+    if e.modifier.negative {
+        // The first digit takes the place of the -1 that the minus meant.
+        e.modifier.typing = signed
+        e.modifier.negative = false
+    } else {
+        e.modifier.typing = std.num.clamp(e.modifier.typing * e.modifier.base + signed, -MOST, MOST)
+    }
+    e.modifier.is_typing = true
+    e.is_prefix = true
+    true
+}
+
+priv fn neg_argument(mut e: Editor) -> bool {
+    if e.modifier.is_typing { return false }
+    e.modifier.typing = -1
+    e.modifier.is_typing = true
+    e.modifier.negative = true
+    e.is_prefix = true
+    true
+}
+
+priv fn universal_argument(mut e: Editor, given: Option<i64>, ask: (mut Editor, Ask) -> Answer) -> bool {
+    if given is .Some(n) {
+        e.modifier.count = std.num.clamp(n, -MOST, MOST)
+        e.modifier.counted = true
+        return true
+    }
+    let sign: i64 = 1
+    let digits: u64 = 0
+    let n: i64 = 0
+    while next_byte(mut e, false, ask) is .Byte(b) {
+        if b == '-' && digits == 0 {
+            sign = -1
+        } else if digit_of(e, b) is .Some(d) {
+            n = std.num.min(n * e.modifier.base + d, MOST)
+        } else {
+            e.input.pushed.push(b)
+            break
+        }
+        digits += 1
+    }
+    e.modifier.typing = if digits > 0 { sign * (if n == 0 { 1 } else { n }) } else { std.num.clamp(e.modifier.typing * 4, -MOST, MOST) }
+    e.modifier.is_typing = true
+    e.is_prefix = true
+    true
+}
+
+priv fn argument_base(mut e: Editor, given: Option<i64>) -> bool {
+    let n = given ?? e.modifier.count
+    if n < 2 || n > 36 { return false }
+    e.modifier = Modifier { base: n }
+    e.is_prefix = true
+    true
+}
+
+/// Repeats the text from the start of an earlier word to where the next one starts.
+priv fn copy_prev_word(mut e: Editor) -> bool {
+    if e.modifier.count <= 0 { return false }
+    let start = e.cursor
+    let end = start
+    let n = e.modifier.count
+    loop {
+        end = start
+        start = skip_back(e, skip_back(e, start, false), true)
+        n -= 1
+        if n == 0 { break }
+        if start == 0 { return false }
+    }
+    insert_here(mut e, e.line.view_of()[start.to_u64()..end.to_u64()].to_vec())
+}
+
+/// Puts text in and moves past it.
+priv fn insert_here(mut e: Editor, text: Vec<u32>) -> bool {
+    if !fits(e, text.len().to_i64()) { return false }
+    insert(mut e, text)
+    e.cursor += text.len().to_i64()
+    true
+}
+
+priv fn copy_prev_shell_word(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    if e.modifier.count <= 0 { return false }
+    let .Words { words, at } = ask(mut e, .Words) else { return true }
+    let i = at.to_i64() - (e.modifier.count - 1)
+    if i < 0 { return false }
+    if i >= words.len().to_i64() { return true }
+    let new = decode(words[i.to_u64()], e.rules.utf8)
+    insert_here(mut e, new)
+}
+
+/// `makequote`
+priv fn quoted(s: [u32]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(s.len() + 2)
+    out.push('\'')
+    for c in s {
+        if c == '\'' { out.push('\''); out.push('\\'); out.push('\'') }
+        out.push(c)
+    }
+    out.push('\'')
+    out
+}
+
+priv fn quote_region(mut e: Editor) -> bool {
+    e.cursor = std.num.clamp(e.cursor, 0, len(e))
+    e.mark = std.num.clamp(e.mark, 0, len(e))
+    if e.selection is .Lines {
+        let (a, b) = region_lines(e)
+        e.cursor = a
+        e.mark = b
+    } else {
+        if e.mark < e.cursor {
+            let at = e.mark
+            e.mark = e.cursor
+            e.cursor = at
+        }
+        if e.is_command_mode() { e.mark = std.num.min(next(e, e.mark), len(e)) }
+    }
+    let new = quoted(e.line.view_of()[e.cursor.to_u64()..e.mark.to_u64()])
+    delete_right(mut e, e.mark - e.cursor)
+    insert(mut e, new)
+    e.mark = e.cursor
+    e.cursor += new.len().to_i64()
+    true
+}
+
+priv fn quote_line(mut e: Editor) -> bool {
+    e.line = quoted(e.line)
+    e.cursor = len(e)
+    true
+}

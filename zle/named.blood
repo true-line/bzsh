@@ -1,0 +1,120 @@
+// `execute-named-cmd`. Ported from zsh 5.9 `Src/Zle/zle_misc.c`. See LICENSE-zsh.
+namespace zle
+
+/// zsh's limit for the name, in bytes.
+priv const LONGEST: u64 = 60
+
+/// `executenamedcommand`: asks for the name of a widget below the line.
+priv fn read_name(mut e: Editor, question: [u8], ask: (mut Editor, Ask) -> Answer) -> Option<Thingy> {
+    let selected = e.keymaps.selected.clone()
+    let name: Vec<u32> = []
+    let result: Option<Thingy> = .None
+    let listed = false
+    e.clear_list = true
+    e.status = .Some(decode(question, true))
+    select_local(mut e, .Some(e.keymaps.command))
+    let _ = select_map(mut e, b"main", true, ask)
+    loop {
+        show_name(mut e, question, name, '_', ask)
+        let key = read_command(mut e, ask)
+        let command: Option<Command> = if key is .Some(t) && t.id < COUNT.to_u32() { names_command(t) } else { .None }
+        if key is .None || command == .Some(.SendBreak) { break }
+        let size = encode(name).len()
+        let bad = false
+        let c = command ?? .UndefinedKey
+        match c {
+            .ClearScreen | .Redisplay => { let _ = ask_run(mut e, c, [], ask) },
+            .ViQuotedInsert | .QuotedInsert => {
+                if c is .ViQuotedInsert { show_name(mut e, question, name, '^', ask) }
+                let typed = full_char(mut e, false, ask) ?? 0
+                if typed == 0 || size >= LONGEST { bad = true } else { name.push(typed) }
+            },
+            .BackwardDeleteChar | .ViBackwardDeleteChar => { let _ = name.pop() ?? 0 },
+            .KillRegion | .BackwardKillWord | .ViBackwardKillWord => {
+                while !name.is_empty() { if (name.pop() ?? 0) == '-' { break } }
+            },
+            .KillWholeLine | .ViKillLine | .BackwardKillLine => {
+                name.clear()
+                if listed { e.clear_list = true }
+            },
+            .BracketedPaste => {
+                let more = decode(base.tok.metafy(pasted_bytes(mut e, ask)), e.rules.utf8)
+                if size + more.len() > LONGEST { bad = true } else { name.append_move(move more) }
+            },
+            _ => {
+                let accepts = c is .AcceptLine || c is .ViCmdMode
+                if accepts {
+                    result = widget_named(e, encode(name))
+                    if result is .Some(_) { break }
+                }
+                if c is .SelfInsertUnmeta { drop_meta(mut e); c = .SelfInsert }
+                let blank = e.input.byte == .Some(' ') || e.input.byte == .Some('\t')
+                let lists = c is .ListChoices || c is .DeleteCharOrList
+                let completes = c is .ExpandOrComplete || c is .CompleteWord || c is .ExpandOrCompletePrefix
+                if accepts || lists || completes || blank {
+                    let start = encode(name)
+                    let all = [n.clone() for n in e.widgets.names() if std.bytes.starts_with(n, start)]
+                    if all.is_empty() {
+                        bad = true
+                        if listed { e.clear_list = true }
+                    } else if lists {
+                        let _ = ask(mut e, .List { names: move all })
+                        listed = true
+                    } else if all.len() == 1 {
+                        name = decode(all[0], e.rules.utf8)
+                        if accepts { result = widget_named(e, all[0]); break }
+                    } else {
+                        let shared = all[0].len()
+                        for n in all { shared = std.num.min(shared, common_start(all[0], n)) }
+                        name = decode(all[0].view_of()[..shared], e.rules.utf8)
+                        let o = e.rules.options
+                        if o.is_on(.AutoList) && !(o.is_on(.ListAmbiguous) && shared > start.len()) {
+                            bad = o.is_on(.ListBeep)
+                            let _ = ask(mut e, .List { names: move all })
+                            listed = true
+                        }
+                    }
+                } else if size >= LONGEST || c != .SelfInsert {
+                    bad = true
+                } else {
+                    if !e.input.is_whole {
+                        let last = e.input.byte
+                        let _ = rest_of_char(mut e, last, ask)
+                    }
+                    let typed = e.input.char ?? 0
+                    if typed < 32 || (typed >= 127 && typed < 160) {
+                        bad = true
+                    } else {
+                        name.push(typed)
+                        if listed { e.clear_list = true; listed = false }
+                    }
+                }
+            },
+        }
+        if bad { let _ = ask(mut e, .Beep) }
+    }
+    e.status = .None
+    let _ = select_map(mut e, selected, true, ask)
+    if listed { e.clear_list = true }
+    select_local(mut e, .None)
+    result
+}
+
+priv fn widget_named(e: Editor, name: [u8]) -> Option<Thingy> {
+    let .Some(t) = e.widgets.find(name) else { return .None }
+    if e.widgets.widget(t) is .Some(_) { .Some(t) } else { .None }
+}
+
+priv fn show_name(mut e: Editor, question: [u8], name: [u32], end: u32, ask: (mut Editor, Ask) -> Answer) {
+    let line = decode(question, true)
+    for c in name { line.push(c) }
+    line.push(end)
+    e.status = .Some(move line)
+    let _ = ask(mut e, .Refresh)
+}
+
+priv fn common_start(a: [u8], b: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a[i] == b[i] { i += 1 }
+    i
+}
