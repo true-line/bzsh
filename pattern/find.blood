@@ -1,0 +1,338 @@
+// Finding a pattern inside a text, for `${x#pat}`, `${x%pat}`, `${x/pat/new}` and `${x:#pat}`.
+// Ported from `igetmatch` and its callers in zsh 5.9 `Src/glob.c`. See LICENSE-zsh.
+namespace pattern
+
+/// Where to look. With nothing set it is the shortest match at the start, as in `${x#pat}`.
+@derive(Copy)
+pub struct Look {
+    /// `${x:#pat}`: all of the text or nothing. `SUB_ALL` in C.
+    pub whole: bool = false
+    /// `%`: a match that reaches the end. `SUB_END`
+    pub at_end: bool = false
+    /// Together with `at_end`, a match from start to end: `${x/#%pat/new}`. `SUB_START`
+    pub at_start: bool = false
+    /// `##`, `%%`, and `/` without `(S)`. `SUB_LONG`
+    pub longest: bool = false
+    /// `/`, or `(S)` with `#` or `%`: a match can be in the middle. `SUB_SUBSTR`
+    pub anywhere: bool = false
+    /// `//`. `SUB_GLOBAL`
+    pub every: bool = false
+    /// `(I:N:)`, for `anywhere`: which match, or with `every` the first of them.
+    pub nth: i64 = 1
+}
+
+/// A match, in bytes from the start of the text.
+@derive(Eq, Show)
+pub struct Hit {
+    pub from: u64
+    pub to: u64
+    /// How many characters come before it, for `$MBEGIN`.
+    pub chars: u64 = 0
+    /// What the `(#b)` groups matched, also from the start of the text.
+    pub groups: Vec<Option<Span>> = []
+}
+
+/// What `${x#pat}` gives back. Nothing set is the same as `rest`.
+@derive(Copy)
+pub struct Want {
+    /// `(M)`
+    pub matched: bool = false
+    /// `(R)`
+    pub rest: bool = false
+    /// `(B)`, `(E)` and `(N)`: where it begins, where it ends, and its length.
+    pub begin: bool = false
+    pub end: bool = false
+    pub length: bool = false
+}
+
+/// Whether the replacement in `${x/pat/new}` has to be expanded again for each match, because it
+/// may use `$match` or `$MATCH`.
+pub fn Prog.sets_match(p: Prog) -> bool { p.groups > 0 || p.flags.whole }
+
+/// Finds a pattern in real bytes. More than one match only with `Look.every`; they come in order
+/// and don't overlap.
+pub fn Matcher.find(mut m: Matcher, p: Prog, text: [u8], look: Look, env: Env) -> Vec<Hit> {
+    let reach = text.len()
+    if needed(p) is .Some(w) {
+        let .Some(at) = last_place(text, p.text[w.from..w.to]) else { return [] }
+        reach = at
+    }
+    let to_end = look.whole || (look.at_end && !look.anywhere)
+    m.failed = false
+    let s = Scan { p, text, env, look, to_end, reach, first: first_byte(p), even: is_even(p) }
+    let hits: Vec<Hit> = []
+    if look.whole { if tries(mut m, s, 0) { hits.push(hit(m, s, 0, 0)) } }
+    else if look.anywhere && look.at_end { hits = find_last(mut m, s) }
+    else if look.anywhere { hits = find_first(mut m, s) }
+    else if look.at_end { hits = find_tail(mut m, s) }
+    else if tries(mut m, s, 0) { hits.push(end_hit(mut m, s, 0)) }
+    let at: u64 = 0
+    let chars: u64 = 0
+    for i in 0..hits.len() {
+        chars += count_chars(text[at..hits[i].from], p.utf8)
+        at = hits[i].from
+        hits[i].chars = chars
+    }
+    hits
+}
+
+@derive(Copy)
+priv struct Scan {
+    p: view Prog
+    text: [u8]
+    env: view Env
+    look: Look
+    to_end: bool
+    /// No match begins after this.
+    reach: u64
+    /// The byte every match begins with, if there is one.
+    first: Option<u8>
+    /// Nothing in the pattern allows errors or changes what a character is.
+    even: bool
+}
+
+priv fn last_place(text: [u8], what: [u8]) -> Option<u64> {
+    if what.len() > text.len() { return .None }
+    let at = text.len() - what.len() + 1
+    while at > 0 {
+        at -= 1
+        if text[at] == what[0] && text[at..at + what.len()] == what { return .Some(at) }
+    }
+    .None
+}
+
+priv fn first_byte(p: Prog) -> Option<u8> {
+    if p.kind == .Pure { return if p.text.len() > 0 { .Some(p.text[0]) } else { .None } }
+    if p.kind == .Any || is_loose(p.start) { return .None }
+    let top = p.nodes[1]
+    if top.op != .Branch || p.nodes[top.next.to_u64()].op != .End { return .None }
+    let n = p.nodes[top.a.to_u64()]
+    if n.op is .Exactly { .. } && n.b > 0 { .Some(p.text[n.a.to_u64()]) } else { .None }
+}
+
+priv fn is_even(p: Prog) -> bool {
+    if p.start.errors > 0 || p.start.utf8 != p.utf8 { return false }
+    for f in p.flag_sets { if f.errors > 0 || f.utf8 != p.utf8 { return false } }
+    true
+}
+
+/// Where some text that every match contains is in `p.text`: `p.must`, or the last text outside
+/// parentheses, which `p.must` leaves out when testing for it wouldn't pay for a single match.
+priv fn needed(p: Prog) -> Option<Span> {
+    if p.must is .Some(w) { return .Some(w) }
+    if p.kind == .Pure && p.text.len() > 0 { return .Some(Span { from: 0, to: p.text.len() }) }
+    if p.kind != .Nodes || is_loose(p.start) || p.nodes[p.nodes[1].next.to_u64()].op != .End { return .None }
+    let found: Option<Span> = .None
+    let at = p.nodes[1].a
+    while at != 0 {
+        let n = p.nodes[at.to_u64()]
+        if n.op == .SetFlags { break }
+        if n.op is .Exactly { .. } && n.b > 0 { found = .Some(Span { from: n.a.to_u64(), to: (n.a + n.b).to_u64() }) }
+        at = n.next
+    }
+    found
+}
+
+priv fn tries(mut m: Matcher, s: Scan, at: u64) -> bool {
+    if at > s.reach { return false }
+    if s.first is .Some(b) && (at == s.text.len() || s.text[at] != b) { return false }
+    if s.p.kind != .Nodes {
+        m.end = if s.p.kind == .Any { s.text.len() } else { at + s.p.text.len() }
+        return s.p.kind == .Any || (starts_with(s.text, at, s.p.text) && (m.end == s.text.len() || !s.to_end))
+    }
+    let found = match_from(mut m, s.p, s.text, at, How { to_end: s.to_end }, s.env, m.failed)
+    m.failed = !found
+    found
+}
+
+/// The match `m` has just found by trying at `at`, given out as if it had been at `shown`.
+priv fn hit(m: Matcher, s: Scan, at: u64, shown: u64) -> Hit {
+    let groups: Vec<Option<Span>> = []
+    for i in 0..s.p.groups {
+        groups.push(if m.group(i) is .Some(g) { .Some(Span { from: g.from - at + shown, to: g.to - at + shown }) } else { .None })
+    }
+    Hit { from: shown, to: m.end - at + shown, groups }
+}
+
+/// The same, made as short as it can be unless we want the longest.
+priv fn end_hit(mut m: Matcher, s: Scan, at: u64) -> Hit {
+    if !s.look.longest && m.end > at && s.p.kind != .Pure { shorten(mut m, s, at) }
+    hit(m, s, at, at)
+}
+
+priv fn shorten(mut m: Matcher, s: Scan, at: u64) {
+    let long = m.end
+    let how = How { to_end: false }
+    if s.p.kind == .Any {
+        m.end = at
+        return
+    }
+    if s.even {
+        find_shortest(mut m, s.p, s.text, at, how, s.env)
+        if s.p.groups > 0 {
+            let to = if m.end < long { m.end } else { s.text.len() }
+            let _ = match_from(mut m, s.p, s.text[0..to], at, How { at_end: to == s.text.len(), ..how }, s.env, false)
+        }
+        return
+    }
+    let to = at
+    while to < long {
+        if match_from(mut m, s.p, s.text[0..to], at, How { at_end: false, ..how }, s.env, false) { return }
+        to += decode(s.text, to, s.p.utf8).len
+    }
+    let _ = match_from(mut m, s.p, s.text, at, how, s.env, false)
+}
+
+/// Counts down to the match we want. Stops at -1, which is past it.
+priv fn less(n: i64) -> i64 { if n > 0 { n - 1 } else { -1 } }
+
+/// `${x%pat}` and `${x%%pat}`.
+priv fn find_tail(mut m: Matcher, s: Scan) -> Vec<Hit> {
+    let len = s.text.len()
+    let at: u64 = 0
+    if s.look.longest {
+        while true {
+            if tries(mut m, s, at) { return [hit(m, s, at, at)] }
+            if s.look.at_start || at >= std.num.min(len, s.reach) { return [] }
+            at += decode(s.text, at, s.p.utf8).len
+        }
+    }
+    let empty = tries(mut m, s, len)
+    if empty && s.look.nth == 1 { return [hit(m, s, len, len)] }
+    if s.look.at_start { return if len > 0 && tries(mut m, s, 0) { [hit(m, s, 0, 0)] } else { [] } }
+    // C goes forward and keeps the last one.
+    at = len
+    while at > 0 {
+        at = before(s.text, 0, at, s.p.utf8)
+        if tries(mut m, s, at) { return [hit(m, s, at, at)] }
+    }
+    if empty && tries(mut m, s, len) { [hit(m, s, len, len)] } else { [] }
+}
+
+/// `${x/pat/new}`, `${x//pat/new}` and `${(S)x#pat}`.
+priv fn find_first(mut m: Matcher, s: Scan) -> Vec<Hit> {
+    let len = s.text.len()
+    let every = s.look.every
+    let hits: Vec<Hit> = []
+    let n = s.look.nth
+    if !s.look.longest && !every && tries(mut m, s, len) {
+        n = less(n)
+        if n == 0 {
+            // C gives the start of the text even if only its end will do, as for `(#e)`.
+            if tries(mut m, s, 0) {
+                let start = end_hit(mut m, s, 0)
+                if start.to == 0 { return [move start] }
+            }
+            let _ = tries(mut m, s, len)
+            return [hit(m, s, len, len)]
+        }
+    }
+    let at: u64 = 0
+    while at <= std.num.min(len, s.reach) {
+        if !tries(mut m, s, at) {
+            if at == len { break }
+            at += decode(s.text, at, s.p.utf8).len
+            continue
+        }
+        let found = end_hit(mut m, s, at)
+        let to = found.to
+        // C counts a match of nothing again and again without moving on, until it is the one.
+        n = if every && n > 1 && to == at && at < len { 0 } else { less(n) }
+        if n == 0 || (every && n < 0) {
+            hits.push(move found)
+            if !every { return hits }
+            if to == at { to += 1 }
+        } else if !every {
+            // The next one can overlap this one.
+            to = at + 1
+        }
+        while at < to && at < len { at += decode(s.text, at, s.p.utf8).len }
+        if at >= len && (every || to > len) { break }
+    }
+    if s.look.longest && !every && tries(mut m, s, len) && less(n) == 0 { hits.push(hit(m, s, len, 0)) }
+    hits
+}
+
+/// `${(S)x%pat}` and `${(S)x%%pat}`: the match that begins last.
+priv fn find_last(mut m: Matcher, s: Scan) -> Vec<Hit> {
+    let len = s.text.len()
+    let n = s.look.nth
+    if tries(mut m, s, len) {
+        n = less(n)
+        if n == 0 { return [hit(m, s, len, len)] }
+    }
+    let seen: i64 = 0
+    let last: u64 = 0
+    let at = len
+    while at > 0 {
+        at = before(s.text, 0, at, s.p.utf8)
+        if tries(mut m, s, at) {
+            seen += 1
+            if seen == 1 { last = at }
+            if n <= 1 || seen == n { return [end_hit(mut m, s, at)] }
+        }
+    }
+    // With fewer matches than that, C gives the last.
+    if seen > 0 { return if tries(mut m, s, last) { [end_hit(mut m, s, last)] } else { [] } }
+    if s.look.longest && tries(mut m, s, len) && less(n) == 0 { [hit(m, s, len, len)] } else { [] }
+}
+
+// ---- what to do with a match ----
+
+/// The text with each match replaced. `new` has one entry for each match, or one for them all.
+pub fn replace(text: [u8], hits: [Hit], new: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    for i in 0..hits.len() {
+        out.push_bytes(text[at..hits[i].from])
+        out.push_bytes(new[if new.len() == 1 { 0 } else { i }])
+        at = hits[i].to
+    }
+    out.push_bytes(text[at..text.len()])
+    out
+}
+
+/// What `${x#pat}` gives for the first match, or for none. `get_match_ret` in C.
+pub fn Want.show(w: Want, text: [u8], hits: [Hit], utf8: bool) -> Vec<u8> {
+    let from: u64 = 0
+    let to: u64 = 0
+    if hits.len() > 0 {
+        from = hits[0].from
+        to = hits[0].to
+    }
+    let out: Vec<u8> = []
+    let any = false
+    if w.matched {
+        out.push_bytes(text[from..to])
+        any = true
+    }
+    if w.rest || !(w.matched || w.begin || w.end || w.length) {
+        if any { out.push(' ') }
+        out.push_bytes(text[0..from])
+        out.push_bytes(text[to..text.len()])
+        any = true
+    }
+    let before = count_chars(text[0..from], utf8)
+    let length = count_chars(text[from..to], utf8)
+    for part in [(w.begin, before + 1), (w.end, before + length + 1), (w.length, length)] {
+        if !part.0 { continue }
+        if any { out.push(' ') }
+        out.push_bytes("${part.1}")
+        any = true
+    }
+    out
+}
+
+/// `${array#pat}` and `${array:#pat}`. `getmatcharr` in C, without a replacement.
+pub fn cut_each(p: Prog, values: [Vec<u8>], look: Look, want: Want, env: Env) -> Vec<Vec<u8>> {
+    let m = Matcher.new()
+    let out: Vec<Vec<u8>> = []
+    for text in values {
+        let hits = m.find(p, text, look, env)
+        let new = want.show(text, hits, p.utf8)
+        // `${array:#pat}` leaves out what matches, and `(M)` what doesn't.
+        let gone = if hits.len() > 0 { want.rest || !(want.matched || want.begin || want.end || want.length) } else { want.matched }
+        if !(look.whole && new.len() == 0 && gone) { out.push(move new) }
+    }
+    out
+}

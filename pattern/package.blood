@@ -1,0 +1,7 @@
+/// zsh's patterns: compile one, then match it.
+Package {
+    name: "pattern"
+    src: "."
+    caps: []
+    deps: [Dep { name: "base", source: .Workspace }]
+}
