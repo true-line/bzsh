@@ -1,0 +1,108 @@
+// The question before `rm *`. Ported from `checkrmall` and `getquery` in zsh 5.9 `Src/utils.c`, and from
+// `execcmd_exec` in `Src/exec.c`. See LICENSE-zsh.
+namespace shell
+
+priv const MANY_FILES: u64 = 100
+
+/// Whether `rm` in front of these words has to ask first.
+priv fn guards_rm(sh: Shell, argv: [Vec<u8>]) -> bool {
+    argv.len() > 0 && argv[0] == b"rm" && sh.options.is_on(.Interactive) && sh.options.is_on(.ShinStdin) && !sh.options.is_on(.RmStarSilent)
+}
+
+/// The directory that `word`, which is expanded except for file names, would empty: it is `*` or ends
+/// in `/*`.
+priv fn swept(word: [u8], here: [u8]) -> Option<Vec<u8>> {
+    let n = word.len()
+    if n == 0 || word[n - 1] != base.tok.STAR || (n > 1 && word[n - 2] != '/') { return .None }
+    if n == 1 { return .Some(here.to_vec()) }
+    if n == 2 { return .Some(b"/".to_vec()) }
+    let dir = word[..n - 2].to_vec()
+    .Some(if dir[0] == '/' { dir } else if here.len() > 1 { joined(joined(here, "/"), dir) } else { joined("/", dir) })
+}
+
+/// Asks before all files of a directory go.
+priv fn may_remove(mut sh: Shell, word: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(dir) = swept(word, sh.pwd) else { return true }
+    let .Some(tty) = sh.jobs.tty else { return true }
+    let out = question(sh, dir, count_files(dir, sh.options.is_on(.GlobDots)))
+    if sh.options.is_on(.RmStarWait) {
+        out.push_bytes("? (waiting ten seconds)")
+        put_prompt(tty, out)
+        sound_bell(mut sh, tty)
+        let _ = try { bzsys.sleep_us(10000000)?; true } catch { std.os.Errno { .. } => false }
+        out = b"\n".to_vec()
+        if sh.failed { put_prompt(tty, out); return false }
+    }
+    out.push_bytes(" [yn]? ")
+    put_prompt(tty, out)
+    sound_bell(mut sh, tty)
+    says_yes(mut sh, tty)
+}
+
+priv fn question(sh: Shell, dir: [u8], n: u64) -> Vec<u8> {
+    let out = std.bytes.of_str("zsh: sure you want to delete ")
+    out.push_bytes(if n > MANY_FILES { "more than $MANY_FILES files" } else if n == 1 { "the only file" } else if n > 0 { "all $n files" } else { "all the files" })
+    out.push_bytes(" in ")
+    push_shown(sh, mut out, dir)
+    out
+}
+
+/// Up to one more than `MANY_FILES`; 0 also if the directory can't be read.
+priv fn count_files(path: [u8], dots: bool) -> u64 needs { bzsys.Dirs } {
+    let name = base.tok.unmetafy(base.tok.untokenize(path))
+    name.push(0)
+    let d = bzsys.Dir.open(bzsys.At.here(), name) catch { std.os.Errno { .. } => return 0 }
+    let buf: Vec<u8> = Vec.filled(8192, 0)
+    let n: u64 = 0
+    while n <= MANY_FILES {
+        let used = bzsys.Dir.read(d, mut buf) catch { std.os.Errno { .. } => 0 }
+        if used == 0 { break }
+        let e = bzsys.Entries.new()
+        while e.next(buf, used) is .Some(x) { if dots || buf[x.from] != '.' { n += 1 } }
+    }
+    d.close()
+    n
+}
+
+/// `$ZBEEP`, or else the terminal's bell. (C: `zbeep`)
+priv fn sound_bell(mut sh: Shell, tty: i32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.params.get("ZBEEP") is .Some(p) { put_prompt(tty, format.unescape(p.text(), .Bindkey, sh.utf8()).text) }
+    else if sh.options.is_on(.Beep) { put_prompt(tty, b"\x07") }
+}
+
+/// Waits for a `y` or an `n`; Enter stands for `n`. What was typed before the question doesn't count.
+priv fn says_yes(mut sh: Shell, tty: i32) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let whole_lines = text_of(sh, "TERM") == b"emacs"
+    let mode = set_mode(tty, !whole_lines, true)
+    let one: Vec<u8> = [0]
+    while bzsys.ready(tty, 0) { if read_key(mut sh, tty, mut one) is .None { break } }
+    let yes = false
+    while read_key(mut sh, tty, mut one) is .Some(c) {
+        yes = c == 'y' || c == 'Y'
+        if yes || c == 'n' || c == 'N' || c == '\n' || c == '\r' {
+            put_prompt(tty, if yes { "y\n" } else { "n\n" })
+            // The rest of the line that Emacs sent.
+            while whole_lines && c != '\n' && read_key(mut sh, tty, mut one) is .Some(d) { if d == '\n' { break } }
+            break
+        }
+        sound_bell(mut sh, tty)
+    }
+    if mode is .Some(m) { let _ = try { bzsys.restore_mode(tty, m)?; true } catch { std.os.Errno { .. } => false } }
+    yes && !sh.failed
+}
+
+/// `.None` at the end of the input or if the shell is to stop.
+priv fn read_key(mut sh: Shell, tty: i32, mut one: Vec<u8>) -> Option<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    while !sh.stops() {
+        let n = bzsys.read(tty, mut one) catch { std.os.Errno { code } => { if code == std.os.EINTR && !sh.is_interrupted() { continue }; 0 } }
+        return if n == 0 { .None } else { .Some(one[0]) }
+    }
+    .None
+}
+
+/// After a call that a signal broke off: runs traps, and tells whether to give up, as for Ctrl-C.
+fn Shell.is_interrupted(mut sh: Shell) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.poll_traps()
+    if bzsys.take_signal(.Int) { sh.failed = true }
+    sh.stops()
+}
