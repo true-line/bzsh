@@ -99,7 +99,7 @@ pub fn Shell.compile(mut sh: Shell, text: [u8]) -> Option<pattern.Prog> needs { 
 
 /// Keeps a pattern that `compile` gave for `text`, for the next time.
 fn Shell.keep(mut sh: Shell, text: [u8], move prog: pattern.Prog) {
-    sh.patterns.put(text, pattern.Rules.new(sh.options, pattern.Disabled.new(), sh.utf8()), move prog)
+    sh.patterns.put(text, pattern.Rules.new(sh.options, sh.off_patterns, sh.utf8()), move prog)
 }
 
 /// Whether metafied `text` matches. Sets `$match` and `$MATCH` if the pattern asks for it.
@@ -153,6 +153,19 @@ priv fn expand_as(mut sh: Shell, words: Vec<Vec<u8>>, mode: Mode) -> Option<Vec<
             let .Some(files) = glob_word(mut sh, x, mut tally) else { return .None }
             out.append_move(move files)
         }
+    }
+    if tally == (glob.Tally { failed: true }) { sh.fail_with("no match"); return .None }
+    .Some(out)
+}
+
+/// File names for words that are expanded otherwise.
+priv fn glob_words(mut sh: Shell, move words: Vec<Vec<u8>>) -> Option<Vec<Vec<u8>>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out = Vec.with_capacity<Vec<u8>>(words.len())
+    let tally = glob.Tally {}
+    for w in move words {
+        if !base.tok.has_token(w) { out.push(move w); continue }
+        let .Some(files) = glob_word(mut sh, w, mut tally) else { return .None }
+        out.append_move(move files)
     }
     if tally == (glob.Tally { failed: true }) { sh.fail_with("no match"); return .None }
     .Some(out)

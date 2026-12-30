@@ -19,6 +19,17 @@ What is missing says `not ported yet`.
 [docs/architecture.md](docs/architecture.md) has the plan and the rules the port follows. Code ported
 from zsh is under [its licence](LICENSE-zsh).
 
+## Install
+
+On a Mac with Apple silicon and macOS 15 or later:
+
+```sh
+brew tap true-line/bzsh https://github.com/true-line/bzsh
+brew install --HEAD true-line/bzsh/bzsh
+```
+
+This builds from source. CI also keeps the program of each run as `bzsh-macos-arm64`.
+
 ## Build and test
 
 Needs the Blood version pinned in `workspace.blood`, and on macOS the Xcode Command Line Tools.

@@ -205,12 +205,14 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
     let old_line = sh.line
     let old_loops = sh.loops
     let old_options = sh.options.clone()
+    let old_patterns = sh.off_patterns
     let switches = f.sticky is .Some(_) && f.sticky != sh.sticky
     let old_sticky = sh.sticky.clone()
     if switches && f.sticky is .Some(own) {
         sh.options.emulate(own.emulation, own.fully)
         for (opt, on) in own.changed { sh.options.set(opt, on) }
         sh.sticky = f.sticky.clone()
+        sh.off_patterns = pattern.Disabled.new()
         sh.renew_env()
     }
     if f.traced || f.traced_local { sh.options.set(.Xtrace, true) }
@@ -269,6 +271,7 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
         sh.continuing = false
         sh.loops = old_loops
     }
+    if sh.options.is_on(.LocalPatterns) { sh.off_patterns = old_patterns }
     if switches {
         sh.options = move old_options
         sh.sticky = move old_sticky

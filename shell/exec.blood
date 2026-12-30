@@ -754,19 +754,16 @@ priv struct Pulled {
     next: u64,
 }
 
-/// Expands words until there is one at `at` in `front`, or none are left. False for an error.
-/// (C: `execcmd_getargs`)
-priv fn pull(mut sh: Shell, words: Vec<Vec<u8>>, mut p: Pulled, at: u64, how: How) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+/// Expands words, but not file names yet, until there is one at `at` in `front`, or none are left.
+/// False for an error. (C: `execcmd_getargs`)
+priv fn pull(mut sh: Shell, words: Vec<Vec<u8>>, mut p: Pulled, at: u64) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     while p.front.len() <= at && p.next < words.len() {
         let w = words[p.next].clone()
         p.next = p.next + 1
         if !base.tok.has_token(w) { p.front.push(move w); continue }
-        let glob = sh.options.is_on(.Glob)
-        if how.no_glob { sh.options.set(.Glob, false) }
-        let got = expand_words(mut sh, [move w], false)
-        if how.no_glob { sh.options.set(.Glob, glob) }
-        let .Some(more) = move got else { return false }
-        for m in more { p.front.push(m.clone()) }
+        let found = Found {}
+        let .Some(more) = expand_list(mut sh, [move w], Mode {}, mut found) else { return false }
+        p.front.append_move(move more)
     }
     true
 }
@@ -777,9 +774,9 @@ priv fn take_prefix(mut sh: Shell, words: Vec<Vec<u8>>, mut p: Pulled, mut how: 
     // How many words are taken so far.
     let used: u64 = 0
     while true {
-        if !pull(mut sh, words, mut p, used, how) { return false }
+        if !pull(mut sh, words, mut p, used) { return false }
         if used >= p.front.len() { break }
-        let w = p.front[used].clone()
+        let w = base.tok.untokenize(p.front[used])
         if how.exec && sh.options.is_on(.PosixBuiltins) { break }
         if !how.builtin && !how.command && sh.find_function(w) is .Some(_) { break }
         let next = how.clone()
@@ -793,9 +790,9 @@ priv fn take_prefix(mut sh: Shell, words: Vec<Vec<u8>>, mut p: Pulled, mut how: 
             let at = used
             let path = false
             while true {
-                if !pull(mut sh, words, mut p, at, how) { return false }
+                if !pull(mut sh, words, mut p, at) { return false }
                 if at >= p.front.len() { break }
-                let a = p.front[at].clone()
+                let a = base.tok.untokenize(p.front[at])
                 if a.len() < 2 || a[0] != '-' || a == b"--" { break }
                 let good = true
                 let tell = false
@@ -807,17 +804,17 @@ priv fn take_prefix(mut sh: Shell, words: Vec<Vec<u8>>, mut p: Pulled, mut how: 
             // `command -v` is a builtin of its own, which reads the options again.
             if how.tell { break }
             if path { used = at }
-            if at < p.front.len() && at == used && p.front[at] == b"--" { used += 1 }
+            if at < p.front.len() && at == used && base.tok.untokenize(p.front[at]) == b"--" { used += 1 }
             how.usual_path = path
             if !sh.options.is_on(.PosixBuiltins) { break }
         } else if w == b"exec" {
             while true {
-                if !pull(mut sh, words, mut p, used, how) { return false }
+                if !pull(mut sh, words, mut p, used) { return false }
                 if used >= p.front.len() { break }
-                let a = p.front[used].clone()
+                let a = base.tok.untokenize(p.front[used])
                 if a.len() < 2 || a[0] != '-' { break }
                 used += 1
-                if !pull(mut sh, words, mut p, used, how) { return false }
+                if !pull(mut sh, words, mut p, used) { return false }
                 if used >= p.front.len() { sh.fail_with("exec requires a command to execute"); return false }
                 if a == b"--" { break }
                 let i: u64 = 1
@@ -825,7 +822,7 @@ priv fn take_prefix(mut sh: Shell, words: Vec<Vec<u8>>, mut p: Pulled, mut how: 
                     match a[i] {
                         'a' => {
                             if i + 1 < a.len() { how.shown = .Some(base.tok.untokenize(a[i + 1..])) } else {
-                                if !pull(mut sh, words, mut p, used + 1, how) { return false }
+                                if !pull(mut sh, words, mut p, used + 1) { return false }
                                 if p.front.len() < used + 2 { sh.fail_with("exec flag -a requires a parameter"); return false }
                                 how.shown = .Some(base.tok.untokenize(p.front[used]))
                                 used += 1
@@ -856,11 +853,20 @@ priv fn run_simple(mut sh: Shell, assigns: Vec<base.ast.Assign>, typed: Vec<Vec<
     sh.output_status = 0
     if !take_prefix(mut sh, typed, mut pulled, mut how) { drop_ends(ends); sh.status = 1; return false }
     let argv = move pulled.front
+    let glob = sh.options.is_on(.Glob)
+    let plain = true
+    for w in argv { if base.tok.has_token(w) { plain = false } }
+    if !plain {
+        if how.no_glob { sh.options.set(.Glob, false) }
+        let globbed = glob_words(mut sh, move argv)
+        if how.no_glob { sh.options.set(.Glob, glob) }
+        let .Some(front) = move globbed else { drop_ends(ends); sh.status = 1; return false }
+        argv = move front
+    }
     if pulled.next < typed.len() {
         // `name=~/x` counts as an assignment for these.
         let assigning = sh.options.is_on(.MagicEqualSubst)
         if argv.len() > 0 && !how.command && sh.find_builtin(argv[0]) is .Some(at) && (TABLE[at].1 == .Typeset || TABLE[at].1 == .Alias || TABLE[at].1 == .Hash) { assigning = true }
-        let glob = sh.options.is_on(.Glob)
         if how.no_glob { sh.options.set(.Glob, false) }
         let got = expand_words(mut sh, typed[pulled.next..].to_vec(), assigning)
         if how.no_glob { sh.options.set(.Glob, glob) }

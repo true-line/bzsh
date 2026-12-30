@@ -158,11 +158,13 @@ priv fn run_emulate(mut sh: Shell, name: [u8], flags: format.Flags, move args: V
             return
         }
     }
+    let old_patterns = std.mem.replace(mut sh.off_patterns, pattern.Disabled.new())
     if command is .Some(code) {
         sh.renew_env()
         let outer = std.mem.replace(mut sh.sticky, .Some(move sticky))
         run_eval(mut sh, [code.clone()])
         sh.sticky = move outer
+        sh.off_patterns = old_patterns
         sh.options = move before
         sh.renew_env()
         return
