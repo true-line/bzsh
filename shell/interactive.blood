@@ -533,6 +533,13 @@ priv fn answer_editor(mut sh: Shell, mut d: Desk, mut e: zle.Editor, q: zle.Ask)
         .Beep => { if sh.options.is_on(.Beep) { send(d, b"\x07") }; .Done },
         .Refresh => { draw(mut sh, mut d, mut e, false); .Done },
         .SetParam { name, value } => { sh.assign(name, value.clone()); .Done },
+        .CommandWord => {
+            let t = e.text()
+            match syntax.command_at(base.tok.metafy(t.text), base.tok.metafy(t.text.view_of()[..t.cursor]).len(), sh.names, sh.options) {
+                .Some(w) => .Text(w),
+                .None => .Missing,
+            }
+        },
         .Words => {
             let text = e.text()
             let words = history.command_words(text.text.view_of()[..text.cursor], sh.options)
@@ -564,6 +571,7 @@ priv fn next_key(mut sh: Shell, mut d: Desk, mut e: zle.Editor, timed: bool) -> 
     let wait = if timed { std.num.clamp(sh.number_of("KEYTIMEOUT") ?? 40, 0, 1000000) * 10 } else { -1 }
     // Set after an error in what a watched descriptor calls.
     let careful = false
+    if sh.exiting { return .End }
     loop {
         if d.lost_mode { use_editor_mode(mut sh, mut d) }
         let watch: Vec<i32> = [d.signals]

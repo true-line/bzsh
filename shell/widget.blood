@@ -150,7 +150,7 @@ priv fn widget_data(mut sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Pos
         "SUFFIX_START" => .Some(e.cursor - e.suffix.len),
         "SUFFIX_END" => .Some(e.cursor),
         "SUFFIX_ACTIVE" => .Some(e.suffix.len),
-        "ZLE_RECURSIVE" => .Some(0),
+        "ZLE_RECURSIVE" => .Some(e.depth),
         _ => .None,
     }
     if number is .Some(value) { return .Some(.Int { value }) }
@@ -306,7 +306,8 @@ priv fn run_on_line(mut sh: Shell, name: [u8], op: u8, flags: format.Flags, args
     sh.desk = .Some(move d)
     if op == 'f' && counted && sh.is_widget_param("NUMERIC") { sh.params.refill("NUMERIC", .Int { value: count }) }
     if problem is .Some(m) { sh.warn_from(name, m) }
-    sh.status = status
+    // `exit` in a widget that this one ran has set the status.
+    if !sh.exiting { sh.status = status }
 }
 
 fn Shell.is_widget_param(sh: Shell, name: str) -> bool { sh.params.find(name) is .Some(p) && p.attrs.live }
