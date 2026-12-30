@@ -41,7 +41,6 @@ priv fn start_behind(mut sh: Shell, p: base.ast.Pipeline, how: Behind, timed: bo
                     if next is .Some(x) { close_quietly(x.r) }
                     for fd in how.spare { close_quietly(fd) }
                     if !monitor { leave_keyboard(mut sh) }
-                    sh.loops = 0
                     let c = p.commands[i]
                     run_command(mut sh, c, Ends { input, output }, true)
                     sh.leave_child(holds_lists(c) || c.kind is .Subshell { .. })
@@ -66,7 +65,10 @@ priv fn start_behind(mut sh: Shell, p: base.ast.Pipeline, how: Behind, timed: bo
     if how.disown { let _ = sh.jobs.delete(job, true, sh.options, mut out) } else { sh.jobs.send_back(sh.options, mut out) }
     if !sh.failed { sh.status = 0 }
     let fd = report_fd(sh)
+    // In a widget, zsh doesn't move away from the text for this.
+    let editing = std.mem.replace(mut sh.editing, false)
     sh.apply_jobs(move out, [], fd)
+    sh.editing = editing
     sh.jobs.this = outer
     sh.front_text = move outer_text
 }

@@ -28,10 +28,7 @@ priv fn Source.byte(mut s: Source, mut sh: Shell) -> Option<u8> needs { bzsys.Po
         }
         while !s.regular {
             s.held = bzsys.read(s.fd, mut s.ahead) catch { std.os.Errno { code } => {
-                if code == std.os.EINTR {
-                    sh.poll_traps()
-                    if !sh.stops() { continue }
-                }
+                if code == std.os.EINTR && !sh.is_interrupted() { continue }
                 0
             } }
             break

@@ -46,6 +46,8 @@ pub struct Attrs {
     pub live: bool = false,
     /// It was declared without a value, with `typesettounset`: it is unset but keeps its type.
     pub declared: bool = false,
+    /// Made by `private`: functions called from its own don't see it.
+    pub private: bool = false,
     pub pad: Pad = .None,
     pub case: Case = .Asis,
     /// Field width for `pad`; 0 means the length of the first value.
@@ -68,28 +70,95 @@ pub struct Param {
     priv hidden: Option<Box<Param>>,
 }
 
+/// A private parameter while its function waits. `hides` says that there was one it hid.
+priv struct Shelved { name: Vec<u8>, param: Param, hides: bool }
+
 pub struct Params {
     priv table: Map<Vec<u8>, Param>,
     /// Names made local at each depth, so that leaving a function costs only what it declared.
     /// zsh looks through every parameter instead.
     priv locals: Vec<Vec<Vec<u8>>>,
+    /// The private ones of the current function.
+    priv privates: Vec<Vec<u8>>,
+    /// Those of the functions that called it, out of `table` until they go on.
+    priv shelf: Vec<Shelved>,
     /// The `restricted` option.
     pub restricted: bool,
 }
 
 pub fn Params.new() -> Params {
-    Params { table: Map.new(), locals: [], restricted: false }
+    Params { table: Map.new(), locals: [], privates: [], shelf: [], restricted: false }
 }
 
 @inline
 pub fn Params.level(p: Params) -> u32 { p.locals.len().to_u32() }
 
 /// Starts a function.
-pub fn Params.enter(mut p: Params) { p.locals.push([]) }
+pub fn Params.enter(mut p: Params) {
+    if p.privates.len() > 0 { p.shelve() }
+    p.locals.push([])
+}
+
+/// Takes the private parameters away, and shows what they hide.
+priv fn Params.shelve(mut p: Params) {
+    let names = std.mem.replace(mut p.privates, [])
+    for name in move names {
+        let .Some(own) = p.table.remove(name.clone()) else { continue }
+        let hides = false
+        if move std.mem.replace(mut own.hidden, .None) is .Some(under) { p.table.insert(name.clone(), under.take()); hides = true }
+        p.shelf.push(Shelved { name: move name, param: move own, hides })
+    }
+}
+
+/// Brings back those of the function that goes on. What has become of the ones they hide stays.
+priv fn Params.unshelve(mut p: Params) {
+    let level = p.level()
+    while p.shelf.len() > 0 && p.shelf[p.shelf.len() - 1].param.level == level {
+        let .Some(Shelved { name, param, .. }) = p.shelf.try_pop() else { return }
+        if p.table.remove(name.clone()) is .Some(under) { param.hidden = .Some(Box.new(move under)) }
+        p.table.insert(name.clone(), move param)
+        p.privates.push(move name)
+    }
+}
+
+/// Makes the parameters of the current scope, which `private` opened, private ones of the function
+/// around it. Gives the names that can't be. (C: `makeprivate`)
+fn Params.make_private(mut p: Params) -> Vec<Vec<u8>> {
+    let level = p.level()
+    let names = p.locals.pop() ?? []
+    let kept: Vec<Vec<u8>> = []
+    for name in move names {
+        let .Some(i) = p.table.index_of_slice_opt(name) else { continue }
+        let q = p.table.values_view_mut()
+        let is_known = false
+        if move std.mem.replace(mut q[i].hidden, .None) is .Some(boxed) {
+            let under = boxed.take()
+            is_known = under.level == level - 1
+            q[i].hidden = .Some(Box.new(move under))
+        }
+        if q[i].tied is .Some(_) || q[i].attrs.special || is_known { kept.push(move name); continue }
+        q[i].level = level - 1
+        q[i].attrs.private = true
+        p.locals[level.to_u64() - 2].push(name.clone())
+        p.privates.push(move name)
+    }
+    p.locals.push(kept.clone())
+    kept
+}
 
 /// Ends a function: its locals go, and what they hid comes back.
 /// Gives whether the locale may have changed.
 pub fn Params.leave(mut p: Params) -> bool {
+    let locale = p.close_scope()
+    p.privates.clear()
+    if p.shelf.len() > 0 { p.unshelve() }
+    locale
+}
+
+/// A scope inside the function, which still sees what is private.
+fn Params.open_scope(mut p: Params) { p.locals.push([]) }
+
+fn Params.close_scope(mut p: Params) -> bool {
     let names = p.locals.pop() ?? []
     let locale = false
     for name in move names {
@@ -315,8 +384,12 @@ pub fn Params.get(p: Params, name: [u8]) -> Option<view Param> {
     if all[i].is_set { .Some(all[i]) } else { .None }
 }
 
+/// What zsh says when only a private parameter that can't be used has the name.
+priv fn no_place(name: [u8]) -> Refused { refuse("", name, ": can't change parameter attribute") }
+
 priv fn Params.check(p: Params, name: [u8], q: Param) fails { Refused } {
     if q.attrs.readonly { fail refuse("read-only variable: ", name, "") }
+    if q.attrs.private && !q.is_set && !q.attrs.declared { fail no_place(name) }
     if q.attrs.restricted && p.restricted { fail refuse("", name, ": restricted") }
 }
 
@@ -358,6 +431,11 @@ pub fn Params.declare(mut p: Params, name: [u8], move data: Data, attrs: Attrs, 
             q[i].is_set = is_set
         },
         .None => {
+            // A new global one would come as a surprise to whoever meant the private one. It is fine if
+            // there was a global one that has been unset.
+            let is_taken = false
+            for s in p.shelf { if s.name == name { is_taken = !s.hides } }
+            if is_taken { fail no_place(name) }
             p.table.insert(name.to_vec(), Param {
                 data: move data, attrs, is_set, level: 0, tied: .None, join: ':', hidden: .None,
             })
@@ -613,6 +691,7 @@ pub fn Params.set_array(mut p: Params, name: [u8], move items: Vec<Vec<u8>>) fai
 pub fn Params.unset(mut p: Params, name: [u8]) fails { Refused } {
     let .Some(i) = p.table.index_of_slice_opt(name) else { return }
     let level = p.table.values_view()[i].level
+    if p.table.values_view()[i].attrs.private && !p.table.values_view()[i].is_set { return }
     p.check(name, p.table.values_view()[i])?
     if p.table.values_view()[i].tied is .Some(other) && p.table.values_view()[i].attrs.special {
         // Both halves of a special pair stay what they are, and come back when either is assigned.
@@ -666,6 +745,14 @@ pub fn Params.for_exported(p: Params, f: |[u8], [u8]| -> ()) {
             if !(q.data is .Array { .. } | .Hash { .. }) { f(name, q.text()) }
         }
     } }
+    // Programs still get those that are private to a function further out.
+    for i in 0..p.shelf.len() {
+        let s = p.shelf[i]
+        if !s.param.attrs.exported || !s.param.is_set || s.param.data is .Array { .. } | .Hash { .. } { continue }
+        let is_hidden = p.get(s.name) is .Some(q) && q.attrs.exported
+        for later in p.shelf[i + 1..] { if later.name == s.name && later.param.attrs.exported && later.param.is_set { is_hidden = true } }
+        if !is_hidden { f(s.name, s.param.text()) }
+    }
 }
 
 /// `typeset -U`: drops every repeat.

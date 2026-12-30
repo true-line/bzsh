@@ -181,6 +181,7 @@ pub fn Editor.begin(mut e: Editor, event: i64, text: Option<Vec<u8>>, cursor: Op
     e.found = .None
     e.status = .None
     e.event = event
+    e.newest = event
     e.done = false
     e.broken = false
     e.eof_sent = false
@@ -214,6 +215,9 @@ pub fn Editor.init_hook(mut e: Editor, name: [u8], ask: (mut Editor, Ask) -> Ans
     call_hook(mut e, name, .None, ask)
     if len(e) > 0 { redraw_hook(mut e, ask) }
 }
+
+/// The same with an argument, for `zle -F -w`.
+pub fn Editor.run_hook_with(mut e: Editor, name: [u8], arg: [u8], ask: (mut Editor, Ask) -> Answer) { call_hook(mut e, name, .Some(arg.to_vec()), ask) }
 
 /// Runs `zle-line-finish`, or another hook.
 pub fn Editor.run_hook(mut e: Editor, name: [u8], ask: (mut Editor, Ask) -> Answer) { call_hook(mut e, name, .None, ask) }
@@ -449,7 +453,7 @@ priv fn do_vi(mut e: Editor, c: Command, args: [Vec<u8>], ask: (mut Editor, Ask)
         .ViYank => vi_yank(mut e, ask),
         .ViYankEol => vi_yank_eol(mut e),
         .ViYankWholeLine => vi_yank_whole_line(mut e),
-        _ => return ask_run(mut e, c, args, ask),
+        _ => return do_search(mut e, c, args, ask) ?? ask_run(mut e, c, args, ask),
     }
     if ok { 0 } else { 1 }
 }

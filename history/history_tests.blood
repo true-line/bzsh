@@ -208,12 +208,14 @@ test "duplicates and expiry" {
     o.set(.HistExpireDupsFirst, true)
     let _ = say(mut h, "b 1", o)
     let _ = say(mut h, "b 1", o)
-    // 5 went first, as the older of two.
+    // 5 only counts as a duplicate once 6 is there, so 3 went before it and it goes next.
+    assert h.find(3, .Exact) is .None && h.find(5, .Exact) is .Some(_)
+    let _ = say(mut h, "d 1", o)
     assert h.find(5, .Exact) is .None && h.find(4, .Exact) is .Some(_)
     o.set(.HistIgnoreAllDups, true)
     let _ = say(mut h, "c 1", o)
     assert h.find(4, .Exact) is .None
-    assert h.offset(h.current(), -1, true) == 6
+    assert h.offset(h.current(), -1, true) == 7
     h.resize(1, true)
     assert h.len() == 1 && last(h) == "c 1"
 }
@@ -291,5 +293,26 @@ test "the file is cut to size, and trouble is reported as zsh does" {
         let bad = h.write_file(none, .{}, true, o) { x => never(x) }
         assert bad.len() == 1
         assert bad[0].with(b"Not a directory") == std.bytes.of_str("locking failed for $path/x: not a directory")
+    }
+}
+
+test "the file is kept short before a line is typed" {
+    provide { std.sys.Host, bzsys.Files, bzsys.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("hist")?
+        defer dir.close() ?? {}
+        let path = dir.join("history")?
+        let f = File { path: std.bytes.of_str(path), host: b"h".to_vec() }
+        let o = interactive()
+        o.set(.IncAppendHistoryTime, true)
+        let h = History.new(100, 2)
+        h.before_line(f, o) { _ => false }
+        assert std.sys.Fs.read_text(path)? == ""
+        for t in ["a", "b", "c"] {
+            let _ = say(mut h, t, o)
+            h.before_line(f, o) { _ => false }
+        }
+        assert std.sys.Fs.read_text(path)? == "a\nb\nc\n"
+        h.before_line(f, o) { _ => false }
+        assert std.sys.Fs.read_text(path)? == "b\nc\n"
     }
 }

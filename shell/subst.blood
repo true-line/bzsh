@@ -1,0 +1,140 @@
+// Command substitution without a copy of the shell. zsh forks for every `$(...)`, which is slow on
+// macOS and slower the more memory the shell has. A subshell matters only if the command can change
+// something in it, so one plain command whose words can't is run from here. See LICENSE-zsh.
+namespace shell
+
+/// What the only command of `p` prints, or `.None` if it needs a subshell. Nothing has changed then.
+priv fn output_without_fork(mut sh: Shell, p: base.ast.Program) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if p.body.items.len() != 1 || p.body.items[0].run != .Wait || p.body.items[0].chain.rest.len() > 0 { return .None }
+    let first = p.body.items[0].chain.first
+    if first.negate || first.coproc || first.commands.len() != 1 || first.commands[0].redirects.len() > 0 { return .None }
+    let .Simple { assigns, words } = first.commands[0].kind else { return .None }
+    if assigns.len() > 0 || words.len() == 0 || sh.traps.count > 0 || sh.traces() { return .None }
+    for o in [base.Opt.GlobSubst, .MagicEqualSubst, .Restricted, .PosixBuiltins, .PrintExitValue] { if sh.options.is_on(o) { return .None } }
+    for w in words { if !changes_nothing(sh, w) { return .None } }
+    let old_line = sh.line
+    let line = first.commands[0].line
+    if line != base.ast.NO_LINE && !sh.keeps_line { sh.line = line }
+    let out: Option<Vec<u8>> = .None
+    if expand_words(mut sh, words, false) is .Some(argv) {
+        if argv.len() > 0 && !is_prefix(argv[0]) && sh.find_function(argv[0]) is .None {
+            match sh.find_builtin(argv[0]) {
+                .Some(which) => { if only_prints(TABLE[which].1, argv) { out = .Some(builtin_output(mut sh, which, argv)) } },
+                .None => { if !sh.modules.has_stub('b', argv[0]) { out = program_output(mut sh, argv) } },
+            }
+        }
+    }
+    sh.line = old_line
+    out
+}
+
+/// The words that change how the rest of a command runs.
+priv fn is_prefix(w: [u8]) -> bool { w == b"-" || w == b"builtin" || w == b"command" || w == b"exec" || w == b"noglob" }
+
+/// Whether expanding a word can neither change the shell nor fail, whatever is in it: text, quotes, and
+/// parameters that are set and hold what they seem to.
+priv fn changes_nothing(sh: Shell, w: [u8]) -> bool {
+    let i: u64 = 0
+    while i < w.len() {
+        let c = w[i]
+        i += 1
+        if c == base.tok.META { i += 1; continue }
+        if !base.tok.is_token(c) || c == base.tok.DASH || c == base.tok.SNULL || c == base.tok.DNULL || c == base.tok.BNULL { continue }
+        if c == base.tok.EQUALS && i > 1 { continue }
+        if c != base.tok.STRING && c != base.tok.QSTRING { return false }
+        let braces = i < w.len() && (w[i] == base.tok.INBRACE || w[i] == '{')
+        if braces { i += 1 }
+        let end = i
+        if i < w.len() && w[i] == '@' { end = i + 1 } else if i < w.len() && is_digit(w[i]) {
+            let n: u64 = 0
+            while end < w.len() && is_digit(w[end]) {
+                n = std.num.min(n * 10 + (w[end] - '0').to_u64(), 1000000000)
+                end += 1
+            }
+            // `nounset` may complain about one that isn't there.
+            if n > sh.args.len() { return false }
+        } else {
+            end = name_end(w, i, sh.wide_names())
+            if end == i { return false }
+            if sh.params.get(w[i..end]) is .Some(p) { if p.attrs.live { return false } } else { return false }
+        }
+        i = end
+        if braces {
+            if i == w.len() || (w[i] != base.tok.OUTBRACE && w[i] != '}') { return false }
+            i += 1
+        } else if i < w.len() && (is_open(w[i]) || w[i] == ':') { return false }
+    }
+    true
+}
+
+/// Whether a builtin with these arguments does nothing but write to its output.
+priv fn only_prints(b: Builtin, argv: Vec<Vec<u8>>) -> bool {
+    match b {
+        .True | .False | .Echo => true,
+        .Print => {
+            for a in argv[1..] {
+                if a.len() < 2 || a[0] != '-' || a == b"--" { break }
+                for c in a[1..] { if c != 'r' && c != 'n' && c != 'l' && c != 'N' { return false } }
+            }
+            true
+        },
+        .Printf => {
+            if argv.len() < 2 || (argv[1].len() > 0 && argv[1][0] == '-') { return false }
+            // The other conversions evaluate expressions or store a count.
+            let f: [u8] = argv[1]
+            let i: u64 = 0
+            while i < f.len() {
+                i += 1
+                if f[i - 1] != '%' { continue }
+                while i < f.len() && (is_digit(f[i]) || f[i] == '-' || f[i] == '.') { i += 1 }
+                if i == f.len() || (f[i] != 's' && f[i] != 'b' && f[i] != 'q' && f[i] != '%') { return false }
+                i += 1
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn builtin_output(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let outer = std.mem.replace(mut sh.capture, .Some([]))
+    let _ = run_builtin(mut sh, which, argv)
+    // An error would have ended the subshell only.
+    if sh.failed && sh.status == 0 { sh.status = 1 }
+    sh.failed = false
+    base.tok.metafy(std.mem.replace(mut sh.capture, move outer) ?? [])
+}
+
+/// Starts a program with a pipe for its output. `.None` if it can't be, and then a subshell finds out why.
+priv fn program_output(mut sh: Shell, argv: Vec<Vec<u8>>) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.params.get("ARGV0") is .Some(_) { return .None }
+    check_hash(mut sh)
+    try {
+        let args: Vec<u8> = []
+        for a in argv { args.push_bytes(c_string(a)?) }
+        let env = environment(sh, Map.new())
+        let shared = env.len()
+        let pipe = bzsys.pipe()?
+        let pid: Option<i32> = .None
+        for path in candidates(sh, argv[0], false, .None) {
+            env.truncate(shared)
+            push_place(sh, mut env, argv[0], path)
+            // A script whose interpreter is missing is also "not found", but no reason to look further.
+            try { pid = .Some(bzsys.spawn_output(c_string(path)?, args, env, pipe.w)?); break } catch { std.os.Errno { code } => {
+                if (code != std.os.ENOENT && code != std.os.ENOTDIR) || file_is_there(path) { break }
+            } }
+        }
+        close_quietly(pipe.w)
+        let out: Option<Vec<u8>> = .None
+        if pid is .Some(child) {
+            out = .Some(read_all(pipe.r))
+            close_quietly(pipe.r)
+            sh.status = wait_for(child)
+        } else { close_quietly(pipe.r) }
+        out
+    } catch { std.os.Errno { .. } => .None }
+}
+
+priv fn file_is_there(path: [u8]) -> bool needs { bzsys.Files } {
+    try { let _ = bzsys.stat_full(base.tok.unmetafy(path), true)?; true } catch { std.os.Errno { .. } => false }
+}

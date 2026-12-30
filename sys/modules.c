@@ -461,6 +461,39 @@ int bzsys_become_user(const char *name) {
     return 0;
 }
 
+/* Whether this process has rights that the user who started it lacks. */
+int bzsys_is_elevated(void) { return getuid() != geteuid() || getgid() != getegid(); }
+
+/* Gives those rights up for good. The group goes first: without the user's rights it couldn't. */
+int bzsys_drop_privileges(void) {
+    const uid_t uid = getuid(), old_uid = geteuid();
+    const gid_t gid = getgid(), old_gid = getegid();
+    if (old_uid == 0 && uid != 0) {
+        const struct passwd *p = getpwuid(uid);
+        if (p ? initgroups(p->pw_name, gid) : setgroups(1, &gid)) return -1;
+    }
+    /* These change the saved ids too, on Linux and macOS. */
+    if (setregid(gid, gid) != 0 || setreuid(uid, uid) != 0) return -1;
+    if (getuid() != uid || geteuid() != uid || getgid() != gid || getegid() != gid) goto kept;
+    if (uid != 0 && old_uid != uid && (setuid(old_uid) == 0 || seteuid(old_uid) == 0)) goto kept;
+    if (uid != 0 && old_gid != gid && (setgid(old_gid) == 0 || setegid(old_gid) == 0)) goto kept;
+    return 0;
+kept:
+    errno = EPERM;
+    return -1;
+}
+
+/* Whether macOS runs this as part of an installer package, from Apple's `apple_parseargs_env`: 2 if
+ * the system says so, 1 if only the environment does. */
+int bzsys_in_installer(void) {
+#ifdef __APPLE__
+    extern int csops(pid_t, unsigned int, void *, size_t);
+    uint32_t flags = 0;
+    if (csops(getpid(), 0 /* CS_OPS_STATUS */, &flags, sizeof flags) == 0 && (flags & 8 /* CS_INSTALLER */)) return 2;
+#endif
+    return getenv("APPLE_PKGKIT_ESCALATING_ROOT") ? 1 : 0;
+}
+
 /* ---- $RANDOM and $TTYIDLE ---- */
 
 void bzsys_seed_random(int64_t seed, int fresh) {

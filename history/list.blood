@@ -320,6 +320,8 @@ priv fn append(mut l: List, move e: Event, dups_first: bool, only_new: bool) {
         l.last -= 1
         remove(mut l, l.newest)
     }
+    // Room is made first, before the old event counts as a duplicate, as in zsh.
+    if l.count >= l.size { l.expire(dups_first) }
     let hash = text_hash(e.text)
     if !e.temporary && l.table.lookup(hash) is .Some(old) {
         if same_text(l.slots[old.to_u64()].event.text, e.text) {
@@ -329,7 +331,6 @@ priv fn append(mut l: List, move e: Event, dups_first: bool, only_new: bool) {
             if l.unique { remove(mut l, old) }
         }
     }
-    if l.count >= l.size { l.expire(dups_first) }
     l.last += 1
     e.num = l.last
     let keep = !e.temporary

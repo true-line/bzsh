@@ -105,6 +105,13 @@ STARTS_INNER = re.compile(r"^  if [^\n]*zmodload zsh/zpty.*?^  fi$", re.M | re.S
 # Reads config.modules from a compiled C zsh, so no other shell can run it.
 NEEDS_C_BUILD = {"V01zmodload"}
 
+# A case that types `rm` at an inner shell. Such a case never runs, with any shell, and counts as
+# skipped: RM_STAR_SILENT in E01options types `rm *` and `rm /*` and relies on the question that zsh
+# asks first, so with a shell that doesn't ask it would delete what is in `/`.
+UNSAFE = re.compile(r"\bzpty -\S*w\S* [^\n]*\brm\b")
+NEVER_RUN = "never run: it would delete real files if the shell didn't ask first"
+
+
 PREAMBLE = """\
 emulate -R zsh
 [[ -n $LC_ALL ]] && LC_ALL=C
@@ -270,7 +277,9 @@ def run_file(path, args):
                 if row == 3:
                     return
 
-        every = range(len(cases))
+        every = [n for n, c in enumerate(cases) if not UNSAFE.search(c.code)]
+        for n in set(range(len(cases))).difference(every):
+            (work / f"io/{n}.skip").write_text(NEVER_RUN)
         if path.stem in INTERACTIVE and args.driver != "self":
             inner = [n for n in every if INNER.search(cases[n].code)]
             run_inner(args.driver or args.reference, inner)

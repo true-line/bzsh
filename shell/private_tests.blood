@@ -1,0 +1,28 @@
+// Every expected value here is what zsh 5.9 prints for the script, unless it says otherwise.
+namespace shell
+
+/// Runs `text` with zsh/param/private loaded before it is read.
+priv fn private_output(text: str) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno, syntax.SyntaxError, std.Malformed } {
+    output("zmodload zsh/param/private\n$text")?
+}
+
+test "a private parameter is hidden from the functions called" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert private_output("x=0; f() { private x=1; g; print $$x $${(t)x} }; g() { print $$x; x=5; () { private x=6; h; print $$x } }; h() { print h $$x; x=7 }; f; print $$x")? ==
+            "0\nh 5\n6\n1 scalar-local-hide-special\n7\n=0"
+        assert private_output("f() { private -x n=8; env | grep ^n=; () { env | grep ^n=; local -x n=9; env | grep ^n= } }; f; print $${n-un}")? == "n=8\nn=8\nn=9\nun\n=0"
+        assert private_output("f() { private -h PATH=5; print $$PATH; () { print $${PATH:0:1} } }; f")? == "5\n/\n=0"
+    }
+}
+
+test "what private refuses" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert private_output("f() { local x=1; private x=2; print $$? $$x; private PATH; private y; unset y; y=1 }; f")? ==
+            "f:private: can't change scope of existing param: x\n1 1\nf:private: can't change scope of existing param: PATH\nf: y: can't change parameter attribute\n=1"
+        assert private_output("f() { private y=1; g }; g() { y=2 }; f")? == "g: y: can't change parameter attribute\n=1"
+        assert private_output("f() { private y=1; y=(1 2) }; f")? == "f: y: attempt to assign array value to non-array\n=1"
+        assert private_output("f() { private y=1; typeset -i y }; f")? == "f:typeset: y: can't change type of a special parameter\n=1"
+        // In zsh this destroys the private one, and prints 2 twice.
+        assert private_output("x=0; f() { private x=1; g; print $$x }; g() { unset x; x=2 }; f; print $$x")? == "1\n2\n=0"
+    }
+}

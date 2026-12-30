@@ -283,7 +283,9 @@ priv fn redirect_to(mut sh: Shell, r: base.ast.Redirect, given: base.ast.Op, wor
 /// `{name}>file` and `{name}>&-`: these stay after the command.
 priv fn redirect_into(mut sh: Shell, r: base.ast.Redirect, var: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let readonly = sh.params.find(var) is .Some(p) && p.attrs.readonly
-    let held: Option<i32> = if sh.params.get(var) is .Some(p) { number(p.text()) } else { .None }
+    let held: Option<i32> = if plain_int(var) is .Some(n) {
+        if n > 0 && n.to_u64() <= sh.args.len() { number(sh.args[n.to_u64() - 1]) } else { .None }
+    } else if sh.params.get(var) is .Some(p) { number(p.text()) } else { .None }
     if r.op == .MergeOut || r.op == .MergeIn {
         let .Some(word) = sh.expand_text(r.target) else { return false }
         if word == b"-" {
@@ -375,7 +377,6 @@ priv fn start_process(mut sh: Shell, p: base.ast.Program, reads: bool) -> (i32, 
             close_quietly(ours)
             let _ = try { bzsys.dup2(theirs, place)?; true } catch { std.os.Errno { .. } => { bzsys.exit_now(1); false } }
             close_quietly(theirs)
-            sh.loops = 0
             sh.around.push(.CmdSubst)
             sh.enter_context(if reads { "outsubst" } else { "insubst" })
             sh.run(p, true)
@@ -434,7 +435,6 @@ priv fn output_file(mut sh: Shell, p: base.ast.Program) -> Vec<u8> needs { bzsys
         .Child => {
             let _ = try { bzsys.dup2(fd, 1)?; true } catch { std.os.Errno { .. } => { bzsys.exit_now(1); false } }
             close_quietly(fd)
-            sh.loops = 0
             sh.around.push(.CmdSubst)
             sh.enter_context("equalsubst")
             sh.run(p, true)

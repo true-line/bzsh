@@ -150,7 +150,7 @@ priv fn special_value(sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Posix
             let (s0, us0) = sh.specials.clock
             let seconds = s.wrapping_sub(s0)
             if sh.params.find(name) is .Some(p) && p.data is .Float { exp, .. } {
-                return .Some(.Float { value: seconds.to_f64() + (us - us0).to_f64() / 1000000.0, exp })
+                return .Some(.Float { value: seconds.to_f64() + us.wrapping_sub(us0).to_f64() / 1000000.0, exp })
             }
             .Some(.Int { value: if us < us0 { seconds.wrapping_sub(1) } else { seconds } })
         },
@@ -240,6 +240,7 @@ priv fn eval_context(sh: Shell) -> Vec<Vec<u8>> {
 
 /// Acts on the value that `name` has just got.
 fn Shell.wrote(mut sh: Shell, name: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.is_live(name) && widget_wrote(mut sh, name) { return }
     let .Some(p) = sh.params.find(name) else { return }
     if !p.attrs.live || !p.is_set { return }
     let known = word_str(name)

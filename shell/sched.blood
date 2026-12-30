@@ -15,7 +15,10 @@ fn Shell.run_events(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs 
     check_logins(mut sh)
     if sh.modules.events.len() == 0 { return }
     let now = bzsys.now()
-    while next_due(mut sh, now) is .Some(e) { run_action(mut sh, e.code, "sched") }
+    while next_due(mut sh, now) is .Some(e) {
+        if e.prints { sh.make_room() }
+        run_action(mut sh, e.code, "sched")
+    }
 }
 
 priv fn next_due(mut sh: Shell, now: i64) -> Option<Event> {

@@ -190,10 +190,61 @@ test "how a line ends" {
     assert joined(more) == "get-line|down-history"
 }
 
+/// Answers with a small history. The line being typed is event 5.
+priv fn recall(mut e: Editor, q: Ask) -> Answer {
+    let events: [str; 4] = ["echo one", "ls One", "echo two", "echo one two"]
+    match q {
+        .Past { from, by, .. } => {
+            let n = from + by
+            if n < 1 || n > 5 { return .Missing }
+            .Past { number: n, text: if n == 5 { [] } else { std.bytes.of_str(events[(n - 1).to_u64()]) }, repeated: false }
+        },
+        .Event { number } => .Text(if number == 5 { [] } else { std.bytes.of_str(events[(number - 1).to_u64()]) }),
+        .Byte { .. } => .End,
+        .Run { .. } => .Status(1),
+        _ => .Done,
+    }
+}
+
+/// Keys, and the line and cursor that zsh ends with.
+priv const SEARCHES: [(str, str, i64); 9] = [
+    ("\x12one\x1b[D", "echo one two", 4),
+    ("\x12one\x12\x12\x1b[D", "echo one", 4),
+    ("\x12one\x12\x12\x7f\x1b[D", "ls One", 2),
+    ("\x12one\x12\x12\x13\x1b[C", "echo one", 8),
+    ("\x12^ls\x1b[C", "ls One", 1),
+    ("\x12zz\x07", "", 0),
+    ("ec\x1bp\x1bp", "echo two", 8),
+    ("echo t\x18b", "echo two", 6),
+    ("\x12Two\x1b[D", "", 0),
+]
+
+test "searches in the history" {
+    for (keys, want, cursor) in SEARCHES {
+        let e = editor(false)
+        let _ = bound(mut e, "", [b"^Xb".to_vec(), b"history-beginning-search-backward".to_vec()])
+        e.begin(5, .None, .None) { x, q => recall(mut x, q) }
+        e.input = Input.new()
+        e.input.push_back(std.bytes.of_str(keys))
+        while e.input.has_pushed() { let _ = e.step { x, q => recall(mut x, q) } }
+        assert line(e) == want
+        assert e.cursor == cursor
+    }
+}
+
 test "edges that go to the history" {
     let e = editor(false)
     assert joined(typing(mut e, b"ab\x1b<\x1b<").0) == "beginning-of-history|beginning-of-history"
     assert joined(typing(mut e, b"a\x10").0) == "up-history"
+}
+
+test "undo when the text of an event changed" {
+    // An event can come back with less text than the changes were made in.
+    let e = editor(false)
+    let _ = typing(mut e, b"abc")
+    assert e.show_event(e.event, { _, q => if q is .Event { .. } { .Text([]) } else { .Done } })
+    let _ = typing(mut e, b"\x18uz")
+    assert line(e) == "z"
 }
 
 test "widgets that are functions" {

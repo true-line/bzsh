@@ -9,6 +9,7 @@ priv enum Builtin {
     Sysopen, Sysseek, Syserror, Zsystem, Zselect, Zstyle, Zformat, Zparseopts, Zregexparse, Limit, Unlimit, Ulimit, Ttyctl, Sched, Log, PcreCompile, PcreMatch, PcreStudy, Chgrp, Chmod, Chown, Ln, Mkdir, Mv, Rm, Rmdir, Sync, Enable, Disable, Hash, Rehash, Unhash, Trap, Times,
     Echotc, Echoti, Compadd, Compset, Computil, Zcompile,
     Jobs, Fg, Bg, Disown, Wait, Kill, Suspend,
+    Zpty, Zsocket, Ztcp,
 }
 
 /// How a builtin takes its options.
@@ -34,7 +35,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 126] = [
+priv const TABLE: [(str, Builtin, Style); 130] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -62,7 +63,7 @@ priv const TABLE: [(str, Builtin, Style); 126] = [
     ("unset", .Unset, Style { letters: "fmv", least: 1 }),
     ("typeset", .Typeset, Style { letters: "AE:%F:%HL:%R:%TUZ:%afghi:%klp:%rtuxmz", plus: true }),
     ("declare", .Typeset, Style { letters: "AE:%F:%HL:%R:%TUZ:%afghi:%klmp:%rtuxz", plus: true }),
-    ("local", .Typeset, Style { letters: "AE:%F:%HL:%R:%TUZ:%ahi:%lp:%rtux", plus: true }),
+    ("local", .Typeset, Style { letters: "AE:%F:%HL:%PR:%TUZ:%ahi:%lp:%rtux", plus: true }),
     ("export", .Typeset, Style { letters: "E:%F:%HL:%R:%TUZ:%afhi:%lp:%rtu", plus: true, always: "xg" }),
     ("readonly", .Typeset, Style { letters: "AE:%F:%HL:%R:%TUZ:%afghi:%lptux", plus: true, always: "r" }),
     ("integer", .Typeset, Style { letters: "HL:%R:%Z:%ghi:%lp:%rtux", plus: true, always: "i" }),
@@ -131,6 +132,10 @@ priv const TABLE: [(str, Builtin, Style); 126] = [
     ("unlimit", .Unlimit, Style { letters: "hs", in_module: true }),
     ("ulimit", .Ulimit, Style { own: true, in_module: true }),
     ("sched", .Sched, Style { own: true, in_module: true }),
+    ("zsocket", .Zsocket, Style { letters: "ad:ltv", most: 3, in_module: true }),
+    ("private", .Typeset, Style { letters: "AE:%F:%HL:%PR:%TUZ:%ahi:%lmp:%rtux", plus: true, always: "P", in_module: true }),
+    ("ztcp", .Ztcp, Style { letters: "acd:flLtv", most: 3, in_module: true }),
+    ("zpty", .Zpty, Style { letters: "ebdmrwLnt", in_module: true }),
     ("log", .Log, Style { most: 0, in_module: true }),
     ("pcre_compile", .PcreCompile, Style { letters: "aimxs", least: 1, most: 1, in_module: true }),
     ("pcre_match", .PcreMatch, Style { letters: "a:v:n:b", least: 1, most: 1, in_module: true }),
@@ -355,6 +360,9 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Sysseek => { run_sysseek(mut sh, name, flags, args) },
         .Syserror => { run_syserror(mut sh, name, flags, args) },
         .Zsystem => { run_zsystem(mut sh, name, move args) },
+        .Zsocket => { run_zsocket(mut sh, name, flags, args) },
+        .Ztcp => { run_ztcp(mut sh, name, flags, args) },
+        .Zpty => { run_zpty(mut sh, name, flags, args) },
         .Zselect => { run_zselect(mut sh, name, args) },
         .Zstyle => { run_zstyle(mut sh, name, args) },
         .Zformat => { run_zformat(mut sh, name, args) },
@@ -444,6 +452,13 @@ priv fn run_leave(mut sh: Shell, b: Builtin, name: [u8], args: Vec<Vec<u8>>) nee
 
 /// Writes real bytes for a builtin, and sets `$?`.
 priv fn say(mut sh: Shell, name: [u8], fd: i32, text: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if fd == 1 && sh.capture is .Some(_) {
+        let all = std.mem.replace(mut sh.capture, .None) ?? []
+        all.push_bytes(text)
+        sh.capture = .Some(move all)
+        sh.status = 0
+        return
+    }
     sh.status = try { bzsys.write_all(fd, text)?; 0 } catch { std.os.Errno { code } => {
         let m = joined("write error: ", error_text(code))
         // `print >&-` says nothing, and with it closed before that is no failure.

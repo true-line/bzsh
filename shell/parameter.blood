@@ -16,7 +16,7 @@ priv fn live_kind(name: [u8]) -> (LiveKind, bool) {
         "EPOCHREALTIME" => (.Float, true),
         "dirstack" => (.List, false),
         "epochtime" | "errnos" | "dis_patchars" | "dis_reswords" | "funcfiletrace" | "funcsourcetrace" | "funcstack" | "functrace"
-        | "historywords" | "patchars" | "reswords" | "zsh_scheduled_events" => (.List, true),
+        | "historywords" | "keymaps" | "patchars" | "reswords" | "zsh_scheduled_events" => (.List, true),
         "aliases" | "commands" | "dis_aliases" | "dis_functions" | "dis_galiases" | "dis_saliases" | "functions" | "galiases"
         | "langinfo" | "mapfile" | "nameddirs" | "options" | "saliases" => (.Hash, false),
         _ => (.Hash, true),
@@ -48,6 +48,7 @@ fn Shell.freshen(mut sh: Shell, name: [u8]) needs { bzsys.Posix, bzsys.Files, bz
 
 priv fn live_data(mut sh: Shell, name: [u8]) -> Data needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if special_value(sh, name) is .Some(d) { return d }
+    if widget_data(mut sh, name) is .Some(d) { return d }
     if is_terminal_table(name) { return terminal_table(sh, name == b"termcap") }
     let (seconds, nanos) = bzsys.time_now() catch { std.os.Errno { .. } => (0i64, 0i64) }
     match live_kind(name).0 {
@@ -78,6 +79,7 @@ priv fn live_list(mut sh: Shell, name: [u8]) -> Vec<Vec<u8>> needs { bzsys.Posix
         "patchars" => [std.bytes.of_str(n) for n in sh.off_patterns.names(false)],
         "dis_patchars" => [std.bytes.of_str(n) for n in sh.off_patterns.names(true)],
         "historywords" => history_words(sh),
+        "keymaps" => { sh.need_editor(); if sh.editor is .Some(e) { e.keymap_names() } else { [] } },
         "funcstack" => call_stack(sh, { f, _ => f.name.clone() }),
         "functrace" => call_stack(sh, { f, _ => at_line(f.caller, f.line.to_i64()) }),
         "funcsourcetrace" => call_stack(sh, { f, _ => at_line(f.file, f.file_line.to_i64()) }),
@@ -88,7 +90,7 @@ priv fn live_list(mut sh: Shell, name: [u8]) -> Vec<Vec<u8>> needs { bzsys.Posix
 
 priv fn reserved_words(sh: Shell, off: bool) -> Vec<Vec<u8>> {
     let all = [std.bytes.of_str(w) for (w, _) in syntax.RESERVED]
-    all.retain { w => sh.names.off_words.contains(w) == off }
+    all.retain { w => sh.names.off_words.contains(w) == off && (sh.names.has_private || w != b"private") }
     all
 }
 
@@ -96,6 +98,10 @@ priv fn live_pairs(mut sh: Shell, name: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> needs {
     let out: Vec<(Vec<u8>, Vec<u8>)> = []
     match word_str(name) {
         "compstate" => { out = compstate_pairs(mut sh) },
+        "widgets" => {
+            sh.need_editor()
+            if sh.editor is .Some(e) { for n in e.widget_names() { if e.widget_kind(n) is .Some(kind) { out.push((n.clone(), move kind)) } } }
+        },
         "options" => {
             for opt in all_options() { out.push((std.bytes.of_str(opt.name()), on_off(sh.options.is_on(opt)))) }
             for other in OTHER_OPTIONS {
@@ -274,7 +280,9 @@ priv fn live_key(mut sh: Shell, name: [u8], key: [u8]) -> Option<Vec<u8>> needs 
         "parameters" => param_type(mut sh, key),
         "commands" => { check_hash(mut sh); find_command(sh, key) },
         "compstate" => compstate_value(mut sh, key),
+        "widgets" => { sh.need_editor(); if sh.editor is .Some(e) { e.widget_kind(key) } else { .None } },
         "nameddirs" => sh.named_dirs.get_cloned(key.to_vec()),
+        "registers" => if sh.editor is .Some(e) { e.register(key) } else { .None },
         "mapfile" => file_text(key),
         "jobstates" | "jobtexts" | "jobdirs" => {
             // Keys that aren't numbers are names such as `%+` and `%sleep`.
@@ -318,6 +326,7 @@ priv fn live_set(mut sh: Shell, name: [u8], key: [u8], move value: Vec<u8>) need
         },
         "compstate" => { set_compstate(mut sh, key, move value) },
         "nameddirs" => { sh.named_dirs.insert(key.to_vec(), move value) },
+        "registers" => { set_register(mut sh, key, value) },
         // Only its keys are read-only.
         "langinfo" => { sh.fail_with(joined("read-only variable: ", key)) },
         // As in zsh, a file that can't be written gives no message.
@@ -365,6 +374,7 @@ priv fn live_unset(mut sh: Shell, name: [u8], key: [u8]) needs { bzsys.Posix, bz
         "compstate" => { unset_compstate(mut sh, key) },
         "options" => { set_live_option(mut sh, key, false) },
         "commands" => { let _ = sh.commands.remove(key.to_vec()) },
+        "registers" => { set_register(mut sh, key, []) },
         "nameddirs" => { let _ = sh.named_dirs.remove(key.to_vec()) },
         "mapfile" => { let _ = try { bzsys.remove_at(bzsys.At.here(), base.tok.unmetafy(key), false)?; true } catch { std.os.Errno { .. } => false } },
         "functions" | "dis_functions" => { let _ = drop_function(mut sh, key) },

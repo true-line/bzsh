@@ -92,6 +92,30 @@ priv fn list_widgets(e: Editor, mut l: Listing, flags: format.Flags, args: [Vec<
     }
 }
 
+/// Every name in the table of widgets.
+pub fn Editor.widget_names(e: Editor) -> Vec<Vec<u8>> { [n.clone() for n in e.widgets.names()] }
+
+/// What `$widgets` says about a name. (C: `widgetstr`)
+pub fn Editor.widget_kind(e: Editor, name: [u8]) -> Option<Vec<u8>> {
+    let .Some(t) = existing(e, name) else { return .None }
+    let .Some(w) = e.widgets.widget(t) else { return .None }
+    let out: Vec<u8> = []
+    match w {
+        .Command(_) => { out.push_str("builtin") },
+        .Function(f) => { out.push_str("user:"); out.push_bytes(f) },
+        .Completion { name: like, function, .. } => {
+            out.push_str("completion:")
+            out.push_bytes(like)
+            out.push(':')
+            out.push_bytes(function)
+        },
+    }
+    .Some(out)
+}
+
+/// Every name of a keymap.
+pub fn Editor.keymap_names(e: Editor) -> Vec<Vec<u8>> { e.keymaps.all_names() }
+
 /// One line of the listing. The editor's own commands aren't in it. (C: `scanlistwidgets`)
 priv fn list_widget(e: Editor, mut out: Vec<u8>, name: [u8], commands: bool) {
     let .Some(t) = e.widgets.find(name) else { return }

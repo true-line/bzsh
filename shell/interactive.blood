@@ -13,6 +13,10 @@ priv struct Desk {
     /// The terminal has the editor's settings. They stay until the command is complete, because
     /// changing them can lose what was typed ahead.
     in_use: bool,
+    /// `zle -I` gave the terminal its usual settings back.
+    lost_mode: bool,
+    /// What the entries of `$region_highlight` look like, in the order of `Editor.highlights`.
+    looks: Vec<screen.Highlight>,
     expands_tabs: bool,
     /// What history events were changed to, until the line is entered.
     edits: Map<i64, Vec<u8>>,
@@ -21,8 +25,28 @@ priv struct Desk {
     right: [str; 2],
     /// The lines of the same command that were entered before this one, with their newlines.
     before: Vec<u8>,
+    /// The last event that a search looked at. Adding events makes it wrong.
+    near: Option<(i64, history.Place)>,
+    /// Where in the history the next line starts, and its cursor, if `sh.buffer` has its text.
+    next_event: Option<i64>,
+    next_cursor: Option<i64>,
+    /// What `insert-last-word` put in, where, and from which event.
+    inserted: Vec<u32>,
+    inserted_at: i64,
+    inserted_from: i64,
+    /// The lines before this one went back to be edited, so they were never entered.
+    took_back: bool,
     /// The terminal is gone.
     gone: bool,
+}
+
+/// `signals` tells when a signal has come.
+fn Desk.new(tty: i32, signals: i32, utf8: bool) -> Desk {
+    Desk {
+        tty, keys: term.Keys.new(tty, utf8), signals, screen: screen.Screen.new(), size: bzsys.TtySize { rows: 24, cols: 80 },
+        in_use: false, lost_mode: false, looks: [], expands_tabs: false, edits: Map.new(), left: "PS1", right: ["RPROMPT", "RPS1"], before: [],
+        near: .None, next_event: .None, next_cursor: .None, inserted: [], inserted_at: 0, inserted_from: 0, took_back: false, gone: false,
+    }
 }
 
 /// How reading a line ended.
@@ -69,11 +93,7 @@ priv fn open_desk(mut sh: Shell) -> bool needs { bzsys.Posix, bzsys.Files, bzsys
         let tty = sh.jobs.tty ?? -1
         if tty < 0 || sh.tty_mode is .None { return false }
         for s in [bzsys.Signal.Int, .Winch] { bzsys.on_signal(s, .Catch)? }
-        .Some(Desk {
-            tty, keys: term.Keys.new(tty, utf8), signals: bzsys.signal_fd()?, screen: screen.Screen.new(),
-            size: bzsys.TtySize { rows: 24, cols: 80 }, in_use: false, expands_tabs: false,
-            edits: Map.new(), left: "PS1", right: ["RPROMPT", "RPS1"], before: [], gone: false,
-        })
+        .Some(Desk.new(tty, bzsys.signal_fd()?, utf8))
     } catch { std.os.Errno { .. } => .None }
     sh.desk = move desk
     sh.desk is .Some(_)
@@ -165,6 +185,9 @@ fn Shell.edit_line(mut sh: Shell, before: [u8]) -> Entry needs { bzsys.Posix, bz
     let .Some(e) = std.mem.replace(mut sh.editor, .None) else { return .End }
     let .Some(d) = std.mem.replace(mut sh.desk, .None) else { return .End }
     d.before = before.to_vec()
+    d.near = .None
+    d.took_back = false
+    d.looks = []
     sh.editing = true
     let entry = type_line(mut sh, mut e, mut d, first)
     sh.editing = false
@@ -187,13 +210,11 @@ fn Shell.leave_editing(mut sh: Shell) needs { bzsys.Posix } {
     sh.desk = .Some(move d)
 }
 
-/// Only the editor needs to hear about children and the end of the terminal. Commands would be
-/// interrupted by the first, and should end from the second. A trap has set these up its own way.
+/// Only the editor needs to hear about children: commands would be interrupted. A trap has set this up
+/// its own way.
 priv fn watch_signals(sh: Shell, a: bzsys.Action) needs { bzsys.Posix } {
-    for (s, name) in [(bzsys.Signal.Chld, "CHLD"), (bzsys.Signal.Hup, "HUP")] {
-        if bzsys.signal_number(name) is .Some(n) && sh.trapped(n.to_u64()) { continue }
-        let _ = try { bzsys.on_signal(s, a)?; true } catch { std.os.Errno { .. } => false }
-    }
+    if bzsys.signal_number("CHLD") is .Some(n) && sh.trapped(n.to_u64()) { return }
+    let _ = try { bzsys.on_signal(.Chld, a)?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// Takes in what happened to children, and shows what is to be told at once above a new prompt.
@@ -214,6 +235,8 @@ priv fn note_children(mut sh: Shell, mut d: Desk, e: zle.Editor) needs { bzsys.P
 priv fn unedited_line(mut sh: Shell, first: bool) -> Entry needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.leave_editing()
     show_prompt(mut sh, first)
+    sh.note_hangup()
+    if sh.hung_up { return .End }
     let _ = bzsys.take_signals()
     let line: Vec<u8> = []
     let one: Vec<u8> = [0]
@@ -221,6 +244,8 @@ priv fn unedited_line(mut sh: Shell, first: bool) -> Entry needs { bzsys.Posix, 
     loop {
         let n = try { bzsys.read(0, mut one)? } catch { std.os.Errno { code } => {
             if code != std.os.EINTR { return .End }
+            sh.note_hangup()
+            if sh.hung_up { return .End }
             if bzsys.take_signals().has(.Int) { sh.status = 130; broken = true }
             continue
         } }
@@ -230,20 +255,48 @@ priv fn unedited_line(mut sh: Shell, first: bool) -> Entry needs { bzsys.Posix, 
     }
 }
 
+/// Gives the terminal the editor's settings. `.None` if it is gone.
+priv fn use_editor_mode(mut sh: Shell, mut d: Desk) -> Option<bzsys.EditMode> needs { bzsys.Posix } {
+    d.lost_mode = false
+    let .Some(m) = std.mem.replace(mut sh.tty_mode, .None) else { return .None }
+    let set: Option<bzsys.EditMode> = try {
+        m.make_usable()?
+        .Some(bzsys.edit_mode(d.tty, m, sh.options.is_on(.FlowControl))?)
+    } catch { std.os.Errno { .. } => .None }
+    sh.tty_mode = .Some(move m)
+    set
+}
+
+/// A descriptor of `zle -F` has something. False if what it calls failed. (C: `raw_getbyte`)
+priv fn watched_ready(mut sh: Shell, mut d: Desk, mut e: zle.Editor, fd: i32, state: i32) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let found: Option<(Vec<u8>, bool)> = .None
+    for w in sh.watchers { if w.fd == fd { found = .Some((w.function.clone(), w.is_widget)) } }
+    let .Some((function, is_widget)) = found else { return true }
+    let args: Vec<Vec<u8>> = [int_text(fd.to_i64(), 0, .{})]
+    if is_widget {
+        e.run_hook_with(function, args[0]) { x, q => answer_editor(mut sh, mut d, mut x, q) }
+        if d.screen.reset { draw(mut sh, mut d, e, false) }
+    } else {
+        if state & bzsys.ERROR != 0 { args.push(b"err".to_vec()) }
+        if state & bzsys.HANGUP != 0 { args.push(b"hup".to_vec()) }
+        if state & bzsys.NOT_OPEN != 0 { args.push(b"nval".to_vec()) }
+        while_typing(mut sh, mut d, mut e, .Ready { function, args })
+    }
+    let ok = !sh.failed
+    if !sh.exiting { sh.failed = false }
+    ok
+}
+
 /// C: `zleread`
 priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, first: bool) -> Entry needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !d.in_use {
-        let .Some(m) = std.mem.replace(mut sh.tty_mode, .None) else { d.gone = true; return .End }
-        let set: Option<bzsys.EditMode> = try {
-            m.make_usable()?
-            .Some(bzsys.edit_mode(d.tty, m, sh.options.is_on(.FlowControl))?)
-        } catch { std.os.Errno { .. } => .None }
-        sh.tty_mode = .Some(move m)
-        let .Some(mode) = set else { d.gone = true; return .End }
+        let .Some(mode) = use_editor_mode(mut sh, mut d) else { d.gone = true; return .End }
         d.in_use = true
         d.expands_tabs = mode.expands_tabs
         e.eof = if mode.eof == 0 { .None } else { .Some(mode.eof) }
     }
+    sh.note_hangup()
+    if sh.hung_up { return .End }
     let _ = bzsys.take_signals()
     e.rules = editor_rules(sh)
     e.first_line = first
@@ -253,7 +306,12 @@ priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, first: bool) ->
     d.right = if first { ["RPROMPT", "RPS1"] } else { ["RPROMPT2", "RPS2"] }
     let event = sh.history.current()
     let text = sh.buffer.try_pop()
-    e.begin(event, text, .None) { x, q => answer_editor(mut sh, mut d, mut x, q) }
+    let cursor: Option<i64> = .None
+    if text is .Some(_) {
+        cursor = std.mem.replace(mut d.next_cursor, .None)
+        event = std.mem.replace(mut d.next_event, .None) ?? event
+    }
+    e.begin(event, text, cursor) { x, q => answer_editor(mut sh, mut d, mut x, q) }
     if sh.options.is_on(.PromptCr) { send(d, b"\r") }
     d.screen.reset = true
     show_prompts(mut sh, mut d)
@@ -268,6 +326,8 @@ priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, first: bool) ->
     while turn == .Go {
         turn = e.step { x, q => answer_editor(mut sh, mut d, mut x, q) }
         if sh.exiting { turn = .Broken }
+        // An error message needs the line again below it, even if this was the last key.
+        if turn != .Go && d.screen.needs_prompt() { draw(mut sh, mut d, e, false) }
         if turn == .Go && !e.input.has_pushed() { draw(mut sh, mut d, e, false) }
     }
     send(d, paste.1)
@@ -369,9 +429,13 @@ priv fn span(r: Option<zle.Range>) -> Option<screen.Span> {
 
 priv fn answer_editor(mut sh: Shell, mut d: Desk, mut e: zle.Editor, q: zle.Ask) -> zle.Answer needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     match q {
-        .Byte { timed } => next_key(mut sh, mut d, e, timed),
-        .Run { command, .. } => .Status(run_editor_command(mut sh, mut d, mut e, command)),
+        .Byte { timed } => next_key(mut sh, mut d, mut e, timed),
+        .Run { command, args } => .Status(run_editor_command(mut sh, mut d, mut e, command, args)),
         .Event { number } => match event_text(sh, d, number) { .Some(t) => .Text(t.clone()), .None => .Missing },
+        .Past { from, by, own } => match past_event(sh, mut d, from, by, own) {
+            .Some((number, repeated)) => .Past { number, text: event_text(sh, d, number) ?? [], repeated },
+            .None => .Missing,
+        },
         .Edited { event, text } => { d.edits.insert(event, text.clone()); .Done },
         .Message(m) => { show_message(mut sh, mut d, e, m); .Done },
         .Beep => { if sh.options.is_on(.Beep) { send(d, b"\x07") }; .Done },
@@ -383,22 +447,39 @@ priv fn answer_editor(mut sh: Shell, mut d: Desk, mut e: zle.Editor, q: zle.Ask)
             let at = if words.len() > 0 { words.len() - 1 } else { 0 }
             .Words { words: [text.text.view_of()[w.from.to_u64()..w.to.to_u64()].to_vec() for w in words], at }
         },
-        // Widgets that are functions need `zle` to work inside them.
-        .Function { .. } => .Missing,
+        .Function { name, args, kind } => call_widget(mut sh, mut d, mut e, name, args, kind),
         .Complete { like, function, args } => .Status(complete_typed(mut sh, mut d, mut e, like, .Some(function.clone()), args)),
         .ForgetList => { sh.forget_completion(); .Done },
         .Hold { .. } | .List { .. } => .Done,
     }
 }
 
-priv fn next_key(mut sh: Shell, mut d: Desk, e: zle.Editor, timed: bool) -> zle.Answer needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn next_key(mut sh: Shell, mut d: Desk, mut e: zle.Editor, timed: bool) -> zle.Answer needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let wait = if timed { std.num.clamp(sh.number_of("KEYTIMEOUT") ?? 40, 0, 1000000) * 10 } else { -1 }
+    // Set after an error in what a watched descriptor calls.
+    let careful = false
     loop {
-        let event = d.keys.next(wait, [d.signals]) catch { std.os.Errno { .. } => { d.gone = true; return .End } }
+        if d.lost_mode { use_editor_mode(mut sh, mut d) }
+        let watch: Vec<i32> = [d.signals]
+        if !careful { for w in sh.watchers { watch.push(w.fd) } }
+        let limit = wait
+        if sh.next_event() is .Some(at) {
+            let until = std.num.max(at - bzsys.now(), 0) * 1000
+            if wait < 0 || until < wait { limit = until }
+        }
+        let event = d.keys.next(limit, watch) catch { std.os.Errno { .. } => { sh.note_hangup(); d.gone = true; return .End } }
         match event {
             .Byte(b) => return .Byte(b),
-            .TimedOut => return .TimedOut,
-            .End => { d.gone = true; return .End },
+            .TimedOut => {
+                if limit == wait { return .TimedOut }
+                while_typing(mut sh, mut d, mut e, .Events)
+                if sh.stops() { return .End }
+            },
+            .Watched { index, state } if index > 0 => {
+                if !watched_ready(mut sh, mut d, mut e, watch[index], state) { careful = true }
+                if sh.exiting { return .End }
+            },
+            .End => { sh.note_hangup(); d.gone = true; return .End },
             .Interrupted | .Watched { .. } => {
                 let set = bzsys.take_signals()
                 if set.has(.Winch) {
@@ -408,10 +489,12 @@ priv fn next_key(mut sh: Shell, mut d: Desk, e: zle.Editor, timed: bool) -> zle.
                     show_prompts(mut sh, mut d)
                     draw(mut sh, mut d, e, false)
                 }
-                if set.has(.Hup) { d.gone = true; sh.status = 129; return .End }
+                if set.has(.Hup) { hang_up(mut sh) }
+                if sh.hung_up { d.gone = true; return .End }
                 if set.has(.Chld) { note_children(mut sh, mut d, e) }
                 let trapped = sh.trapped((bzsys.signal_number("INT") ?? 2).to_u64())
-                if sh.traps.count > 0 { run_pending_traps(mut sh) }
+                // Without traps nobody takes these, and the next trap to be set would run for them.
+                if sh.traps.count > 0 { while_typing(mut sh, mut d, mut e, .Traps) } else { let _ = bzsys.take_traps() }
                 if set.has(.Int) && !trapped { sh.status = 130; return .End }
                 if sh.stops() { return .End }
             },
@@ -420,7 +503,7 @@ priv fn next_key(mut sh: Shell, mut d: Desk, e: zle.Editor, timed: bool) -> zle.
 }
 
 /// Runs a command that needs more than the text. 0 if it worked.
-priv fn run_editor_command(mut sh: Shell, mut d: Desk, mut e: zle.Editor, c: zle.Command) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn run_editor_command(mut sh: Shell, mut d: Desk, mut e: zle.Editor, c: zle.Command, args: [Vec<u8>]) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let n = e.modifier.count
     let here = e.event
     match c {
@@ -449,6 +532,46 @@ priv fn run_editor_command(mut sh: Shell, mut d: Desk, mut e: zle.Editor, c: zle
         },
         .ExpandOrComplete | .ExpandOrCompletePrefix | .CompleteWord | .MenuComplete | .MenuExpandOrComplete | .ReverseMenuComplete
             | .AcceptAndMenuComplete | .ListChoices | .DeleteCharOrList | .ExpandWord | .ListExpand => complete_typed(mut sh, mut d, mut e, c, .None, []),
+        .AcceptAndHold => {
+            sh.buffer.push(zle.encode(e.line))
+            d.next_cursor = .Some(e.cursor)
+            e.done = true
+            0
+        },
+        .AcceptLineAndDownHistory => {
+            if past_event(sh, mut d, here, 1, true) is .Some((number, _)) { hold_event(mut sh, mut d, number) }
+            e.done = true
+            0
+        },
+        .AcceptAndInferNextHistory => {
+            let from = e.newest
+            let .Some(number) = zle.event_after_same(mut e, from, { x, q => answer_editor(mut sh, mut d, mut x, q) }) else { return 1 }
+            hold_event(mut sh, mut d, number)
+            e.done = true
+            0
+        },
+        .PushLine => push_line(mut sh, mut d, mut e, n),
+        .PushLineOrEdit | .PushInput => {
+            if n < 0 { return 1 }
+            if !e.first_line {
+                let t = e.text()
+                e.set_text(joined(d.before, t.text), d.before.len() + t.cursor)
+                d.took_back = true
+                e.broken = true
+            }
+            push_line(mut sh, mut d, mut e, if c == .PushInput && !e.first_line { n + 1 } else { n })
+        },
+        .GetLine => {
+            let .Some(text) = sh.buffer.try_pop() else { return 1 }
+            d.next_event = .None
+            let t = e.text()
+            let new = joined(t.text.view_of()[..t.cursor], text)
+            let cursor = new.len()
+            new.push_bytes(t.text.view_of()[t.cursor..])
+            e.set_text(new, cursor)
+            0
+        },
+        .InsertLastWord => insert_last_word(mut sh, mut d, mut e, args),
         // The rest isn't ported yet.
         _ => 1,
     }
@@ -536,6 +659,71 @@ priv fn shown_values(e: zle.Editor, d: Desk, t: zle.Text, function: [u8], style:
     all
 }
 
+/// The next line starts as an event.
+priv fn hold_event(mut sh: Shell, mut d: Desk, number: i64) {
+    if sh.history.find(number, .Exact) is .Some(.Past { slot }) { sh.buffer.push(sh.history.event(slot).text.clone()) }
+    d.next_event = .Some(number)
+}
+
+/// C: `pushline`
+priv fn push_line(mut sh: Shell, mut d: Desk, mut e: zle.Editor, n: i64) -> i32 {
+    if n < 0 { return 1 }
+    sh.buffer.push(zle.encode(e.line))
+    for _ in 1..n { sh.buffer.push([]) }
+    d.next_cursor = .Some(if e.is_command_mode() { std.num.min(e.cursor + 1, e.line.len().to_i64()) } else { e.cursor })
+    e.set_text(b"", 0)
+    0
+}
+
+/// `insert-last-word`. The arguments are how far to go in the history, which word to take, and
+/// anything to start over from the newest event.
+priv fn insert_last_word(mut sh: Shell, mut d: Desk, mut e: zle.Editor, args: [Vec<u8>]) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let by = if args.len() > 0 { plain_int(args[0]) ?? 0 } else { -1 }
+    let place = if args.len() > 1 { plain_int(args[1]) ?? 0 } else { 0 }
+    e.fix_suffix()
+    let size = d.inserted.len().to_i64()
+    let from = d.inserted_at
+    let replaces = size > 0 && from + size == e.cursor && e.line.view_of()[from.to_u64()..e.cursor.to_u64()] == d.inserted.view_of()
+    if !replaces || args.len() > 2 { d.inserted_from = e.newest }
+    let event = if by != 0 { sh.history.offset(d.inserted_from, by, true) } else { d.inserted_from }
+    let words: Vec<Vec<u8>> = []
+    if event == e.newest {
+        if replaces { cut_inserted(mut e, from, size); replaces = false }
+        let line = zle.encode(e.line)
+        for w in history.command_words(line, sh.options) { words.push(line.view_of()[w.from.to_u64()..w.to.to_u64()].to_vec()) }
+    } else {
+        loop {
+            let .Some(.Past { slot }) = sh.history.find(event, .Exact) else { return 1 }
+            let ev = sh.history.event(slot)
+            for w in ev.words { words.push(ev.text.view_of()[w.from.to_u64()..w.to.to_u64()].to_vec()) }
+            if words.len() > 0 || by != -1 || args.len() > 1 { break }
+            event = sh.history.offset(event, by, true)
+        }
+    }
+    let count = words.len().to_i64()
+    if count == 0 { return 1 }
+    let n = e.modifier.count
+    let which = if place > 0 { place } else if place < 0 { count + place + 1 } else if n > 0 { count - (n - 1) } else { 1 - n }
+    d.inserted_from = event
+    if which < 1 || which > count { return 1 }
+    if replaces { cut_inserted(mut e, from, size) }
+    let word = zle.decode(words[(which - 1).to_u64()], sh.utf8())
+    d.inserted = word.clone()
+    d.inserted_at = e.cursor
+    e.modifier.count = 1
+    let ok = e.type_text(word) { x, q => answer_editor(mut sh, mut d, mut x, q) }
+    e.modifier.count = n
+    if ok { 0 } else { 1 }
+}
+
+priv fn cut_inserted(mut e: zle.Editor, from: i64, size: i64) {
+    let line: [u32] = e.line
+    let start = zle.encode(line[..from.to_u64()])
+    let cursor = start.len()
+    start.push_bytes(zle.encode(line[(from + size).to_u64()..]))
+    e.set_text(start, cursor)
+}
+
 /// Whether there is nothing but blanks between the start of the line and the cursor. (C: `usetab`)
 priv fn only_blanks_before(e: zle.Editor) -> bool {
     let i = std.num.clamp(e.cursor, 0, e.line.len().to_i64()).to_u64()
@@ -556,21 +744,32 @@ priv fn event_text(sh: Shell, d: Desk, number: i64) -> Option<Vec<u8>> {
     }
 }
 
+/// The event that is `n` after `from`, and whether a later one is the same. A search asks for one after
+/// the other, so this remembers where the last one is.
+priv fn past_event(sh: Shell, mut d: Desk, from: i64, n: i64, own: bool) -> Option<(i64, bool)> {
+    let near: Option<history.Place> = if d.near is .Some((number, p)) && number == from { .Some(p) } else { sh.history.find(from, .Exact) }
+    let .Some(p) = near else { return .None }
+    let .Some(to) = sh.history.step(p, n, own) else { return .None }
+    let number = sh.history.number(to)
+    d.near = .Some((number, to))
+    .Some((number, if to is .Past { slot } { sh.history.event(slot).dup } else { false }))
+}
+
 /// The event that is `n` after `from`, or before it if `n` is below 0. (C: `movehistent`)
-priv fn event_near(sh: Shell, from: i64, n: i64) -> Option<i64> {
+priv fn event_near(sh: Shell, from: i64, n: i64, own: bool) -> Option<i64> {
     let .Some(p) = sh.history.find(from, .Exact) else { return .None }
-    let .Some(to) = sh.history.step(p, n, false) else { return .None }
+    let .Some(to) = sh.history.step(p, n, own) else { return .None }
     .Some(sh.history.number(to))
 }
 
 /// C: `zle_goto_hist`
 priv fn go_in_history(mut sh: Shell, mut d: Desk, mut e: zle.Editor, from: i64, n: i64) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let failed: i32 = if sh.options.is_on(.HistBeep) { 1 } else { 0 }
-    let .Some(to) = event_near(sh, from, n) else { return 0 }
+    let .Some(to) = event_near(sh, from, n, e.skips_foreign) else { return 0 }
     if sh.options.is_on(.HistIgnoreDups) && n != 0 {
         let line = zle.encode(e.line)
         while event_text(sh, d, to) is .Some(t) && t == line {
-            let .Some(next) = event_near(sh, to, if n < 0 { -1 } else { 1 }) else { return failed }
+            let .Some(next) = event_near(sh, to, if n < 0 { -1 } else { 1 }, e.skips_foreign) else { return failed }
             to = next
         }
     }
@@ -604,14 +803,13 @@ priv fn run_bindkey(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Ve
     if listing.status != 0 { sh.status = listing.status }
 }
 
-/// The `zle` builtin. While a line is being edited the editor is not in the shell, and only a trap
-/// can get here.
+/// The `zle` builtin.
 priv fn run_zle(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.status = 1
     let op: u8 = match zle.zle_operation(flags, args.len()) { .Ok(op) => op, .Err(m) => { sh.warn_from(name, m); return } }
     match op {
         'l' | 'D' | 'A' | 'N' | 'C' => {
-            if sh.editing { sh.warn_from(name, "can't change widgets while a line is being edited"); return }
+            if sh.editing && !has_line(sh) { sh.warn_from(name, "can't change widgets while a line is being edited"); return }
             sh.need_editor()
             let .Some(e) = std.mem.replace(mut sh.editor, .None) else { return }
             e.rules = editor_rules(sh)
@@ -621,10 +819,12 @@ priv fn run_zle(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8
             say(mut sh, name, 1, listing.out)
             if listing.status != 0 { sh.status = listing.status }
         },
+        'F' => run_watch(mut sh, name, flags, args),
+        'T' => sh.warn_from(name, "-T isn't supported yet"),
+        _ if has_line(sh) && !(op == 0 && args.len() == 0) => run_on_line(mut sh, name, op, flags, args),
         'M' | 'U' | 'K' => sh.warn_from(name, "can only be called from widget function"),
         'R' | 'I' => {},
         'f' => sh.warn_from(name, "can only set flags from a widget"),
-        'F' | 'T' => sh.warn_from(name, if op == 'F' { "-F isn't supported yet" } else { "-T isn't supported yet" }),
-        _ => if args.len() > 0 { sh.warn_from(name, "widgets can only be called when ZLE is active") },
+        _ => if args.len() == 0 { sh.status = if has_line(sh) { 0 } else { 1 } } else { sh.warn_from(name, "widgets can only be called when ZLE is active") },
     }
 }

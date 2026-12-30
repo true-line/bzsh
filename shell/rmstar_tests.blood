@@ -1,0 +1,77 @@
+// The questions are what zsh 5.9 prints. Nothing here runs a command.
+namespace shell
+
+test "what a question is asked about" {
+    let star = base.tok.STAR
+    assert std.text.from_utf8_lossy(swept([star], b"/here") ?? []) == "/here"
+    assert std.text.from_utf8_lossy(swept(['a', '/', star], b"/here") ?? []) == "/here/a"
+    assert std.text.from_utf8_lossy(swept(['a', '/', star], b"/") ?? []) == "/a"
+    assert std.text.from_utf8_lossy(swept(['/', 'a', '/', star], b"/here") ?? []) == "/a"
+    assert std.text.from_utf8_lossy(swept(['/', star], b"/here") ?? []) == "/"
+    assert swept(['a', star], b"/here") is .None
+    assert swept([star, 'a'], b"/here") is .None
+    assert swept(['*'], b"/here") is .None
+    assert swept([], b"/here") is .None
+}
+
+test "the question before a directory is emptied" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let sh = Shell.new("zsh", base.Options.new(.Zsh))
+        assert !guards_rm(sh, [b"rm".to_vec()])
+        sh.options.set(.Interactive, true)
+        sh.options.set(.ShinStdin, true)
+        assert guards_rm(sh, [b"rm".to_vec()])
+        assert !guards_rm(sh, [b"ls".to_vec()])
+        assert std.text.from_utf8_lossy(question(sh, "/a\n", 0)) == "zsh: sure you want to delete all the files in /a\\n"
+        assert std.text.from_utf8_lossy(question(sh, "/a", 1)) == "zsh: sure you want to delete the only file in /a"
+        assert std.text.from_utf8_lossy(question(sh, "/a", 100)) == "zsh: sure you want to delete all 100 files in /a"
+        assert std.text.from_utf8_lossy(question(sh, "/a", 101)) == "zsh: sure you want to delete more than 100 files in /a"
+        sh.options.set(.RmStarSilent, true)
+        assert !guards_rm(sh, [b"rm".to_vec()])
+        let status = move sh.close()
+        assert status == 0
+    }
+}
+
+/// Expands `*` as if after `rm`, while a child at the other end of the terminal types `keys` once it
+/// has read the question. Gives whether the words came out.
+priv fn answered(keys: str) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let pty = bzsys.open_pty()?
+    let tty = bzsys.open(pty.name, .ReadWrite)?
+    let side = bzsys.fork(.Same, .None)?
+    if side is .Parent { pid } {
+        let sh = Shell.new("zsh", base.Options.new(.Zsh))
+        sh.jobs.tty = .Some(tty)
+        sh.pwd = b"/nonexistent".to_vec()
+        let got = expand_as(mut sh, [[base.tok.STAR]], Mode { guards: true })
+        let stopped = sh.failed
+        let _ = move sh.close()
+        let _ = bzsys.wait(pid)?
+        bzsys.close(tty)?
+        bzsys.close(pty.fd)?
+        assert (got is .None) == stopped
+        return got is .Some(_)
+    }
+    let seen: Vec<u8> = []
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    try {
+        while seen.len() == 0 || seen[seen.len() - 1] != 7 { let n = bzsys.read(pty.fd, mut buf)?; seen.push_bytes(buf[..n]) }
+        // What is typed before the question is thrown away.
+        bzsys.pause(200)
+        bzsys.write_all(pty.fd, keys)?
+        // On macOS the shell can't change the terminal back before its answer has been read.
+        while seen[seen.len() - 1] != '\n' { let n = bzsys.read(pty.fd, mut buf)?; seen.push_bytes(buf[..n]) }
+    } catch { std.os.Errno { .. } => { bzsys.exit_now(1) } }
+    bzsys.exit_now(0)
+    false
+}
+
+test "only a yes lets it go on" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert answered("y")?
+        assert answered("xY")?
+        assert !answered("n")?
+        assert !answered("N")?
+        assert !answered("\n")?
+    }
+}

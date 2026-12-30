@@ -53,7 +53,7 @@ priv fn bits_of(p: Param) -> u32 {
     if a.tagged { b = b | TAGGED }
     if a.exported { b = b | EXPORTED }
     if a.unique { b = b | UNIQUE }
-    if a.hide { b = b | HIDE }
+    if a.hide || a.private { b = b | HIDE }
     if a.hide_value { b = b | HIDEVAL }
     if p.tied is .Some(_) { b = b | TIED }
     b
@@ -151,7 +151,7 @@ priv fn typeset_one(mut sh: Shell, job: Job, move item: Item) -> bool needs { bz
     let old_attrs = Attrs {}
     if old is .Some(p) {
         bits = bits_of(p)
-        special = p.attrs.special
+        special = p.attrs.special || p.attrs.private
         old_attrs = p.attrs
         old_level = p.level
         use_old = p.is_set || special || (sh.options.is_on(.PosixBuiltins) && (p.attrs.readonly || p.attrs.exported))
@@ -298,8 +298,29 @@ priv fn typeset_one(mut sh: Shell, job: Job, move item: Item) -> bool needs { bz
 /// `typeset` never warns about scope: it says what it wants.
 priv fn run_typeset(mut sh: Shell, cname: [u8], given: Given, args: Vec<Vec<u8>>, move items: Vec<Item>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let off = std.mem.replace(mut sh.warned_off, true)
-    typeset_all(mut sh, cname, given, args, move items)
+    if given.minus.has('P') { run_private(mut sh, cname, given, args, move items) } else { typeset_all(mut sh, cname, given, args, move items) }
     sh.warned_off = off
+}
+
+/// `private` and `local -P`. The parameters are made in a scope of their own, and those that may be
+/// private move out of it. (C: `bin_private`)
+priv fn run_private(mut sh: Shell, called: [u8], given: Given, args: Vec<Vec<u8>>, move items: Vec<Item>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    if !sh.names.has_private { sh.warn_from(called, "bad option: -P"); return }
+    if given.minus.has('T') { sh.warn("bad option: -T"); return }
+    let name = b"private"
+    let is_global = sh.params.level() == 0
+    if is_global && sh.options.is_on(.WarnCreateGlobal) { sh.warn_from(called, "invalid local scope, using globals") }
+    let lists = given.minus.has('p') || given.minus.has('m') || given.plus.has('m') || args.len() + items.len() == 0 || (given.plus.has('+') && items.len() == 0)
+    if is_global || lists { typeset_all(mut sh, name, given, args, move items); return }
+    sh.params.open_scope()
+    typeset_all(mut sh, name, given, args, move items)
+    for n in sh.params.make_private() {
+        sh.warn_from(name, joined("can't change scope of existing param: ", n))
+        sh.status = 1
+    }
+    if sh.params.close_scope() { sh.find_locale() }
+    end_locals(mut sh)
 }
 
 /// `typeset` and its kin. `items` come after `args`, already told apart by the parser.
@@ -354,7 +375,7 @@ priv fn typeset_all(mut sh: Shell, cname: [u8], given: Given, args: Vec<Vec<u8>>
         return
     }
     if !(g.minus.has('g') || g.plus.has('g') || g.minus.has('x') || g.plus.has('x') || g.minus.has('m') || g.plus.has('m')) ||
-        g.plus.has('g') || cname[0] == 'l' || (!sh.options.is_on(.GlobalExport) && !g.minus.has('g')) { on = on | LOCAL }
+        g.plus.has('g') || cname[0] == 'l' || cname == b"private" || (!sh.options.is_on(.GlobalExport) && !g.minus.has('g')) { on = on | LOCAL }
     let all: Vec<Item> = []
     for a in args {
         let eq = std.bytes.find_byte(a, 0, a.len(), '=')
@@ -557,6 +578,8 @@ priv fn show_params(mut sh: Shell, cname: [u8], names: Vec<Vec<u8>>, how: Listin
 /// C: `printparamnode`
 priv fn show_one(sh: Shell, mut out: Vec<u8>, name: [u8], p: Param, how: Listing) {
     let bits = bits_of(p)
+    // zsh gives no command for a private one.
+    if p.attrs.private && (how.command || how.posix != 0) { return }
     if (how.only != 0 && bits & how.only == 0) || bits & how.but != 0 { return }
     let names = how.names
     if !p.is_set {
@@ -658,6 +681,11 @@ priv fn typeset_word(mut sh: Shell, words: Vec<Vec<u8>>, args: Vec<base.ast.Assi
     }
     let name = argv.remove(0) ?? []
     // The word is reserved, so `disable` of the builtin doesn't count.
+    // Its module may have gone since the line was read.
+    if name == b"private" && !sh.names.has_private {
+        if !sh.modules.has_stub('b', name) { sh.warn(joined("command not found: ", name)); sh.status = 127; return }
+        if !autoload_now(mut sh, 'b', name, "builtin") { sh.status = 1; return }
+    }
     let .Some(which) = find_builtin(name) else { sh.warn(joined("command not found: ", name)); sh.status = 127; return }
     let (_, _, style) = TABLE[which]
     let .Some(given) = take_options(mut sh, name, style, mut argv) else { sh.status = 1; return }

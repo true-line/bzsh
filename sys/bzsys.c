@@ -84,6 +84,9 @@ int bzsys_signo(int tag) {
     return SIGNALS[tag];
 }
 
+/* Whether a signal was ignored when this process started, as by nohup. */
+int bzsys_signal_ignored(int tag) { return tag >= 0 && tag < NSIGNALS && ((ignored_on_entry >> tag) & 1u) != 0; }
+
 /* action: 0 default, 1 ignore, 2 catch. No SA_RESTART: a caught signal interrupts reads. */
 int bzsys_signal(int tag, int action) {
     int signo = bzsys_signo(tag);
@@ -94,6 +97,9 @@ int bzsys_signal(int tag, int action) {
     sa.sa_handler = action == 0 ? SIG_DFL : action == 1 ? SIG_IGN : on_signal;
     return sigaction(signo, &sa, NULL);
 }
+
+/* HUP is tag 0. */
+int bzsys_hangup_due(void) { return (atomic_load(&pending) & 1u) != 0 && !((trap_caught >> SIGHUP) & 1); }
 
 /* Cheap enough to ask after every command: no system call. */
 int bzsys_signal_take(int tag) {
@@ -228,6 +234,7 @@ int bzsys_temp(const uint8_t *data, size_t len) {
     int fd = mkstemp(path);
     if (fd < 0) return -1;
     unlink(path);
+    fcntl(fd, F_SETFD, FD_CLOEXEC); /* lift only does this below 10 */
     while (len > 0) {
         ssize_t got = write(fd, data, len);
         if (got < 0 && errno == EINTR) continue;
@@ -389,18 +396,27 @@ static int spawn_defaults(sigset_t *set) {
 }
 
 /* Starts a program without copying this process first, which is slow on macOS. The new program keeps
- * this process's signal mask. Returns an errno, or 0 with *pid set. */
+ * this process's signal mask. With from >= 0 its descriptor `to` is a copy of our `from`.
+ * Returns an errno, or 0 with *pid set. */
 static int spawn_direct(int *pid, const char *path, char **av, char **ev, const sigset_t *defaults,
-                        int pgid) {
+                        int pgid, int from, int to) {
     posix_spawnattr_t attr;
+    posix_spawn_file_actions_t moves;
     int err = posix_spawnattr_init(&attr);
     if (err != 0) return err;
+    err = posix_spawn_file_actions_init(&moves);
+    if (err != 0) {
+        posix_spawnattr_destroy(&attr);
+        return err;
+    }
+    if (from >= 0) err = posix_spawn_file_actions_adddup2(&moves, from, to);
     short flags = POSIX_SPAWN_SETSIGDEF;
     if (pgid >= 0) flags |= POSIX_SPAWN_SETPGROUP;
-    err = posix_spawnattr_setsigdefault(&attr, defaults);
+    if (err == 0) err = posix_spawnattr_setsigdefault(&attr, defaults);
     if (err == 0 && pgid >= 0) err = posix_spawnattr_setpgroup(&attr, pgid);
     if (err == 0) err = posix_spawnattr_setflags(&attr, flags);
-    if (err == 0) err = posix_spawn(pid, path, NULL, &attr, av, ev);
+    if (err == 0) err = posix_spawn(pid, path, &moves, &attr, av, ev);
+    posix_spawn_file_actions_destroy(&moves);
     posix_spawnattr_destroy(&attr);
     return err;
 }
@@ -427,11 +443,12 @@ int bzsys_spawn(const char *path, const uint8_t *argv, size_t argv_len, const ui
     high = calloc(pairs + 1, sizeof *high);
     if (av == NULL || ev == NULL || high == NULL) goto fail;
 
-    /* Only a fork can move descriptors as if all at once, take the terminal, or give
+    /* Only a fork can move several descriptors as if all at once, take the terminal, or give
      * the new program other limits. */
     sigset_t defaults;
-    if (pairs == 0 && tty < 0 && !bzsys_limits_wait() && spawn_defaults(&defaults)) {
-        int err = spawn_direct(&pid, path, av, ev, &defaults, pgid);
+    int one = pairs == 1 && fds[0] != fds[1];
+    if ((pairs == 0 || one) && tty < 0 && !bzsys_limits_wait() && spawn_defaults(&defaults)) {
+        int err = spawn_direct(&pid, path, av, ev, &defaults, pgid, one ? fds[0] : -1, one ? fds[1] : -1);
         if (err != 0) {
             errno = err;
             pid = -1;

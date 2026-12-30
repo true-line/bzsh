@@ -11,3 +11,17 @@ test "zle defines and lists widgets" {
             "1\nzsh:zle:1: widgets can only be called when ZLE is active\nzsh:zle:1: can only be called from widget function\n=1"
     }
 }
+
+test "$$widgets and $$keymaps show the editor's tables" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("f() :; zle -N foo f; zle -N bar; zle -C comp complete-word g; print -r -- $$widgets[foo] $$widgets[bar] $$widgets[comp] $$widgets[self-insert] $$+widgets[nope]; print -r -- $${(o)keymaps}; print -r -- $${(o)$${(M)widgets:#user:*}}; widgets[x]=1")? ==
+            "user:f user:bar completion:complete-word:g builtin 0\n.safe command emacs isearch main vicmd viins viopp visual\nuser:bar user:f\nzsh:1: read-only variable: widgets\n=1"
+    }
+}
+
+test "a positional parameter can name a descriptor to close" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("f() { exec {1}<&-; print $$?; exec {2}<&-; print $$? }; exec {fd}>/dev/null; f $$fd")? ==
+            "0\nf: parameter 2 does not contain a file descriptor\n1\n=0"
+    }
+}

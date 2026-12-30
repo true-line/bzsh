@@ -28,6 +28,9 @@ pub extern service Posix {
     fn stack_left() -> i64 = "bzsys_stack_left";
     fn euid() -> u32 = "bzsys_euid";
     fn egid() -> u32 = "bzsys_egid";
+    fn is_elevated() -> i32 = "bzsys_is_elevated";
+    fn drop_privileges() -> i32 fails { std.os.Errno } = "bzsys_drop_privileges";
+    fn in_installer() -> i32 = "bzsys_in_installer";
 
     fn reap(pid: i32, nohang: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_reap";
     fn usage(children: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_usage";
@@ -42,6 +45,8 @@ pub extern service Posix {
     fn signal(tag: i32, action: i32) -> i32 fails { std.os.Errno } = "bzsys_signal";
     fn signal_take(tag: i32) -> i32 = "bzsys_signal_take";
     fn signals_take() -> u32 = "bzsys_signals_take";
+    fn hangup_due() -> i32 = "bzsys_hangup_due";
+    fn signal_ignored(tag: i32) -> i32 = "bzsys_signal_ignored";
     fn trap_signal(signo: i32, action: i32) -> i32 fails { std.os.Errno } = "bzsys_trap_signal";
     fn traps_take() -> u64 = "bzsys_traps_take";
     fn signal_fd() -> i32 fails { std.os.Errno } = "bzsys_signal_fd";
@@ -192,6 +197,11 @@ pub fn spawn_raw(path: [u8], argv: [u8], env: [u8], group: Group, foreground: Op
     Posix.spawn(path, argv, env, 0, [], group.raw(), foreground ?? -1)?
 }
 
+/// `spawn_raw` in this process's group, with `out` as the program's standard output.
+pub fn spawn_output(path: [u8], argv: [u8], env: [u8], out: i32) -> i32 needs { Posix } fails { std.os.Errno } {
+    Posix.spawn(path, argv, env, 0, [out, 1], -1, -1)?
+}
+
 pub fn pid() -> i32 needs { Posix } { Posix.getpid() }
 
 /// Signal numbers here are the platform's own, as `$?` and `kill -l` need them.
@@ -281,6 +291,20 @@ pub fn stack_is_low() -> bool needs { Posix } {
 pub fn user() -> u32 needs { Posix } { Posix.euid() }
 pub fn group() -> u32 needs { Posix } { Posix.egid() }
 
+/// Whether this process has rights that the user who started it lacks.
+pub fn is_elevated() -> bool needs { Posix } { Posix.is_elevated() != 0 }
+
+/// Gives those rights up for good. Fails if any could be taken back.
+pub fn drop_privileges() needs { Posix } fails { std.os.Errno } { let _ = Posix.drop_privileges()? }
+
+/// Whether macOS runs this for an installer package, whose rights the user's files must not get.
+@derive(Copy, Eq, Show)
+pub enum Installer { No, Said, Known }
+
+pub fn in_installer() -> Installer needs { Posix } {
+    match Posix.in_installer() { 0 => .No, 1 => .Said, _ => .Known }
+}
+
 // ---- signals ----
 
 /// Same order as `SIGNALS` in `bzsys.c`.
@@ -341,6 +365,12 @@ pub fn SignalSet.has(set: SignalSet, s: Signal) -> bool {
 
 /// Whether this caught signal arrived since the last call. The others stay for `take_signals`.
 pub fn take_signal(s: Signal) -> bool needs { Posix } { Posix.signal_take(s.tag()) != 0 }
+
+/// Whether `HUP` came, has no trap and hasn't been taken yet: what blocks should give up.
+pub fn hangup_due() -> bool needs { Posix } { Posix.hangup_due() != 0 }
+
+/// Whether the signal was ignored when this process started, as by `nohup`.
+pub fn was_ignored(s: Signal) -> bool needs { Posix } { Posix.signal_ignored(s.tag()) != 0 }
 
 pub fn take_signals() -> SignalSet needs { Posix } { SignalSet { bits: Posix.signals_take() } }
 
