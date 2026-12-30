@@ -344,6 +344,7 @@ priv fn store_key(mut sh: Shell, target: [u8], name: [u8], text: [u8], append: b
 priv fn store_part(mut sh: Shell, target: [u8], name: [u8], move new: New, append: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { Refused } {
     if sh.params.get(name) is .None { sh.params.declare(name, .Array { items: [] }, Attrs {}, true)? }
     if new is .Text { .. } && sh.params.get(name) is .Some(p) && p.attrs.readonly { fail refuse("read-only variable: ", name, "") }
+    if !is_hash(sh, whole(name)) { sh.freshen(name) }
     let kind = old_kind(sh, name)
     if kind is .Hash && new is .Items { .. } { fail refuse("", name, ": attempt to set slice of associative array") }
     let at: u64 = 0

@@ -216,6 +216,9 @@ pub fn Editor.init_hook(mut e: Editor, name: [u8], ask: (mut Editor, Ask) -> Ans
     if len(e) > 0 { redraw_hook(mut e, ask) }
 }
 
+/// The same with an argument, for `zle -F -w`.
+pub fn Editor.run_hook_with(mut e: Editor, name: [u8], arg: [u8], ask: (mut Editor, Ask) -> Answer) { call_hook(mut e, name, .Some(arg.to_vec()), ask) }
+
 /// Runs `zle-line-finish`, or another hook.
 pub fn Editor.run_hook(mut e: Editor, name: [u8], ask: (mut Editor, Ask) -> Answer) { call_hook(mut e, name, .None, ask) }
 

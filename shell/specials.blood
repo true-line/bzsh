@@ -240,6 +240,7 @@ priv fn eval_context(sh: Shell) -> Vec<Vec<u8>> {
 
 /// Acts on the value that `name` has just got.
 fn Shell.wrote(mut sh: Shell, name: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.is_live(name) && widget_wrote(mut sh, name) { return }
     let .Some(p) = sh.params.find(name) else { return }
     if !p.attrs.live || !p.is_set { return }
     let known = word_str(name)

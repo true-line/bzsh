@@ -445,10 +445,12 @@ fn Shell.is_identifier(sh: Shell, s: [u8]) -> bool {
 }
 
 priv fn forget(mut sh: Shell, name: [u8], var: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let was_live = sh.is_live(var)
     let problem = try { sh.params.unset(var)?; Option<Vec<u8>>.None } catch { Refused { message } => .Some(message.clone()) }
     if names_locale(var) { sh.find_locale() }
     if problem is .Some(m) { sh.fail_with(m); return false }
     let _ = name
+    if sh.editing && was_live { widget_unset(mut sh, var) }
     true
 }
 

@@ -1,0 +1,130 @@
+// What shell functions see and change of the editor. Ported from zsh 5.9 `Src/Zle/zle_params.c`. See
+// LICENSE-zsh. Text is metafied here.
+namespace zle
+
+/// Takes the place of the real editor while a shell function has that one. It can't edit anything.
+pub fn Editor.stand_in(move rules: Rules) -> Editor {
+    Editor { keymaps: Keymaps {}, widgets: Widgets { all: [], by_name: Map.new() }, rules: move rules, cuts: .{}, input: Input.new() }
+}
+
+/// `BUFFER=text`
+pub fn Editor.set_buffer(mut e: Editor, text: [u8]) {
+    e.replace(text, .Keep)
+    e.fix_suffix()
+}
+
+/// `$LBUFFER` and `$RBUFFER`
+pub fn Editor.halves(e: Editor) -> (Vec<u8>, Vec<u8>) {
+    let at = std.num.clamp(e.cursor, 0, len(e)).to_u64()
+    let all: [u32] = e.line
+    (encode(all[..at]), encode(all[at..]))
+}
+
+/// `LBUFFER=text`. As in zsh, the mark stays where it is.
+pub fn Editor.set_left(mut e: Editor, text: [u8]) {
+    let new = decode(text, e.rules.utf8)
+    let cursor = new.len().to_i64()
+    let all: [u32] = e.line
+    new.append_copy(all[std.num.clamp(e.cursor, 0, len(e)).to_u64()..].to_vec())
+    e.line = move new
+    e.cursor = cursor
+    e.fix_suffix()
+}
+
+/// `RBUFFER=text`
+pub fn Editor.set_right(mut e: Editor, text: [u8]) {
+    e.line.truncate(std.num.clamp(e.cursor, 0, len(e)).to_u64())
+    e.line.append_copy(decode(text, e.rules.utf8))
+    e.fix_suffix()
+}
+
+pub fn Editor.set_cursor(mut e: Editor, at: i64) {
+    e.cursor = std.num.clamp(at, 0, len(e))
+    e.fix_suffix()
+}
+
+pub fn Editor.set_mark(mut e: Editor, at: i64) { e.mark = std.num.clamp(at, 0, len(e)) }
+
+/// `NUMERIC=n`, and `unset NUMERIC` for `.None`.
+pub fn Editor.set_count(mut e: Editor, n: Option<i64>) {
+    e.modifier = if n is .Some(x) { Modifier { count: x, typing: e.modifier.typing, counted: true, base: e.modifier.base } } else { Modifier {} }
+}
+
+priv fn cut_text(c: Option<Cut>) -> Vec<u8> { if c is .Some(x) { encode(x.text) } else { [] } }
+
+pub fn Editor.cut_buffer(e: Editor) -> Vec<u8> { cut_text(e.cuts.main) }
+
+pub fn Editor.set_cut_buffer(mut e: Editor, text: [u8]) { e.cuts.main = .Some(Cut { text: decode(text, e.rules.utf8) }) }
+
+/// `$killring`: the newest first.
+pub fn Editor.kill_ring(e: Editor) -> Vec<Vec<u8>> {
+    let n = e.cuts.ring.len()
+    if n == 0 { return Vec.filled(RING, []) }
+    [cut_text(e.cuts.ring[(e.cuts.newest + n - i) % n]) for i in 0..n]
+}
+
+pub fn Editor.set_kill_ring(mut e: Editor, items: [Vec<u8>]) {
+    let n = items.len()
+    let ring: Vec<Option<Cut>> = Vec.filled(n, .None)
+    for i in 0..n { ring[(n - i) % n] = .Some(Cut { text: decode(items[i], e.rules.utf8) }) }
+    e.cuts.ring = move ring
+    e.cuts.newest = 0
+}
+
+/// Which of `Cuts.named` a key of `$registers` is.
+priv fn register_of(key: [u8]) -> Option<u64> {
+    if key.len() != 1 { return .None }
+    let c = key[0]
+    if c >= 'a' && c <= 'z' { .Some((c - 'a').to_u64()) } else if c >= '0' && c <= '9' { .Some((c - '0').to_u64() + 26) } else { .None }
+}
+
+/// `$registers[key]`. `.None` if there can't be such a one.
+pub fn Editor.register(e: Editor, key: [u8]) -> Option<Vec<u8>> {
+    let .Some(i) = register_of(key) else { return .None }
+    .Some(cut_text(e.cuts.named[i]))
+}
+
+/// False if there can't be such a register.
+pub fn Editor.set_register(mut e: Editor, key: [u8], text: [u8]) -> bool {
+    let .Some(i) = register_of(key) else { return false }
+    let lines = if e.cuts.named[i] is .Some(c) { c.lines } else { false }
+    e.cuts.named[i] = .Some(Cut { text: decode(text, e.rules.utf8), lines })
+    true
+}
+
+/// All of `$registers`, in zsh's order.
+pub fn Editor.registers(e: Editor) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    for i in 0..36 { out.push(([if i < 26 { 'a' + i.to_u8() } else { '0' + (i - 26).to_u8() }], cut_text(e.cuts.named[i]))) }
+    out
+}
+
+/// `$YANK_ACTIVE`: 2 if the text was put after the cursor.
+pub fn Editor.yank_state(e: Editor) -> i64 {
+    (if e.last & YANK != 0 { 1i64 } else { 0 }) + (if e.last & YANK_AFTER != 0 { 1i64 } else { 0 })
+}
+
+/// The function of the widget that runs, and what it works like: `$WIDGETFUNC` and `$WIDGETSTYLE`.
+pub fn Editor.running_function(e: Editor) -> (Vec<u8>, Vec<u8>) {
+    if e.running is .Some(t) && e.widgets.widget(t) is .Some(w) {
+        return match w {
+            .Command(_) => (b".internal".to_vec(), b".internal".to_vec()),
+            .Function(f) => (f.clone(), []),
+            .Completion { name, function, .. } => (function.clone(), name.clone()),
+        }
+    }
+    ([], [])
+}
+
+/// `zle -f` with one flag. False if there is no such flag.
+pub fn Editor.give_flag(mut e: Editor, flag: [u8]) -> bool {
+    if flag == b"yank" { e.given = e.given | YANK_AFTER }
+    else if flag == b"yankbefore" { e.given = e.given | YANK_BEFORE }
+    else if flag == b"kill" { e.given = e.given | KILL }
+    else if flag == b"vichange" { e.mark_change() }
+    else { return false }
+    true
+}
+
+/// How many bytes were put back and not read yet: `$KEYS_QUEUED_COUNT`.
+pub fn Input.waiting(i: Input) -> i64 { i.pushed.len().to_i64() }
