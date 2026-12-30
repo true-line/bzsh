@@ -57,6 +57,8 @@ pub struct Word {
     pub name: Option<Vec<u8>> = .None
     /// `insubscr`
     pub in_subscript: bool = false
+    /// In `((...))` and the like, not only in a subscript.
+    pub in_expression: bool = false
     /// `linarr`
     pub in_array: bool = false
     /// The words of the command, with tokens, and which one this is. `clwords` and `clwpos`

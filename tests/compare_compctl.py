@@ -44,7 +44,7 @@ CASES = {
     "named directories": case("", "ls ~pr|TAB", "ls ~proj/|TAB|TAB", "ls ~roo|TAB", "ls ~/di|TAB", "ls ~nosu|TAB", "ls ~/tw|TAB|TAB|TAB"),
     "parameters": case("", "echo $intv|TAB|TAB|TAB", "echo $EXPV|TAB", "echo ${intva|TAB", "echo ${intvar}x$EXPV|TAB", "echo a$EXP|TAB", "echo ${(U)EXPV|TAB", "echo $dir/|TAB"),
     "arithmetic": case("", "echo $((intva|TAB", "(( 1+EXPV|TAB", "(( intv|TAB|TAB", "let intvar|TAB"),
-    "subscripts": case("", "echo $hsh[al|TAB|TAB|TAB", "echo ${hsh[be|TAB", "hsh[be|TAB", "echo $listvar[intva|TAB", "echo $hsh[|TAB|TAB", "(( hsh[$intv|MENU|MENU|MENU"),
+    "subscripts": case("", "echo $hsh[al|TAB|TAB|TAB", "echo ${hsh[be|TAB", "hsh[be|TAB", "echo $listvar[intva|TAB", "echo $hsh[|TAB|TAB", "(( hsh[$intv|MENU|MENU|MENU", "(( hsh[$EXPV|TAB", "(( hsh[1+${intv|MENU|MENU", "(( hsh[al|TAB"),
     "backquotes": case("", "echo `prin|TAB", "echo \"`prin|TAB", "echo `print $lon|TAB"),
     "options": case("", "setopt autol|TAB|TAB", "unsetopt noauto|TAB", "set -o autoli|TAB"),
     "conditions": case("", "[[ -f tw|TAB|TAB", "[[ a -nt tw|TAB", "[[ intva|TAB", "[[ -n tw|TAB|TAB"),
