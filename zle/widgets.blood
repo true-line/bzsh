@@ -219,11 +219,13 @@ pub enum Command {
     WhichCommand,
     Yank,
     YankPop,
+    /// Only there while `zsh/complist` is loaded.
+    MenuSelect,
 }
 
-priv const COUNT: u64 = 193
+priv const COUNT: u64 = 194
 
-priv const COMMANDS: [(str, u16); 193] = [
+priv const COMMANDS: [(str, u16); 194] = [
     ("accept-and-hold", 0),
     ("accept-and-infer-next-history", 0),
     ("accept-and-menu-complete", MENU | KEEP_SUFFIX),
@@ -417,6 +419,7 @@ priv const COMMANDS: [(str, u16); 193] = [
     ("which-command", MENU | KEEP_SUFFIX | KEEP_COLUMN),
     ("yank", YANK_BEFORE | KEEP_SUFFIX),
     ("yank-pop", KEEP_SUFFIX | NOT_COMMAND),
+    ("menu-select", MENU | KEEP_SUFFIX | COMPLETES),
 ]
 
 pub fn Command.name(c: Command) -> str { COMMANDS[std.arena.Ordinal.index(c)].0 }
@@ -448,9 +451,15 @@ pub fn Widgets.new() -> Widgets {
         if i >= COUNT { name.push('.') }
         name.push_str(command.name())
         w.by_name.insert(name.clone(), i.to_u32())
-        w.all.push(Entry { name: move name, widget: .Some(.Command(command)), fixed: i >= COUNT })
+        let widget: Option<Widget> = if command == .MenuSelect { .None } else { .Some(.Command(command)) }
+        w.all.push(Entry { name: move name, widget: move widget, fixed: i >= COUNT })
     }
     w
+}
+
+/// Adds a command that isn't always there, or takes it away.
+fn Widgets.show(mut w: Widgets, c: Command, on: bool) {
+    for t in [c.thingy(), c.fixed()] { w.all[t.id.to_u64()].widget = if on { .Some(.Command(c)) } else { .None } }
 }
 
 /// The name of a command as it is before anyone changes it.
