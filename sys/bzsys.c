@@ -95,6 +95,13 @@ int bzsys_signal(int tag, int action) {
     return sigaction(signo, &sa, NULL);
 }
 
+/* Cheap enough to ask after every command: no system call. */
+int bzsys_signal_take(int tag) {
+    if (tag < 0 || tag >= NSIGNALS) return 0;
+    uint32_t bit = 1u << tag;
+    return (atomic_load(&pending) & bit) != 0 && (atomic_fetch_and(&pending, ~bit) & bit) != 0;
+}
+
 uint32_t bzsys_signals_take(void) {
     if (wake_fds[0] >= 0) {
         char buf[64];
@@ -551,6 +558,21 @@ int bzsys_tty_save(int tty, uint8_t *buf, size_t len) {
         return -1;
     }
     if (tcgetattr(tty, &t) != 0) return -1;
+    memcpy(buf, &t, sizeof t);
+    return 0;
+}
+
+int bzsys_tty_make_usable(uint8_t *buf, size_t len) {
+    struct termios t;
+    if (len < sizeof t) {
+        errno = EINVAL;
+        return -1;
+    }
+    memcpy(&t, buf, sizeof t);
+    t.c_lflag |= ICANON | ECHO;
+#ifdef FLUSHO
+    t.c_lflag &= (tcflag_t)~FLUSHO;
+#endif
     memcpy(buf, &t, sizeof t);
     return 0;
 }

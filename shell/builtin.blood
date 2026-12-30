@@ -34,7 +34,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 86] = [
+priv const TABLE: [(str, Builtin, Style); 87] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -348,8 +348,9 @@ priv fn run_leave(mut sh: Shell, b: Builtin, name: [u8], args: Vec<Vec<u8>>) nee
             sh.status = 1
             return
         }
-        sh.status = count ?? sh.status
-        leave_shell(mut sh)
+        let status = count ?? sh.status
+        sh.status = 0
+        if sh.may_leave() { sh.status = status; leave_shell(mut sh) }
         return
     }
     if b == .Return {

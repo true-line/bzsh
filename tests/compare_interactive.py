@@ -6,12 +6,13 @@ usage: compare_interactive.py BZSH ZSH [NAME...]
 ZSH is a zsh 5.9 built with zle. Needs `pyte`, a terminal emulator. After each step both screens must
 show the same text with the cursor in the same place, and at the end both shells must have the same
 exit status. A step is keys to type, or a new `(rows, columns)` for the window."""
-import fcntl, os, pty, select, shutil, struct, sys, tempfile, termios, time
+import fcntl, os, pty, re, select, shutil, struct, sys, tempfile, termios, time
 from concurrent.futures import ThreadPoolExecutor
 import pyte
 
 UP, DOWN, LEFT = b"\x1b[A", b"\x1b[B", b"\x1b[D"
-C, D, L = b"\x03", b"\x04", b"\x0c"
+C, D, L, Z = b"\x03", b"\x04", b"\x0c", b"\x1a"
+WAIT = [b""] * 4
 LONG = b"echo " + b"abcdefghi " * 9
 
 # Name: (steps, .zshrc, more settings)
@@ -73,6 +74,25 @@ CASES = {
     "dumb terminal": ([b"echo a\r", UP, b"\r"], "", {"TERM": "dumb"}),
     "history file": ([b"echo new\r", UP, UP, UP, C, b"exit\r"], "HISTFILE=~/h; HISTSIZE=100; SAVEHIST=100; echo 'echo old' >~/h"),
     "login shell": ([b"logout\r"], ""),
+    "stop and fg": ([b"sleep 2\r", Z, b"jobs\r", b"fg\r", *WAIT, b"", b"echo $?\r"], ""),
+    "stop and bg": ([b"sleep 1\r", Z, b"bg\r", *WAIT, b"echo $?\r"], ""),
+    "stop a subshell": ([b"(sleep 9; echo x)\r", Z, b"jobs\r", b"kill %1\r", b"\r"], ""),
+    "stop a function": ([b"f() { sleep 9; echo no }\r", b"f\r", Z, b"jobs\r", b"echo $?\r"], ""),
+    "news about jobs": ([b"sleep 1 &\r", b"echo ab", *WAIT, b"c\r"], ""),
+    "news in a second line": ([b"sleep 1 &\r", b"echo 'ab\r", b"cd", *WAIT, b"c'\r"], ""),
+    "news at the prompt": ([b"sleep 1 &\r", b"echo ab", *WAIT, b"c\r"], "unsetopt notify"),
+    "exit with a running job": ([b"sleep 9 &\r", b"false\r", b"exit 3\r", b"echo $?\r", b"exit 4\r", b"exit 5\r"], ""),
+    "exit with a stopped job": ([b"sleep 9\r", Z, b"exit; echo no\r", b"echo $?\r", b"exit\r", b"exit\r"], ""),
+    "exit in a function": ([b"sleep 9 &\r", b"f() { exit 2; echo in }; f; echo no\r", b"echo $?\r", b"f\r", b"f\r"], ""),
+    "end of file with a job": ([b"sleep 9 &\r", D, D], ""),
+    "interrupt a pipeline": ([b"sleep 9 | cat\r", C, b"echo $? $pipestatus\r"], ""),
+    "interrupt a loop": ([b"while true; do :; done\r", C, b"echo a\r"], ""),
+    "interrupt a function": ([b"f() { sleep 9; echo no }\r", b"f\r", C, b"echo $?\r"], ""),
+    "stty": ([b"stty -echo\r", b"echo a\r", b"cat\r", b"q\r", D, b"stty echo\r"], ""),
+    "own interrupt key": ([b"stty intr ^G\r", b"abc\x07", b"sleep 9\r", b"\x07", b"echo $?\r"], ""),
+    "monitor": ([b"unsetopt monitor\r", b"sleep 9\r", C, b"echo $?\r", b"setopt monitor\r", b"sleep 9\r", Z, b"jobs\r"], "[[ -o monitor ]] && echo on"),
+    "print -z": ([b"print -z echo hi\r", b" x\r"], ""),
+    "traps": ([b"ab", C, b"sleep 1 &\r", b"ab", *WAIT, b"\r"], "trap 'echo int' INT; trap 'echo chld' CHLD"),
 }
 
 def run(shell, case, quiet):
@@ -98,7 +118,8 @@ def run(shell, case, quiet):
             stream.feed(b)
         return True
     shown = []
-    def look(): shown.append(([l.rstrip().replace(home, "HOME") for l in screen.display], (screen.cursor.y, screen.cursor.x)))
+    # Process numbers differ.
+    def look(): shown.append(([re.sub(r"(\[\d+\]) \d+", r"\1 PID", l.rstrip().replace(home, "HOME")) for l in screen.display], (screen.cursor.y, screen.cursor.x)))
     alive = read(quiet * 3)
     look()
     for step in steps:

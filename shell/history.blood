@@ -184,6 +184,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
     // A recalled event may hold more commands than one. None runs unless all make sense.
     let programs: Vec<base.ast.Program> = []
     let wrong = false
+    let depth = sh.around.len()
     loop {
         let e = parser.event(sh.names, sh.options) catch {
             syntax.SyntaxError { messages } => { sh.bad_syntax(messages); wrong = true; break },
@@ -194,11 +195,20 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
             .End if programs.len() > 0 => { break },
             .End | .More { .. } => {
                 if ended { break }
-                sh.open = if e is .More { open } { open_constructs(open) } else { [] }
+                sh.around.truncate(depth)
+                if e is .More { open } { for c in open_constructs(open) { sh.around.push(c) } }
                 let again = true
                 while again {
-                    if lines.ready is .None { show_prompt(mut sh, typed.text().len() == 0) }
-                    let line = lines.next()
+                    let line: Vec<u8> = if lines.edits {
+                        match sh.edit_line(typed.text().len() == 0) {
+                            .Line(t) => t.clone(),
+                            .End => [],
+                            .Broken => { sh.failed = true; wrong = true; break },
+                        }
+                    } else {
+                        if lines.ready is .None { show_prompt(mut sh, typed.text().len() == 0) }
+                        lines.next()
+                    }
                     if line.len() == 0 { ended = true; parser.close_input(); break }
                     // The list is out of the shell meanwhile, because the answers need the shell.
                     let list = std.mem.replace(mut sh.history, history.History.new(1, 0))
@@ -221,6 +231,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
             },
         }
     }
+    sh.around.truncate(depth)
     if lines.edits { sh.leave_editing() }
     // What was fed of a command that failed must not become part of the next.
     if wrong { parser = syntax.Parser.new([], .Lines, parser.line() + 1) }
@@ -259,6 +270,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
             sh.failed = false
         }
     }
+    if sh.leave_warned > 0 { sh.leave_warned = sh.leave_warned - 1 }
     for p in programs { if sh.options.is_on(.Exec) && !sh.stops() { sh.run(p, false) } }
     !ended
 }

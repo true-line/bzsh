@@ -76,7 +76,8 @@ pub linear struct Shell {
     priv quiet_until_command: bool,
     /// The command that just ran reported its failures itself.
     priv item_quiet: bool,
-    /// What is running around this command, outermost first, for `%_` in prompts.
+    /// What is running around this command, or open in the one being typed, outermost first, for `%_`
+    /// in prompts.
     priv around: Vec<prompt.Construct>,
 
     pub jobs: jobs.Table,
@@ -99,10 +100,14 @@ pub linear struct Shell {
     priv typed_event: i64,
     /// The line editor, from when something first asks for it, such as `bindkey` in `.zshrc`.
     priv editor: Option<zle.Editor>,
+    /// The terminal settings that commands get. (C: `shttyinfo`)
+    priv tty_mode: Option<bzsys.TtyMode>,
+    /// Above 0 after a warning about jobs, when the next try to leave succeeds. (C: `stopmsg`)
+    priv leave_warned: u32,
+    /// Collects news about jobs while a line is being edited, instead of printing it.
+    priv held_news: Option<Vec<u8>>,
     /// `.None` until lines are read from a terminal.
     priv desk: Option<Desk>,
-    /// What the command that is being typed has open, for `%_`.
-    priv open: Vec<prompt.Construct>,
     priv names: NameTable,
     priv traps: Traps,
     /// What `emulate ... -c` runs under. Functions it defines keep that.
@@ -164,7 +169,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         depth: 0,
         jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, trace: [], own_output: false, given_fds: [], functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
-        editor: .None, desk: .None, open: [],
+        editor: .None, desk: .None, tty_mode: .None, leave_warned: 0, held_news: .None,
     }
 }
 
@@ -288,6 +293,11 @@ priv fn run_list(mut sh: Shell, list: base.ast.List, last: bool) needs { bzsys.P
             skipped = run_chain(mut sh, item.chain, item.run, false)
         }
         if !until { sh.quiet = outer; sh.quiet_return = outer_return }
+        // Ctrl-C at a prompt's command that runs in the shell itself.
+        if sh.options.is_on(.Interactive) && bzsys.take_signal(.Int) && !sh.trapped((bzsys.signal_number("INT") ?? 2).to_u64()) {
+            sh.failed = true
+            sh.status = 130
+        }
         if sh.traps.count > 0 {
             run_pending_traps(mut sh)
             if !before { let _ = run_debug_trap(mut sh, .None) }
@@ -549,7 +559,8 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, ends: Ends, last: bool) 
     sh.around.truncate(depth)
     if keep { forget_fds(move io) } else { restore_fds(move io) }
     if sh.substs.len() > first_subst { end_substs(mut sh, first_subst) }
-    if sh.failed && sh.status == 0 { sh.status = 1 }
+    // Refusing to exit is not a failure of the command.
+    if sh.failed && sh.status == 0 && sh.leave_warned < 2 { sh.status = 1 }
     // Compound commands applied `errexit` to what they contain, so it is not applied again to the
     // whole. A function call passes on what its last command left here.
     match c.kind {
