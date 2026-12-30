@@ -172,12 +172,6 @@ pub linear struct Shell {
 pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let params = Params.new()
     let ifs = base.tok.metafy(base.tok.DEFAULT_IFS)
-    // Neither can be refused in an empty table.
-    let _ = try {
-        params.set_scalar("IFS", ifs.clone())?
-        params.set_scalar("WORDCHARS", std.bytes.of_str(base.tok.DEFAULT_WORDCHARS))?
-        true
-    } catch { Refused { .. } => false }
     add_specials(mut params, options)
     Shell {
         params: move params, utf8_locale: false,
@@ -222,6 +216,7 @@ priv fn add_specials(mut params: Params, o: base.Options) {
         let _ = try { params.set_scalar(std.bytes.of_str(name), std.bytes.of_str(value))?; true } catch { Refused { .. } => false }
     }
     add_numbers(mut params)
+    add_strings(mut params, o)
     for (name, value) in [("HISTSIZE", DEFAULT_HISTSIZE), ("SAVEHIST", 0i64), ("FUNCNEST", MAX_DEPTH)] {
         let attrs = Attrs { special: true, restricted: name != "FUNCNEST", base: 10 }
         let _ = try { params.declare(std.bytes.of_str(name), .Int { value }, attrs, true)?; true } catch { Refused { .. } => false }

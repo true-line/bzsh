@@ -464,7 +464,7 @@ priv fn run_trap_builtin(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { 
     let code = args[from].clone()
     let list = base.ast.List { items: [] }
     if code.len() > 0 {
-        let p = syntax.parse(code, sh.names, sh.options, 1) catch { syntax.SyntaxError { messages } => {
+        let p = sh.parse_code(code, 1) catch { syntax.SyntaxError { messages } => {
             sh.bad_syntax(messages)
             sh.failed = false
             sh.warn_from(name, "couldn't parse trap command")

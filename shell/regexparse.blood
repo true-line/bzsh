@@ -160,7 +160,7 @@ priv fn run_zregexparse(mut sh: Shell, name: [u8], flags: format.Flags, args: Ve
 }
 
 priv fn run_action(mut sh: Shell, code: [u8], word: str) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let p = syntax.parse(code, sh.names, sh.options, std.num.max(sh.line, 1).to_u64()) catch {
+    let p = sh.parse_code(code, std.num.max(sh.line, 1).to_u64()) catch {
         syntax.SyntaxError { messages } => { sh.bad_syntax(messages); sh.status = 1; return },
     }
     sh.enter_context(word)

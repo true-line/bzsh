@@ -354,7 +354,7 @@ priv fn read_function(mut sh: Shell, name: [u8], dirs: Vec<Vec<u8>>, unaliased: 
     let text = read_file(path) catch { std.os.Errno { code } => { sh.warn_errno(code, path); return .Some(Definition { dir: move dir, program: .None, style: LOAD_AS_SET }) } }
     let old = std.mem.replace(mut sh.names.no_aliases, unaliased)
     let old_name = std.mem.replace(mut sh.name, name.to_vec())
-    let program: Option<base.ast.Program> = try { .Some(syntax.parse(text, sh.names, sh.options, 1)?) } catch {
+    let program: Option<base.ast.Program> = try { .Some(sh.parse_code(text, 1)?) } catch {
         syntax.SyntaxError { messages } => { sh.bad_syntax(messages); .None },
     }
     sh.names.no_aliases = old

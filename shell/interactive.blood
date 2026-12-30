@@ -81,7 +81,7 @@ priv fn key_text(sh: Shell, c: term.Cap) -> Option<Vec<u8>> {
 priv fn names_vi(s: [u8]) -> bool { std.bytes.find(s, 0, s.len(), b"vi") < s.len() }
 
 priv fn editor_rules(sh: Shell) -> zle.Rules {
-    let bang = at_or_0(text_of(sh, "HISTCHARS"), 0)
+    let (bang, _, _) = sh.hist_chars()
     zle.Rules.new(base.tok.unmetafy(text_of(sh, "WORDCHARS")), if bang == 0 { '!' } else { bang }, sh.options, sh.utf8())
 }
 

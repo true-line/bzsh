@@ -260,7 +260,7 @@ priv fn pack_files(mut sh: Shell, command: [u8], files: [Vec<u8>], unaliased: bo
         if stat(f) is .Some(s) && s.mode & KIND == 0x8000 { text = try { .Some(read_file(f)?) } catch { std.os.Errno { .. } => .None } }
         let .Some(t) = move text else { sh.warn_from(command, joined("can't open file: ", f)); return .None }
         let old = std.mem.replace(mut sh.names.no_aliases, unaliased)
-        let parsed: Option<base.ast.Program> = try { .Some(syntax.parse(t, sh.names, sh.options, 1)?) } catch {
+        let parsed: Option<base.ast.Program> = try { .Some(sh.parse_code(t, 1)?) } catch {
             syntax.SyntaxError { messages } => { sh.bad_syntax(messages); .None },
         }
         sh.names.no_aliases = old

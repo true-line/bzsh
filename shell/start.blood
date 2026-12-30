@@ -125,7 +125,6 @@ priv fn import(mut sh: Shell, entry: [u8]) needs { bzsys.Posix, bzsys.Files, bzs
             attrs.exported = true
             sh.params.set_attrs(name, attrs)
         }
-        share_name(mut sh, name)
     } catch {
         Refused { message } => { sh.warn(message) },
     }
@@ -136,8 +135,14 @@ priv fn default_prompts(mut sh: Shell, interactive: bool) needs { bzsys.Posix, b
     let other = sh.options.emulation == .Sh || sh.options.emulation == .Ksh
     let first = if !interactive { "" } else if !other { "%m%# " } else if bzsys.user() == 0 { "# " } else { "$$ " }
     let second = if !interactive { "" } else if other { "> " } else { "%_> " }
-    for (name, value) in [("PS1", first), ("PS2", second), ("PS3", "?# "), ("PS4", if other { "+ " } else { "+%N:%i> " }), ("SPROMPT", "zsh: correct '%R' to '%r' [nyae]? ")] {
-        if sh.params.get(name) is .None { sh.assign(std.bytes.of_str(name), std.bytes.of_str(value)) }
+    for (names, value) in [
+        (["PS1", "PROMPT", "prompt"], first), (["PS2", "PROMPT2", ""], second), (["PS3", "PROMPT3", ""], "?# "),
+        (["PS4", "PROMPT4", ""], if other { "+ " } else { "+%N:%i> " }), (["SPROMPT", "", ""], "zsh: correct '%R' to '%r' [nyae]? "),
+    ] {
+        // Any of its names may come from the environment, and then all have that value.
+        let text = std.bytes.of_str(value)
+        for i in 0..3u64 { if sh.params.get(names[i]) is .Some(p) { text = p.text() } }
+        for i in 0..3u64 { if sh.params.find(names[i]) is .Some(_) { sh.assign(std.bytes.of_str(names[i]), text.clone()) } }
     }
 }
 
@@ -322,10 +327,18 @@ fn Shell.bad_syntax(mut sh: Shell, messages: Vec<syntax.Message>) needs { bzsys.
 
 /// Parses and runs a string, as `-c` and `eval` do.
 priv fn run_text(mut sh: Shell, text: [u8], last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let p = syntax.parse(text, sh.names, sh.options, 1) catch {
+    let p = sh.parse_code(text, 1) catch {
         syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return },
     }
     if sh.options.is_on(.Exec) { sh.run_owned(move p, last) }
+}
+
+/// Parses text that the shell has as a whole. `line` is that of its start.
+fn Shell.parse_code(sh: Shell, text: [u8], line: u64) -> base.ast.Program fails { syntax.SyntaxError } {
+    let p = syntax.Parser.new(text.to_vec(), .Text, line)
+    let (_, _, comment) = sh.hist_chars()
+    p.comment_char = comment
+    p.all(sh.names, sh.options)?
 }
 
 /// Runs a script. Each command runs before the next is parsed, so options it sets take effect.
@@ -334,6 +347,8 @@ priv fn run_file(mut sh: Shell, move text: Vec<u8>) -> Option<bool> needs { bzsy
     let parser = syntax.Parser.new(move text, .File, 1)
     let ran = false
     while !sh.stops() {
+        let (_, _, comment) = sh.hist_chars()
+        parser.comment_char = comment
         let e = parser.event(sh.names, sh.options) catch {
             syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return .None },
         }
@@ -351,6 +366,8 @@ priv fn run_input(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } 
     let parser = syntax.Parser.new([], .Lines, 1)
     let ended = false
     while !sh.stops() {
+        let (_, _, comment) = sh.hist_chars()
+        parser.comment_char = comment
         let e = parser.event(sh.names, sh.options) catch {
             syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return },
         }
@@ -399,7 +416,7 @@ priv fn run_eval(mut sh: Shell, args: [Vec<u8>]) needs { bzsys.Posix, bzsys.File
     if renames { sh.name = b"(eval)".to_vec() }
     let line = sh.line
     let keeps_line = sh.keeps_line
-    let p = syntax.parse(text, sh.names, sh.options, 1) catch {
+    let p = sh.parse_code(text, 1) catch {
         syntax.SyntaxError { messages } => {
             sh.bad_syntax(messages)
             // A syntax error in `eval` is its status, not the end of the caller.

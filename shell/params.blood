@@ -46,6 +46,8 @@ pub struct Attrs {
     pub live: bool = false,
     /// It was declared without a value, with `typesettounset`: it is unset but keeps its type.
     pub declared: bool = false,
+    /// Parameters with other names have the same value: see `SHARED`.
+    pub shared: bool = false,
     /// Made by `private`: functions called from its own don't see it.
     pub private: bool = false,
     pub pad: Pad = .None,
@@ -163,7 +165,8 @@ fn Params.open_scope(mut p: Params) { p.locals.push([]) }
 fn Params.close_scope(mut p: Params) -> bool {
     let names = p.locals.pop() ?? []
     let locale = false
-    for name in move names {
+    // The last one first, or `local PS1=a PROMPT=b` would leave `a` behind, as it does in C.
+    while names.try_pop() is .Some(name) {
         if names_locale(name) { locale = true }
         if p.table.remove(name) is .Some(old) {
             let Param { hidden, .. } = move old
@@ -190,6 +193,7 @@ pub fn Params.follow(mut p: Params, name: [u8]) { p.follow_value(name, false) }
 fn Params.follow_value(mut p: Params, name: [u8], given: bool) {
     let .Some(i) = p.table.index_of_slice_opt(name) else { return }
     let all: [Param] = p.table.values_view()
+    if all[i].attrs.shared { p.share(name, all[i].data.clone()); return }
     let .Some(other) = all[i].tied else { return }
     let .Some(j) = p.table.index_of_slice_opt(other) else { return }
     let is_set = all[i].is_set
@@ -209,6 +213,27 @@ fn Params.follow_value(mut p: Params, name: [u8], given: bool) {
     }
     q[j].is_set = is_set
     q[j].data = if to_array { .Array { items: move items } } else { .Scalar { text: join_tied(items, join) } }
+}
+
+/// Parameters that are one variable in C.
+priv const SHARED: [[str; 3]; 7] = [
+    ["PS1", "PROMPT", "prompt"], ["PS2", "PROMPT2", ""], ["PS3", "PROMPT3", ""], ["PS4", "PROMPT4", ""],
+    ["RPS1", "RPROMPT", ""], ["RPS2", "RPROMPT2", ""], ["histchars", "HISTCHARS", ""],
+]
+
+/// Gives the other names of a parameter its value. Whether they are set stays.
+priv fn Params.share(mut p: Params, name: [u8], data: Data) {
+    for group in SHARED {
+        let here = false
+        for n in group { if name == std.bytes.of_str(n) { here = true } }
+        if !here { continue }
+        for n in group {
+            if name == std.bytes.of_str(n) { continue }
+            let .Some(i) = p.table.index_of_slice_opt(std.bytes.of_str(n)) else { continue }
+            let q = p.table.values_view_mut()
+            if q[i].attrs.shared { q[i].data = data.clone() }
+        }
+    }
 }
 
 priv fn join_tied(items: Vec<Vec<u8>>, join: u8) -> Vec<u8> {
@@ -476,7 +501,7 @@ pub fn Params.set_scalar(mut p: Params, name: [u8], move text: Vec<u8>) fails { 
     if q[i].attrs.pad != .None && q[i].attrs.width == 0 { q[i].attrs.width = text.len().to_u32() }
     q[i].data = .Scalar { text: move text }
     q[i].is_set = true
-    if q[i].tied is .Some(_) { p.follow_value(name, true) }
+    if q[i].tied is .Some(_) || q[i].attrs.shared { p.follow_value(name, true) }
 }
 
 pub fn Params.set_int(mut p: Params, name: [u8], value: i64) fails { Refused } {
@@ -513,7 +538,7 @@ pub fn Params.set_number(mut p: Params, name: [u8], n: math.Number, radix: i32, 
         .Float { .. } => .Float,
         _ => .Other,
     }
-    if q[i].tied is .Some(_) { p.follow(name) }
+    if q[i].tied is .Some(_) || q[i].attrs.shared { p.follow(name) }
     kind
 }
 
@@ -700,7 +725,7 @@ pub fn Params.set_array(mut p: Params, name: [u8], move items: Vec<Vec<u8>>) fai
         q[i].data = .Array { items: move items }
     }
     q[i].is_set = true
-    if q[i].tied is .Some(_) { p.follow(name) }
+    if q[i].tied is .Some(_) || q[i].attrs.shared { p.follow(name) }
 }
 
 /// Removes a value. A local stays behind as unset, so the outer one does not show through.
@@ -734,7 +759,10 @@ pub fn Params.unset(mut p: Params, name: [u8]) fails { Refused } {
         let q = p.table.values_view_mut()
         q[i].is_set = false
         q[i].attrs.declared = false
-        if !q[i].attrs.live && !(q[i].attrs.special && q[i].data is .Int { .. }) { q[i].data = .Scalar { text: [] } }
+        if !q[i].attrs.live && !(q[i].attrs.special && q[i].data is .Int { .. }) {
+            q[i].data = .Scalar { text: if q[i].attrs.special && (name == b"histchars" || name == b"HISTCHARS") { b"!^#".to_vec() } else { [] } }
+        }
+        if q[i].attrs.shared { p.follow(name) }
         return
     }
     let _ = p.table.remove(name.to_vec())
