@@ -1,0 +1,52 @@
+namespace bzsys
+
+priv fn c(s: str) -> Vec<u8> {
+    let v = std.bytes.of_str(s)
+    v.push(0)
+    v
+}
+
+priv fn names(at: At, path: str) -> Vec<str> needs { Files } fails { std.os.Errno, std.Malformed } {
+    let d = Dir.open(at, c(path))?
+    defer d.close()
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let out: Vec<str> = []
+    while true {
+        let used = d.read(mut buf)?
+        if used == 0 { break }
+        let all = Entries.new()
+        while all.next(buf, used) is .Some(e) {
+            out.push("${std.text.from_utf8_slice(buf[e.from..e.to])?} ${e.kind}")
+        }
+    }
+    out.sort()
+    out
+}
+
+test "directories and status" {
+    provide { std.sys.Host, Files } {
+        let t = std.r#test.TempDir.with_prefix("bzfiles")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("sub/é"))?
+        std.sys.write_text(t.join("a file"), "hello")?
+        assert names(At.here(), t.path())? == ["a file Kind.Regular", "sub Kind.Dir"]
+        let at = At.here().enter(c(t.path()))?
+        assert names(at, "sub")? == ["é Kind.Dir"]
+        let s = status(at, c("a file"), false)?
+        assert s.size == 5 && s.kind() == .Regular && s.uid == own_user()
+        assert (now() - s.mtime) < 100
+        assert status(at, c("sub/."), true)?.kind() == .Dir
+        assert (try status(at, c("none"), false)).is_err()
+        assert (try Dir.open(at, c("a file"))).is_err()
+        at.leave()
+    }
+}
+
+test "users and order" {
+    provide { Files } {
+        assert user_id(c("root")) == .Some(0)
+        assert group_id(c("no such group")) == .None
+        assert collates_bytes()
+        assert collate(c("a"), c("b")) == .Less && collate(c("a"), c("a")) == .Equal
+    }
+}

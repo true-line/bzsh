@@ -1,0 +1,158 @@
+// Directories, file status, users and sorting order.
+namespace bzsys
+
+/// The raw operations; `files.c` has the C side. Paths end in NUL.
+pub extern service Files {
+    fn dir_open(at: i32, @ptr path: [u8]) -> i64 fails { std.os.Errno } = "bzsys_dir_open";
+    fn dir_read(dir: i64, mut buf: [u8]) -> i64 fails { std.os.Errno } = "bzsys_dir_read";
+    fn dir_close(dir: i64) -> i32 = "bzsys_dir_close";
+    fn dir_enter(at: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_dir_enter";
+    fn dir_leave(fd: i32) -> i32 = "close";
+    fn stat(at: i32, @ptr path: [u8], follow: i32, mut out: Status) -> i32 fails { std.os.Errno } = "bzsys_stat";
+    fn now() -> i64 = "bzsys_now";
+    fn id_of(@ptr name: [u8], group: i32) -> i64 = "bzsys_id_of";
+    fn own_id(group: i32) -> i64 = "bzsys_own_id";
+    fn collate(@ptr a: [u8], @ptr b: [u8]) -> i32 = "bzsys_collate";
+    fn collates_bytes() -> i32 = "bzsys_collates_bytes";
+    fn use_locale() -> i32 = "bzsys_use_locale";
+}
+
+/// Where relative paths start: the current directory, or one from `enter`.
+@derive(Copy, Eq, Show)
+pub struct At { priv fd: i32 = -1 }
+
+pub fn At.here() -> At { At {} }
+
+/// Opens a directory to start paths from. The caller must `leave` it.
+pub fn At.enter(at: At, path: [u8]) -> At needs { Files } fails { std.os.Errno } {
+    At { fd: Files.dir_enter(at.fd, path)? }
+}
+
+pub fn At.leave(at: At) needs { Files } {
+    if at.fd >= 0 { let _ = Files.dir_leave(at.fd) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Regular,
+    Dir,
+    Link,
+    Fifo,
+    Socket,
+    Char,
+    Block,
+    Unknown,
+}
+
+/// A file's status. Times are seconds since 1970, with nanoseconds apart.
+@repr(C)
+@derive(Eq, Show)
+pub struct Status {
+    pub dev: i64 = 0
+    pub ino: i64 = 0
+    pub mode: i64 = 0
+    pub links: i64 = 0
+    pub uid: i64 = 0
+    pub gid: i64 = 0
+    pub size: i64 = 0
+    pub atime: i64 = 0
+    pub atime_ns: i64 = 0
+    pub mtime: i64 = 0
+    pub mtime_ns: i64 = 0
+    pub ctime: i64 = 0
+    pub ctime_ns: i64 = 0
+}
+
+/// The file type bits have the same values on macOS and Linux.
+pub fn Status.kind(s: Status) -> Kind {
+    match s.mode & 0xf000 {
+        0x8000 => .Regular,
+        0x4000 => .Dir,
+        0xa000 => .Link,
+        0x1000 => .Fifo,
+        0xc000 => .Socket,
+        0x2000 => .Char,
+        0x6000 => .Block,
+        _ => .Unknown,
+    }
+}
+
+/// The lower twelve bits of the mode: set-id, sticky and the permissions.
+pub fn Status.perms(s: Status) -> i64 { s.mode & 0xfff }
+
+/// `path` ends in NUL. With `follow`, a link gives what it points to.
+pub fn status(at: At, path: [u8], follow: bool) -> Status needs { Files } fails { std.os.Errno } {
+    let out = Status {}
+    let _ = Files.stat(at.fd, path, if follow { 1 } else { 0 }, mut out)?
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct Dir { priv handle: i64 }
+
+/// The caller must `close` it. `path` ends in NUL.
+pub fn Dir.open(at: At, path: [u8]) -> Dir needs { Files } fails { std.os.Errno } {
+    Dir { handle: Files.dir_open(at.fd, path)? }
+}
+
+pub fn Dir.close(d: Dir) needs { Files } { let _ = Files.dir_close(d.handle) }
+
+/// Fills `buf` with some entries and returns how much of it they take, or 0 at the end. Go through
+/// them with `Entries`. `.` and `..` are left out. `buf` needs room for the longest name, so give it
+/// a few KB at least.
+pub fn Dir.read(d: Dir, mut buf: [u8]) -> u64 needs { Files } fails { std.os.Errno } {
+    Files.dir_read(d.handle, mut buf)?.to_u64()
+}
+
+/// Goes through what `Dir.read` gave.
+@derive(Copy)
+pub struct Entries { priv at: u64 = 0 }
+
+/// The kind may be `Unknown`, as not every file system says.
+@derive(Copy)
+pub struct Entry { pub kind: Kind, pub from: u64, pub to: u64 }
+
+pub fn Entries.new() -> Entries { Entries {} }
+
+/// The next entry; its name is `buf[from..to]`.
+pub fn Entries.next(mut e: Entries, buf: [u8], used: u64) -> Option<Entry> {
+    if e.at >= used { return .None }
+    let from = e.at + 1
+    let to = std.bytes.find_byte(buf, from, used, 0)
+    let kind: Kind = match buf[e.at] {
+        'f' => .Regular,
+        'd' => .Dir,
+        'l' => .Link,
+        'p' => .Fifo,
+        's' => .Socket,
+        'c' => .Char,
+        'b' => .Block,
+        _ => .Unknown,
+    }
+    e.at = to + 1
+    .Some(Entry { kind, from, to })
+}
+
+/// Seconds since 1970.
+pub fn now() -> i64 needs { Files } { Files.now() }
+
+/// `name` ends in NUL.
+pub fn user_id(name: [u8]) -> Option<i64> needs { Files } { found(Files.id_of(name, 0)) }
+
+pub fn group_id(name: [u8]) -> Option<i64> needs { Files } { found(Files.id_of(name, 1)) }
+
+priv fn found(id: i64) -> Option<i64> { if id < 0 { .None } else { .Some(id) } }
+
+/// The effective user of this process.
+pub fn own_user() -> i64 needs { Files } { Files.own_id(0) }
+
+pub fn own_group() -> i64 needs { Files } { Files.own_id(1) }
+
+/// Compares two strings in the locale's order. Both end in NUL.
+pub fn collate(a: [u8], b: [u8]) -> std.Ordering needs { Files } { Files.collate(a, b).cmp(0) }
+
+/// Whether that order is just the order of the bytes.
+pub fn collates_bytes() -> bool needs { Files } { Files.collates_bytes() == 1 }
+
+/// Takes the locale from the environment. Until then the order is that of the bytes.
+pub fn use_locale() needs { Files } { let _ = Files.use_locale() }
