@@ -435,6 +435,13 @@ priv fn run_leave(mut sh: Shell, b: Builtin, name: [u8], args: Vec<Vec<u8>>) nee
 
 /// Writes real bytes for a builtin, and sets `$?`.
 priv fn say(mut sh: Shell, name: [u8], fd: i32, text: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if fd == 1 && sh.capture is .Some(_) {
+        let all = std.mem.replace(mut sh.capture, .None) ?? []
+        all.push_bytes(text)
+        sh.capture = .Some(move all)
+        sh.status = 0
+        return
+    }
     sh.status = try { bzsys.write_all(fd, text)?; 0 } catch { std.os.Errno { code } => {
         let m = joined("write error: ", error_text(code))
         // `print >&-` says nothing, and with it closed before that is no failure.

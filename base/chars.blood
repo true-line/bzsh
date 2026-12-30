@@ -77,8 +77,8 @@ pub fn push_meta(mut out: Vec<u8>, c: u8) {
 
 /// Real bytes to the shell's own form.
 pub fn metafy(raw: [u8]) -> Vec<u8> {
-    let plain: u64 = 0
-    while plain < raw.len() && !is_meta(raw[plain]) { plain += 1 }
+    // Text is nearly always ASCII, which can be skipped many bytes at a time.
+    let plain = std.bytes.find_byte(raw, 0, std.bytes.find_non_ascii(raw, 0, raw.len()), 0)
     if plain == raw.len() { return raw.to_vec() }
     let out = Vec.with_capacity<u8>(raw.len() + 8)
     out.push_bytes(raw[..plain])

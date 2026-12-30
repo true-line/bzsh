@@ -192,6 +192,11 @@ pub fn spawn_raw(path: [u8], argv: [u8], env: [u8], group: Group, foreground: Op
     Posix.spawn(path, argv, env, 0, [], group.raw(), foreground ?? -1)?
 }
 
+/// `spawn_raw` in this process's group, with `out` as the program's standard output.
+pub fn spawn_output(path: [u8], argv: [u8], env: [u8], out: i32) -> i32 needs { Posix } fails { std.os.Errno } {
+    Posix.spawn(path, argv, env, 0, [out, 1], -1, -1)?
+}
+
 pub fn pid() -> i32 needs { Posix } { Posix.getpid() }
 
 /// Signal numbers here are the platform's own, as `$?` and `kill -l` need them.
