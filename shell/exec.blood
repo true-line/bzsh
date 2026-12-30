@@ -198,10 +198,8 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
     }
 }
 
-/// Where Homebrew puts completions, as in its own build of zsh, and where macOS keeps the functions of
-/// its zsh, which has the version we port. `brew shellenv` adds the first one only for a shell that is
-/// called `zsh`.
-priv const FUNCTION_DIRS: str = "/opt/homebrew/share/zsh/site-functions:/usr/local/share/zsh/site-functions:/usr/share/zsh/site-functions"
+/// Where macOS looks for functions besides the folder that comes with its zsh, which has the version we port.
+priv const FUNCTION_DIRS: str = "/usr/local/share/zsh/site-functions:/usr/share/zsh/site-functions"
 
 /// Parameters that are there from the start. The rest come with what they control.
 priv fn add_specials(mut params: Params, o: base.Options) {
@@ -447,6 +445,7 @@ fn Shell.fork_failed(mut sh: Shell, code: i32) needs { bzsys.Posix, bzsys.Files,
 /// Ends a forked shell. `is_list` says that it ran a list of commands, so that an `EXIT` trap counts.
 fn Shell.leave_child(mut sh: Shell, is_list: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if is_list || sh.exiting { sh.run_exit_trap() }
+    sh.give_back_screen()
     bzsys.exit_now(if sh.failed && sh.status == 0 { 1 } else { sh.status })
 }
 
@@ -1264,8 +1263,8 @@ priv fn is_identity(name: [u8]) -> bool {
 priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, last: bool, how: How, trace_to: i32)
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let name = argv[0]
-    // Traps need this shell afterwards.
-    let ends = last && (how.exec || !sh.has_traps())
+    // Traps need this shell afterwards, and so does the screen of zsh/curses.
+    let ends = last && (how.exec || (!sh.has_traps() && !sh.has_screen()))
     if sh.traces() {
         sh.trace_start()
         for i in 0..argv.len() { if i > 0 { sh.trace_text(b" ") }; sh.trace_quoted(argv[i]) }
@@ -1293,6 +1292,7 @@ priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, la
             if i == 0 && how.shown is .Some(other) { args.push_bytes(c_string(other)?) } else { args.push_bytes(c_string(argv[i])?) }
         }
         // The new program takes this shell's place.
+        if ends { sh.give_back_screen() }
         if ends && sh.subshell == sh.specials.tail { set_number(mut sh, "SHLVL", (sh.number_of("SHLVL") ?? 1) - 1) }
         let own_path = own.index_of_slice_opt(b"PATH") is .Some(_)
         let env: Vec<u8> = if how.clear_env { Vec.new<u8>() } else { environment(sh, own) }

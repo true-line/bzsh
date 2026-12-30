@@ -18,6 +18,10 @@ priv struct Curses {
     /// The terminal's settings before `zcurses init`, and those since.
     before: Option<bzsys.TtyMode> = .None,
     during: Option<bzsys.TtyMode> = .None,
+    /// The process that took over the screen. Its subshells must leave the screen alone when they end.
+    owner: i32 = 0,
+    /// `zcurses end` gave the screen back. Showing something takes it again.
+    ended: bool = false,
     /// Whether the mouse is on, and with it reports of its motion.
     mouse: bool = false,
     motion: bool = false,
@@ -115,7 +119,11 @@ priv fn whole_int(text: [u8]) -> Option<i32> { if int_prefix(text).1 == text.len
 
 /// C: `zccmd_init`
 priv fn start_screen(mut sh: Shell, name: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    if sh.modules.curses.panes.len() > 0 { set_screen_mode(sh, sh.modules.curses.during); return true }
+    if sh.modules.curses.panes.len() > 0 {
+        sh.modules.curses.ended = false
+        set_screen_mode(sh, sh.modules.curses.during)
+        return true
+    }
     let before = screen_mode(sh)
     for v in CURSES_ENV {
         let value: Option<Vec<u8>> = .None
@@ -132,6 +140,7 @@ priv fn start_screen(mut sh: Shell, name: [u8]) -> bool needs { bzsys.Posix, bzs
         pairs: if colors { [b"default/default".to_vec()] } else { [] },
         before: move before,
         during: screen_mode(sh),
+        owner: bzsys.pid(),
     }
     true
 }
@@ -150,7 +159,17 @@ priv fn leave_screen(mut sh: Shell) needs { bzsys.Posix, bzsys.Files } {
     if sh.modules.curses.panes.len() == 0 { return }
     let _ = in_pane(sh, 0, .End)
     set_screen_mode(sh, sh.modules.curses.before)
+    sh.modules.curses.ended = true
 }
+
+/// Whether this shell has to give the screen back.
+fn Shell.has_screen(sh: Shell) -> bool needs { bzsys.Posix, bzsys.Files } {
+    sh.modules.curses.panes.len() > 0 && sh.modules.curses.owner == bzsys.pid() && !(sh.modules.curses.ended && bzsys.curses_ended())
+}
+
+/// Gives it back before this shell ends or another program takes its place. zsh leaves the terminal as
+/// it is, without echo.
+fn Shell.give_back_screen(mut sh: Shell) needs { bzsys.Posix, bzsys.Files } { if sh.has_screen() { leave_screen(mut sh) } }
 
 /// C: `zccmd_resize`
 priv fn resize_screen(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
@@ -169,7 +188,8 @@ priv fn resize_screen(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) -> bool nee
 }
 
 /// Forgets all windows. The library keeps the one for the whole screen. (C: `cleanup_`)
-fn Shell.end_curses(mut sh: Shell) needs { bzsys.Files } {
+fn Shell.end_curses(mut sh: Shell) needs { bzsys.Posix, bzsys.Files } {
+    sh.give_back_screen()
     // Those inside others are newer than these.
     for k in 1..sh.modules.curses.panes.len() { let _ = in_pane(sh, sh.modules.curses.panes.len() - k, .Delete) }
     sh.modules.curses = Curses {}

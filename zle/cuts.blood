@@ -211,13 +211,13 @@ priv fn delete_to_char(mut e: Editor, zap: bool, ask: (mut Editor, Ask) -> Answe
         kill_right(mut e, size, .Back)
         return true
     }
-    // The one under the cursor doesn't count.
-    if at > 0 { at = prev(e, at) }
-    for i in 0..-n {
+    // zsh never finds the first one of the line this way.
+    for _ in 0..-n {
+        // The one under the cursor doesn't count, nor one that was found before.
         if at <= 0 { return false }
+        at = prev(e, at)
         while at > 0 && char(e, at) != c { at = prev(e, at) }
         if char(e, at) != c { return false }
-        if i + 1 < -n { at = prev(e, at) }
     }
     if n == 0 { return false }
     let size = e.cursor - at - (if zap { 1 } else { 0 })

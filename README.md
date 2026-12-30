@@ -44,6 +44,13 @@ Don't update it with `brew reinstall`, which removes both paths while it builds.
 
 Before you uninstall it, switch back with `chsh -s /bin/zsh`.
 
+bzsh finds Homebrew's completions without any setup, after those of macOS. To prefer Homebrew's where
+both have one, put this in `~/.zshrc` before `compinit`:
+
+```sh
+fpath=(/opt/homebrew/share/zsh/site-functions $fpath)
+```
+
 ## Build and test
 
 Needs the Blood version pinned in `workspace.blood`, and on macOS the Xcode Command Line Tools.

@@ -53,6 +53,7 @@ static struct {
     int (*cbreak)(void);
     int (*noecho)(void);
     int (*endwin)(void);
+    bool (*isendwin)(void);
     void *(*newwin)(int, int, int, int);
     void *(*subwin)(void *, int, int, int, int);
     int (*delwin)(void *);
@@ -116,7 +117,7 @@ int bzsys_curses_open(void) {
         if (!lib) continue;
 #define GET(name) *(void **)&nc.name = symbol(lib, #name, &ok)
         GET(setupterm); GET(initscr); GET(start_color); GET(use_default_colors); GET(cbreak); GET(noecho);
-        GET(endwin); GET(newwin); GET(subwin); GET(delwin); GET(touchwin); GET(wnoutrefresh); GET(doupdate);
+        GET(endwin); GET(isendwin); GET(newwin); GET(subwin); GET(delwin); GET(touchwin); GET(wnoutrefresh); GET(doupdate);
         GET(wrefresh); GET(wmove); GET(werase); GET(wclear); GET(wclrtoeol); GET(wclrtobot); GET(wborder);
         GET(wcolor_set); GET(wattron); GET(wattroff); GET(wbkgd); GET(scrollok); GET(wscrl); GET(keypad);
         GET(mousemask); GET(mouseinterval); GET(getmouse); GET(wtimeout); GET(resize_term); GET(init_pair);
@@ -158,7 +159,7 @@ int64_t bzsys_curses_start(int64_t *has_colors, size_t n) {
 enum {
     NEW, SUB, DELETE, TOUCH, STAGE, UPDATE, REFRESH, MOVE, ERASE, CLEAR, TO_EOL, TO_BOTTOM, BORDER, END,
     COLOR, ATTR_ON, ATTR_OFF, BACKGROUND, SCROLL_OK, SCROLL, KEYPAD, MOUSE, MOUSE_DELAY, TIMEOUT, RESIZE, PAIR,
-    COLORS_NOW, PAIRS_NOW
+    COLORS_NOW, PAIRS_NOW, ENDED
 };
 
 #if NCURSES_MOUSE_VERSION > 1
@@ -208,6 +209,7 @@ int64_t bzsys_curses_do(int task, int64_t window, int a, int b, int c, int d) {
     case PAIR: return a >= SHRT_MAX || a >= *nc.pairs || b != (short)b || c != (short)c ? -1 : nc.init_pair((short)a, (short)b, (short)c);
     case COLORS_NOW: return *nc.colors;
     case PAIRS_NOW: return *nc.pairs;
+    case ENDED: return nc.isendwin() ? 1 : 0;
     }
     return -1;
 }

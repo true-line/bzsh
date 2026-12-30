@@ -9,7 +9,7 @@ pub fn has_curses() -> bool needs { Files } { Files.curses_open() != 0 }
 pub enum CursesTask {
     New, Sub, Delete, Touch, Stage, Update, Refresh, Move, Erase, Clear, ToEol, ToBottom, Border, End,
     Color, AttrOn, AttrOff, Background, ScrollOk, Scroll, Keypad, Mouse, MouseDelay, Timeout, Resize, Pair,
-    Colors, Pairs,
+    Colors, Pairs, Ended,
 }
 
 /// A window of the library. It is good until `.Delete`.
@@ -43,6 +43,9 @@ pub fn curses_window(parent: CursesWindow, lines: i32, columns: i32, y: i32, x: 
 pub fn curses_do(task: CursesTask, w: CursesWindow, a: i32 = 0, b: i32 = 0, c: i32 = 0) -> i64 needs { Files } {
     Files.curses_do(std.arena.Ordinal.index(task).to_i32(), w.at, a, b, c, 0)
 }
+
+/// Whether the screen was given back and nothing was shown since. It may also say so before anything was.
+pub fn curses_ended() -> bool needs { Files } { curses_do(.Ended, NO_WINDOW) > 0 }
 
 /// Writes at the cursor. With `one` only the first character.
 pub fn curses_add(w: CursesWindow, text: [u8], one: bool) -> bool needs { Files } { Files.curses_add(w.at, text, if one { 1 } else { 0 }) >= 0 }

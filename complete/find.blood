@@ -12,6 +12,9 @@ pub struct Found {
     pub line: Line
     /// The word before braces were taken out of it. `origword`
     pub typed: Vec<u8>
+    /// The word starts with `~` or `$`, and has quotes before its first `/`. Without them it could mean
+    /// something else.
+    pub needs_quotes: bool
 }
 
 /// Whether the cursor is in the name of a parameter. `parambeg` in C, which has other rules than
@@ -100,6 +103,7 @@ pub fn find_word<N: syntax.Names>(line: Line, before: [u8], prefix_only: bool, n
     plain_quotes(mut c.text, c.at, e)
     find_quotes(mut w, mut c.text)
     if byte_at(c.text, 0) == base.tok.EQUALS && !e.options.is_on(.Equals) { c.text[0] = '=' }
+    let needs_quotes = is_start_quoted(c.text)
     c.remove_quotes(e)
     let typed = c.text.clone()
     w.text = move c.text
@@ -113,7 +117,18 @@ pub fn find_word<N: syntax.Names>(line: Line, before: [u8], prefix_only: bool, n
     w.from = c.from - gone
     w.to = c.to - gone
     let l = Line { text: c.line.text[gone..].to_vec(), cursor: std.num.max(c.line.cursor, gone) - gone }
-    .Some(Found { word: move w, line: move l, typed })
+    .Some(Found { word: move w, line: move l, typed, needs_quotes })
+}
+
+priv fn is_start_quoted(word: [u8]) -> bool {
+    let (first, next) = (byte_at(word, 0), byte_at(word, 1))
+    // `$'...'` is only a string.
+    if first != base.tok.TILDE && (first != base.tok.STRING || next == base.tok.SNULL) { return false }
+    for c in word {
+        if c == '/' { return false }
+        if base.tok.is_null(c) { return true }
+    }
+    false
 }
 
 /// Counts quotes up to the cursor. zsh does this without the lexer, too.

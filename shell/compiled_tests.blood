@@ -17,6 +17,12 @@ test "whose compiled files count" {
     assert is_trusted_owner(502, 0, 502)
     assert !is_trusted_owner(503, 501, 502)
     assert !is_trusted_owner(503, 0, 0)
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let fd = bzsys.open(b"/bin/sh", .Read)?
+        assert is_from(fd, 501)
+        close_quietly(fd)
+        assert !is_from(fd, 501)
+    }
 }
 
 // zsh changes what the link in the tree points to.
