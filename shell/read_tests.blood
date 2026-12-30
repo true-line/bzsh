@@ -1,5 +1,11 @@
 namespace shell
 
+test "every builtin is found by name" {
+    for i in 0..TABLE.len() { assert find_builtin(std.bytes.of_str(TABLE[i].0)) == .Some(i) }
+    assert find_builtin(b"") is .None
+    assert find_builtin(b"trues") is .None
+}
+
 /// The first `n` bytes of a file, read plainly.
 priv fn front(path: [u8], n: u64) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
     let fd = bzsys.private_open(path, .Read)?
