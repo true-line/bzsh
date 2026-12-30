@@ -41,7 +41,6 @@ priv fn start_behind(mut sh: Shell, p: base.ast.Pipeline, how: Behind, timed: bo
                     if next is .Some(x) { close_quietly(x.r) }
                     for fd in how.spare { close_quietly(fd) }
                     if !monitor { leave_keyboard(mut sh) }
-                    sh.loops = 0
                     let c = p.commands[i]
                     run_command(mut sh, c, Ends { input, output }, true)
                     sh.leave_child(holds_lists(c) || c.kind is .Subshell { .. })

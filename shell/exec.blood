@@ -123,6 +123,8 @@ pub linear struct Shell {
     priv coproc: Option<Coproc>,
     /// Inside `[[ ]]`, where process substitution has no command to belong to.
     priv in_cond: bool,
+    /// Ctrl-C broke off the command that runs.
+    priv broken: bool,
     /// The line of `set -x` output that is being put together.
     priv trace: Vec<u8>,
     /// What a builtin writes to standard output goes here instead, for `$(...)`.
@@ -181,7 +183,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         quiet: false, quiet_until_command: false, item_quiet: false, around: [],
         started_us: bzsys.clock_us(), timing: false, front_text: .None, child_due: false, front: Front {},
         depth: 0,
-        jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, trace: [], own_output: false, capture: .None, given_fds: [], functions: Map.new(), moving: .None, bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
+        jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, broken: false, trace: [], own_output: false, capture: .None, given_fds: [], functions: Map.new(), moving: .None, bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, contents: [], commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
         assist: Assist {},
         editor: .None, desk: .None, tty_mode: .None, leave_warned: 0, editing: false, held_news: .None,
@@ -342,16 +344,18 @@ priv fn run_list(mut sh: Shell, list: base.ast.List, last: bool) needs { bzsys.P
         }
         if !until { sh.quiet = outer; sh.quiet_return = outer_return }
         // Ctrl-C at a prompt's command that runs in the shell itself.
-        if sh.options.is_on(.Interactive) && bzsys.take_signal(.Int) && !sh.trapped((bzsys.signal_number("INT") ?? 2).to_u64()) {
+        let broken = std.mem.replace(mut sh.broken, false)
+        if broken || (sh.options.is_on(.Interactive) && bzsys.take_signal(.Int) && !sh.trapped((bzsys.signal_number("INT") ?? 2).to_u64())) {
             sh.failed = true
-            sh.status = 130
+            sh.status = broken_status(item.chain)
+            if sh.pipe_status.len() == 1 && !needs_no_job(item.chain.first) { sh.pipe_status = [sh.status] }
         }
         sh.note_hangup()
         if sh.traps.count > 0 {
             run_pending_traps(mut sh)
-            if !before { let _ = run_debug_trap(mut sh, .None) }
+            if !before && !sh.exiting { let _ = run_debug_trap(mut sh, .None) }
             let zerr = signal_places()
-            if !sh.item_quiet && !skipped && !sh.traps.zerr_done && sh.status != 0 && !sh.quiet && !sh.failed && sh.trapped(zerr) {
+            if !sh.item_quiet && !skipped && !sh.traps.zerr_done && sh.status != 0 && !sh.quiet && !sh.failed && !sh.exiting && sh.trapped(zerr) {
                 sh.do_trap(zerr)
                 sh.traps.zerr_done = true
             }
@@ -497,7 +501,7 @@ priv fn run_pipeline(mut sh: Shell, p: base.ast.Pipeline, last: bool) needs { bz
             note_label(mut sh)
             run_command(mut sh, p.commands[0], .{}, last && !p.negate)
         }
-        sh.pipe_status = [sh.status]
+        if !needs_no_job(p) { sh.pipe_status = [sh.status] }
     } else if sh.need_job() is .Some(job) {
         sh.jobs.with_job(job) { mut j => j.timed = timed }
         sh.pipe_status = []
@@ -650,7 +654,6 @@ priv fn run_subshell(mut sh: Shell, body: base.ast.List, last: bool) needs { bzs
     let side = sh.fork_into(place.group, place.tty, false) catch { std.os.Errno { code } => { sh.fork_failed(code); return } }
     match side {
         .Child => {
-            sh.loops = 0
             // zsh runs it without a fork, so its jobs are marked as current and previous.
             if last { sh.jobs.in_subshell = false }
             if in_tail { sh.specials.tail = sh.subshell }
@@ -737,7 +740,7 @@ priv fn leaves_loop(mut sh: Shell) -> bool {
         if sh.breaks > 0 || !sh.continuing { return true }
         sh.continuing = false
     }
-    if sh.failed { sh.status = 1 }
+    if sh.failed && sh.status == 0 { sh.status = 1 }
     sh.failed || sh.returning || sh.exiting
 }
 
@@ -1226,6 +1229,8 @@ priv fn is_identity(name: [u8]) -> bool {
 priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, last: bool, how: How, trace_to: i32)
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let name = argv[0]
+    // Traps need this shell afterwards.
+    let ends = last && (how.exec || !sh.has_traps())
     if sh.traces() {
         sh.trace_start()
         for i in 0..argv.len() { if i > 0 { sh.trace_text(b" ") }; sh.trace_quoted(argv[i]) }
@@ -1235,13 +1240,14 @@ priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, la
     if sh.options.is_on(.Restricted) && (how.usual_path || std.bytes.find_byte(name, 0, name.len(), '/') < name.len()) {
         sh.warn(joined(name, ": restricted"))
         sh.status = 1
-        if last { sh.exiting = true }
+        if ends { sh.exiting = true }
         return
     }
     let first: Option<Vec<u8>> = own.get_cloned(b"ARGV0".to_vec())
     if first is .None && sh.params.get("ARGV0") is .Some(p) && p.attrs.exported { first = .Some(p.text()) }
     // What the last directory that has the file said, if none of them could run it.
     let problem: Option<i32> = .None
+    let told = false
     try {
         let args: Vec<u8> = []
         for i in 0..argv.len() {
@@ -1250,7 +1256,7 @@ priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, la
             if i == 0 && how.shown is .Some(other) { args.push_bytes(c_string(other)?) } else { args.push_bytes(c_string(argv[i])?) }
         }
         // The new program takes this shell's place.
-        if last && sh.subshell == sh.specials.tail && (how.exec || !sh.trapped(EXIT)) { set_number(mut sh, "SHLVL", (sh.number_of("SHLVL") ?? 1) - 1) }
+        if ends && sh.subshell == sh.specials.tail { set_number(mut sh, "SHLVL", (sh.number_of("SHLVL") ?? 1) - 1) }
         let own_path = own.index_of_slice_opt(b"PATH") is .Some(_)
         let env: Vec<u8> = if how.clear_env { Vec.new<u8>() } else { environment(sh, own) }
         let shared = env.len()
@@ -1258,20 +1264,18 @@ priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, la
             let p = c_string(path)?
             env.truncate(shared)
             if !how.clear_env { push_place(sh, mut env, name, path) }
-            let replaces = last && (how.exec || !sh.trapped(EXIT))
-            let ran = try { start_program(mut sh, p, args, env, replaces)?; true } catch { std.os.Errno { code } => {
+            let ran = try { start_program(mut sh, p, args, env, ends)?; true } catch { std.os.Errno { code } => {
                 if code == ENOEXEC || code == std.os.ENOENT {
                     match reader_of(mut sh, p, args, code) {
                         .Runs { program, args: all } => {
-                            if try { start_program(mut sh, program, all, env, replaces)?; true } catch { std.os.Errno { .. } => false } { return }
+                            if try { start_program(mut sh, program, all, env, ends)?; true } catch { std.os.Errno { .. } => false } { return }
                         },
                         .Bad { name: other } => {
                             let m = joined(path, joined(": bad interpreter: ", joined(base.tok.metafy(other), ": ")))
                             m.push_bytes(error_text(code))
+                            // The next directory may have a better one.
                             sh.warn(m)
-                            sh.status = 127
-                            if last { sh.exiting = true }
-                            return
+                            told = true
                         },
                         .Nothing => {},
                     }
@@ -1294,16 +1298,17 @@ priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, la
     if has_slash && problem is .None { problem = .Some(std.os.ENOENT) }
     match problem {
         .Some(code) => {
-            sh.warn_errno(code, name)
+            if !told { sh.warn_errno(code, name) }
             sh.status = if code == std.os.EACCES || code == ENOEXEC { 126 } else { 127 }
         },
         .None => {
+            if told { sh.status = 127; if ends { sh.exiting = true }; return }
             if !has_slash && sh.find_function(b"command_not_found_handler") is .Some(i) { not_found(mut sh, i, argv); return }
             sh.warn(joined("command not found: ", name))
             sh.status = 127
         },
     }
-    if last { sh.exiting = true }
+    if ends { sh.exiting = true }
 }
 
 /// Runs a program in place of this shell, or waits for it.
