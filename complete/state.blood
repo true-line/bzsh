@@ -253,6 +253,16 @@ priv struct Shared {
 @derive(Copy, Eq)
 priv enum Exact { No, One, Several }
 
+/// What a completion that starts in a menu does.
+@derive(Copy, Eq)
+pub enum Force {
+    No,
+    /// It goes on with menu completion.
+    Menu,
+    /// Only what the matches have in common goes on the line, and the first match is current.
+    Typed,
+}
+
 /// The line, metafied. The cursor is a byte in it.
 @derive(Eq, Show)
 pub struct Line {
@@ -387,6 +397,8 @@ pub struct Completion {
     priv use_list: UseList = .No
     priv force_list: bool = false
     priv start_auto: bool = false
+    /// The next completion comes from `menu select`. `iforcemenu`
+    pub force_menu: Force = .No
     priv to_end: ToEnd = .Never
     priv use_exact: bool = false
     priv keep_list: bool = false
@@ -396,6 +408,9 @@ pub struct Completion {
     /// `fromcomp`: the last completion put the word there, or moved the cursor into it.
     priv from_last: bool = false
     priv moved_in: bool = false
+    /// `$PREFIX` and `$SUFFIX` before the last completion function. `complastprefix` and `complastsuffix`
+    pub first_prefix: Vec<u8> = []
+    pub first_suffix: Vec<u8> = []
     /// Where the last insertion ended. `lastend`
     priv last_end: u64 = 0
     /// Where the last brace went before and after the cursor. `brpcs` and `brscs`
@@ -428,6 +443,39 @@ pub fn Completion.new_list(mut c: Completion, e: Env) -> view Matches from c {
 pub fn Completion.is_choice(c: Completion, list: Matches, m: Match) -> bool {
     c.accepted == 0 || fits_braces(c.work, m, list.common[m.common], true, c.menu.pre, c.menu.post)
 }
+
+/// The group of the match that menu completion has chosen, and its place in it.
+pub fn Completion.current(c: Completion) -> Option<(u64, u64)> { c.menu.now }
+
+/// Whether the current match can't be chosen in a menu, or fits no brace.
+pub fn Completion.is_unfit(c: Completion) -> bool {
+    let .Some((g, i)) = c.menu.now else { return false }
+    let m: view Match = c.list.groups[g].matches[i]
+    !c.is_choice(c.list, m) || m.traits.dummy || ((m.traits.unlisted || m.traits.repeated) && m.text.len() == 0)
+}
+
+/// The line starts again from here: this is what it goes back to.
+pub fn Completion.start_again_from(mut c: Completion, line: Line) { c.original = line.clone() }
+
+/// The word on the line isn't a match but what was typed. `is_common`: with what the matches have in
+/// common.
+pub fn Completion.word_is_typed(mut c: Completion, is_common: bool) {
+    let end = if is_common { c.last_end } else { c.to }
+    c.menu.from = c.from
+    c.menu.len = std.num.max(end, c.from) - c.from
+    c.menu.suffix_len = 0
+    c.menu.end = std.num.max(end, c.from)
+}
+
+/// The word that completion worked on in `line`, before and after the cursor.
+pub fn Completion.word_parts(c: Completion, line: Line) -> (Vec<u8>, Vec<u8>) {
+    let at = std.num.min(line.cursor, line.text.len())
+    let end = std.num.min(std.num.max(c.last_end, at), line.text.len())
+    (line.text[std.num.min(c.from, at)..at].to_vec(), line.text[at..end].to_vec())
+}
+
+/// The line before the last completion.
+pub fn Completion.before(c: Completion) -> Line { c.original.clone() }
 
 /// Whether to ask before a long list. In menu completion, once is enough.
 pub fn Completion.may_ask(c: Completion) -> bool { c.menu.now is .None || c.wanted is .None }

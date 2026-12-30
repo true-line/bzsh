@@ -23,7 +23,7 @@ at a time, and zsh's own test suite decides when a subsystem is done.
 | `zle` | the line editor: `zle_move.c`, `zle_misc.c`, `zle_word.c`, `zle_vi.c`, `zle_keymap.c`, `zle_utils.c`, `textobjects.c` and the key reading and widget parts of `zle_main.c` | `base`, `pattern`, `prompt`, `text`, `format` |
 | `screen` | `zle_refresh.c`: what the line editor shows, and the shortest way there | `base`, `format`, `prompt`, `term` |
 | `complete` | completion: `compcore.c`, `compmatch.c`, `compresult.c`, `compadd` and `compset` from `complete.c`, finding the word at the cursor from `zle_tricky.c`, and `computil.c` | `base`, `text`, `pattern`, `syntax` |
-| `listing` | the list of matches: its layout, colors and pages, and what to print, from `compresult.c`, `complist.c` and `printfmt` | `base`, `complete`, `format`, `pattern`, `prompt`, `term` |
+| `listing` | the list of matches: its layout, colors, pages and menu, and what to print, from `compresult.c`, `complist.c` and `printfmt` | `base`, `complete`, `format`, `pattern`, `prompt`, `term` |
 | `shell` | parameters, expansion, execution, builtins | all of the above |
 | `bzsh` | the program | `shell`, `bzsys` |
 
