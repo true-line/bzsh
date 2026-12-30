@@ -1,0 +1,103 @@
+// Ported from the parts of zsh 5.9 `Src/init.c` and `Src/params.c` that look up `$TERM`, and from
+// `Src/Modules/termcap.c` and `Src/Modules/terminfo.c`. See LICENSE-zsh.
+namespace shell
+
+/// What is known about `$TERM`.
+priv struct Screen {
+    /// The parameters that `info` was found with.
+    key: Vec<u8>,
+    info: Option<term.Info>,
+    caps: term.Caps,
+}
+
+fn Screen.new() -> Screen { Screen { key: [], info: .None, caps: term.Caps.none() } }
+
+priv fn terminal_param(sh: Shell, name: str) -> Vec<u8> {
+    match sh.params.get(name) { .Some(p) => base.tok.unmetafy(p.text()), .None => [] }
+}
+
+/// Looks `$TERM` up, unless `old` was found with the same parameters.
+priv fn look_up_terminal(sh: Shell, old: [u8]) -> Option<Screen> needs { bzsys.Posix } {
+    let name = terminal_param(sh, "TERM")
+    // The variables could make a privileged shell read any file.
+    let places = if sh.options.is_on(.Privileged) { term.Places {} } else {
+        term.Places { first: terminal_param(sh, "TERMINFO"), home: terminal_param(sh, "HOME"), more: terminal_param(sh, "TERMINFO_DIRS") }
+    }
+    let key = name.clone()
+    for part in [places.first.clone(), places.home.clone(), places.more.clone()] { key.push(0); key.push_bytes(part) }
+    if key == old { return .None }
+    let s = Screen.new()
+    s.key = move key
+    if term.load(name, places) is .Some(found) {
+        let info = found.clone()
+        // As curses does, the size is the window's where there is one.
+        let size = try { bzsys.tty_size(1)? } catch { std.os.Errno { .. } => bzsys.TtySize { rows: 0, cols: 0 } }
+        info.resize(size.rows, size.cols)
+        s.caps = term.Caps.of(info)
+        s.info = .Some(move info)
+    }
+    .Some(move s)
+}
+
+/// Brings `screen` up to date with `$TERM`.
+fn Shell.find_terminal(mut sh: Shell) needs { bzsys.Posix } {
+    if look_up_terminal(sh, sh.screen.key) is .Some(s) { sh.screen = s.clone() }
+}
+
+/// What prompts need to know.
+priv fn prompt_terminal(sh: Shell, columns: u64) -> prompt.Terminal {
+    let t = prompt.Terminal.dumb(columns, sh.utf8())
+    let c: view term.Caps = sh.screen.caps
+    if c.colors >= 0 { t.colors = .Some(c.colors.to_u32()) }
+    t.sets_fg = c.has(.FgColor)
+    t.sets_bg = c.has(.BgColor)
+    // Without a way up the editor keeps to one line, and zsh changes no attributes.
+    if !c.usable { return t }
+    t.bold = term.plain(c.text(.Bold))
+    t.standout = term.plain(c.text(.Standout))
+    t.standout_end = term.plain(c.text(.StandoutEnd))
+    t.underline = term.plain(c.text(.Underline))
+    t.underline_end = term.plain(c.text(.UnderlineEnd))
+    t.plain = term.plain(c.text(.AllOff))
+    t.clear_to_end = term.plain(c.text(.ClearEol))
+    t.standout_glitch = c.standout_glitch
+    t.underline_glitch = c.underline_glitch
+    t
+}
+
+/// `echotc` if `code`, else `echoti`.
+priv fn run_echo_cap(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>, code: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.find_terminal()
+    sh.status = 1
+    let raw = [base.tok.unmetafy(a) for a in args]
+    let e: term.Echo = match sh.screen.info { .Some(i) => if code { i.echotc(raw) } else { i.echoti(raw) }, .None => return }
+    match e {
+        .Fail(m) => sh.warn_from(name, base.tok.metafy(m)),
+        .Print(pieces) => {
+            sh.status = 0
+            for p in pieces {
+                say(mut sh, name, 1, p.bytes)
+                if sh.status != 0 { return }
+                if p.wait_ms > 0 { bzsys.pause(p.wait_ms) }
+            }
+        },
+    }
+}
+
+/// `$termcap` if `code`, else `$terminfo`.
+fn terminal_table(sh: Shell, code: bool) -> Data needs { bzsys.Posix } {
+    let fresh = look_up_terminal(sh, sh.screen.key)
+    let info: view Option<term.Info> = match fresh { .Some(s) => s.info, .None => sh.screen.info }
+    let map: std.OrderedMap<Vec<u8>, Vec<u8>> = std.OrderedMap.new()
+    if info is .Some(i) {
+        for (name, value) in i.all(code) {
+            let text: Vec<u8> = match value {
+                .Flag(on) => std.bytes.of_str(if on { "yes" } else { "no" }),
+                .Number(n) => int_text(n.to_i64(), 0, .{}),
+                .Text(t) => base.tok.metafy(t),
+            }
+            map.insert(name.clone(), move text)
+        }
+    }
+    .Hash { map: move map }
+}
