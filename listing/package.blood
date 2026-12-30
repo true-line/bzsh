@@ -3,5 +3,5 @@ Package {
     name: "listing"
     src: "."
     caps: []
-    deps: [Dep { name: "base" }, Dep { name: "complete" }, Dep { name: "format" }, Dep { name: "prompt" }, Dep { name: "term" }]
+    deps: [Dep { name: "base" }, Dep { name: "complete" }, Dep { name: "format" }, Dep { name: "pattern" }, Dep { name: "prompt" }, Dep { name: "term" }]
 }

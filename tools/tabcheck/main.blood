@@ -93,6 +93,7 @@ pub fn main() fails { std.sys.IoError, syntax.SyntaxError } {
                         .List { text: list, lines } => { out.push_str("${lines}\n"); out.push_bytes(list) },
                         .Ask { question, .. } => { out.push_bytes(question) },
                         .Nothing | .Refused => {},
+                        .Pages(pages) => print_pages(mut sh, mut pages, number_in(args[2]), number_in(args[3]), mut out),
                     }
                 }
                 out.push(30)
@@ -107,6 +108,27 @@ pub fn main() fails { std.sys.IoError, syntax.SyntaxError } {
         }
         let _ = sh.close()
         std.sys.Stdio.write_out(out)?
+    }
+}
+
+/// `$KEYS` has a space for each page and an `l` for each line to see. After that, the list stops.
+priv fn print_pages(mut sh: shell.Shell, mut pages: listing.Paged, columns: u64, rows: u64, mut out: Vec<u8>) {
+    let keys = if sh.params.get(b"KEYS") is .Some(p) { p.text() } else { [] }
+    let lines = rows - 1
+    let n: u64 = 0
+    out.push_str("${pages.lines}\n")
+    loop {
+        match sh.next_page(mut pages, lines, 1, columns, rows) {
+            .More { text, prompt } => {
+                out.push_bytes(text)
+                out.push_bytes(prompt)
+                out.push_bytes(listing.clear_question(columns))
+                if n >= keys.len() { out.push_bytes(pages.stop()); return }
+                lines = if keys[n] == ' ' { rows - 1 } else { 1 }
+                n += 1
+            },
+            .Last { text, .. } => { out.push_bytes(text); return },
+        }
     }
 }
 

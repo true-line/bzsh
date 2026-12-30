@@ -19,13 +19,16 @@ pub enum Shown {
     /// Real bytes to print from the first column below the text. The cursor ends up in the last of
     /// `lines` lines.
     List { text: Vec<u8>, lines: u64 },
+    /// The same, but it stops when the screen is full. This is for `$LISTPROMPT`.
+    Pages(Paged),
 }
 
-/// The list that the last completion says to show. `ilistmatches` in C.
-pub fn show(mut c: complete.Completion, list_max: i64, answer: Option<bool>, page: Page, style: Style, kind: Vec<u8> -> u8) -> Shown {
+/// The list that the last completion says to show. `extras` is for when `zsh/complist` is loaded. `ilistmatches` in C.
+pub fn show(mut c: complete.Completion, list_max: i64, answer: Option<bool>, page: Page, style: Style, extras: Option<Extras>, kind: Vec<u8> -> Modes) -> Shown {
     let layout = Layout.new(c, c.list, c.only_explain, false, page, kind)
     if layout.lines == 0 { return .Nothing }
-    if c.may_ask() && layout.is_long(list_max, page) {
+    let paged = if extras is .Some(x) { x.prompt is .Some(_) } else { false }
+    if !paged && c.may_ask() && layout.is_long(list_max, page) {
         let .Some(yes) = answer else {
             let question = b"zsh: do you wish to see all ".to_vec()
             if layout.count > 0 {
@@ -43,6 +46,11 @@ pub fn show(mut c: complete.Completion, list_max: i64, answer: Option<bool>, pag
         c.wanted = .Some(yes)
     }
     if c.wanted == .Some(false) { return .Refused }
+    if extras is .Some(x) {
+        let p = paint(layout, c.list, c.only_explain, x, page, style, .None)
+        if x.prompt is .Some(t) { return .Pages(make_pages(move p, layout, t)) }
+        return .List { text: move p.out, lines: layout.lines }
+    }
     .List { text: layout.draw(c.list, c.only_explain, page, style), lines: layout.lines }
 }
 
@@ -94,8 +102,9 @@ pub fn Layout.draw(l: Layout, list: complete.Matches, only: u8, page: Page, styl
                 }
                 push_nice(mut out, text, page.utf8)
                 let width = nice_width(text, page.utf8)
-                if s.marks && x.mark != 0 && m.shown is .None {
-                    out.push(x.mark)
+                let mark = mark_of(x.modes.own)
+                if s.marks && mark != 0 && m.shown is .None {
+                    out.push(mark)
                     width += 1
                 }
                 if column + 1 < s.columns { for _ in width..std.num.max(s.widths[column], width) { out.push(' ') } }
@@ -174,50 +183,72 @@ priv fn next_char(s: [u8], mut at: u64, utf8: bool) -> Option<u32> {
 
 /// How many lines a text takes after the first one. `n` is as for `print_format`.
 priv fn format_lines(text: [u8], n: Option<i64>, page: Page) -> u64 {
-    walk_format(text, n, page) { _ => {} }
+    walk_format(text, n, page, .{}) { _ => {} }
 }
 
 priv enum Part {
     Text(Vec<u8>),
     Bold(bool), Standout(bool), Underline(bool),
     Color { color: Option<prompt.Color>, foreground: bool },
+    /// The cursor should go from after the last column to the next line.
+    Wrap,
     /// The rest of the line should be empty. It has this many columns.
     EndLine(u64),
+}
+
+/// The attributes that are on.
+@derive(Copy)
+priv struct Look { bold: bool = false, standout: bool = false, underline: bool = false }
+
+priv fn print_part(mut l: Look, mut out: Vec<u8>, part: Part, style: Style) {
+    let ended = false
+    match part {
+        .Text(t) => { out.push_bytes(t) },
+        .Bold(on) => { l.bold = on; if on { style.caps.put(mut out, .Bold) } else { style.caps.put(mut out, .AllOff); ended = true } },
+        .Standout(on) => { l.standout = on; if on { style.caps.put(mut out, .Standout) } else { style.caps.put(mut out, .StandoutEnd); ended = true } },
+        .Underline(on) => { l.underline = on; if on { style.caps.put(mut out, .Underline) } else { style.caps.put(mut out, .UnderlineEnd); ended = true } },
+        .Color { color, foreground } => {
+            let shown = if color is .Some(.Index(i)) { i < 8 || style.look.has_color(i, foreground) } else { true }
+            if shown { out.push_bytes(style.look.color(color, foreground) { i, fg => style.caps.color(i, fg) }) }
+        },
+        .Wrap => { out.push_bytes(b" \x08") },
+        .EndLine(room) => if style.caps.has(.ClearEol) { style.caps.put(mut out, .ClearEol) } else { for _ in 0..room { out.push(' ') } },
+    }
+    // Turning one off may turn off the others.
+    if ended {
+        if l.bold { style.caps.put(mut out, .Bold) }
+        if l.standout { style.caps.put(mut out, .Standout) }
+        if l.underline { style.caps.put(mut out, .Underline) }
+    }
 }
 
 /// Prints an explanation, in which `%n` is the number `n` and `%B` and the like are allowed. Without
 /// `n`, a `%` is just that.
 priv fn print_format(mut out: Vec<u8>, text: [u8], n: Option<i64>, page: Page, style: Style) {
-    let (bold, standout, underline) = (false, false, false)
-    let _ = walk_format(text, n, page) { part =>
-        let ended = false
-        match part {
-            .Text(t) => { out.push_bytes(t) },
-            .Bold(on) => { bold = on; if on { style.caps.put(mut out, .Bold) } else { style.caps.put(mut out, .AllOff); ended = true } },
-            .Standout(on) => { standout = on; if on { style.caps.put(mut out, .Standout) } else { style.caps.put(mut out, .StandoutEnd); ended = true } },
-            .Underline(on) => { underline = on; if on { style.caps.put(mut out, .Underline) } else { style.caps.put(mut out, .UnderlineEnd); ended = true } },
-            .Color { color, foreground } => {
-                let shown = if color is .Some(.Index(i)) { i < 8 || style.look.has_color(i, foreground) } else { true }
-                if shown { out.push_bytes(style.look.color(color, foreground) { i, fg => style.caps.color(i, fg) }) }
-            },
-            .EndLine(room) => if style.caps.has(.ClearEol) { style.caps.put(mut out, .ClearEol) } else { for _ in 0..room { out.push(' ') } },
-        }
-        // Turning one off may turn off the others.
-        if ended {
-            if bold { style.caps.put(mut out, .Bold) }
-            if standout { style.caps.put(mut out, .Standout) }
-            if underline { style.caps.put(mut out, .Underline) }
-        }
-    }
+    let look = Look {}
+    let _ = walk_format(text, n, page, .{}) { part => print_part(mut look, mut out, part, style) }
 }
 
-/// `printfmt` in C.
-priv fn walk_format(text: [u8], n: Option<i64>, page: Page, put: Part -> ()) -> u64 {
+/// How `zsh/complist` changes a format.
+priv struct Walk {
+    /// Say where each line ends, also after a newline.
+    list: bool = false
+    /// How many lines there are for it.
+    room: Option<u64> = .None
+    /// It is `$LISTPROMPT` or `$MENUPROMPT`, which must fit in a line.
+    status: Option<Status> = .None
+    skip: u64 = 0
+}
+
+/// `printfmt` in C, and `compprintfmt` in complist.c.
+priv fn walk_format(text: [u8], n: Option<i64>, page: Page, how: Walk, put: Part -> ()) -> u64 {
     let s = base.tok.unmetafy(text)
     let columns = std.num.max(page.columns, 1)
     let (lines, column): (u64, u64) = (0, 0)
-    // After the last column, this makes the cursor go to the next line.
-    let turn = b" \x08"
+    // The line it is on, and whether there is no more room.
+    let (line, full): (u64, bool) = (0, false)
+    let is_status = how.status is .Some(_)
+    let limit = std.num.max(columns, 2) - 2 + how.skip
     let i: u64 = 0
     while i < s.len() {
         if s[i] == '%' && n is .Some(number) {
@@ -231,12 +262,12 @@ priv fn walk_format(text: [u8], n: Option<i64>, page: Page, put: Part -> ()) -> 
             }
             if i >= s.len() { break }
             match s[i] {
-                '%' => { put(.Text([ '%' ])); column += 1 },
-                'n' => {
+                '%' => { if !full { put(.Text([ '%' ])) }; column += 1 },
+                'n' => if !is_status {
                     let t: Vec<u8> = []
                     t.push_i64(number)
                     column += t.len()
-                    put(.Text(move t))
+                    if !full { put(.Text(move t)) }
                 },
                 'B' => put(.Bold(true)),
                 'b' => put(.Bold(false)),
@@ -268,25 +299,40 @@ priv fn walk_format(text: [u8], n: Option<i64>, page: Page, put: Part -> ()) -> 
                     put(.Text(s[from..i].to_vec()))
                     i += 1
                 },
-                _ => {},
+                letter => if how.status is .Some(status) && !full {
+                    if status_part(status, letter) is .Some(t) {
+                        t.truncate(std.num.min(t.len(), std.num.max(limit, column) - column))
+                        column += t.len()
+                        put(.Text(move t))
+                    }
+                },
             }
             i += 1
         } else if s[i] == '\n' {
             column += 1
-            put(.EndLine(columns - 1 - column % columns))
+            if is_status { full = true }
+            if !full { put(.EndLine(columns - 1 - column % columns)) }
             lines += 1 + (column - 1) / columns
             column = 0
-            put(.Text([ '\n' ]))
+            if !full { put(.Text([ '\n' ])) }
+            line += 1
+            if how.list && !full { put(.Wrap) }
             i += 1
         } else {
             let from = i
             let c = next_char(s, mut i, page.utf8)
-            put(.Text(s[from..i].to_vec()))
             column += if c is .Some(x) { prompt.char_width(x) ?? 1 } else { 1 }
-            if column % columns == 0 { put(.Text(turn.to_vec())) }
+            if is_status && column >= limit { full = true }
+            if how.room is .Some(room) && line + 1 >= room && column % columns == columns - 1 { full = true }
+            if !full { put(.Text(s[from..i].to_vec())) }
+            if column % columns == 0 {
+                line += 1
+                if !full { put(.Wrap) }
+            }
         }
     }
-    if column % columns == 0 { put(.Text(turn.to_vec())) }
+    if column % columns == 0 && !how.list { put(.Wrap) }
+    if column % columns == 0 && how.list { put(.Text(b" \x08".to_vec())) }
     put(.EndLine(columns - 1 - column % columns))
     // Text that just fills the last line counts as one more, as in zsh.
     lines + column / columns

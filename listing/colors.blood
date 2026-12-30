@@ -1,0 +1,262 @@
+// Reads `$ZLS_COLORS`, which has the form of `$LS_COLORS` and more. Ported from zsh 5.9
+// `Src/Zle/complist.c`. See LICENSE-zsh.
+namespace listing
+
+/// What a color is for. `COL_*` in C.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+priv enum Role {
+    Usual, File, Dir, Link, Pipe, Socket, Block, Char, Orphan, Missing, Setuid, Setgid, StickyShared, Shared,
+    Sticky, Executable, Start, End, Off, Mark, Space, Selected, Hidden, Repeated, Suffix,
+}
+
+priv const ROLES: [str; 25] = [
+    "no", "fi", "di", "ln", "pi", "so", "bd", "cd", "or", "mi", "su", "sg", "tw", "ow", "st", "ex", "lc", "rc", "ec",
+    "tc", "sp", "ma", "hi", "du", "sa",
+]
+
+/// Those that are used if `$ZLS_COLORS` leaves them out. `-` is for no value.
+priv const USUAL: [str; 25] = [
+    "0", "0", "1;31", "1;36", "33", "1;35", "1;33", "1;33", "-", "-", "37;41", "30;43", "30;42", "34;42", "37;44",
+    "1;32", "\x1b[", "m", "-", "0", "0", "7", "-", "-", "0",
+]
+
+/// A color for the groups that `group` matches, or for all.
+priv struct Tint { group: Option<pattern.Prog>, code: Vec<u8> }
+
+priv struct PatternTint {
+    group: Option<pattern.Prog>
+    text: pattern.Prog
+    /// For the whole text, and then for each `(#b)` group.
+    codes: Vec<Vec<u8>>
+}
+
+priv struct EndTint { group: Option<pattern.Prog>, end: Vec<u8>, code: Vec<u8> }
+
+/// The colors of a list.
+pub struct Colors {
+    priv roles: Vec<Vec<Tint>>
+    priv patterns: Vec<PatternTint> = []
+    priv ends: Vec<EndTint> = []
+    /// `ln=target`: a link has the color of the file that it leads to.
+    priv follows: bool = false
+    /// Names after a dot that are suffix aliases.
+    pub suffixes: Vec<Vec<u8>> = []
+}
+
+priv fn index_of(r: Role) -> u64 { std.arena.Ordinal.index(r) }
+
+/// Without `$ZLS_COLORS`: only the selected match stands out.
+pub fn Colors.none(caps: term.Caps) -> Colors {
+    let roles: Vec<Vec<Tint>> = []
+    for _ in ROLES { roles.push([Tint { group: .None, code: [] }]) }
+    if caps.has(.Standout) {
+        roles[index_of(.Selected)][0].code = term.plain(caps.text(.Standout))
+        roles[index_of(.Off)][0].code = term.plain(caps.text(.StandoutEnd))
+    } else { roles[index_of(.Selected)][0].code = b"7".to_vec() }
+    Colors { roles: move roles }
+}
+
+/// Reads the value of `$ZLS_COLORS`, metafied. `rules` should allow extended patterns.
+pub fn Colors.read(value: [u8], rules: pattern.Rules) -> Colors {
+    let c = Colors { roles: [[] for _ in ROLES] }
+    let s = base.tok.unmetafy(value)
+    let at: u64 = 0
+    while at < s.len() { if s[at] == ':' { at += 1 } else { read_one(mut c, s, mut at, rules) } }
+    for i in 0..ROLES.len() {
+        let usual = std.bytes.of_str(USUAL[i])
+        if c.roles[i].len() == 0 && usual != b"-" { c.roles[i].push(Tint { group: .None, code: usual.clone() }) }
+    }
+    if c.roles[index_of(.Orphan)].len() == 0 { c.roles[index_of(.Orphan)] = c.roles[index_of(.Link)].clone() }
+    if c.roles[index_of(.Missing)].len() == 0 { c.roles[index_of(.Missing)] = c.roles[index_of(.File)].clone() }
+    c
+}
+
+/// `getcoldef` in C.
+priv fn read_one(mut c: Colors, s: [u8], mut at: u64, rules: pattern.Rules) {
+    let group: Option<pattern.Prog> = .None
+    if s[at] == '(' {
+        let depth: u64 = 0
+        let i = at + 1
+        while i < s.len() && (s[i] != ')' || depth > 0) {
+            if s[i] == '\\' && i + 1 < s.len() { i += 1 } else if s[i] == '(' { depth += 1 } else if s[i] == ')' { depth -= 1 }
+            i += 1
+        }
+        if i < s.len() {
+            group = compiled(s[at..i + 1], rules)
+            at = i + 1
+        }
+    }
+    let first: u8 = if at < s.len() { s[at] } else { 0 }
+    if first == '*' {
+        let from = at + 1
+        while at < s.len() && s[at] != '=' { at += 1 }
+        if at >= s.len() { return }
+        let end = base.tok.metafy(s[from..at])
+        at += 1
+        c.ends.push(EndTint { group: move group, end: move end, code: read_value(s, mut at, false) })
+        return
+    }
+    if first == '=' {
+        at += 1
+        let from = at
+        let depth: i64 = 0
+        while at < s.len() && (depth != 0 || s[at] != '=') {
+            let b = s[at]
+            at += 1
+            if b == '\\' && at < s.len() { at += 1 } else if b == '(' { depth += 1 } else if b == ')' { depth -= 1 }
+        }
+        if at >= s.len() { return }
+        let text = compiled(s[from..at], rules)
+        let codes: Vec<Vec<u8>> = []
+        while at < s.len() && s[at] == '=' {
+            at += 1
+            let code = read_value(s, mut at, true)
+            if codes.len() < MAX_CODES { codes.push(move code) }
+        }
+        if move text is .Some(prog) { c.patterns.push(PatternTint { group: move group, text: move prog, codes: move codes }) }
+        return
+    }
+    let from = at
+    while at < s.len() && s[at] != '=' { at += 1 }
+    if at >= s.len() { return }
+    let name = s[from..at].to_vec()
+    at += 1
+    let rest = s[at..]
+    if name == b"ln" && std.bytes.starts_with(rest, b"target") && (rest.len() == 6 || rest[6] == ':') {
+        c.follows = true
+        at += 6
+        return
+    }
+    let code = read_value(s, mut at, false)
+    for i in 0..ROLES.len() {
+        if std.bytes.of_str(ROLES[i]) != name { continue }
+        if name == b"lc" || name == b"rc" || name == b"ec" { group = .None }
+        c.roles[i].push(Tint { group: move group, code: move code })
+        return
+    }
+}
+
+/// `MAX_POS` in C.
+priv const MAX_CODES: u64 = 11
+
+priv fn compiled(text: [u8], rules: pattern.Rules) -> Option<pattern.Prog> {
+    let s = base.tok.metafy(text)
+    pattern.tokenize(mut s, .{})
+    try { .Some(pattern.compile(s, rules, .{})?) } catch { pattern.BadPattern { .. } => .None }
+}
+
+/// A value up to the next `:`, or `=` if there can be several. Unlike zsh, `\033` and `^[` give the
+/// escape character, as documented. `getcolval` in C.
+priv fn read_value(s: [u8], mut at: u64, several: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while at < s.len() && s[at] != ':' && !(several && s[at] == '=') {
+        let b = s[at]
+        at += 1
+        if at >= s.len() || (b != '\\' && b != '^') { out.push(b); continue }
+        let x = s[at]
+        at += 1
+        if b == '^' {
+            if (x >= '@' && x <= '_') || (x >= 'a' && x <= 'z') { out.push(x & 0x1f) } else if x == '?' { out.push(0x7f) } else { out.push(b); out.push(x) }
+            continue
+        }
+        if x >= '0' && x <= '7' {
+            let n = (x - '0').to_u32()
+            for _ in 0..2 { if at < s.len() && s[at] >= '0' && s[at] <= '7' { n = n * 8 + (s[at] - '0').to_u32(); at += 1 } else { break } }
+            out.push((n & 255).to_u8())
+            continue
+        }
+        out.push(match x {
+            'a' => 7, 'n' => 10, 'b' => 8, 't' => 9, 'v' => 11, 'f' => 12, 'r' => 13, 'e' => 27, '_' => ' ', '?' => 0x7f, _ => x,
+        })
+    }
+    out
+}
+
+priv fn fits_group(p: Option<pattern.Prog>, group: Option<[u8]>, env: pattern.Env) -> bool {
+    if p is .Some(prog) && group is .Some(g) { prog.matches(base.tok.unmetafy(g), env) } else { true }
+}
+
+/// The code for a role in this group.
+priv fn color_code(c: Colors, r: Role, group: Option<[u8]>, env: pattern.Env) -> Vec<u8> {
+    for t in c.roles[index_of(r)] { if fits_group(t.group, group, env) { return t.code.clone() } }
+    b"0".to_vec()
+}
+
+/// The first value of a role, whatever the group.
+priv fn plain_code(c: Colors, r: Role) -> Vec<u8> { if has_role(c, r) { c.roles[index_of(r)][0].code.clone() } else { [] } }
+
+priv fn has_role(c: Colors, r: Role) -> bool { c.roles[index_of(r)].len() > 0 }
+
+/// How to color a text: a code for all of it, and for parts of it the first and the last character and a code.
+priv struct Brush { code: Vec<u8>, parts: Vec<(i64, i64, Vec<u8>)> = [] }
+
+/// By the patterns only. `putmatchcol` in C.
+priv fn color_text(c: Colors, group: [u8], text: [u8], env: pattern.Env) -> Option<Brush> {
+    let real = base.tok.unmetafy(text)
+    for p in c.patterns {
+        if !fits_group(p.group, .Some(group), env) { continue }
+        let m = pattern.Matcher.new()
+        if !m.run(p.text, real, .{}, env) { continue }
+        let b = Brush { code: p.codes[0].clone() }
+        if p.codes.len() > 1 {
+            let refs = p.text.refs(real, m.hit(p.text), 0)
+            for i in 1..p.codes.len() {
+                if i > refs.groups.len() { break }
+                b.parts.push((refs.groups[i - 1].begin, refs.groups[i - 1].end, p.codes[i].clone()))
+            }
+        }
+        return .Some(move b)
+    }
+    .None
+}
+
+/// `putfilecol` in C.
+priv fn color_file(c: Colors, group: [u8], name: [u8], modes: Modes, env: pattern.Env) -> Brush {
+    if color_text(c, group, name, env) is .Some(b) { return b }
+    let mode = if c.follows { modes.target } else { modes.own }
+    let role: Option<Role> = if modes.own != 0 && modes.target == 0 { .Some(.Orphan) } else { role_of(mode) }
+    if role is .Some(r) { return Brush { code: color_code(c, r, .Some(group), env) } }
+    for t in c.ends { if name.len() >= t.end.len() && name[name.len() - t.end.len()..] == t.end && fits_group(t.group, .Some(group), env) { return Brush { code: t.code.clone() } } }
+    let i = name.len()
+    while i > 2 {
+        i -= 1
+        if name[i - 1] != '.' { continue }
+        for s in c.suffixes { if name[i..] == s { return Brush { code: color_code(c, .Suffix, .Some(group), env) } } }
+        break
+    }
+    Brush { code: color_code(c, .File, .Some(group), env) }
+}
+
+/// The mode of a file, and of what it leads to if it is a link. 0 if there is nothing.
+@derive(Copy, Eq, Show)
+pub struct Modes { pub own: u32 = 0, pub target: u32 = 0 }
+
+priv fn role_of(mode: u32) -> Option<Role> {
+    let shared = mode & 0o2 != 0
+    let sticky = mode & 0o1000 != 0
+    match mode & 0xf000 {
+        0x4000 => .Some(if shared && sticky { .StickyShared } else if shared { .Shared } else if sticky { .Sticky } else { .Dir }),
+        0xa000 => .Some(.Link),
+        0x1000 => .Some(.Pipe),
+        0xc000 => .Some(.Socket),
+        0x6000 => .Some(.Block),
+        0x2000 => .Some(.Char),
+        kind => if mode & 0o4000 != 0 { .Some(.Setuid) } else if mode & 0o2000 != 0 { .Some(.Setgid) }
+            else if kind == 0x8000 && mode & 0o111 != 0 { .Some(.Executable) } else { .None },
+    }
+}
+
+/// The letter that a list shows after a file of this type, or 0. `file_type` in C.
+priv fn mark_of(mode: u32) -> u8 {
+    match mode & 0xf000 {
+        0 => 0,
+        0x1000 => '|',
+        0x2000 => '%',
+        0x4000 => '/',
+        0x6000 => '#',
+        0x8000 => if mode & 0o111 != 0 { '*' } else { 0 },
+        0xa000 => '@',
+        0xc000 => '=',
+        _ => '?',
+    }
+}

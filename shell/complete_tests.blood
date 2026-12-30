@@ -93,6 +93,15 @@ priv fn list_of(script: str, columns: u64, rows: u64, answer: Option<bool>) -> s
             .Ask { question, lines } => { out.push_str("${lines}?"); out.push_bytes(question) },
             .Refused => { out.push_str("refused") },
             .Nothing => { out.push_str("nothing") },
+            .Pages(pages) => {
+                // One page, one line, and then the rest.
+                for lines in [rows - 1, 1, 1000] {
+                    match sh.next_page(mut pages, lines, 1, columns, rows) {
+                        .More { text, prompt } => { out.push_bytes(text); out.push('<'); out.push_bytes(prompt); out.push('>') },
+                        .Last { text, below } => { out.push_bytes(text); out.push_str(if below { "below" } else { "above" }); break },
+                    }
+                }
+            },
         }
     }
     if sh.params.get("seen") is .Some(seen) { out.push('|'); out.push_bytes(seen.text()) }
