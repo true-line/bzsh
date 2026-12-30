@@ -103,6 +103,9 @@ priv fn read_key(mut sh: Shell, tty: i32, mut one: Vec<u8>) -> Option<u8> needs 
 /// After a call that a signal broke off: runs traps, and tells whether to give up, as for Ctrl-C.
 fn Shell.is_interrupted(mut sh: Shell) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.poll_traps()
-    if bzsys.take_signal(.Int) { sh.failed = true }
+    if bzsys.take_signal(.Int) {
+        sh.failed = true
+        sh.broken = true
+    }
     sh.stops()
 }

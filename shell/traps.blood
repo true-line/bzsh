@@ -403,6 +403,9 @@ priv fn run_pending_traps(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys
     }
 }
 
+/// Whether any signal or event runs code, so that a program can't take this shell's place.
+fn Shell.has_traps(sh: Shell) -> bool { sh.traps.count > 0 && sh.traps.all.any(|t| t.kind == .Code || t.kind == .Function) }
+
 /// What a new process keeps of the traps. With `all`, as for one side of a pipeline, that is
 /// everything; a subshell keeps functions, and with `posixtraps` what is ignored. (C: `entersubsh`)
 fn Shell.inherit_traps(mut sh: Shell, all: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
@@ -413,7 +416,8 @@ fn Shell.inherit_traps(mut sh: Shell, all: bool) needs { bzsys.Posix, bzsys.File
         if sh.trapped(EXIT) { sh.traps.all[EXIT] = Trap.none(); sh.traps.count = sh.traps.count - 1 }
         return
     }
-    for at in 0..sh.traps.all.len() {
+    // `ZERR` and `DEBUG` aren't signals, so they stay.
+    for at in 0..signal_places() {
         let kind = sh.traps.all[at].kind
         if kind == .Code || (kind == .Ignored && !sh.options.is_on(.PosixTraps)) { drop_trap(mut sh, at) }
     }
