@@ -6,7 +6,7 @@ priv enum Builtin {
     True, False, Echo, Print, Pushln, Printf, Exit, Return, Break, Continue, Exec, Eval, Dot, Let, Test,
     Set, Shift, Typeset, Setopt, Unsetopt, Emulate, Unset, Cd, Pushd, Popd, Dirs, Pwd, Read, Umask,
     Fc, Again, Alias, Unalias, Unfunction, Functions, Whence, Getopts, Zmodload, Strftime, Stat, Sysread, Syswrite,
-    Sysopen, Sysseek, Syserror, Zsystem, Zselect, Enable, Disable, Hash, Rehash, Unhash, Trap, Times,
+    Sysopen, Sysseek, Syserror, Zsystem, Zselect, Zstyle, Zformat, Zparseopts, Zregexparse, Enable, Disable, Hash, Rehash, Unhash, Trap, Times,
     Echotc, Echoti,
     Jobs, Fg, Bg, Disown, Wait, Kill, Suspend,
 }
@@ -34,7 +34,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 82] = [
+priv const TABLE: [(str, Builtin, Style); 86] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -83,7 +83,6 @@ priv const TABLE: [(str, Builtin, Style); 82] = [
     ("r", .Again, Style { letters: "IlLnr" }),
     ("logout", .Exit, Style { most: 1 }),
     ("trap", .Trap, Style {}),
-    ("times", .Times, Style { most: 0 }),
     ("alias", .Alias, Style { letters: "Lgmrs", plus: true }),
     ("unalias", .Unalias, Style { letters: "ams" }),
     ("functions", .Functions, Style { letters: "ckmMstTuUWx:z", plus: true }),
@@ -241,7 +240,6 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Printf => { run_print(mut sh, name, .Printf, move flags, move args) },
         .Exit | .Return | .Break | .Continue => { run_leave(mut sh, b, name, args) },
         .Trap => { run_trap_builtin(mut sh, name, args) },
-        .Times => { run_times(mut sh, name) },
         .Eval => { run_eval(mut sh, args) },
         .Dot => { run_source(mut sh, name, args) },
         .Test => { run_test(mut sh, name, args) },

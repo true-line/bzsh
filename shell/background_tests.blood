@@ -30,11 +30,3 @@ test "wait names jobs that do not exist" {
             "zsh:wait:1: no current job\n127\nzsh:wait:1: %7: no such job\n127\n(eval):wait:1: %1: no such job\n127\n=0"
     }
 }
-
-test "times prints two lines and takes no words" {
-    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-        assert output("times | wc -l | tr -d ' '; times 1")? == "2\nzsh:times:1: too many arguments\n=1"
-        assert minutes_text(0) == b"0m0.00s"
-        assert minutes_text(125070000) == b"2m5.07s"
-    }
-}
