@@ -18,6 +18,9 @@ impl math.Shell for Shell {
             .None => .None,
         }
     }
+    fn set_integer(mut sh: Self, name: [u8], n: i64) -> bool {
+        !sh.options.is_on(.WarnNestedVar) && sh.params.replace_int(name, n, sh.math.base)
+    }
 }
 
 /// Which part of a parameter an expression names: all of it, or one element. The name isn't kept,
@@ -25,8 +28,12 @@ impl math.Shell for Shell {
 priv struct Place {
     at: Option<Index>,
     /// Set instead when the subscript needs more than a number or a key: flags, a range, part of a
-    /// string, or `ksharrays`.
-    look: Option<Lookup> = .None,
+    /// string, or `ksharrays`. Boxed, because each operand has a place and few need this.
+    look: Option<Box<Lookup>> = .None,
+}
+
+priv fn boxed(move found: Option<Lookup>) -> Option<Box<Lookup>> {
+    match move found { .Some(v) => .Some(Box.new(move v)), .None => .None }
 }
 
 /// Whether the bare `name` stands for the first element of a list.
@@ -93,14 +100,14 @@ priv fn resolve(mut sh: Shell, name: [u8]) -> Place needs { bzsys.Posix, bzsys.F
     if open == name.len() {
         if !is_ksh_list(sh, name) { return Place { at: .None } }
         let from: u64 = 0
-        return Place { at: .None, look: fetch(mut sh, name, mut from, 0, .{}, false) }
+        return Place { at: .None, look: boxed(fetch(mut sh, name, mut from, 0, .{}, false)) }
     }
     let inside = name[open + 1..name.len() - 1]
     if is_involved(sh, base_name, inside) {
         let from: u64 = 0
         let look = fetch(mut sh, name, mut from, 1, .{}, false)
         if sh.failed { fail math.Error { message: [] } }
-        return Place { at: .None, look: move look }
+        return Place { at: .None, look: boxed(move look) }
     }
     let is_hash = match sh.params.find(base_name) {
         .Some(p) => p.data is .Hash { .. },
@@ -114,7 +121,8 @@ priv fn resolve(mut sh: Shell, name: [u8]) -> Place needs { bzsys.Posix, bzsys.F
 
 /// The number a parameter holds. Text is an expression of its own.
 priv fn read_place(mut sh: Shell, name: [u8], p: Place) -> Option<math.Number> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { math.Error } {
-    if p.look is .Some(v) {
+    if p.look is .Some(box) {
+        let v: view Lookup = box.view()
         if v.unset && !v.element && !v.inverse { return .None }
         // A number has no characters to pick from here.
         if sh.params.get(v.name) is .Some(q) && !v.element && !v.args {
@@ -168,7 +176,8 @@ priv fn write_place(mut sh: Shell, name: [u8], p: Place, n: math.Number) -> math
     let posix = sh.options.is_on(.PosixIdentifiers)
     let last_base = sh.math.base
     let is_new = p.at is .None && sh.params.get(name) is .None
-    if p.look is .Some(v) {
+    if p.look is .Some(box) {
+        let v: view Lookup = box.view()
         let old = old_kind(sh, base_of(name))
         let _ = try { store_at(mut sh, base_of(name), move old, v, .Text { text: number_text(n, radix, style) }, false)?; true }
             catch { Refused { message } => { fail math.Error { message: message.clone() } } }
@@ -217,7 +226,7 @@ priv fn answer(mut sh: Shell, move ask: math.Ask<Place>, name: [u8]) -> math.Ans
         },
         .Text => {
             let place = resolve(mut sh, name)?
-            if place.look is .Some(v) { return .Text { text: look_text(sh, v) } }
+            if place.look is .Some(v) { return .Text { text: look_text(sh, v.view()) } }
             match sh.params.get(base_of(name)) {
                 .Some(q) => match place.at {
                     .Some(at) => .Text { text: q.element(at) ?? [] },

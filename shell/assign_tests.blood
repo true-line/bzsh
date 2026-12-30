@@ -104,3 +104,13 @@ test "special builtins keep assignments in POSIX mode" {
         assert script("FOO=val0; FOO=1 times >/dev/null; print $$FOO; FOO=2 command times >/dev/null; print $$FOO", [.PosixBuiltins])? == "1\n1\n=0"
     }
 }
+
+// The quick ways to store a number or a key know when they do not apply.
+test "quick stores give what the slow ones do" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("integer i=3; (( i += 4 )); (( i++ )); print $$i; typeset -i16 h=9; (( h++ )); print $$h; integer b; (( b = 16#ff )); print $$b; readonly i; (( i = 1 )); print no")? ==
+            "8\n16#A\n16#FF\nzsh:1: read-only variable: i\nno\n=0"
+        assert output("typeset -A h; k=x; e=; h[k$$k]=1; h[k$$k]+=2; h[$$k$$k]=3; h[a$$e]=4; print $$h[kx] $$h[xx] $$h[a] $${+h[$$k]} $${(k)h[kx]}; readonly h; h[b]=1; print no")? ==
+            "12 3 4 0 kx\nzsh:1: read-only variable: h\n=1"
+    }
+}
