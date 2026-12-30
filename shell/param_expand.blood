@@ -79,12 +79,14 @@ priv fn is_dollar(c: u8) -> bool { c == base.tok.STRING || c == base.tok.QSTRING
 /// Expands the parameter whose `$` is at `at` in the word `whole_word`.
 priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mode: Mode, mut found: Found) -> Option<Step>
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let s = whole_word.to_vec()
+    // Another text only once a nested `(P)` gave the name.
+    let other: Vec<u8> = []
+    let s: [u8] = whole_word
     let utf8 = sh.utf8()
     let i = at + 1
     let c = at_or_0(s, i)
     let t = base.tok.typed(c)
-    let starts = is_name(c) || t == '#' || t == '-' || t == '!' || t == '$' || t == '?' || t == '*' || c == '@'
+    let starts = is_name(c) || (c >= 128 && sh.wide_names() && starts_wide(s, i)) || t == '#' || t == '-' || t == '!' || t == '$' || t == '?' || t == '*' || c == '@'
         || c == base.tok.INBRACE || t == '=' || t == '^' || t == '~' || c == '+'
     if !starts { return .Some(unchanged(s, at)) }
 
@@ -120,14 +122,14 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
             split = if double { 0 } else { 2 }
             if no_join < 2 { no_join = if !double && no_ifs { 1 } else { 0 } }
             i += if double { 2 } else { 1 }
-        } else if t == '#' && (braces || !sh.options.is_on(.PosixIdentifiers)) && counts(s, i) {
+        } else if t == '#' && (braces || !sh.options.is_on(.PosixIdentifiers)) && (counts(s, i) || (sh.wide_names() && starts_wide(s, i + 1))) {
             count = 1 + f.count
             i += 1
         } else if t == '~' && c != 0 {
             glob = if double { 0 } else { 2 }
             i += if double { 2 } else { 1 }
         } else if c == '+' {
-            if is_name(next) || (f.by_name && is_dollar(next)
+            if is_name(next) || (next >= 128 && sh.wide_names() && starts_wide(s, i + 1)) || (f.by_name && is_dollar(next)
                 && (at_or_0(s, i + 2) == base.tok.INBRACE || at_or_0(s, i + 2) == base.tok.INPAR)) {
                 check_set = true
                 i += 1
@@ -143,7 +145,6 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
     let by_name = f.by_name
     let w = Work { text: [], items: [], list: 0 }
     let unset: i32 = 0
-    let label: Option<Vec<u8>> = .None
     let id_from = i
     let name_text: Option<Vec<u8>> = .None
     let place: Option<Lookup> = .None
@@ -178,7 +179,8 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
             }
             let t = w.text.clone()
             t.push_bytes(s[i..])
-            s = move t
+            other = move t
+            s = other
             i = 0
             id_from = 0
             nested = false
@@ -204,7 +206,11 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
         found.is_name = true
     }
     let args_hack = false
-    if !have_text || by_name {
+    let quick: Option<(Vec<u8>, u64)> = if have_text || by_name || f.type_only || f.array > 0 { .None } else { plain_value(sh, s, i) }
+    if move quick is .Some((value, end)) {
+        w.text = move value
+        i = end
+    } else if !have_text || by_name {
         let want = f.want
         want.assigning = f.array > 0
         let brackets: i32 = if f.type_only { -1 } else if !sh.options.is_on(.KshArrays) || braces { 1 } else { -1 }
@@ -269,9 +275,9 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
             w.list = 0
         }
     }
-    let id_to = i
-    label = match move name_text { .Some(n) => .Some(n), .None => .Some(base.tok.untokenize(s[id_from..id_to])) }
-    let ident = move label ?? []
+    let label: Vec<u8> = []
+    let ident: [u8] = s[id_from..i]
+    if move name_text is .Some(n) { label = move n; ident = label } else if !is_plain(ident) { label = base.tok.untokenize(ident); ident = label }
 
     // ---- operators ----
     if braces { while i < s.len() && base.tok.is_null(s[i]) { i += 1 } }
@@ -291,7 +297,7 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
         if stop >= s.len() { sh.fail_with("closing brace expected"); return .None }
         rest_from = stop + 1
     }
-    let body: Vec<u8> = if braces { s[i..stop].to_vec() } else { [] }
+    let body: [u8] = if braces { s[i..stop] } else { s[..0] }
     let op = base.tok.typed(at_or_0(body, 0))
     let ss = marks
     // `"${a:1:2}"` counts elements, though the quotes have joined them.
@@ -344,7 +350,8 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
         } else if unset != 0 {
             if unset > 0 && !sh.options.is_on(.Unset) { return not_set(mut sh, ident) }
             w.text = []
-            w.list = 0
+            // `"$x[@]"` of an array that was only declared is no word at all.
+            if w.list < 0 { w.items = [] } else { w.list = 0 }
         }
         if colon && braces {
             if !modify_value(mut sh, ident, body, mut unset, check_set, args_hack, rejoin, mut w, true) { return .None }
@@ -431,6 +438,17 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
     // `:s/a/${b}/` puts in an expansion that is still to run. As in zsh, it does so for an array, and
     // for a single value only if nothing stands around it.
     let pending = colon && (holds_expansion(w.text) || w.items.any(|x| holds_expansion(x)))
+    if w.list == 0 && glob == 0 && f.array == 0 && !f.pad && !f.eval && !(quoted && w.text.len() == 0) && !ss.space_first && !ss.space_last {
+        // One plain text, which is nearly always what it is.
+        let value = std.mem.take(mut w.text)
+        let resume = if pending && at == 0 && rest_from == s.len() { 0 } else { at + value.len() }
+        if at == 0 { value.push_bytes(s[rest_from..]); return .Some(Step { words: [move value], resume, again: false }) }
+        let whole = Vec.with_capacity<u8>(resume + s.len() - rest_from)
+        whole.push_bytes(whole_word[..at])
+        whole.push_bytes(value)
+        whole.push_bytes(s[rest_from..])
+        return .Some(Step { words: [move whole], resume, again: false })
+    }
     let prefix = whole_word[..at].to_vec()
     let suffix = s[rest_from..].to_vec()
     let before: Vec<Vec<u8>> = []
@@ -562,6 +580,28 @@ priv fn counts(s: [u8], i: u64) -> bool {
         || (c == ':' && is_dash(after))
 }
 
+/// Whether `s` has neither tokens nor metafied bytes, so that it is the same in every form.
+priv fn is_plain(s: [u8]) -> bool {
+    for c in s { if c >= base.tok.META && c <= base.tok.MARKER { return false } }
+    true
+}
+
+/// Metafies a text without copying it if there is nothing to do.
+priv fn metafied(move raw: Vec<u8>) -> Vec<u8> {
+    for c in raw { if base.tok.is_meta(c) { return base.tok.metafy(raw) } }
+    raw
+}
+
+/// The text of a parameter that is a plain string, when its name is at `at` and no subscript
+/// follows, and where the name ends.
+priv fn plain_value(sh: Shell, s: [u8], at: u64) -> Option<(Vec<u8>, u64)> {
+    let end = name_end(s, at, sh.wide_names())
+    if end == at || is_digit(s[at]) || s[at..end] == b"argv" || (end < s.len() && is_open(s[end])) { return .None }
+    let .Some(p) = sh.params.get(s[at..end]) else { return .None }
+    if p.attrs.live || p.attrs.pad != .None || p.attrs.case != .Asis { return .None }
+    match p.data { .Scalar { text } => .Some((text.clone(), end)), _ => .None }
+}
+
 priv fn holds_expansion(s: [u8]) -> bool {
     for c in s { if c == base.tok.STRING || c == base.tok.QSTRING || c == base.tok.TICK || c == base.tok.QTICK { return true } }
     false
@@ -598,6 +638,7 @@ priv fn type_name(sh: Shell, v: Lookup) -> Vec<u8> {
         out.push_bytes(kind_name(p.data))
     }
     add_attr_words(mut out, v.attrs, v.level, v.tied)
+    if v.args && (v.name == b"@" || v.name == b"*") { out.push_bytes("-readonly") }
     if v.args && !v.attrs.special { out.push_bytes("-special") }
     out
 }
@@ -657,8 +698,7 @@ priv fn read_flags(mut sh: Shell, s: [u8], mut i: u64, mut f: Flags, at: u64) ->
             'q' => {
                 let next = base.tok.typed(at_or_0(s, i + 1))
                 if f.quote is .Dollars | .Pattern { good = false } else if next == '-' || next == '+' {
-                    if f.quotes != 0 { good = false }
-                    i += 1
+                    if f.quotes != 0 { good = false } else { i += 1 }
                     f.quotes = 1
                     f.quote = if next == '+' { .Shortest } else { .Minimal }
                 } else if f.quote is .Minimal { good = false } else {
@@ -789,7 +829,7 @@ priv fn int_arg(mut sh: Shell, s: [u8], at: u64) -> Option<(i64, u64)> needs { b
 /// The argument of `(s)` and `(j)`. (`untok_and_escape`)
 priv fn flag_text(sh: Shell, s: [u8], escapes: bool, tokens: bool) -> Vec<u8> {
     let out: Option<Vec<u8>> = .None
-    if escapes && s.len() > 1 && is_dollar(s[0]) && name_end(s, 1) == s.len() {
+    if escapes && s.len() > 1 && is_dollar(s[0]) && name_end(s, 1, sh.wide_names()) == s.len() {
         out = .Some(match sh.params.get(s[1..]) { .Some(p) => p.text(), .None => [] })
     }
     let text = match move out { .Some(t) => t, .None => {
@@ -803,6 +843,21 @@ priv fn flag_text(sh: Shell, s: [u8], escapes: bool, tokens: bool) -> Vec<u8> {
     } }
     if tokens { sh.make_pattern(mut text) }
     text
+}
+
+/// `${(AA)name=...}`: makes `name` an associative array, whatever it was. (C: `sethparam`)
+priv fn store_pairs(mut sh: Shell, name: [u8], move items: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if items.len() % 2 != 0 { sh.fail_with("bad set of key/value pairs for associative array"); return false }
+    let empty: Data = .Hash { map: std.OrderedMap.new() }
+    try {
+        sh.params.may_change(name)?
+        if sh.params.find(name) is .Some(p) {
+            let level = p.level
+            if !(p.is_set && p.data is .Hash { .. }) { sh.params.remake(name, move empty, Attrs {}, true, level) }
+        } else { sh.params.declare(name, move empty, Attrs {}, true)? }
+    } catch { Refused { message } => { sh.fail_with(message); return false } }
+    sh.store(name, .Items { items: move items }, false)
+    !sh.failed
 }
 
 /// `${x:=word}`, `${x=word}` and `${x::=word}`.
@@ -821,7 +876,6 @@ priv fn assign_default(mut sh: Shell, name: [u8], move word: Vec<u8>, f: Flags, 
         sh.assign(name, w.text.clone())
         return !sh.failed
     }
-    if f.array > 1 { sh.unported("the (AA) flag"); return false }
     if f.split is .Some(_) {
         sh.refresh_env()
         w.items = split_text(w.text, f.split, false, sh.text_env(), sh.options)
@@ -829,9 +883,18 @@ priv fn assign_default(mut sh: Shell, name: [u8], move word: Vec<u8>, f: Flags, 
         if w.items.len() > 0 && w.items[0].len() == 0 { let _ = w.items.remove(0) ?? [] }
     } else {
         split = 0
-        if w.list == 0 { w.items = [w.text.clone()] }
+        if w.list == 0 { w.items = if w.text.len() == 0 && f.array > 1 { [] } else { [w.text.clone()] } }
     }
-    try { sh.params.set_array(name, w.items.clone())? } catch { Refused { message } => { sh.fail_with(message); return false } }
+    if f.array > 1 {
+        if !store_pairs(mut sh, name, std.mem.take(mut w.items)) { return false }
+        if sh.params.find(name) is .Some(p) {
+            let v = whole(name)
+            v.want = f.want
+            w.items = data_items(p.data, v)
+        }
+    } else {
+        try { sh.params.set_array(name, w.items.clone())? } catch { Refused { message } => { sh.fail_with(message); return false } }
+    }
     w.list = if no_join != 0 { -1 } else { 1 }
     split = 0
     if quoted && count == 0 && w.list > 0 {
@@ -848,7 +911,7 @@ priv fn match_value(mut sh: Shell, body: [u8], colon: bool, f: Flags, mut w: Wor
     let i: u64 = 1
     look.nth = std.num.max(f.nth, 1)
     look.whole = colon
-    let new: Option<Vec<u8>> = .None
+    let new: Option<[u8]> = .None
     if op == '/' {
         look = pattern.Look { longest: !f.look.anywhere, nth: look.nth, whole: colon }
         if at_or_0(body, i) == '/' { look.every = true; i += 1 }
@@ -861,30 +924,42 @@ priv fn match_value(mut sh: Shell, body: [u8], colon: bool, f: Flags, mut w: Wor
         look.at_end = op == '%'
         if at_or_0(body, 1) == body[0] { look.longest = true; i = 2 }
     }
-    let exp: Vec<u8> = []
+    let own: Vec<u8> = []
+    let exp: [u8] = body[i..]
     if op == '/' {
+        let from = i
+        let copied = false
         while i < body.len() && body[i] != '/' {
             let c = body[i]
             if (c == base.tok.BNULL || c == base.tok.BNULL_KEEP || c == '\\') && i + 1 < body.len() {
-                if body[i + 1] != '/' { exp.push(c) }
+                if !copied { own.push_bytes(body[from..i]); copied = true }
+                if body[i + 1] != '/' { own.push(c) }
                 i += 1
             }
-            exp.push(body[i])
+            if copied { own.push(body[i]) }
             i += 1
         }
-        new = .Some(if i + 1 < body.len() { body[i + 1..].to_vec() } else { [] })
-    } else { exp = body[i..].to_vec() }
-    // `parse_subst_string`: in double quotes the pattern is still a pattern.
-    if !is_marked(exp) { exp = syntax.mark_word(exp, sh.names, sh.options, sh.line.to_u64()) catch { syntax.SyntaxError { .. } => {
-        if f.report {
-            sh.fail_with(std.bytes.of_str("parse error in $${...%${std.text.from_utf8_lossy([op])}...} substitution"))
-            return false
-        }
-        let plain = exp.clone()
-        sh.make_pattern(mut plain)
-        plain
-    } } }
-    let .Some(ready) = sh.expand_single(exp) else { return false }
+        exp = if copied { own } else { body[from..i] }
+        new = .Some(if i + 1 < body.len() { body[i + 1..] } else { body[..0] })
+    }
+    // Names and wildcards alone have nothing to expand.
+    let expanded: Vec<u8> = []
+    let ready: [u8] = exp
+    if !is_marked(exp) {
+        // `parse_subst_string`: in double quotes the pattern is still a pattern.
+        let marked = syntax.mark_word(exp, sh.names, sh.options, sh.line.to_u64()) catch { syntax.SyntaxError { .. } => {
+            if f.report {
+                sh.fail_with(std.bytes.of_str("parse error in $${...%${std.text.from_utf8_lossy([op])}...} substitution"))
+                return false
+            }
+            let plain = exp.to_vec()
+            sh.make_pattern(mut plain)
+            plain
+        } }
+        let .Some(x) = sh.expand_single(marked) else { return false }
+        expanded = move x
+        ready = expanded
+    }
     let extended = sh.options.is_on(.ExtendedGlob)
     if f.extended { sh.options.set(.ExtendedGlob, true) }
     let prog = sh.compile(ready)
@@ -892,20 +967,23 @@ priv fn match_value(mut sh: Shell, body: [u8], colon: bool, f: Flags, mut w: Wor
     let .Some(p) = move prog else { return false }
     if new is .Some(n) {
         // With `(#m)` or `(#b)` it is expanded again for each match.
-        let fixed: Option<Vec<u8>> = .None
+        let fixed: Vec<Vec<u8>> = []
         if !p.sets_match() {
-            let .Some(with) = sh.expand_text(n) else { return false }
-            fixed = .Some(base.tok.unmetafy(with))
+            if is_plain(n) { fixed.push(n.to_vec()) } else {
+                let .Some(with) = sh.expand_text(n) else { return false }
+                fixed.push(base.tok.unmetafy(with))
+            }
         }
-        let m = pattern.Matcher.new()
+        let m = std.mem.take(mut sh.matcher) ?? pattern.Matcher.new()
         if w.list != 0 {
             for k in 0..w.items.len() { if replace_in(mut sh, mut m, p, mut w.items[k], look, n, fixed) is .None { return false } }
         } else if replace_in(mut sh, mut m, p, mut w.text, look, n, fixed) is .None { return false }
+        sh.matcher = .Some(move m)
         if !f.extended { sh.keep(ready, move p) }
         return true
     }
     let want = f.show
-    let m = pattern.Matcher.new()
+    let m = std.mem.take(mut sh.matcher) ?? pattern.Matcher.new()
     if w.list != 0 {
         let out: Vec<Vec<u8>> = []
         for x in w.items {
@@ -916,11 +994,14 @@ priv fn match_value(mut sh: Shell, body: [u8], colon: bool, f: Flags, mut w: Wor
         }
         w.items = move out
     } else {
-        let raw = base.tok.unmetafy(base.tok.untokenize(w.text))
+        let real: Vec<u8> = []
+        let raw: [u8] = w.text
+        if !is_plain(raw) { real = base.tok.unmetafy(base.tok.untokenize(raw)); raw = real }
         let hits = m.find(p, raw, look, sh.env)
         if p.sets_match() { for h in hits { sh.set_match(p, raw, h) } }
-        w.text = base.tok.metafy(want.show(raw, hits, p.utf8))
+        w.text = metafied(want.show(raw, hits, p.utf8))
     }
+    sh.matcher = .Some(move m)
     if !f.extended { sh.keep(ready, move p) }
     true
 }
@@ -931,15 +1012,17 @@ priv fn is_marked(s: [u8]) -> bool {
     true
 }
 
-/// `fixed` is the replacement if it is the same for each match, otherwise `new` is expanded.
+/// `fixed` has the replacement if it is the same for each match, otherwise `new` is expanded.
 /// Tells whether anything matched; `.None` after an error.
-priv fn replace_in(mut sh: Shell, mut m: pattern.Matcher, p: pattern.Prog, mut text: Vec<u8>, look: pattern.Look, new: [u8], fixed: Option<Vec<u8>>) -> Option<bool>
+priv fn replace_in(mut sh: Shell, mut m: pattern.Matcher, p: pattern.Prog, mut text: Vec<u8>, look: pattern.Look, new: [u8], fixed: [Vec<u8>]) -> Option<bool>
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let raw = base.tok.unmetafy(base.tok.untokenize(text))
+    let real: Vec<u8> = []
+    let raw: [u8] = text
+    if !is_plain(raw) { real = base.tok.unmetafy(base.tok.untokenize(raw)); raw = real }
     let hits = m.find(p, raw, look, sh.env)
     if hits.len() == 0 { return .Some(false) }
-    if fixed is .Some(with) {
-        text = base.tok.metafy(pattern.replace(raw, hits, [with.clone()]))
+    if fixed.len() > 0 {
+        text = metafied(pattern.replace(raw, hits, fixed))
         return .Some(true)
     }
     let each: Vec<Vec<u8>> = []
@@ -959,7 +1042,7 @@ priv fn combine(mut sh: Shell, ident: [u8], body: [u8], unset: i32, mut w: Work)
     let longest = op == '^' && base.tok.typed(at_or_0(body, 1)) == '^'
     if longest { i = 2 }
     let name = base.tok.untokenize(body[i..])
-    if name_end(name, 0) != name.len() { sh.fail_with(joined("not an identifier: ", name)); return false }
+    if name_end(name, 0, sh.wide_names()) != name.len() { sh.fail_with(joined("not an identifier: ", name)); return false }
     if unset > 0 && !sh.options.is_on(.Unset) { let _ = not_set(mut sh, ident); return false }
     if sh.params.find(name) is .None { let _ = sh.load_param(name) }
     sh.freshen(name)

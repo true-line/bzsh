@@ -215,7 +215,7 @@ priv fn run_stat(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Po
 
 /// Keys and values into an associative array, which is made if need be. (C: `sethparam`)
 fn Shell.store_hash(mut sh: Shell, name: [u8], move pairs: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    if !is_target(name) { sh.fail_with(joined("not an identifier: ", name)); return }
+    if !is_target(sh, name) { sh.fail_with(joined("not an identifier: ", name)); return }
     if std.bytes.find_byte(name, 0, name.len(), '[') < name.len() { sh.fail_with("nested associative arrays not yet supported"); return }
     let is_new = true
     let special = false

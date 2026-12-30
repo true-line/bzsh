@@ -66,3 +66,23 @@ test "a quoted array counts its elements" {
         assert expanded("\"$${list:1:1:u}\"") == "AC"
     }
 }
+
+test "(AA) makes an associative array" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert expanded(r"${(AA)=new=k v x y}") == "v|y"
+        assert expanded(r"${(kvAA)=b::=k v x y}") == "k|v|x|y"
+        assert expanded(r"${(AA)=new=odd}") == "failed"
+    }
+}
+
+test "a hash by name alone under ksharrays" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let sh = Shell.new("zsh", base.Options.new(.Zsh))
+        sh.options.set(.KshArrays, true)
+        assert store_pairs(mut sh, b"h", [b"k".to_vec(), b"v".to_vec(), b"x".to_vec(), b"y".to_vec()])
+        let marked: Vec<u8> = syntax.mark_word(b"$h", sh.names, sh.options, 1) catch { syntax.SyntaxError { .. } => [] }
+        let got = expand_words(mut sh, [move marked], false) ?? []
+        assert got.len() == 1 && got[0] == b"v"
+        let _ = move sh.close()
+    }
+}

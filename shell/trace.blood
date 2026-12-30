@@ -135,13 +135,15 @@ priv fn trace_test(mut sh: Shell, left: [u8], op: str, right: [u8]) {
 /// One line from standard input, without reading past it. `.None` at the end.
 priv fn read_reply() -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out: Vec<u8> = []
+    let from = Source.new(0, false)
     while true {
-        let c = read_char(0, false)
-        if c.len() == 0 { return if out.len() > 0 { .Some(out) } else { .None } }
-        if c == b"\n" { return .Some(out) }
+        let c = from.character()
+        if c.len() == 0 { break }
+        if c == b"\n" { from.settle(); return .Some(out) }
         out.push_bytes(c)
     }
-    .None
+    from.settle()
+    if out.len() > 0 { .Some(out) } else { .None }
 }
 
 /// Prints the menu from row `start`, as far as it fits. Gives the row to go on with. (C: `selectlist`)
@@ -194,6 +196,7 @@ priv fn run_select(mut sh: Shell, name: [u8], over: base.ast.Over, body: base.as
         },
     }
     if items.len() == 0 { sh.status = 0; return }
+    sh.around.push(.Select)
     sh.loops = sh.loops + 1
     let more = show_menu(mut sh, items, 0)
     while true {

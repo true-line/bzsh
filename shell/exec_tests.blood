@@ -220,6 +220,19 @@ test "functions" {
     }
 }
 
+/// `echo $_`
+priv fn echo_last() -> base.ast.Command {
+    command(.Simple { assigns: [], words: [b"echo".to_vec(), [base.tok.STRING, '_']] })
+}
+
+test "the last word of the command before" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert result([one(s("echo a b")), one(echo_last())], [])? == "a b\nb\n=0"
+        // f() { echo $_; }; f arg; echo $_
+        assert result([define("f", [one(echo_last())]), one(s("f arg")), one(echo_last())], [])? == "arg\narg\n=0"
+    }
+}
+
 test "always blocks" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         let al = one(s("echo al"))

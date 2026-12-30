@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -349,6 +350,43 @@ int bzsys_exec(const char *path, const uint8_t *argv, size_t argv_len, const uin
     return -1;
 }
 
+/* The signals that a new program must get back at their default. False if one has to become ignored
+ * again, which posix_spawn cannot do. Same rules as reset_child_signals(0). */
+static int spawn_defaults(sigset_t *set) {
+    sigemptyset(set);
+    for (int i = 0; i < NSIGNALS; ++i) {
+        if (SIGNALS[i] == SIGKILL || SIGNALS[i] == SIGSTOP) continue;
+        if (trap_ignored & (UINT64_C(1) << SIGNALS[i])) continue;
+        if ((ignored_on_entry >> i) & 1u) {
+            struct sigaction now;
+            if (sigaction(SIGNALS[i], NULL, &now) != 0 || now.sa_handler != SIG_IGN) return 0;
+        } else {
+            sigaddset(set, SIGNALS[i]);
+        }
+    }
+    for (int signo = 1; signo < 64; ++signo) {
+        if ((trap_caught >> signo) & 1) sigaddset(set, signo);
+    }
+    return 1;
+}
+
+/* Starts a program without copying this process first, which is slow on macOS. The new program keeps
+ * this process's signal mask. Returns an errno, or 0 with *pid set. */
+static int spawn_direct(int *pid, const char *path, char **av, char **ev, const sigset_t *defaults,
+                        int pgid) {
+    posix_spawnattr_t attr;
+    int err = posix_spawnattr_init(&attr);
+    if (err != 0) return err;
+    short flags = POSIX_SPAWN_SETSIGDEF;
+    if (pgid >= 0) flags |= POSIX_SPAWN_SETPGROUP;
+    err = posix_spawnattr_setsigdefault(&attr, defaults);
+    if (err == 0 && pgid >= 0) err = posix_spawnattr_setpgroup(&attr, pgid);
+    if (err == 0) err = posix_spawnattr_setflags(&attr, flags);
+    if (err == 0) err = posix_spawn(pid, path, NULL, &attr, av, ev);
+    posix_spawnattr_destroy(&attr);
+    return err;
+}
+
 /* Fork and exec in one step. fds holds (from, to) pairs, applied as if all at once.
  * An exec failure is reported here as errno, not as a child exit status. */
 int bzsys_spawn(const char *path, const uint8_t *argv, size_t argv_len, const uint8_t *env,
@@ -370,6 +408,21 @@ int bzsys_spawn(const char *path, const uint8_t *argv, size_t argv_len, const ui
     ev = inherit_env ? BZ_ENVIRON : split_nul(env, env_len);
     high = calloc(pairs + 1, sizeof *high);
     if (av == NULL || ev == NULL || high == NULL) goto fail;
+
+    /* Only a fork can move descriptors as if all at once, or take the terminal. */
+    sigset_t defaults;
+    if (pairs == 0 && tty < 0 && spawn_defaults(&defaults)) {
+        int err = spawn_direct(&pid, path, av, ev, &defaults, pgid);
+        if (err != 0) {
+            errno = err;
+            pid = -1;
+            goto fail;
+        }
+        free(av);
+        free(high);
+        if (!inherit_env) free(ev);
+        return pid;
+    }
     if (bzsys_pipe(&er, &ew) != 0) goto fail;
 
     sigset_t all, old;

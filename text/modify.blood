@@ -112,12 +112,17 @@ pub enum Case {
 }
 
 /// `:u`, `:l`, and the `(U)`, `(L)` and `(C)` flags.
-pub fn change_case(s: [u8], to: Case, e: Env, o: base.Options) -> Vec<u8> {
-    let m = mode_of(e, o)
+pub fn change_case(s: [u8], to: Case, utf8: bool, o: base.Options) -> Vec<u8> {
+    let m = mode_for(utf8, o)
     let out = Vec.with_capacity<u8>(s.len())
     let start = true
     let i: u64 = 0
     while i < s.len() {
+        if s[i] < 128 && to != .Capital {
+            out.push(if to == .Upper { std.text.ascii_upper(s[i]) } else { std.text.ascii_lower(s[i]) })
+            i += 1
+            continue
+        }
         let c = char_at(s, i, m)
         let code = match to {
             .Upper => upper(c.code),
