@@ -1,0 +1,84 @@
+// Windows on the terminal, for zsh/curses. `curses.c` has the C side, and the constants of ncurses.
+namespace bzsys
+
+/// Whether this system has the library for them.
+pub fn has_curses() -> bool needs { Files } { Files.curses_open() != 0 }
+
+/// What `curses_do` can do with a window. In the order of the C side.
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum CursesTask {
+    New, Sub, Delete, Touch, Stage, Update, Refresh, Move, Erase, Clear, ToEol, ToBottom, Border, End,
+    Color, AttrOn, AttrOff, Background, ScrollOk, Scroll, Keypad, Mouse, MouseDelay, Timeout, Resize, Pair,
+    Colors, Pairs,
+}
+
+/// A window of the library. It is good until `.Delete`.
+@derive(Copy, Eq)
+pub struct CursesWindow { priv at: i64 }
+
+pub const NO_WINDOW: CursesWindow = CursesWindow { at: 0 }
+
+/// Tells the library a variable of the environment.
+pub fn curses_env(name: str, value: Option<Vec<u8>>) needs { Files } {
+    let key = until_nul(std.bytes.of_str(name))
+    match value { .Some(v) => { Files.curses_env(key, until_nul(v), 1) }, .None => { Files.curses_env(key, [0], 0) } }
+}
+
+/// Takes over the screen. Gives its window and whether there are colors, or `.None` for a terminal that
+/// the library doesn't know.
+pub fn start_curses() -> Option<(CursesWindow, bool)> needs { Files } {
+    let colors: Vec<i64> = [0]
+    let at = Files.curses_start(mut colors)
+    if at == 0 { .None } else { .Some((CursesWindow { at }, colors[0] != 0)) }
+}
+
+/// Makes a window, inside `parent` if that isn't `NO_WINDOW`.
+pub fn curses_window(parent: CursesWindow, lines: i32, columns: i32, y: i32, x: i32) -> Option<CursesWindow> needs { Files } {
+    let task: CursesTask = if parent == NO_WINDOW { .New } else { .Sub }
+    let at = Files.curses_do(std.arena.Ordinal.index(task).to_i32(), parent.at, lines, columns, y, x)
+    if at == 0 { .None } else { .Some(CursesWindow { at }) }
+}
+
+/// Negative after a failure.
+pub fn curses_do(task: CursesTask, w: CursesWindow, a: i32 = 0, b: i32 = 0, c: i32 = 0) -> i64 needs { Files } {
+    Files.curses_do(std.arena.Ordinal.index(task).to_i32(), w.at, a, b, c, 0)
+}
+
+/// Writes at the cursor. With `one` only the first character.
+pub fn curses_add(w: CursesWindow, text: [u8], one: bool) -> bool needs { Files } { Files.curses_add(w.at, text, if one { 1 } else { 0 }) >= 0 }
+
+pub enum CursesKey { Text { text: Vec<u8> }, Number { n: i64 }, Nothing, Interrupted }
+
+pub fn curses_key(w: CursesWindow) -> CursesKey needs { Files } {
+    let out: Vec<u8> = Vec.filled(32, 0)
+    let key: Vec<i64> = [0]
+    let n = Files.curses_key(w.at, mut out, mut key)
+    if n == -2 { return .Interrupted }
+    if n < 0 { return .Nothing }
+    if n == 0 { return .Number { n: key[0] } }
+    out.truncate(n.to_u64())
+    .Text { text: out }
+}
+
+/// Id, column, line, z and what the buttons did: five bits each for released, pressed, clicked, double
+/// and triple, and then control, shift and alt.
+pub fn curses_mouse() -> Option<Vec<i64>> needs { Files } {
+    let out: Vec<i64> = Vec.filled(5, 0)
+    if Files.curses_mouse(mut out) < 0 { .None } else { .Some(out) }
+}
+
+/// The cursor, the upper left corner and the size.
+pub fn curses_place(w: CursesWindow) -> Option<Vec<i64>> needs { Files } {
+    let out: Vec<i64> = Vec.filled(6, 0)
+    if Files.curses_place(w.at, mut out) < 0 { .None } else { .Some(out) }
+}
+
+/// The character under the cursor, its color pair and its attributes.
+pub fn curses_look(w: CursesWindow) -> Option<(Vec<u8>, i64, i64)> needs { Files } {
+    let out: Vec<u8> = Vec.filled(32, 0)
+    let facts: Vec<i64> = [0, 0]
+    let n = Files.curses_look(w.at, mut out, mut facts)
+    if n < 0 { return .None }
+    out.truncate(n.to_u64())
+    .Some((out, facts[0], facts[1]))
+}

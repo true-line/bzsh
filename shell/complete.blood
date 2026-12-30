@@ -68,8 +68,10 @@ pub struct Completing {
     /// Only the part of the word before the cursor counts.
     pub prefix_only: bool = false,
     pub list_on_screen: bool = false,
-    /// `$WIDGET`, `$BUFFER` and the like. They are local and read-only while the function runs.
-    pub shown: Vec<(Vec<u8>, Vec<u8>)> = [],
+    /// The editor is in the shell, so the function gets `$WIDGET`, `$BUFFER` and the like, which it
+    /// can't change. With `counted`, a numeric argument was typed.
+    pub in_editor: bool = false,
+    pub counted: bool = false,
 }
 
 /// What comes of it.
@@ -332,13 +334,12 @@ priv fn store_vars(mut sh: Shell, c: complete.Completion) {
 }
 
 /// Makes the parameters for a completion function, in a scope of their own. (C: `makecompparams`)
-priv fn declare_vars(mut sh: Shell, c: complete.Completion, shown: [(Vec<u8>, Vec<u8>)]) {
+priv fn declare_vars(mut sh: Shell, c: complete.Completion) {
     let _ = try {
         for i in 0..VARS.len() {
             sh.params.declare_local(std.bytes.of_str(VARS[i]), var_data(c, i), Attrs { special: true, readonly: i > 6, base: if i == 2 { 10 } else { 0 } }, true)?
         }
         sh.params.declare_local(b"compstate", .Hash { map: std.OrderedMap.new() }, Attrs { special: true, live: true }, true)?
-        for (name, value) in shown { sh.params.declare_local(name, .Scalar { text: value.clone() }, Attrs { special: true, readonly: true }, true)? }
         true
     } catch { Refused { .. } => false }
 }
@@ -563,7 +564,7 @@ pub fn Shell.expand_typed(mut sh: Shell, line: [u8], cursor: u64) -> Option<(Vec
 
 /// Does what one key for completion or expansion does. `suffix` answers the questions about what the
 /// next key may remove: `KeepSuffix`, `MakeSuffix`, `MakeParameterSuffix`, `AddSuffix`, `RemoveSuffix`.
-pub fn Shell.complete_line(mut sh: Shell, ask: Completing, suffix: complete.Ask -> complete.Answer) -> Completed
+pub fn Shell.complete_line(mut sh: Shell, ask: Completing, suffix: (mut Shell, complete.Ask) -> complete.Answer) -> Completed
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let same = Completed { text: ask.text.clone(), cursor: std.num.min(ask.cursor, ask.text.len()) }
     if sh.assist.busy {
@@ -586,7 +587,7 @@ pub fn Shell.complete_line(mut sh: Shell, ask: Completing, suffix: complete.Ask 
     done
 }
 
-priv fn complete_once(mut sh: Shell, ask: Completing, takes_tab: bool, move same: Completed, suffix: complete.Ask -> complete.Answer) -> Completed
+priv fn complete_once(mut sh: Shell, ask: Completing, takes_tab: bool, move same: Completed, suffix: (mut Shell, complete.Ask) -> complete.Answer) -> Completed
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out = move same
     let c = take_system(mut sh)
@@ -668,7 +669,7 @@ priv fn complete_once(mut sh: Shell, ask: Completing, takes_tab: bool, move same
     c.begin(found.word, task, new, original, list_max, e)
     let status: i32 = 0
     sh.params.enter()
-    declare_vars(mut sh, c, ask.shown)
+    declare_vars(mut sh, c)
     sh.assist.others = []
     if ask.function is .Some(name) {
         c.first_prefix = c.vars.prefix.clone()
@@ -677,13 +678,18 @@ priv fn complete_once(mut sh: Shell, ask: Completing, takes_tab: bool, move same
         sh.assist.running = true
         let trace = sh.options.is_on(.Xtrace)
         sh.options.set(.Xtrace, false)
+        let outer = std.mem.replace(mut sh.in_widget, false)
         if sh.find_function(name) is .Some(i) {
+            if ask.in_editor { declare_widget_params(mut sh, ask.counted, true) }
             call_function(mut sh, i, name, ask.args.clone())
             status = sh.status
         }
+        sh.in_widget = outer
         sh.options.set(.Xtrace, trace)
         sh.assist.running = false
         c = take_system(mut sh)
+        // A message or `zle -R` in the function may have taken the list away.
+        if ask.in_editor && sh.desk is .Some(d) { c.list_on_screen = d.screen.list_place != .None }
     } else { add_usual(mut sh, mut c, e) }
     sh.params.leave()
     // The function may have changed the options.
@@ -711,10 +717,10 @@ priv fn completed(mut sh: Shell, move c: complete.Completion, move out: Complete
     done
 }
 
-priv fn answer_either(mut sh: Shell, ask: complete.Ask, mut later: Vec<(Vec<u8>, Vec<Vec<u8>>)>, suffix: complete.Ask -> complete.Answer) -> complete.Answer
+priv fn answer_either(mut sh: Shell, ask: complete.Ask, mut later: Vec<(Vec<u8>, Vec<Vec<u8>>)>, suffix: (mut Shell, complete.Ask) -> complete.Answer) -> complete.Answer
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     match ask {
-        .KeepSuffix | .MakeSuffix { .. } | .MakeParameterSuffix { .. } | .AddSuffix { .. } | .RemoveSuffix { .. } => suffix(ask),
+        .KeepSuffix | .MakeSuffix { .. } | .MakeParameterSuffix { .. } | .AddSuffix { .. } | .RemoveSuffix { .. } => suffix(mut sh, ask),
         _ => answer_completion(mut sh, ask, mut later),
     }
 }

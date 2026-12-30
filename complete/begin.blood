@@ -412,7 +412,7 @@ priv fn read_state(mut c: Completion, o: base.Options) {
 
 /// Ends a completion after its function has run: takes the matches and changes the line. `interrupted` is
 /// for an error or a signal in the function. The second half of `do_completion` in C.
-pub fn Completion.finish(mut c: Completion, mut line: Line, interrupted: bool, e: Env, ask: Ask -> Answer) -> Outcome {
+pub fn Completion.finish(mut c: Completion, mut line: Line, interrupted: bool, e: Env, ask: Ask -> Answer) -> Outcome needs { bzsys.Dirs } {
     let o: view base.Options = e.options
     read_state(mut c, o)
     if !c.keep_list {

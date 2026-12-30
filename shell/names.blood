@@ -239,6 +239,15 @@ priv fn builtin_line(mut out: Vec<u8>, name: [u8], look: Look) {
     plain_line(mut out, name, look, ": builtin", ": shell built-in command", " is a shell builtin")
 }
 
+/// A command that was given its path with `hash name=path`.
+priv fn hashed_line(sh: Shell, mut out: Vec<u8>, name: [u8], path: [u8], look: Look) {
+    match look {
+        .Word => { plain_line(mut out, name, look, ": hashed", "", "") },
+        .Verbose => { out.push_bytes(sh.shown(name)); out.push_bytes(" is hashed to "); out.push_bytes(sh.shown(path)); out.push('\n') },
+        _ => { out.push_bytes(base.tok.unmetafy(path)); out.push('\n') },
+    }
+}
+
 /// `path` as the meaning of the command `name`.
 priv fn file_line(mut sh: Shell, mut out: Vec<u8>, name: [u8], path: [u8], look: Look, flags: format.Flags) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if look == .Word {
@@ -308,6 +317,7 @@ priv fn is_command(path: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.D
 /// The names of all commands in `$path`.
 priv fn commands_in_path(sh: Shell) -> Vec<(Vec<u8>, Vec<u8>)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let found: Map<Vec<u8>, Vec<u8>> = Map.new()
+    sh.commands.for_each { k, path => { found.insert(k.clone(), path.clone()) } }
     let buf: Vec<u8> = Vec.filled(32768, 0)
     for place in candidates(sh, b"", false, .None) {
         let dir = base.tok.unmetafy(place)
@@ -378,7 +388,7 @@ priv fn run_whence(mut sh: Shell, name: [u8], flags: format.Flags, move args: Ve
             for (k, path) in files {
                 if !prog.matches(k, sh.env) { continue }
                 informed = true
-                if all { found.push(k.clone()) } else { file_line(mut sh, mut out, k, path, look, flags) }
+                if all { found.push(k.clone()) } else if sh.modules.hashed.contains(k) { hashed_line(sh, mut out, k, path, look) } else { file_line(mut sh, mut out, k, path, look, flags) }
             }
         }
         if !all {
@@ -418,19 +428,15 @@ priv fn run_whence(mut sh: Shell, name: [u8], flags: format.Flags, move args: Ve
                 informed = true
                 if !all { continue }
             }
-            if sh.commands.get_cloned(a) is .Some(path) {
-                match look {
-                    .Word => { plain_line(mut out, a, look, ": hashed", "", "") },
-                    .Verbose => { out.push_bytes(sh.shown(a)); out.push_bytes(" is hashed to "); out.push_bytes(sh.shown(path)); out.push('\n') },
-                    _ => { out.push_bytes(base.tok.unmetafy(path)); out.push('\n') },
-                }
+            if sh.modules.hashed.contains(a) && sh.commands.get_cloned(a) is .Some(path) {
+                hashed_line(sh, mut out, a, path, look)
                 informed = true
                 if !all { continue }
             }
         }
         let missing = true
         if all && at_or_0(a, 0) != '/' {
-            for path in candidates(sh, a, false, .None) {
+            for path in in_path(sh, a, false, .None) {
                 if is_command(path) { file_line(mut sh, mut out, a, path, look, flags); informed = true }
             }
             missing = !informed

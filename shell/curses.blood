@@ -1,0 +1,433 @@
+// zsh/curses. Ported from zsh 5.9 `Src/Modules/curses.c`. See LICENSE-zsh.
+namespace shell
+
+/// C: `zc_win`
+priv struct CursesPane {
+    name: Vec<u8>,
+    window: bzsys.CursesWindow,
+    /// The name of the one that it is inside of.
+    parent: Option<Vec<u8>> = .None,
+    scrolls: bool = false,
+}
+
+priv struct Curses {
+    /// `stdscr` is the first. Empty before `zcurses init`.
+    panes: Vec<CursesPane> = [],
+    /// The names of color pairs, such as `red/black`. The place is the number. Empty without colors.
+    pairs: Vec<Vec<u8>> = [],
+    /// The terminal's settings before `zcurses init`, and those since.
+    before: Option<bzsys.TtyMode> = .None,
+    during: Option<bzsys.TtyMode> = .None,
+    /// Whether the mouse is on, and with it reports of its motion.
+    mouse: bool = false,
+    motion: bool = false,
+    /// The library doesn't know yet that `motion` changed.
+    changed: bool = false,
+}
+
+priv const CURSES_ATTRS: [(str, i32); 6] = [("blink", 524288), ("bold", 2097152), ("dim", 1048576), ("reverse", 262144), ("standout", 65536), ("underline", 131072)]
+priv const CURSES_COLORS: [(str, i32); 9] = [("black", 0), ("red", 1), ("green", 2), ("yellow", 3), ("blue", 4), ("magenta", 5), ("cyan", 6), ("white", 7), ("default", -1)]
+priv const KEY_MOUSE: i64 = 409
+priv const KEY_F0: i64 = 264
+
+priv const CURSES_KEYS: [(str, i32); 91] = [
+    ("BREAK", 257), ("SRESET", 344), ("RESET", 345), ("DOWN", 258), ("UP", 259), ("LEFT", 260), ("RIGHT", 261), ("HOME", 262), ("BACKSPACE", 263),
+    ("F0", 264), ("DL", 328), ("IL", 329), ("DC", 330), ("IC", 331), ("EIC", 332), ("CLEAR", 333), ("EOS", 334), ("EOL", 335), ("SF", 336), ("SR", 337),
+    ("NPAGE", 338), ("PPAGE", 339), ("STAB", 340), ("CTAB", 341), ("CATAB", 342), ("ENTER", 343), ("PRINT", 346), ("LL", 347), ("A1", 348), ("A3", 349),
+    ("B2", 350), ("C1", 351), ("C3", 352), ("BTAB", 353), ("BEG", 354), ("CANCEL", 355), ("CLOSE", 356), ("COMMAND", 357), ("COPY", 358),
+    ("CREATE", 359), ("END", 360), ("EXIT", 361), ("FIND", 362), ("HELP", 363), ("MARK", 364), ("MESSAGE", 365), ("MOVE", 366), ("NEXT", 367),
+    ("OPEN", 368), ("OPTIONS", 369), ("PREVIOUS", 370), ("REDO", 371), ("REFERENCE", 372), ("REFRESH", 373), ("REPLACE", 374), ("RESTART", 375),
+    ("RESUME", 376), ("SAVE", 377), ("SBEG", 378), ("SCANCEL", 379), ("SCOMMAND", 380), ("SCOPY", 381), ("SCREATE", 382), ("SDC", 383), ("SDL", 384),
+    ("SELECT", 385), ("SEND", 386), ("SEOL", 387), ("SEXIT", 388), ("SFIND", 389), ("SHELP", 390), ("SHOME", 391), ("SIC", 392), ("SLEFT", 393),
+    ("SMESSAGE", 394), ("SMOVE", 395), ("SNEXT", 396), ("SOPTIONS", 397), ("SPREVIOUS", 398), ("SPRINT", 399), ("SREDO", 400), ("SREPLACE", 401),
+    ("SRIGHT", 402), ("SRSUME", 403), ("SSAVE", 404), ("SSUSPEND", 405), ("SUNDO", 406), ("SUSPEND", 407), ("UNDO", 408), ("MOUSE", 409),
+    ("RESIZE", 410),
+]
+
+/// Each with the fewest and most arguments.
+priv const CURSES_VERBS: [(str, u64, u64); 20] = [
+    ("init", 0, 0), ("addwin", 5, 6), ("delwin", 1, 1), ("refresh", 0, 1000000), ("move", 3, 3), ("clear", 1, 2), ("position", 2, 2),
+    ("char", 2, 2), ("string", 2, 2), ("border", 1, 1), ("end", 0, 0), ("attr", 2, 1000000), ("bg", 2, 1000000), ("scroll", 2, 2),
+    ("input", 1, 4), ("timeout", 2, 2), ("mouse", 0, 1000000), ("querychar", 1, 2), ("touch", 1, 1000000), ("resize", 2, 3),
+]
+
+/// What the library takes from the environment.
+priv const CURSES_ENV: [str; 12] = ["TERM", "TERMINFO", "TERMINFO_DIRS", "TERMCAP", "HOME", "LINES", "COLUMNS", "ESCDELAY", "NCURSES_NO_UTF8_ACS", "NCURSES_NO_PADDING", "NCURSES_NO_HARD_TABS", "NCURSES_NO_MAGIC_COOKIE"]
+
+/// C: `bin_zcurses`
+priv fn run_zcurses(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let word = args[0].clone()
+    drop_front(mut args, 1)
+    let known: Option<(u64, u64)> = .None
+    for (w, least, most) in CURSES_VERBS { if std.bytes.of_str(w) == word { known = .Some((least, most)) } }
+    let .Some((least, most)) = known else { sh.warn_from(name, joined("unknown subcommand: ", word)); return }
+    let verb = word_str(word).clone()
+    if args.len() < least { sh.warn_from(name, joined("too few arguments for subcommand: ", word)); return }
+    if args.len() > most { sh.warn_from(name, joined("too many arguments for subcommand: ", word)); return }
+    if verb != "init" && verb != "end" && sh.modules.curses.panes.len() == 0 {
+        sh.warn_from(name, about("command `", word, "' can't be used before `zcurses init'", [], ""))
+        return
+    }
+    let ok = match verb {
+        "init" => start_screen(mut sh, name),
+        "end" => { leave_screen(mut sh); true },
+        "addwin" => add_pane(mut sh, name, args),
+        "refresh" => show_panes(mut sh, name, args),
+        "mouse" => change_mouse(mut sh, name, args),
+        "resize" => resize_screen(mut sh, name, args),
+        "touch" => {
+            let all = true
+            for a in args {
+                let .Some(i) = pane_named(mut sh, name, a, a) else { return }
+                if !in_pane(sh, i, .Touch) { all = false }
+            }
+            all
+        },
+        _ => {
+            let .Some(i) = pane_named(mut sh, name, args[0], args[0]) else { return }
+            use_pane(mut sh, name, verb, i, args)
+        },
+    }
+    if ok && !sh.failed { sh.status = 0 }
+}
+
+/// The place of a window. `shown` is for the message if there is none. (C: `zcurses_validate_window`)
+priv fn pane_named(mut sh: Shell, name: [u8], wanted: [u8], shown: [u8]) -> Option<u64> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if wanted.len() == 0 { sh.warn_from(name, joined("window name invalid: ", shown)); return .None }
+    for i in 0..sh.modules.curses.panes.len() { if sh.modules.curses.panes[i].name == wanted { return .Some(i) } }
+    sh.warn_from(name, joined("window undefined: ", shown))
+    .None
+}
+
+/// Does something with a window. False after a failure.
+priv fn in_pane(sh: Shell, i: u64, task: bzsys.CursesTask, a: i32 = 0, b: i32 = 0) -> bool needs { bzsys.Files } {
+    bzsys.curses_do(task, sh.modules.curses.panes[i].window, a, b) >= 0
+}
+
+/// A number as C's `atoi` reads it.
+priv fn small_int(text: [u8]) -> i32 { std.num.clamp(int_prefix(text).0, -2147483648, 2147483647).to_i32() }
+
+/// Like `small_int`, but nothing may follow.
+priv fn whole_int(text: [u8]) -> Option<i32> { if int_prefix(text).1 == text.len() { .Some(small_int(text)) } else { .None } }
+
+// ---- the screen ----
+
+/// C: `zccmd_init`
+priv fn start_screen(mut sh: Shell, name: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.modules.curses.panes.len() > 0 { set_screen_mode(sh, sh.modules.curses.during); return true }
+    let before = screen_mode(sh)
+    for v in CURSES_ENV {
+        let value: Option<Vec<u8>> = .None
+        if sh.params.get(std.bytes.of_str(v)) is .Some(p) && p.attrs.exported { value = .Some(base.tok.unmetafy(p.text())) }
+        bzsys.curses_env(v, value)
+    }
+    let .Some((window, colors)) = bzsys.start_curses() else {
+        // There the shell ends.
+        sh.warn_from(name, about("Error opening terminal: ", text_of(sh, "TERM"), ".", [], ""))
+        return false
+    }
+    sh.modules.curses = Curses {
+        panes: [CursesPane { name: b"stdscr".to_vec(), window }],
+        pairs: if colors { [b"default/default".to_vec()] } else { [] },
+        before: move before,
+        during: screen_mode(sh),
+    }
+    true
+}
+
+priv fn screen_mode(sh: Shell) -> Option<bzsys.TtyMode> needs { bzsys.Posix } {
+    let .Some(tty) = sh.jobs.tty else { return .None }
+    try { .Some(bzsys.save_mode(tty)?) } catch { std.os.Errno { .. } => .None }
+}
+
+priv fn set_screen_mode(sh: Shell, mode: Option<bzsys.TtyMode>) needs { bzsys.Posix } {
+    if sh.jobs.tty is .Some(tty) && mode is .Some(m) { let _ = try { bzsys.restore_mode(tty, m)?; true } catch { std.os.Errno { .. } => false } }
+}
+
+/// C: `zccmd_endwin`
+priv fn leave_screen(mut sh: Shell) needs { bzsys.Posix, bzsys.Files } {
+    if sh.modules.curses.panes.len() == 0 { return }
+    let _ = in_pane(sh, 0, .End)
+    set_screen_mode(sh, sh.modules.curses.before)
+}
+
+/// C: `zccmd_resize`
+priv fn resize_screen(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let (y, x) = (small_int(args[0]), small_int(args[1]))
+    let how = if args.len() > 2 { args[2].clone() } else { [] }
+    let ends = how == b"endwin" || how == b"endwin_nosave"
+    let saves = how != b"nosave" && how != b"endwin_nosave"
+    if args.len() > 2 && !ends && saves { sh.warn_from(name, "`resize' expects `endwin', `nosave' or `endwin_nosave' for third argument, if given") }
+    // Only asks whether this can be done.
+    if y == 0 && x == 0 && args.len() == 2 { return true }
+    if ends { let _ = in_pane(sh, 0, .End) }
+    if !in_pane(sh, 0, .Resize, y, x) { return false }
+    if ends || saves { let _ = in_pane(sh, 0, .Stage); let _ = in_pane(sh, 0, .Update) }
+    if saves { sh.modules.curses.during = screen_mode(sh) }
+    true
+}
+
+/// Forgets all windows. The library keeps the one for the whole screen. (C: `cleanup_`)
+fn Shell.end_curses(mut sh: Shell) needs { bzsys.Files } {
+    // Those inside others are newer than these.
+    for k in 1..sh.modules.curses.panes.len() { let _ = in_pane(sh, sh.modules.curses.panes.len() - k, .Delete) }
+    sh.modules.curses = Curses {}
+}
+
+// ---- windows ----
+
+/// C: `zccmd_addwin`
+priv fn add_pane(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let taken = sh.modules.curses.panes.any(|p| p.name == args[0])
+    if taken || args[0].len() == 0 {
+        sh.warn_from(name, joined(if taken { "window already defined: " } else { "window name invalid: " }, args[0]))
+        sh.failed = true
+        return false
+    }
+    let outer = bzsys.NO_WINDOW
+    let parent: Option<Vec<u8>> = .None
+    if args.len() > 5 {
+        let .Some(i) = pane_named(mut sh, name, args[5], args[0]) else { return false }
+        outer = sh.modules.curses.panes[i].window
+        parent = .Some(args[5].clone())
+    }
+    let .Some(window) = bzsys.curses_window(outer, small_int(args[1]), small_int(args[2]), small_int(args[3]), small_int(args[4])) else {
+        sh.warn_from(name, about("failed to create window `", args[0], "'", [], ""))
+        return false
+    }
+    sh.modules.curses.panes.push(CursesPane { name: args[0].clone(), window, parent: move parent })
+    true
+}
+
+/// C: `zccmd_delwin`
+priv fn drop_pane(mut sh: Shell, name: [u8], i: u64) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let own = sh.modules.curses.panes[i].name.clone()
+    if i == 0 { sh.warn_from(name, about("window `", own, "' can't be deleted", [], "")); return false }
+    if sh.modules.curses.panes.any(|p| p.parent is .Some(o) && o == own) {
+        sh.warn_from(name, about("window `", own, "' has subwindows, delete those first", [], ""))
+        return false
+    }
+    let ok = in_pane(sh, i, .Delete)
+    let _ = in_pane(sh, outer_pane(sh, i), .Touch)
+    sh.modules.curses.panes.retain { p => p.name != own }
+    ok
+}
+
+/// The window that this one is inside of, or the whole screen.
+priv fn outer_pane(sh: Shell, i: u64) -> u64 {
+    if sh.modules.curses.panes[i].parent is .Some(o) { for k in 0..i { if sh.modules.curses.panes[k].name == o { return k } } }
+    0
+}
+
+/// C: `zccmd_refresh`
+priv fn show_panes(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if args.len() == 0 { return in_pane(sh, 0, .Refresh) }
+    let ok = true
+    for a in args {
+        let .Some(i) = pane_named(mut sh, name, a, a) else { return false }
+        if sh.modules.curses.panes[i].parent is .Some(_) { let _ = in_pane(sh, outer_pane(sh, i), .Touch) }
+        if !in_pane(sh, i, .Stage) { ok = false }
+    }
+    in_pane(sh, 0, .Update) && ok
+}
+
+/// The subcommands that start with the name of a window.
+priv fn use_pane(mut sh: Shell, name: [u8], verb: str, i: u64, args: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match verb {
+        "delwin" => drop_pane(mut sh, name, i),
+        "move" => in_pane(sh, i, .Move, small_int(args[1]), small_int(args[2])),
+        "clear" => {
+            if args.len() == 1 { return in_pane(sh, i, .Erase) }
+            match word_str(args[1]) {
+                "redraw" => in_pane(sh, i, .Clear),
+                "eol" => in_pane(sh, i, .ToEol),
+                "bot" => in_pane(sh, i, .ToBottom),
+                _ => { sh.warn_from(name, "`clear' expects `redraw', `eol' or `bot'"); false },
+            }
+        },
+        "char" | "string" => bzsys.curses_add(sh.modules.curses.panes[i].window, base.tok.unmetafy(args[1]), verb == "char"),
+        "border" => in_pane(sh, i, .Border),
+        "attr" => style_pane(mut sh, name, i, args, false),
+        "bg" => style_pane(mut sh, name, i, args, true),
+        "scroll" => scroll_pane(mut sh, name, i, args[1]),
+        "input" => read_pane(mut sh, name, i, args),
+        "timeout" => {
+            let .Some(ms) = whole_int(args[1]) else { sh.warn_from(name, joined("timeout requires an integer: ", args[1])); return false }
+            in_pane(sh, i, .Timeout, ms)
+        },
+        "position" => {
+            let .Some(all) = bzsys.curses_place(sh.modules.curses.panes[i].window) else { return false }
+            sh.store(args[1], .Items { items: [int_text(n, 0, .{}) for n in all] }, false)
+            true
+        },
+        _ => look_at_pane(mut sh, i, if args.len() > 1 { args[1].clone() } else { b"reply".to_vec() }),
+    }
+}
+
+/// C: `zccmd_scroll`
+priv fn scroll_pane(mut sh: Shell, name: [u8], i: u64, arg: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if arg == b"on" || arg == b"off" {
+        let on = arg == b"on"
+        if !in_pane(sh, i, .ScrollOk, if on { 1 } else { 0 }) { return false }
+        sh.modules.curses.panes[i].scrolls = on
+        return true
+    }
+    let .Some(n) = whole_int(arg) else { sh.warn_from(name, joined("scroll requires `on', `off' or integer: ", arg)); return false }
+    let scrolls = sh.modules.curses.panes[i].scrolls
+    if !scrolls { let _ = in_pane(sh, i, .ScrollOk, 1) }
+    let ok = in_pane(sh, i, .Scroll, n)
+    if !scrolls { let _ = in_pane(sh, i, .ScrollOk, 0) }
+    ok
+}
+
+// ---- colors and attributes ----
+
+priv fn curses_number(all: [(str, i32)], name: [u8]) -> Option<i32> {
+    for (n, value) in all { if std.bytes.of_str(n) == name { return .Some(value) } }
+    .None
+}
+
+/// The number of a color pair, which is new if need be. (C: `zcurses_colorget`)
+priv fn color_pair(mut sh: Shell, name: [u8], pair: [u8]) -> Option<i32> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.modules.curses.pairs.len() == 0 { return .None }
+    for k in 0..sh.modules.curses.pairs.len() { if sh.modules.curses.pairs[k] == pair { return .Some(k.to_i32()) } }
+    let slash = std.bytes.find_byte(pair, 0, pair.len(), '/')
+    let (front, back) = (pair[..slash].to_vec(), pair[slash + 1..].to_vec())
+    let f: Option<i32> = if is_digit(at_or_0(front, 0)) { .Some(small_int(front)) } else { curses_number(CURSES_COLORS, front) }
+    let b: Option<i32> = if is_digit(at_or_0(back, 0)) { .Some(small_int(back)) } else { curses_number(CURSES_COLORS, back) }
+    if f is .None { sh.warn_from(name, about("foreground color `", front, "' not known", [], "")) }
+    if b is .None { sh.warn_from(name, about("background color `", back, "' not known", [], "")) }
+    let .Some(front_n) = f else { return .None }
+    let .Some(back_n) = b else { return .None }
+    let n = sh.modules.curses.pairs.len().to_i32()
+    if bzsys.curses_do(.Pair, bzsys.NO_WINDOW, n, front_n, back_n) < 0 { return .None }
+    sh.modules.curses.pairs.push(pair.to_vec())
+    .Some(n)
+}
+
+/// `attr` and, with `whole`, `bg`. (C: `zccmd_attr` and `zccmd_bg`)
+priv fn style_pane(mut sh: Shell, name: [u8], i: u64, args: Vec<Vec<u8>>, whole: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let ok = true
+    let filler: i32 = 0
+    let pairs: i32 = 0
+    for k in 1..args.len() {
+        let a = args[k].clone()
+        if a.contains('/') {
+            let .Some(n) = color_pair(mut sh, name, a) else { ok = false; continue }
+            if !whole { if !in_pane(sh, i, .Color, n) { ok = false } }
+            else if n >= 256 { sh.warn_from(name, about("bg color pair ", a, "", std.bytes.of_str(" has index ($n) too large (max 255)"), "")); ok = false }
+            else { pairs |= n }
+            continue
+        }
+        if whole && at_or_0(a, 0) == '@' { filler |= at_or_0(base.tok.unmetafy(a), 1).to_i32(); continue }
+        let signed = at_or_0(a, 0) == '-' || at_or_0(a, 0) == '+'
+        let word = if signed { a[1..].to_vec() } else { a.clone() }
+        let .Some(bit) = curses_number(CURSES_ATTRS, word) else { sh.warn_from(name, about("attribute `", word, "' not known", [], "")); ok = false; continue }
+        if !in_pane(sh, i, if a[0] == '-' { .AttrOff } else { .AttrOn }, bit) { ok = false }
+    }
+    ok && (!whole || in_pane(sh, i, .Background, filler, pairs))
+}
+
+/// C: `zccmd_querychar`
+priv fn look_at_pane(mut sh: Shell, i: u64, to: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some((text, pair, attrs)) = bzsys.curses_look(sh.modules.curses.panes[i].window) else { return false }
+    let out: Vec<Vec<u8>> = [base.tok.metafy(text)]
+    out.push(if pair >= 0 && pair < sh.modules.curses.pairs.len().to_i64() { sh.modules.curses.pairs[pair.to_u64()].clone() } else { int_text(pair, 0, .{}) })
+    for (n, bit) in CURSES_ATTRS { if attrs & bit.to_i64() != 0 { out.push(std.bytes.of_str(n)) } }
+    sh.store(to, .Items { items: move out }, false)
+    true
+}
+
+// ---- keys and the mouse ----
+
+/// C: `zccmd_input`
+priv fn read_pane(mut sh: Shell, name: [u8], i: u64, args: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let _ = in_pane(sh, i, .Keypad, if args.len() > 2 { 1 } else { 0 })
+    let wants = args.len() > 3
+    if wants != sh.modules.curses.mouse || (wants && sh.modules.curses.changed) {
+        let ok = in_pane(sh, i, .Mouse, if wants { 1 } else { 0 }, if wants && sh.modules.curses.motion { 1 } else { 0 })
+        if wants && !ok { sh.warn_from(name, "current mouse mode is not supported"); return false }
+        sh.modules.curses.mouse = wants
+        sh.modules.curses.changed = false
+    }
+    let text: Vec<u8> = []
+    let key: i64 = 0
+    while true {
+        match bzsys.curses_key(sh.modules.curses.panes[i].window) {
+            .Text { text: t } => { text = base.tok.metafy(t) },
+            .Number { n } => { key = n },
+            .Nothing => { return false },
+            .Interrupted => { if sh.is_interrupted() || sh.modules.curses.panes.len() <= i { return false }; continue },
+        }
+        break
+    }
+    sh.store(if args.len() > 1 { args[1].clone() } else { b"REPLY".to_vec() }, .Text { text: move text }, false)
+    if args.len() < 3 || sh.failed { return true }
+    let events: Vec<Vec<u8>> = []
+    let shown: Vec<u8> = []
+    if wants && key == KEY_MOUSE {
+        shown = b"MOUSE".to_vec()
+        if bzsys.curses_mouse() is .Some(e) { events = mouse_facts(e) }
+    } else if key > 0 { shown = curses_key_name(key) }
+    sh.store(args[2], .Text { text: move shown }, false)
+    if wants && !sh.failed { sh.store(args[3], .Items { items: move events }, false) }
+    true
+}
+
+priv fn curses_key_name(key: i64) -> Vec<u8> {
+    for (n, number) in CURSES_KEYS { if number.to_i64() == key { return std.bytes.of_str(n) } }
+    std.bytes.of_str(if key > KEY_F0 { "F${key - KEY_F0}" } else { "$key" })
+}
+
+priv fn mouse_facts(e: Vec<i64>) -> Vec<Vec<u8>> {
+    let out = [int_text(n, 0, .{}) for n in e[..4]]
+    for b in 0..5 {
+        let bits = e[4] >> (b * 5).to_i64()
+        for (n, bit) in [("PRESSED", 2i64), ("RELEASED", 1i64), ("CLICKED", 4i64), ("DOUBLE_CLICKED", 8i64), ("TRIPLE_CLICKED", 16i64)] {
+            if bits & bit != 0 { out.push(std.bytes.of_str("$n${b + 1}")) }
+        }
+    }
+    for (n, bit) in [("SHIFT", 67108864i64), ("CTRL", 33554432i64), ("ALT", 134217728i64)] { if e[4] & bit != 0 { out.push(std.bytes.of_str(n)) } }
+    out
+}
+
+/// C: `zccmd_mouse`. There `delay` is always refused, and an unknown word crashes the shell.
+priv fn change_mouse(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let ok = true
+    let k: u64 = 0
+    while k < args.len() {
+        let a = args[k].clone()
+        k += 1
+        if a == b"delay" {
+            let ms: Option<i32> = if k < args.len() && args[k].len() > 0 { whole_int(args[k]) } else { .None }
+            let .Some(n) = ms else { sh.warn_from(name, "mouse delay requires an integer argument"); return false }
+            k += 1
+            if !in_pane(sh, 0, .MouseDelay, n) { ok = false }
+            continue
+        }
+        let signed = at_or_0(a, 0) == '-' || at_or_0(a, 0) == '+'
+        let word = if signed { a[1..].to_vec() } else { a.clone() }
+        if word != b"motion" { sh.warn_from(name, joined("unrecognised mouse command: ", word)); return false }
+        let on = a[0] != '-'
+        if on != sh.modules.curses.motion { sh.modules.curses.motion = on; sh.modules.curses.changed = true }
+    }
+    ok
+}
+
+// ---- parameters ----
+
+/// The value of a parameter of the module.
+priv fn curses_data(sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Files } {
+    let names: Vec<Vec<u8>> = []
+    match word_str(name) {
+        "ZCURSES_COLORS" => { return .Some(.Int { value: bzsys.curses_do(.Colors, bzsys.NO_WINDOW) }) },
+        "ZCURSES_COLOR_PAIRS" => { return .Some(.Int { value: bzsys.curses_do(.Pairs, bzsys.NO_WINDOW) }) },
+        "zcurses_attrs" => { for (n, _) in CURSES_ATTRS { names.push(std.bytes.of_str(n)) } },
+        "zcurses_colors" => { for (n, _) in CURSES_COLORS { names.push(std.bytes.of_str(n)) } },
+        "zcurses_keycodes" => { for (n, _) in CURSES_KEYS { names.push(std.bytes.of_str(n)) } },
+        "zcurses_windows" => { for p in sh.modules.curses.panes { names.push(p.name.clone()) } },
+        _ => { return .None },
+    }
+    .Some(.Array { items: move names })
+}

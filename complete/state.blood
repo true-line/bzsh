@@ -434,7 +434,7 @@ pub fn Completion.new() -> Completion {
 pub fn Group.places(g: Group) -> Vec<u64> { g.picked.clone() ?? [i for i in 0..g.matches.len()] }
 
 /// The list that is being made, for `$compstate[list_lines]`.
-pub fn Completion.new_list(mut c: Completion, e: Env) -> view Matches from c {
+pub fn Completion.new_list(mut c: Completion, e: Env) -> view Matches from c needs { bzsys.Dirs } {
     count_matches(mut c, e)
     c.new
 }

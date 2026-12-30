@@ -385,6 +385,9 @@ pub fn History.bring_back(mut h: History) -> Option<Option<Vec<u8>>> {
     .Some(move histfile)
 }
 
+/// How many lists are set aside.
+pub fn History.depth(h: History) -> u64 { h.aside.len() }
+
 /// How many lists `fc -P n` or the end of a function at `level` must bring back: for `n` above 0, down
 /// to that one; otherwise that many. Lists set aside by deeper functions go too.
 pub fn History.how_many_back(h: History, n: i64, level: i32) -> u64 {

@@ -8,9 +8,19 @@ priv fn setting() -> Setting {
     }
 }
 
+priv fn folded(s: [u8]) -> Vec<u8> { [if c >= 'A' && c <= 'Z' { c + 32 } else { c } for c in s] }
+
 /// A stand-in for the shell: `count` is 7, and the only arithmetic it knows is in this list.
 priv fn answer(a: Ask) -> Answer {
     match a {
+        .Sort { words, backwards, ignore_case } => {
+            let sorted = words.clone()
+            sorted.sort_by { x, y =>
+                let c = if ignore_case { std.bytes.cmp(folded(x), folded(y)) } else { std.bytes.cmp(x, y) }
+                if backwards { c.reverse() } else { c }
+            }
+            .Words(move sorted)
+        },
         .Int { expr } | .Float { expr } => if expr == b"count" { .Int(7) } else if expr == b"123.45" { .Int(123) }
             else if expr == b"90.1" { .Int(90) } else if expr == b"1/2." { .Float(0.5) } else { .Failed },
         .Store { name, count } => if name == b"n" && count == 5 { .Done } else { .Failed },

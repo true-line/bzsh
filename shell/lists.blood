@@ -70,7 +70,7 @@ priv fn show_pages(mut sh: Shell, mut d: Desk, mut e: zle.Editor, pages: listing
 /// Shows names in columns below the text. The caller draws the line again.
 priv fn show_names_below(mut sh: Shell, mut d: Desk, mut e: zle.Editor, move names: Vec<Vec<u8>>, count: i64) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let numeric: text.Numeric = if sh.options.is_on(.NumericGlobSort) { .Unsigned } else { .No }
-    text.sort(mut names, .{ ignore_backslashes: true, numeric }, sh.text_env(), sh.options, std.bytes.cmp)
+    sort_words(sh, .{ ignore_backslashes: true, numeric }, mut names)
     let l = listing.NamesLayout.new(names, d.size.cols.to_u64(), sh.utf8(), sh.options)
     let keep = sh.screen.caps.usable && (count == 1) == sh.options.is_on(.AlwaysLastPrompt)
     go_below(mut sh, mut d, mut e, keep)

@@ -71,3 +71,17 @@ test "disable, enable and hash" {
             "hi\nzz=/bin/echo\n/tmp\nt=/tmp\nzsh:hash:1: no such command: nope\n1\n=0"
     }
 }
+
+test "commands that hash was told about" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        // `hash` finds the first in `$PATH`, and only calls the second hashed.
+        assert output("PATH=/bin; hash sh; hash foo=/bin/sh; whence -v sh foo; whence -w sh foo; whence -va foo")? == "sh is /bin/sh\nfoo is hashed to /bin/sh\nsh: command\nfoo: hashed\nfoo is hashed to /bin/sh\n=0"
+        assert output("PATH=/bin; hash fo_o=/bin/sh; whence -vm 'fo_*'; hash -r; whence -v fo_o; print $$?")? == "fo_o is hashed to /bin/sh\nfo_o not found\n1\n=0"
+    }
+}
+
+test "names of functions" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("f() { :; }; typeset +f f; typeset +f nosuch; print $$?; typeset +f")? == "f\n1\nf\n=0"
+    }
+}

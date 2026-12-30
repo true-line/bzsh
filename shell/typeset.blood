@@ -347,7 +347,7 @@ priv fn typeset_all(mut sh: Shell, cname: [u8], given: Given, args: Vec<Vec<u8>>
     let is_readonly = cname == b"readonly"
     let is_export = cname == b"export"
     let count = args.len() + items.len()
-    if g.minus.has('f') { run_functions(mut sh, cname, given, args); return }
+    if given_either(g, 'f') { run_functions(mut sh, cname, given, args); return }
     let show = g.minus.has('p') && !((is_readonly || is_export) && posix && count > 0)
     if is_readonly && posix && !g.plus.has('g') { g.minus.set('g') }
     let on: u32 = 0

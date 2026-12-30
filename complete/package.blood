@@ -3,5 +3,5 @@ Package {
     name: "complete"
     src: "."
     caps: []
-    deps: [Dep { name: "base", source: .Workspace }, Dep { name: "pattern", source: .Workspace }, Dep { name: "syntax", source: .Workspace }, Dep { name: "text", source: .Workspace }]
+    deps: [Dep { name: "base", source: .Workspace }, Dep { name: "bzsys", source: .Workspace, allow_ffi: true }, Dep { name: "pattern", source: .Workspace }, Dep { name: "syntax", source: .Workspace }, Dep { name: "text", source: .Workspace }]
 }

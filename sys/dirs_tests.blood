@@ -48,5 +48,7 @@ test "users and order" {
         assert group_id(c("no such group")) == .None
         assert collates_bytes()
         assert collate(c("a"), c("b")) == .Less && collate(c("a"), c("a")) == .Equal
+        let long: Vec<u8> = Vec.filled(600, 'x')
+        assert collate_text(b"ab", b"b") == .Less && collate_text(long, long) == .Equal && collate_text(long, long[1..]) == .Greater
     }
 }
