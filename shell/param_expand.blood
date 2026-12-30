@@ -243,6 +243,7 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
                 if unset > 0 { w.text = []; w.list = 0 }
                 let d: Data = if w.list != 0 { .Array { items: std.mem.take(mut w.items) } } else { .Scalar { text: std.mem.take(mut w.text) } }
                 let p = loose(move d)
+                p.at = w.list < 0
                 if !get_index(mut sh, s, mut i, mut p, quoted) { return .None }
                 p
             },
@@ -338,7 +339,11 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
             if !modify_value(mut sh, ident, body, mut unset, check_set, args_hack, rejoin, mut w, false) { return .None }
         } else {
             if unset > 0 && !sh.options.is_on(.Unset) { return not_set(mut sh, ident) }
-            if unset != 0 { w.text = []; w.list = 0 }
+            if unset != 0 {
+                w.text = []
+                // `"${(@)x:#y}"` of an empty array is no word at all.
+                w.items = []
+            }
             if !match_value(mut sh, body, colon, f, mut w) { return .None }
         }
     } else if braces && body.len() > 0 && (op == '^' || op == '|' || op == '*') && colon {

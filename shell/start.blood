@@ -69,6 +69,17 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     sh.close()
 }
 
+/// Sets the parameters that `main` sets, for tools that run a shell of their own.
+pub fn Shell.add_parameters(mut sh: Shell, env: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    add_defaults(mut sh, env)
+    for e in env { import(mut sh, e) }
+    start_pwd(mut sh)
+    set_identity(mut sh)
+    for (name, value) in [("NULLCMD", "cat"), ("READNULLCMD", "more")] { sh.assign(std.bytes.of_str(name), std.bytes.of_str(value)) }
+    sh.assign(b"TIMEFMT", std.bytes.of_str(DEFAULT_TIMEFMT))
+    add_facts(mut sh, b"zsh".to_vec())
+}
+
 priv fn file_name(path: [u8]) -> Vec<u8> {
     let from: u64 = 0
     for i in 0..path.len() { if path[i] == '/' { from = i + 1 } }
