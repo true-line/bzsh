@@ -318,6 +318,7 @@ priv fn live_set(mut sh: Shell, name: [u8], key: [u8], move value: Vec<u8>) need
         _ => {
             if alias_kind(name) is .Some((suffix, global, off)) {
                 let a = AliasEntry { text: move value, global, off }
+                if global { sh.names.any_global = true }
                 if suffix { sh.names.suffixes.insert(key.to_vec(), move a) } else { sh.names.aliases.insert(key.to_vec(), move a) }
             }
         },

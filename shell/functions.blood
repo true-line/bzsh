@@ -174,10 +174,14 @@ priv fn run_function_def(mut sh: Shell, def: base.ast.Function, redirects: Vec<b
         if sh.options.is_on(.PrintExitValue) && sh.options.is_on(.ShinStdin) && sh.status != 0 { say_status(mut sh) }
         return
     }
+    // Expanding the names may run other commands, so take this first.
+    let moved = std.mem.replace(mut sh.moving, .None)
     sh.last_word.clear()
     let .Some(names) = expand_words(mut sh, def.names, false) else { sh.status = 1; return }
-    for name in names {
-        define_function(mut sh, name, FuncEntry { body: 0, redirects: redirects.clone(), traced_local: def.traced, file: sh.file.clone(), sticky: sh.sticky.clone() }, def.clone())
+    for i in 0..names.len() {
+        let name = names[i]
+        let own = if i + 1 == names.len() { std.mem.replace(mut moved, .None) } else { moved.clone() }
+        define_function(mut sh, name, FuncEntry { body: 0, redirects: redirects.clone(), traced_local: def.traced, file: sh.file.clone(), sticky: sh.sticky.clone() }, own ?? def.clone())
     }
     sh.status = 0
 }

@@ -120,6 +120,8 @@ pub linear struct Shell {
     /// Assignments in front of a command don't count for `warncreateglobal`.
     priv warned_off: bool,
     priv functions: Map<Vec<u8>, FuncEntry>,
+    /// The function that `run_owned` is about to define. The tree has only its name.
+    priv moving: Option<base.ast.Function>,
     priv bodies: Vec<Shared<base.ast.Function>>,
     /// Places in `bodies` that nothing uses.
     priv free_bodies: Vec<u64>,
@@ -157,7 +159,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         quiet: false, quiet_until_command: false, item_quiet: false, around: [],
         started_us: bzsys.clock_us(), timing: false, front_text: .None, child_due: false,
         depth: 0,
-        jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, trace: [], own_output: false, given_fds: [], functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
+        jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, trace: [], own_output: false, given_fds: [], functions: Map.new(), moving: .None, bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
         assist: Assist {},
     }
@@ -206,6 +208,33 @@ pub fn Shell.close(move sh: Shell) -> i32 {
 /// process instead of getting one of its own.
 pub fn Shell.run(mut sh: Shell, p: base.ast.Program, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     run_list(mut sh, p.body, last)
+}
+
+/// `run` for a program that nobody needs afterwards. A script is mostly functions, and this way each
+/// body moves into the table instead of being copied.
+fn Shell.run_owned(mut sh: Shell, move p: base.ast.Program, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    // Traps and job control may show the whole command.
+    if is_definition(p) && sh.traps.count == 0 && !sh.options.is_on(.Monitor) {
+        let commands = std.mem.take(mut p.body.items[0].chain.first.commands)
+        if move commands.try_pop() is .Some(base.ast.Command { line, redirects, kind: .Function { def } }) {
+            let stub = base.ast.Function {
+                names: def.names.clone(), body: base.ast.List { items: [] }, patterns: def.patterns, args: [], traced: def.traced, line: def.line,
+            }
+            commands.push(base.ast.Command { line, redirects, kind: .Function { def: stub } })
+            p.body.items[0].chain.first.commands = move commands
+            sh.moving = .Some(move def)
+        }
+    }
+    sh.run(p, last)
+    sh.moving = .None
+}
+
+/// Whether a program only defines a function.
+priv fn is_definition(p: base.ast.Program) -> bool {
+    if p.body.items.len() != 1 || p.body.items[0].run != .Wait || p.body.items[0].chain.rest.len() > 0 { return false }
+    let first = p.body.items[0].chain.first
+    if first.coproc || first.commands.len() != 1 { return false }
+    match first.commands[0].kind { .Function { def } => def.names.len() > 0, _ => false }
 }
 
 /// Missing from `std.os`; 8 on macOS and Linux.
