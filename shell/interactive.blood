@@ -39,6 +39,11 @@ priv struct Desk {
     /// The parameter that `vared` edits, and the prompts it was given.
     vared: Option<Vec<u8>>,
     own_prompts: Option<(Vec<u8>, Vec<u8>)>,
+    /// `$?` as it was when the line began. Prompts show this one, not that of a widget or a watcher.
+    /// (C: `pre_zle_status`)
+    status: i32,
+    /// 1 while the prompts expand, 2 when they are to do it again.
+    prompting: i32,
     /// The terminal is gone.
     gone: bool,
 }
@@ -48,7 +53,7 @@ fn Desk.new(tty: i32, signals: i32, utf8: bool) -> Desk {
     Desk {
         tty, keys: term.Keys.new(tty, utf8), signals, screen: screen.Screen.new(), size: bzsys.TtySize { rows: 24, cols: 80 },
         in_use: false, lost_mode: false, looks: [], expands_tabs: false, edits: Map.new(), left: "PS1", right: ["RPROMPT", "RPS1"], before: [],
-        near: .None, next_event: .None, next_cursor: .None, inserted: [], inserted_at: 0, inserted_from: 0, took_back: false, vared: .None, own_prompts: .None, gone: false,
+        near: .None, next_event: .None, next_cursor: .None, inserted: [], inserted_at: 0, inserted_from: 0, took_back: false, vared: .None, own_prompts: .None, status: 0, prompting: 0, gone: false,
     }
 }
 
@@ -144,6 +149,7 @@ priv fn run_editing(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs 
     let lines = Lines { fd: 0, ready: .None, edits: true }
     if sh.options.is_on(.Rcs) { read_history(mut sh, .None, .{ own_file: true }, false) }
     let ends: u32 = 0
+    sh.specials.origin = .None
     while !sh.exiting {
         // An error only ends the command it is in.
         sh.failed = false
@@ -256,7 +262,6 @@ priv fn note_children(mut sh: Shell, mut d: Desk, mut e: zle.Editor) needs { bzs
     draw(mut sh, mut d, mut e, true)
     send(d, news)
     d.screen.reset = true
-    show_prompts(mut sh, mut d)
     draw(mut sh, mut d, mut e, false)
 }
 
@@ -356,6 +361,7 @@ priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, how: Typing) ->
     e.has_history = how.has_history
     e.ignore_eof = how.ignore_eof
     e.login = sh.options.is_on(.Login)
+    d.status = sh.status
     d.left = if how.first { "PS1" } else { "PS2" }
     d.right = if how.first { ["RPROMPT", "RPS1"] } else { ["RPROMPT2", "RPS2"] }
     let event = sh.history.current()
@@ -372,7 +378,11 @@ priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, how: Typing) ->
     d.screen.list_place = .None
     d.screen.clear_list = false
     e.clear_list = false
-    show_prompts(mut sh, mut d)
+    // The last line is done with, so drawing needn't expand the prompts again.
+    d.screen.finished = false
+    sh.editing = false
+    show_prompts(mut sh, mut d, mut e)
+    sh.editing = true
     draw(mut sh, mut d, mut e, false)
     e.init_hook(how.init) { x, q => answer_editor(mut sh, mut d, mut x, q) }
     let paste = paste_codes(sh)
@@ -415,30 +425,44 @@ priv fn paste_codes(sh: Shell) -> (Vec<u8>, Vec<u8>) {
 
 // ---- drawing ----
 
-priv fn show_prompts(mut sh: Shell, mut d: Desk) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let look = prompt.Look {}
-    let first = text_of(sh, d.left)
-    let typed = text_of(sh, d.right[0])
-    if typed.len() == 0 { typed = text_of(sh, d.right[1]) }
-    if d.own_prompts is .Some((a, b)) { first = a.clone(); typed = b.clone() }
-    let (left, left_end) = sh.expand_marked(first, mut look)
-    let (right, right_end) = sh.expand_marked(typed, mut look)
-    d.screen.set_prompts(move left, left_end, move right, right_end)
+/// A prompt may run commands. Before the line is there `zle` tells them so, and later they can use it.
+/// (C: `reexpandprompt`)
+priv fn show_prompts(mut sh: Shell, mut d: Desk, mut e: zle.Editor) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    // The prompt itself asked for this. zsh would repeat it for ever if it always asks.
+    if d.prompting > 0 { d.prompting = 2; return }
+    let status = std.mem.replace(mut sh.status, d.status)
+    let (left_name, right_names, own) = (d.left.clone(), d.right.clone(), d.own_prompts.clone())
+    for _ in 0..8 {
+        let look = prompt.Look {}
+        d.prompting = 1
+        lend(mut sh, mut d, mut e)
+        let typed = text_of(sh, right_names[0])
+        if typed.len() == 0 { typed = text_of(sh, right_names[1]) }
+        let first = text_of(sh, left_name)
+        if own is .Some((a, b)) { first = a.clone(); typed = b.clone() }
+        let (left, left_end) = sh.expand_marked(first, mut look)
+        let (right, right_end) = sh.expand_marked(typed, mut look)
+        take_back(mut sh, mut d, mut e)
+        d.screen.set_prompts(move left, left_end, move right, right_end)
+        if d.prompting == 1 { break }
+    }
+    d.prompting = 0
+    sh.status = status
 }
 
 /// Brings the screen up to date. `last` leaves the cursor below the text.
 priv fn draw(mut sh: Shell, mut d: Desk, mut e: zle.Editor, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if e.clear_list { d.screen.clear_list = true; e.clear_list = false }
-    if paint_line(mut sh, mut d, e, last) {
+    if paint_line(mut sh, mut d, mut e, last) {
         show_matches_below(mut sh, mut d, mut e)
         d.screen.list_done()
-        let _ = paint_line(mut sh, mut d, e, false)
+        let _ = paint_line(mut sh, mut d, mut e, false)
     }
 }
 
 /// Draws the line. True if the list of matches has to be shown now.
-priv fn paint_line(mut sh: Shell, mut d: Desk, e: zle.Editor, last: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    if !last && d.screen.needs_prompt() { show_prompts(mut sh, mut d) }
+priv fn paint_line(mut sh: Shell, mut d: Desk, mut e: zle.Editor, last: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !last && d.screen.needs_prompt() { show_prompts(mut sh, mut d, mut e) }
     sh.find_terminal()
     let columns = d.size.cols.to_u64()
     let look = prompt_terminal(sh, columns)
@@ -566,9 +590,9 @@ priv fn next_key(mut sh: Shell, mut d: Desk, mut e: zle.Editor, timed: bool) -> 
                 let set = bzsys.take_signals()
                 if set.has(.Winch) {
                     measure_window(mut sh, mut d)
+                    show_prompts(mut sh, mut d, mut e)
+                    d.screen.redisplay(sh.screen.caps, prompt_terminal(sh, d.size.cols.to_u64()))
                     d.screen.resized = true
-                    d.screen.reset = true
-                    show_prompts(mut sh, mut d)
                     draw(mut sh, mut d, mut e, false)
                 }
                 if set.has(.Hup) { hang_up(mut sh) }
@@ -596,13 +620,13 @@ priv fn run_editor_command(mut sh: Shell, mut d: Desk, mut e: zle.Editor, c: zle
         .ClearScreen => {
             let look = prompt_terminal(sh, d.size.cols.to_u64())
             d.screen.clear(sh.screen.caps, look)
-            show_prompts(mut sh, mut d)
+            show_prompts(mut sh, mut d, mut e)
             0
         },
         .Redisplay | .ResetPrompt => {
             let look = prompt_terminal(sh, d.size.cols.to_u64())
             d.screen.redisplay(sh.screen.caps, look)
-            if c == .ResetPrompt { show_prompts(mut sh, mut d) }
+            if c == .ResetPrompt { show_prompts(mut sh, mut d, mut e) }
             0
         },
         .ExpandHistory | .MagicSpace => {
