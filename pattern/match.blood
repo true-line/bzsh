@@ -243,10 +243,10 @@ priv fn Matcher.search(mut m: Matcher, s: Search, first: Here) -> bool {
         let next = n.next
         match n.op {
             .Nothing => {}
-            .Exactly { clean } => {
+            .Exactly => {
                 let from = (n.a + h.skip).to_u64()
                 let to = (n.a + n.b).to_u64()
-                if clean && !is_loose(h.flags) {
+                if n.clean && !is_loose(h.flags) {
                     if starts_with(text, h.at, s.p.text[from..to]) { h.at += to - from } else { step = .Dead }
                 } else {
                     let (at, i) = compare(text, h.at, s.p.text[0..to], from, h.flags)
@@ -266,7 +266,7 @@ priv fn Matcher.search(mut m: Matcher, s: Search, first: Here) -> bool {
                     h.node = next
                     next = s.p.nodes[next.to_u64()].next
                 }
-                if hidden && h.at == 0 && (n.op == .Star || !(s.p.nodes[n.a.to_u64()].op is .Exactly { .. })) {
+                if hidden && h.at == 0 && (n.op == .Star || s.p.nodes[n.a.to_u64()].op != .Exactly) {
                     step = .Dead
                 } else {
                     step = m.run_back(s, mut h, n, next, choices > PATIENCE)
@@ -399,7 +399,7 @@ priv fn Matcher.search(mut m: Matcher, s: Search, first: Here) -> bool {
             choices += 1
             if m.is_new(choices > PATIENCE, h, h.skip + 1) {
                 h.errors += 1
-                if n.op is .Exactly { .. } {
+                if n.op == .Exactly {
                     m.push_guesses(s, h, n)
                 } else if h.at < len {
                     // Pretend a character of the text isn't there.
@@ -447,7 +447,7 @@ priv fn one_matches(s: Search, n: Node, at: u64, f: Flags) -> bool {
             let d = decode(s.text, at, f.utf8)
             set_has(s.p.sets[n.a.to_u64()], d.code, d.form, s.env) == (n.op == .AnyOf)
         }
-        .Exactly { .. } => {
+        .Exactly => {
             let to = (n.a + n.b).to_u64()
             compare(s.text, at, s.p.text[0..to], n.a.to_u64(), f).1 == to
         }
@@ -535,7 +535,7 @@ priv fn Matcher.run_back(mut m: Matcher, s: Search, mut h: Here, n: Node, next: 
         h.at = high
         return .Go
     }
-    if after.op is .Exactly { .. } && after.b > 0 && h.flags.errors == 0 && h.flags.case == .Exact && s.is_last(after.next) {
+    if after.op == .Exactly && after.b > 0 && h.flags.errors == 0 && h.flags.case == .Exact && s.is_last(after.next) {
         // Text at the end can only be in one place.
         let want = after.b.to_u64()
         if want > len - low || want < len - high { return .Dead }
@@ -576,7 +576,7 @@ priv fn Matcher.retreat(mut m: Matcher, s: Search, mut h: Here, note: bool) -> b
         h.node = s.p.nodes[f.here.node.to_u64()].next
         let after = s.p.nodes[h.node.to_u64()]
         let found = true
-        if after.op is .Exactly { .. } && after.b > 0 && h.flags.errors == 0 {
+        if after.op == .Exactly && after.b > 0 && h.flags.errors == 0 {
             // Skip places where the text after it can't begin.
             match last_start(s.text, f.low, h.at, s.p.text[after.a.to_u64()], h.flags) {
                 .Some(at) => h.at = at
