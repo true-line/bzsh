@@ -9,7 +9,7 @@ pub extern service Dirs {
     priv fn dir_enter(at: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_dir_enter";
     priv fn chdir_strict(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_chdir_strict";
     priv fn dir_leave(fd: i32) -> i32 = "close";
-    priv fn stat(at: i32, @ptr path: [u8], follow: i32, mut out: Status) -> i32 fails { std.os.Errno } = "bzsys_status";
+    priv fn fstatat(at: i32, @ptr path: [u8], mut out: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
     priv fn time(out: u64) -> i64 = "time";
     priv fn id_of(@ptr name: [u8], group: i32) -> i64 = "bzsys_id_of";
     priv fn geteuid() -> u32 = "geteuid";
@@ -29,6 +29,8 @@ pub fn chdir_strict(path: [u8]) needs { Dirs } fails { std.os.Errno } { let _ = 
 pub struct At { priv fd: i32 = -1 }
 
 pub fn At.here() -> At { At {} }
+
+priv fn base_of(at: At) -> i32 { if at.fd < 0 { std.os.AT_FDCWD } else { at.fd } }
 
 /// Opens a directory to start paths from. The caller must `leave` it.
 pub fn At.enter(at: At, path: [u8]) -> At needs { Dirs } fails { std.os.Errno } {
@@ -52,7 +54,6 @@ pub enum Kind {
 }
 
 /// A file's status. Times are seconds since 1970, with nanoseconds apart.
-@repr(C)
 @derive(Eq, Show)
 pub struct Status {
     pub dev: i64 = 0
@@ -68,6 +69,32 @@ pub struct Status {
     pub mtime_ns: i64 = 0
     pub ctime: i64 = 0
     pub ctime_ns: i64 = 0
+}
+
+/// macOS has 32-bit device numbers with a sign.
+priv fn device(n: u64) -> i64 {
+    if std.os.macos() && n >= 0x80000000 { n.to_i64() - 0x100000000 } else { n.to_i64() }
+}
+
+priv fn status_of(st: std.sys.CStat) -> Status {
+    let a = std.sys.stat_atime(st)
+    let m = std.sys.stat_mtime(st)
+    let c = std.sys.stat_ctime(st)
+    Status {
+        dev: device(std.sys.stat_dev(st)),
+        ino: std.sys.stat_ino(st).to_i64(),
+        mode: std.sys.stat_mode(st).to_i64(),
+        links: std.sys.stat_nlink(st).to_i64(),
+        uid: std.sys.stat_uid(st).to_i64(),
+        gid: std.sys.stat_gid(st).to_i64(),
+        size: std.sys.stat_size(st),
+        atime: a.sec,
+        atime_ns: a.nsec,
+        mtime: m.sec,
+        mtime_ns: m.nsec,
+        ctime: c.sec,
+        ctime_ns: c.nsec,
+    }
 }
 
 /// The file type bits have the same values on macOS and Linux.
@@ -89,9 +116,9 @@ pub fn Status.perms(s: Status) -> i64 { s.mode & 0xfff }
 
 /// With `follow`, a link gives what it points to.
 pub fn status(at: At, path: [u8], follow: bool) -> Status needs { Dirs } fails { std.os.Errno } {
-    let out = Status {}
-    let _ = Dirs.stat(at.fd, c_bytes(path)?, if follow { 1 } else { 0 }, mut out)?
-    out
+    let st = std.sys.zero_stat()
+    let _ = Dirs.fstatat(base_of(at), c_bytes(path)?, mut st, if follow { 0 } else { std.os.AT_SYMLINK_NOFOLLOW })?
+    status_of(st)
 }
 
 @derive(Copy, Eq, Show)

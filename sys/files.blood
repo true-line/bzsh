@@ -3,15 +3,20 @@ namespace bzsys
 /// The raw file operations; `main` provides this. Shell code should call the functions below.
 pub extern service Files {
     priv fn private_open(@ptr path: [u8], how: i32) -> i32 fails { std.os.Errno } = "bzsys_private_open";
-    priv fn stat(@ptr path: [u8], follow: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_stat";
-    priv fn fstat(fd: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_fstat";
-    priv fn give_owner(fd: i32, uid: i64, gid: i64, mode: i64) -> i32 fails { std.os.Errno } = "bzsys_give_owner";
+    priv fn stat(@ptr path: [u8], mut out: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat";
+    priv fn lstat(@ptr path: [u8], mut out: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat";
+    priv fn fstat(fd: i32, mut out: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
+    priv fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown";
+    priv fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
+    priv fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
     priv fn try_lock(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_try_lock";
     /// `whence` is 0 for the start, 1 for the current place and 2 for the end, on every system.
     priv fn lseek(fd: i32, to: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
-    priv fn look_ahead(fd: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_look_ahead";
+    priv fn pread(fd: i32, mut out: [u8], from: i64) -> i64 fails { std.os.Errno } = "pread";
     priv fn time(out: u64) -> i64 = "time";
-    priv fn nap(ms: i64) = "bzsys_nap";
+    priv fn clock_gettime(clock: i32, mut out: std.os.Timespec) -> i32 fails { std.os.Errno } = "clock_gettime";
+    priv fn nanosleep(time: std.os.Timespec, left: u64) -> i32 fails { std.os.Errno } = "nanosleep";
+    priv fn getpid() -> i32 = "getpid";
     priv fn cwd(mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_cwd";
     priv fn real_path(@ptr path: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_real_path";
     priv fn geteuid() -> u32 = "geteuid";
@@ -25,9 +30,6 @@ pub extern service Files {
     priv fn time_fields(seconds: i64, gmt: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_time_fields";
     priv fn time_text_in(seconds: i64, gmt: i32, @ptr format: [u8], mut buf: [u8]) -> i64 = "bzsys_time_text_in";
     priv fn parse_time(@ptr text: [u8], @ptr format: [u8], mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_parse_time";
-    priv fn time_now(steady: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_time_now";
-    priv fn sleep_us(us: i64) -> i32 fails { std.os.Errno } = "bzsys_sleep_us";
-    priv fn stat_full(@ptr path: [u8], fd: i32, follow: i32, mut out: [u64]) -> i32 fails { std.os.Errno } = "bzsys_stat_full";
     priv fn read_link(@ptr path: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "readlink";
     priv fn id_name(id: u32, group: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_id_name";
     priv fn groups(mut out: [u32]) -> i64 fails { std.os.Errno } = "bzsys_groups";
@@ -49,8 +51,6 @@ pub extern service Files {
     priv fn fact(which: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_fact";
     priv fn tty_idle() -> i64 = "bzsys_tty_idle";
     priv fn sys_open(@ptr path: [u8], bits: i32, mode: i32) -> i32 fails { std.os.Errno } = "bzsys_sys_open";
-    priv fn seek_to(fd: i32, to: i64, whence: i32) -> i64 fails { std.os.Errno } = "bzsys_seek_to";
-    priv fn close_on_exec(fd: i32, on: i32) -> i32 fails { std.os.Errno } = "bzsys_close_on_exec";
     priv fn lock_file(fd: i32, shared: i32, wait: i32) -> i32 fails { std.os.Errno } = "bzsys_lock_file";
     priv fn error_name(code: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_error_name";
     priv fn error_count() -> i32 = "bzsys_error_count";
@@ -115,7 +115,6 @@ pub extern service Files {
     priv fn pcre_match(slot: i32, text: [u8], start: i64, mut out: [i64]) -> i64 = "bzsys_pcre_match";
     priv fn pty_open(mut name: [u8]) -> i32 fails { std.os.Errno } = "bzsys_pty_open";
     priv fn pty_enter(@ptr name: [u8], rows: i32, cols: i32, echo: i32) -> i32 fails { std.os.Errno } = "bzsys_pty_enter";
-    priv fn no_wait(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_no_wait";
     priv fn attr_get(@ptr path: [u8], @ptr name: [u8], itself: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_attr_get";
     priv fn attr_list(@ptr path: [u8], itself: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_attr_list";
     priv fn attr_set(@ptr path: [u8], @ptr name: [u8], itself: i32, value: [u8]) -> i32 fails { std.os.Errno } = "bzsys_attr_set";
@@ -153,12 +152,13 @@ pub extern service Files {
     priv fn curses_look(window: i64, mut out: [u8], mut facts: [i64]) -> i64 = "bzsys_curses_look";
     // See fileops.blood.
     priv fn enter_real(at: i32, @ptr path: [u8], strict: i32) -> i32 fails { std.os.Errno } = "bzsys_enter_real";
-    priv fn remove_at(at: i32, @ptr path: [u8], dir: i32) -> i32 fails { std.os.Errno } = "bzsys_remove_at";
-    priv fn chmod_at(at: i32, @ptr path: [u8], mode: i64, follow: i32) -> i32 fails { std.os.Errno } = "bzsys_chmod_at";
-    priv fn chown_at(at: i32, @ptr path: [u8], uid: i64, gid: i64, follow: i32) -> i32 fails { std.os.Errno } = "bzsys_chown_at";
-    priv fn may_write_at(at: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_may_write_at";
-    priv fn make_dir(@ptr path: [u8], mode: i64) -> i32 fails { std.os.Errno } = "bzsys_make_dir";
-    priv fn link_or_move(what: i32, @ptr old: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "bzsys_link_or_move";
+    priv fn unlinkat(at: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat";
+    priv fn fchmodat(at: i32, @ptr path: [u8], mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat";
+    priv fn fchownat(at: i32, @ptr path: [u8], uid: u32, gid: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchownat";
+    priv fn faccessat(at: i32, @ptr path: [u8], mode: i32, flags: i32) -> i32 fails { std.os.Errno } = "faccessat";
+    priv fn mkdir(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdir";
+    priv fn umask(mask: u32) -> u32 = "umask";
+    priv fn link(@ptr old: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "link";
     priv fn sync() = "sync";
     priv fn main_group(uid: i64) -> i64 = "bzsys_main_group";
     priv fn open_regular(@ptr path: [u8], write: i32, mut size: [i64]) -> i32 fails { std.os.Errno } = "bzsys_open_regular";
@@ -203,27 +203,45 @@ pub struct FileInfo {
     pub mode: i64,
 }
 
-priv fn info_of(raw: [i64]) -> FileInfo {
-    FileInfo { size: raw[0], mtime: raw[1], uid: raw[2], gid: raw[3], mode: raw[4] }
+priv fn info_of(st: std.sys.CStat) -> FileInfo {
+    let s = status_of(st)
+    FileInfo { size: s.size, mtime: s.mtime, uid: s.uid, gid: s.gid, mode: s.mode }
+}
+
+priv fn raw_status(path: [u8], follow: bool) -> std.sys.CStat needs { Files } fails { std.os.Errno } {
+    let st = std.sys.zero_stat()
+    let p = c_bytes(path)?
+    let _ = if follow { Files.stat(p, mut st)? } else { Files.lstat(p, mut st)? }
+    st
+}
+
+priv fn raw_fd_status(fd: i32) -> std.sys.CStat needs { Files } fails { std.os.Errno } {
+    let st = std.sys.zero_stat()
+    let _ = Files.fstat(fd, mut st)?
+    st
 }
 
 /// `follow` looks at what a symbolic link points to.
 pub fn file_info(path: [u8], follow: bool) -> FileInfo needs { Files } fails { std.os.Errno } {
-    let raw: Vec<i64> = Vec.filled(5, 0)
-    let _ = Files.stat(c_bytes(path)?, if follow { 1 } else { 0 }, mut raw)?
-    info_of(raw)
+    info_of(raw_status(path, follow)?)
 }
 
 pub fn fd_info(fd: i32) -> FileInfo needs { Files } fails { std.os.Errno } {
-    let raw: Vec<i64> = Vec.filled(5, 0)
-    let _ = Files.fstat(fd, mut raw)?
-    info_of(raw)
+    info_of(raw_fd_status(fd)?)
 }
 
-/// Gives an open file the owner and the permissions of another.
+/// Gives an open file the owner and the permissions of another. If the owner has to stay, the
+/// permissions still change.
 pub fn give_owner(fd: i32, like: FileInfo) needs { Files } fails { std.os.Errno } {
-    let _ = Files.give_owner(fd, like.uid, like.gid, like.mode)?
+    let refused = try { Files.fchown(fd, c_id(like.uid), c_id(like.gid))? } catch { std.os.Errno { code } => code }
+    let _ = Files.fchmod(fd, c_mode(like.mode & 0o7777))?
+    if refused != 0 { fail std.os.Errno { code: refused } }
 }
+
+/// -1 becomes the number that leaves an owner as it is.
+priv fn c_id(id: i64) -> u32 { (id & 0xffffffff).to_u32() }
+
+priv fn c_mode(mode: i64) -> u32 { (mode & 0xffff).to_u32() }
 
 /// Locks a whole file for writing, or fails with `EAGAIN` or `EACCES` if another process has it.
 pub fn try_lock(fd: i32) needs { Files } fails { std.os.Errno } { let _ = Files.try_lock(fd)? }
@@ -233,7 +251,16 @@ pub fn seek(fd: i32, to: i64) needs { Files } fails { std.os.Errno } { let _ = F
 /// Reads what comes next in a regular file and stays where it is, so that another reader of the same
 /// open file misses nothing. Fails with `ESPIPE` on a pipe or terminal.
 pub fn look_ahead(fd: i32, mut out: Vec<u8>) -> u64 needs { Files } fails { std.os.Errno } {
-    Files.look_ahead(fd, mut out)?.to_u64()
+    if status_of(raw_fd_status(fd)?).kind() != .Regular { fail std.os.Errno { code: std.os.ESPIPE } }
+    let at = Files.lseek(fd, 0, 1)?
+    while true {
+        let n = Files.pread(fd, mut out, at) catch {
+            std.os.Errno { code } if code == std.os.EINTR => continue,
+            _ => ?,
+        }
+        return n.to_u64()
+    }
+    0
 }
 
 /// Moves on by `n` bytes.
@@ -242,8 +269,14 @@ pub fn skip(fd: i32, n: u64) needs { Files } fails { std.os.Errno } { let _ = Fi
 /// Seconds since 1970.
 pub fn now() -> i64 needs { Files } { Files.time(0) }
 
-/// Sleeps for between half of `ms` and all of it.
-pub fn nap(ms: i64) needs { Files } { Files.nap(ms) }
+/// Sleeps for between half of `ms` and all of it, so that two shells don't keep colliding.
+pub fn nap(ms: i64) needs { Files } {
+    let half = ms * 500
+    let ns = try { time_now()?.1 } catch { std.os.Errno { .. } => 0 }
+    let us = half + (ns / 1000 + Files.getpid().to_i64() * 7919) % (half + 1)
+    // A signal may end the sleep early.
+    let _ = try { Files.nanosleep(std.os.Timespec { sec: us / 1000000, nsec: us % 1000000 * 1000 }, 0)? } catch { std.os.Errno { .. } => 0 }
+}
 
 pub fn effective_user() -> i64 needs { Files } { Files.geteuid().to_i64() }
 

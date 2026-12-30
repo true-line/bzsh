@@ -27,12 +27,6 @@
 #include <unistd.h>
 #include <utmpx.h>
 
-#ifdef __APPLE__
-#define NSEC(sb, which) ((sb).st_##which##timespec.tv_nsec)
-#else
-#define NSEC(sb, which) ((sb).st_##which##tim.tv_nsec)
-#endif
-
 static int invalid(void) {
     errno = EINVAL;
     return -1;
@@ -110,47 +104,7 @@ int bzsys_parse_time(const char *text, const char *format, int64_t *out, size_t 
     return 0;
 }
 
-/* Seconds and nanoseconds; `steady` never goes back. */
-int bzsys_time_now(int steady, int64_t *out, size_t n) {
-    struct timespec t;
-    if (n < 2) return invalid();
-    if (clock_gettime(steady ? CLOCK_MONOTONIC : CLOCK_REALTIME, &t) != 0) return -1;
-    out[0] = (int64_t)t.tv_sec;
-    out[1] = (int64_t)t.tv_nsec;
-    return 0;
-}
-
-int bzsys_sleep_us(int64_t us) {
-    struct timespec t = {.tv_sec = (time_t)(us / 1000000), .tv_nsec = (long)(us % 1000000) * 1000};
-    return nanosleep(&t, NULL);
-}
-
 /* ---- files ---- */
-
-/* See `FullStatus` in modules.blood for the order. A `path` that is empty means `fd`. */
-int bzsys_stat_full(const char *path, int fd, int follow, uint64_t *out, size_t n) {
-    struct stat sb;
-    if (n < 16) return invalid();
-    int rc = fd >= 0 ? fstat(fd, &sb) : follow ? stat(path, &sb) : lstat(path, &sb);
-    if (rc != 0) return -1;
-    out[0] = (uint64_t)sb.st_dev;
-    out[1] = (uint64_t)sb.st_ino;
-    out[2] = (uint64_t)sb.st_mode;
-    out[3] = (uint64_t)sb.st_nlink;
-    out[4] = (uint64_t)sb.st_uid;
-    out[5] = (uint64_t)sb.st_gid;
-    out[6] = (uint64_t)sb.st_rdev;
-    out[7] = (uint64_t)sb.st_size;
-    out[8] = (uint64_t)sb.st_atime;
-    out[9] = (uint64_t)NSEC(sb, a);
-    out[10] = (uint64_t)sb.st_mtime;
-    out[11] = (uint64_t)NSEC(sb, m);
-    out[12] = (uint64_t)sb.st_ctime;
-    out[13] = (uint64_t)NSEC(sb, c);
-    out[14] = (uint64_t)sb.st_blksize;
-    out[15] = (uint64_t)sb.st_blocks;
-    return 0;
-}
 
 /* Fails with ENOENT when nobody has the number. */
 int64_t bzsys_id_name(uint32_t id, int group, char *out, size_t n) {
@@ -232,19 +186,6 @@ int bzsys_sys_open(const char *path, int bits, int mode) {
         how |= flags[i];
     }
     return open(path, how, (mode_t)mode);
-}
-
-/* `whence` is 0 for the start, 1 for the current place and 2 for the end. */
-int64_t bzsys_seek_to(int fd, int64_t to, int whence) {
-    static const int from[] = {SEEK_SET, SEEK_CUR, SEEK_END};
-    if (whence < 0 || whence > 2) return invalid();
-    return (int64_t)lseek(fd, (off_t)to, from[whence]);
-}
-
-int bzsys_close_on_exec(int fd, int on) {
-    int flags = fcntl(fd, F_GETFD, 0);
-    if (flags < 0) return -1;
-    return fcntl(fd, F_SETFD, on ? flags | FD_CLOEXEC : flags & ~FD_CLOEXEC) < 0 ? -1 : 0;
 }
 
 /* Locks the whole file. */

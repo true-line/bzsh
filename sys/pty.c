@@ -58,7 +58,3 @@ int bzsys_pty_enter(const char *name, int rows, int cols, int echo) {
     return 0;
 }
 
-int bzsys_no_wait(int fd) {
-    int flags = fcntl(fd, F_GETFL);
-    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-}

@@ -1,0 +1,82 @@
+namespace bzsys
+
+// The layout of C's `struct stat` differs by system and processor, so each field is checked here.
+test "every field of a file's status" {
+    provide { std.sys.Host, Posix, Files, Dirs } {
+        let was = umask(0o22)
+        let t = std.r#test.TempDir.with_prefix("bzstatus")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let made = in_dir(std.bytes.of_str(t.path()), b"dir")
+        make_dir(made, 0o751)?
+        let file = in_dir(made, b"file")
+        let fd = private_open(file, .Fresh)?
+        assert write_some(fd, b"twelve bytes")? == 12
+        transfer(.Link, file, in_dir(made, b"twin"))?
+        transfer(.Symlink, b"file", in_dir(made, b"sign"))?
+        chmod_at(At.here(), file, 0o4640, true)?
+        let s = stat_fd(fd)?
+        assert s.get(.Size) == 12 && s.get(.Mode) == 0o104640 && s.get(.Links) == 2
+        assert s.get(.Uid) == own_user().to_u64() && s.get(.Rdev) == 0
+        assert s.get(.BlockSize) >= 512 && s.get(.BlockSize) <= 0x4000000 && s.get(.Blocks) <= 1024
+        let (sec, _) = time_now()?
+        for f in [StatField.Atime, .Mtime, .Ctime] { assert s.get(f).to_i64() <= sec + 1 && s.get(f).to_i64() > sec - 60 }
+        for f in [StatField.AtimeNs, .MtimeNs, .CtimeNs] { assert s.get(f) < 1000000000 }
+
+        let d = status(At.here(), made, true)?
+        assert d.kind() == .Dir && d.perms() == 0o751 && d.ino.to_u64() != s.get(.Ino) && d.dev.to_u64() == s.get(.Dev)
+        let there = At.enter(At.here(), made)?
+        let link = status(there, b"sign", false)?
+        let target = status(there, b"sign", true)?
+        assert link.kind() == .Link && link.size == 4 && target.kind() == .Regular && target.ino.to_u64() == s.get(.Ino)
+        assert may_write_at(there, b"file") && !may_write_at(there, b"none")
+        let seen: Vec<i64> = Vec.filled(8, 0)
+        assert look_at(file, true, mut seen) && seen[1] == 12 && seen[3] == target.ino
+        assert seen[6] == target.mtime * 1000000000 + target.mtime_ns
+
+        let root = file_info(b"/", true)?
+        assert root.uid == 0 && root.mode & 0xf000 == 0x4000
+        let null = stat_full(b"/dev/null", true)?
+        assert null.get(.Mode) & 0xf000 == 0x2000 && null.get(.Rdev) != 0 && null.get(.Links) == 1
+
+        for name in [b"file".to_vec(), b"twin".to_vec(), b"sign".to_vec()] { remove_at(there, name, false)? }
+        there.leave()
+        remove_at(At.here(), made, true)?
+        close(fd)?
+        let _ = umask(was)
+    }
+}
+
+test "descriptor flags and places in a file" {
+    provide { Posix, Files, Dirs } {
+        let fd = temp(b"0123456789")?
+        assert is_private(fd) && !is_private(1) && !is_private(900)
+        share(fd)?
+        assert !is_private(fd)
+        close_on_exec(fd, true)?
+        assert is_private(fd)
+        close_on_exec(fd, false)?
+        assert !is_private(fd)
+
+        let out: Vec<u8> = Vec.filled(4, 0)
+        assert seek_to(fd, -7, 2)? == 3 && look_ahead(fd, mut out)? == 4 && out == b"3456".to_vec()
+        assert seek_to(fd, 0, 1)? == 3
+        assert (try { seek_to(fd, 0, 3)? } catch { std.os.Errno { code } => code.to_i64() }) == std.os.EINVAL.to_i64()
+        close(fd)?
+
+        let p = pipe()?
+        assert (try { look_ahead(p.r, mut out)?; 0 } catch { std.os.Errno { code } => code }) == std.os.ESPIPE
+        never_wait(p.r)?
+        assert (try { let _ = read(p.r, mut out)?; 0 } catch { std.os.Errno { code } => code }) == std.os.EAGAIN
+        make_blocking(p.r)?
+        assert Posix.fcntl(p.r, std.os.F_GETFL, 0)? & std.os.O_NONBLOCK == 0
+        close(p.r)?
+        close(p.w)?
+
+        let from = steady_us()?
+        sleep_us(3000)?
+        nap(2)
+        assert steady_us()? - from >= 4000
+    }
+}
+
+priv fn in_dir(dir: [u8], name: [u8]) -> Vec<u8> { let p = dir.to_vec(); p.push('/'); p.push_bytes(name); p }

@@ -23,4 +23,7 @@ pub fn enter_pty(name: [u8], size: TtySize, echo: bool) needs { Files } fails { 
 }
 
 /// From now on reading and writing fail with `EAGAIN` where they would have to wait.
-pub fn never_wait(fd: i32) needs { Files } fails { std.os.Errno } { let _ = Files.no_wait(fd)? }
+pub fn never_wait(fd: i32) needs { Files } fails { std.os.Errno } {
+    let flags = Files.fcntl(fd, std.os.F_GETFL, 0)?
+    let _ = Files.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK)?
+}

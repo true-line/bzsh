@@ -217,12 +217,6 @@ int bzsys_dup_high(int fd) {
     return fcntl(fd, F_DUPFD_CLOEXEC, 10);
 }
 
-/* Whether a descriptor is one that the shell keeps for itself. Only those are closed on exec. */
-int bzsys_is_private(int fd) {
-    int flags = fd < 10 ? -1 : fcntl(fd, F_GETFD, 0);
-    return flags >= 0 && (flags & FD_CLOEXEC) != 0;
-}
-
 /* Moves a new descriptor out of the range scripts use. */
 static int lift(int fd) {
     if (fd < 0 || fd >= 10) return fd;
@@ -774,13 +768,6 @@ int bzsys_tty_edit(int tty, const uint8_t *buf, size_t len, int flow, int *out, 
     return set_attrs(tty, &t);
 }
 
-int bzsys_share(int fd) { return fcntl(fd, F_SETFD, 0); }
-
-int bzsys_make_blocking(int fd) {
-    int flags = fcntl(fd, F_GETFL);
-    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
-}
-
 /* How many typed bytes nobody has read yet. */
 int bzsys_waiting_bytes(int tty) {
     int n = 0;
@@ -792,33 +779,6 @@ int bzsys_tty_size(int tty, int *rows, int *cols) {
     if (ioctl(tty, TIOCGWINSZ, &ws) != 0) return -1;
     *rows = ws.ws_row;
     *cols = ws.ws_col;
-    return 0;
-}
-
-#ifdef __APPLE__
-#define MTIME(sb) ((sb).st_mtimespec)
-#define ATIME(sb) ((sb).st_atimespec)
-#else
-#define MTIME(sb) ((sb).st_mtim)
-#define ATIME(sb) ((sb).st_atim)
-#endif
-
-/* See `look_at` in bzsys.blood for the order. */
-int bzsys_look_at(const char *path, int follow, int64_t *out, size_t n) {
-    struct stat sb;
-    if (n < 8) {
-        errno = EINVAL;
-        return -1;
-    }
-    if ((follow ? stat(path, &sb) : lstat(path, &sb)) != 0) return -1;
-    out[0] = (int64_t)sb.st_mode;
-    out[1] = (int64_t)sb.st_size;
-    out[2] = (int64_t)sb.st_dev;
-    out[3] = (int64_t)sb.st_ino;
-    out[4] = (int64_t)sb.st_uid;
-    out[5] = (int64_t)sb.st_gid;
-    out[6] = (int64_t)MTIME(sb).tv_sec * 1000000000 + MTIME(sb).tv_nsec;
-    out[7] = (int64_t)ATIME(sb).tv_sec * 1000000000 + ATIME(sb).tv_nsec;
     return 0;
 }
 
