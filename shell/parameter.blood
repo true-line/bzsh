@@ -240,6 +240,11 @@ priv const COMPUTED: [str; 19] = [
     "TTYIDLE", "ZSH_EVAL_CONTEXT", "zsh_eval_context",
 ]
 
+/// Whether it is one of those that a script can neither change nor unset.
+priv fn is_read_only(name: [u8]) -> bool {
+    word_str(name) is "ARGC" | "HISTCMD" | "LINENO" | "ZSH_SUBSHELL" | "status" | "PPID" | "TTYIDLE" | "ZSH_EVAL_CONTEXT" | "zsh_eval_context"
+}
+
 /// Second names of options.
 priv const OTHER_OPTIONS: [str; 12] = [
     "braceexpand", "dotglob", "hashall", "histappend", "histexpand", "log", "mailwarn", "onecmd", "physical", "promptvars", "stdin",
