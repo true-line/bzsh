@@ -1,31 +1,15 @@
-/* C half of `net.blood`: sockets, for zsh/net/socket and zsh/net/tcp. */
+/* C half of `net.blood`: names of hosts and services, for zsh/net/socket and zsh/net/tcp. */
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #else
 #define _GNU_SOURCE
 #endif
 #include <arpa/inet.h>
-#include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
-#include <poll.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
-
-static int unix_name(struct sockaddr_un *a, const char *path) {
-    memset(a, 0, sizeof *a);
-    a->sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof a->sun_path) {
-        errno = ENAMETOOLONG;
-        return -1;
-    }
-    strcpy(a->sun_path, path);
-    return 0;
-}
 
 static struct sockaddr_in inet_name(int64_t addr, int port) {
     struct sockaddr_in a;
@@ -34,65 +18,6 @@ static struct sockaddr_in inet_name(int64_t addr, int port) {
     a.sin_port = htons((uint16_t)port);
     a.sin_addr.s_addr = htonl((uint32_t)addr);
     return a;
-}
-
-int bzsys_socket(int local) {
-    int fd = socket(local ? PF_UNIX : PF_INET, SOCK_STREAM, 0), on = 1;
-    if (fd >= 0 && !local) {
-        setsockopt(fd, SOL_SOCKET, SO_OOBINLINE, &on, sizeof on);
-        /* So that a server can start again at once. */
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
-    }
-    return fd;
-}
-
-int bzsys_bind_unix(int fd, const char *path) {
-    struct sockaddr_un a;
-    return unix_name(&a, path) != 0 ? -1 : bind(fd, (struct sockaddr *)&a, sizeof a);
-}
-
-int bzsys_bind_inet(int fd, int64_t addr, int port) {
-    struct sockaddr_in a = inet_name(addr, port);
-    return bind(fd, (struct sockaddr *)&a, sizeof a);
-}
-
-int bzsys_connect_unix(int fd, const char *path) {
-    struct sockaddr_un a;
-    return unix_name(&a, path) != 0 ? -1 : connect(fd, (struct sockaddr *)&a, sizeof a);
-}
-
-int bzsys_connect_inet(int fd, int64_t addr, int port) {
-    struct sockaddr_in a = inet_name(addr, port);
-    return connect(fd, (struct sockaddr *)&a, sizeof a);
-}
-
-/* A signal doesn't stop `connect`, which goes on by itself. This waits for the end. */
-int bzsys_connect_end(int fd) {
-    struct pollfd p = {.fd = fd, .events = POLLOUT};
-    int code = 0;
-    socklen_t n = sizeof code;
-    if (poll(&p, 1, -1) < 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &code, &n) != 0) return -1;
-    if (code == 0) return 0;
-    errno = code == EINTR ? ECONNABORTED : code;
-    return -1;
-}
-
-/* Tells where the connection is from: `from` gets an address and a port, or `path` a name. */
-int bzsys_accept(int fd, int64_t *from, size_t n, uint8_t *path, size_t m) {
-    struct sockaddr_storage a;
-    socklen_t len = sizeof a;
-    memset(&a, 0, sizeof a);
-    int got = accept(fd, (struct sockaddr *)&a, &len);
-    if (got < 0) return -1;
-    if (m > 0) path[0] = 0;
-    if (a.ss_family == AF_INET && n >= 2) {
-        struct sockaddr_in *in = (struct sockaddr_in *)&a;
-        from[0] = ntohl(in->sin_addr.s_addr);
-        from[1] = ntohs(in->sin_port);
-    } else if (a.ss_family == AF_UNIX && m > 0) {
-        snprintf((char *)path, m, "%.*s", (int)sizeof((struct sockaddr_un *)&a)->sun_path, ((struct sockaddr_un *)&a)->sun_path);
-    }
-    return got;
 }
 
 /* The port of a TCP service, or 0. */

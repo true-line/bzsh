@@ -558,28 +558,6 @@ fail:
     return -1;
 }
 
-/* Returns the pid, or 0 if `nohang` and nothing changed.
- * kind: 0 exited, 1 killed, 2 stopped, 3 continued. value: exit status or signal number. */
-int bzsys_wait(int pid, int nohang, int *kind, int *value) {
-    int st = 0;
-    int got = waitpid(pid, &st, WUNTRACED | WCONTINUED | (nohang ? WNOHANG : 0));
-    if (got <= 0) return got;
-    if (WIFEXITED(st)) {
-        *kind = 0;
-        *value = WEXITSTATUS(st);
-    } else if (WIFSIGNALED(st)) {
-        *kind = 1;
-        *value = WTERMSIG(st);
-    } else if (WIFSTOPPED(st)) {
-        *kind = 2;
-        *value = WSTOPSIG(st);
-    } else {
-        *kind = 3;
-        *value = SIGCONT;
-    }
-    return got;
-}
-
 /* ---- terminal ---- */
 
 /* Works from a background group too: SIGTTOU is blocked for the call. */
