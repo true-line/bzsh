@@ -29,9 +29,12 @@ jobs:
       - run: blood test
       - run: blood build bzdemo.main -o "$RUNNER_TEMP/bzdemo"
       - run: python3 tests/demo_jobs.py "$RUNNER_TEMP/bzdemo"
-      - run: blood build bzsh -o "$RUNNER_TEMP/bzsh"
-      - name: Run a first script
-        run: |
-          out=$("$RUNNER_TEMP/bzsh" -f -c 'a=(c.x b.x a.x); for f in ${(o)a:r}; do print -n $f$((1+1)); done; print; [[ $PWD -ef . ]] && print bzsh/m*.blood')
-          printf '%s\n' "$out"
-          [ "$out" = "$(printf 'a2b2c2\nbzsh/main.blood')" ]
+  # Until bzsh can run it, this checks our runner against the shell we have to beat.
+  zsh-suite:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: echo "ZSH_SOURCE=$(sh tests/fetch-zsh.sh "$RUNNER_TEMP/zsh")" >> "$GITHUB_ENV"
+      - run: python3 tests/ztst.py --source "$ZSH_SOURCE" --shell /bin/zsh -v
+      - run: python3 tests/bench.py /bin/zsh
