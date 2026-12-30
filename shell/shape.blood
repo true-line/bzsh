@@ -175,7 +175,7 @@ priv fn modify(mut sh: Shell, s: [u8], mut at: u64, braces: bool, mut w: Work) -
                 _ => { at = start; return true },
             }
         }
-        if c == 's' && sh.options.is_on(.HistSubstPattern) { sh.unported("histsubstpattern"); return false }
+        if c == 'a' || c == 'A' || c == 'P' || c == 'c' { sh.unported("the :a, :A, :P and :c modifiers"); return false }
         at = i
         let old = Work { text: std.mem.take(mut w.text), items: std.mem.take(mut w.items), list: w.list }
         if old.list != 0 {
