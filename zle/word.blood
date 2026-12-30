@@ -1,0 +1,335 @@
+// Ported from zsh 5.9 `Src/Zle/zle_word.c`. See LICENSE-zsh.
+namespace zle
+
+/// Goes on from `at` while the character there is part of a word, or while it isn't.
+priv fn skip_on(e: Editor, at: i64, word: bool) -> i64 {
+    let i = at
+    while i < len(e) && is_word(e, char(e, i)) == word { i = next(e, i) }
+    i
+}
+
+/// Goes back from `at` while the character before it is part of a word, or while it isn't.
+priv fn skip_back(e: Editor, at: i64, word: bool) -> i64 {
+    let i = at
+    while i > 0 {
+        let p = prev(e, i)
+        if is_word(e, char(e, p)) != word { break }
+        i = p
+    }
+    i
+}
+
+/// The start of the word `n` words back.
+priv fn words_back(e: Editor, n: i64) -> i64 {
+    let at = e.cursor
+    for _ in 0..n {
+        if at <= 0 { break }
+        at = skip_back(e, skip_back(e, at, false), true)
+    }
+    at
+}
+
+/// The end of the word `n` words on.
+priv fn words_on(e: Editor, n: i64) -> i64 {
+    let at = e.cursor
+    for _ in 0..n {
+        if at >= len(e) { break }
+        at = skip_on(e, skip_on(e, at, false), true)
+    }
+    at
+}
+
+priv fn forward_word(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, backward_word) }
+    let n = e.modifier.count
+    while n > 0 && e.cursor < len(e) {
+        n -= 1
+        e.cursor = skip_on(e, e.cursor, true)
+        if e.vi.is_change && n == 0 { break }
+        e.cursor = skip_on(e, e.cursor, false)
+    }
+    true
+}
+
+priv fn backward_word(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, forward_word) }
+    e.cursor = words_back(e, e.modifier.count)
+    true
+}
+
+priv fn emacs_forward_word(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, emacs_backward_word) }
+    let n = e.modifier.count
+    while n > 0 && e.cursor < len(e) {
+        n -= 1
+        e.cursor = skip_on(e, e.cursor, false)
+        if e.vi.is_change && n == 0 { break }
+        e.cursor = skip_on(e, e.cursor, true)
+    }
+    true
+}
+
+priv fn emacs_backward_word(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, emacs_forward_word) }
+    e.cursor = words_back(e, e.modifier.count)
+    true
+}
+
+/// Over white space, but not past an empty line.
+priv fn skip_space_on(mut e: Editor) {
+    let newlines: u64 = if here(e) == '\n' { 1 } else { 0 }
+    while e.cursor < len(e) && newlines < 2 && is_space(e, here(e)) {
+        right(mut e)
+        if here(e) == '\n' { newlines += 1 }
+    }
+}
+
+priv fn vi_forward_word(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, vi_backward_word) }
+    let n = e.modifier.count
+    while n > 0 && e.cursor < len(e) {
+        n -= 1
+        let class = kind(e, here(e))
+        while e.cursor < len(e) && kind(e, here(e)) == class { right(mut e) }
+        if e.vi.is_change && n == 0 { break }
+        skip_space_on(mut e)
+    }
+    true
+}
+
+priv fn vi_forward_blank_word(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, vi_backward_blank_word) }
+    let n = e.modifier.count
+    while n > 0 && e.cursor < len(e) {
+        n -= 1
+        while e.cursor < len(e) && !is_space(e, here(e)) { right(mut e) }
+        if e.vi.is_change && n == 0 { break }
+        skip_space_on(mut e)
+    }
+    true
+}
+
+/// Moves on while the next character is white space, or while it isn't.
+priv fn run_on(mut e: Editor, space: bool) {
+    while e.cursor < len(e) {
+        let at = next(e, e.cursor)
+        if is_space(e, char(e, at)) != space { break }
+        e.cursor = at
+    }
+}
+
+priv fn vi_forward_blank_word_end(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, vi_backward_blank_word_end) }
+    for _ in 0..e.modifier.count {
+        if e.cursor >= len(e) { break }
+        run_on(mut e, true)
+        run_on(mut e, false)
+    }
+    if e.cursor < len(e) && e.vi.operator != .None { right(mut e) }
+    e.cursor = std.num.min(e.cursor, len(e))
+    true
+}
+
+priv fn vi_forward_word_end(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, vi_backward_word_end) }
+    for _ in 0..e.modifier.count {
+        if e.cursor >= len(e) { break }
+        run_on(mut e, true)
+        if e.cursor >= len(e) { break }
+        let at = next(e, e.cursor)
+        let class = kind(e, char(e, at))
+        loop {
+            e.cursor = at
+            if e.cursor >= len(e) { break }
+            at = next(e, at)
+            if kind(e, char(e, at)) != class { break }
+        }
+    }
+    if e.cursor < len(e) && e.vi.operator != .None { right(mut e) }
+    true
+}
+
+priv fn vi_backward_word(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, vi_forward_word) }
+    for _ in 0..e.modifier.count {
+        if e.cursor <= 0 { break }
+        let newlines: u64 = 0
+        while e.cursor > 0 {
+            left(mut e)
+            if !is_space(e, here(e)) { break }
+            if here(e) == '\n' { newlines += 1 }
+            if newlines == 2 { right(mut e); break }
+        }
+        if e.cursor > 0 {
+            let at = e.cursor
+            let class = kind(e, char(e, at))
+            loop {
+                e.cursor = at
+                if at == 0 { break }
+                at = prev(e, at)
+                if kind(e, char(e, at)) != class || is_space(e, char(e, at)) { break }
+            }
+        }
+    }
+    true
+}
+
+priv fn vi_backward_blank_word(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, vi_forward_blank_word) }
+    for _ in 0..e.modifier.count {
+        if e.cursor <= 0 { break }
+        let newlines: u64 = 0
+        while e.cursor > 0 {
+            let at = prev(e, e.cursor)
+            if !is_space(e, char(e, at)) { break }
+            if char(e, at) == '\n' { newlines += 1 }
+            if newlines == 2 { break }
+            e.cursor = at
+        }
+        while e.cursor > 0 {
+            let at = prev(e, e.cursor)
+            if is_space(e, char(e, at)) { break }
+            e.cursor = at
+        }
+    }
+    true
+}
+
+priv fn vi_backward_word_end(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, vi_forward_word_end) }
+    for _ in 0..e.modifier.count {
+        if e.cursor <= 1 { break }
+        let class = kind(e, here(e))
+        left(mut e)
+        while e.cursor > 0 {
+            if kind(e, here(e)) != class || is_blank(e, here(e)) { break }
+            left(mut e)
+        }
+        while e.cursor > 0 && is_blank(e, here(e)) { left(mut e) }
+    }
+    true
+}
+
+priv fn vi_backward_blank_word_end(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, vi_forward_blank_word_end) }
+    for _ in 0..e.modifier.count {
+        if e.cursor <= 0 { break }
+        while e.cursor > 0 && !is_space(e, here(e)) { left(mut e) }
+        while e.cursor > 0 && is_space(e, here(e)) { left(mut e) }
+    }
+    true
+}
+
+priv fn backward_delete_word(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, delete_word) }
+    let n = e.cursor - words_back(e, e.modifier.count)
+    delete_left(mut e, n)
+    true
+}
+
+priv fn backward_kill_word(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, kill_word) }
+    let n = e.cursor - words_back(e, e.modifier.count)
+    kill_left(mut e, n, .Front)
+    true
+}
+
+priv fn delete_word(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, backward_delete_word) }
+    let n = words_on(e, e.modifier.count) - e.cursor
+    delete_right(mut e, n)
+    true
+}
+
+priv fn kill_word(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, backward_kill_word) }
+    let n = words_on(e, e.modifier.count) - e.cursor
+    kill_right(mut e, n, .Back)
+    true
+}
+
+priv fn vi_backward_kill_word(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return false }
+    let limit = std.num.max(e.vi.insert_from, bol(e))
+    let at = e.cursor
+    for _ in 0..e.modifier.count {
+        if at <= limit { break }
+        while at > limit {
+            let p = prev(e, at)
+            if !is_blank(e, char(e, p)) { break }
+            at = p
+        }
+        if at > limit {
+            let p = prev(e, at)
+            let class = kind(e, char(e, p))
+            loop {
+                at = p
+                if at <= limit { break }
+                p = prev(e, p)
+                if kind(e, char(e, p)) != class { break }
+            }
+        }
+    }
+    let n = e.cursor - at
+    kill_left(mut e, n, .Front)
+    true
+}
+
+@derive(Copy, Eq)
+priv enum Letters { Upper, Lower, Capital }
+
+/// Changes the case of the words ahead. A negative count leaves the cursor where it is.
+priv fn case_word(mut e: Editor, to: Letters) -> bool {
+    let from = e.cursor
+    let n = std.num.max(e.modifier.count, -e.modifier.count)
+    for _ in 0..n {
+        if e.cursor >= len(e) { break }
+        e.cursor = skip_on(e, e.cursor, false)
+        if to is .Capital {
+            while e.cursor < len(e) && is_word(e, here(e)) && !is_alpha(e, here(e)) { right(mut e) }
+        }
+        let first = true
+        while e.cursor < len(e) && is_word(e, here(e)) {
+            let c = here(e)
+            put(mut e, e.cursor, if to is .Upper || (to is .Capital && first) { upper(c) } else { lower(c) })
+            first = false
+            right(mut e)
+        }
+    }
+    if e.modifier.count < 0 { e.cursor = from }
+    true
+}
+
+priv fn transpose_words(mut e: Editor) -> bool {
+    let n = std.num.max(e.modifier.count, -e.modifier.count)
+    let from = e.cursor
+    let x = e.cursor
+    while x < len(e) && char(e, x) != '\n' && !is_word(e, char(e, x)) { x = next(e, x) }
+    if x >= len(e) || char(e, x) == '\n' {
+        x = e.cursor
+        while x > 0 && !is_word(e, char(e, x)) {
+            let p = prev(e, x)
+            if char(e, p) == '\n' { break }
+            x = p
+        }
+        if x == 0 || char(e, prev(e, x)) == '\n' { return false }
+    }
+    let end = skip_on(e, x, true)
+    let last = skip_back(e, end, true)
+    if last == 0 { return false }
+    // The word at `last` changes places with the one from `first` to `gap_at`.
+    let first = last
+    let gap_at = last
+    for _ in 0..n {
+        gap_at = skip_back(e, first, false)
+        if gap_at == 0 { return false }
+        first = skip_back(e, gap_at, true)
+    }
+    let all: [u32] = e.line
+    let new = all[last.to_u64()..end.to_u64()].to_vec()
+    new.append_copy(all[gap_at.to_u64()..last.to_u64()].to_vec())
+    new.append_copy(all[first.to_u64()..gap_at.to_u64()].to_vec())
+    fill(mut e, first, new)
+    e.cursor = if e.modifier.count < 0 { from } else { end }
+    true
+}
