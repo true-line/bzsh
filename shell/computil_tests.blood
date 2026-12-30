@@ -1,0 +1,50 @@
+namespace shell
+
+// Expected values come from zsh 5.9. `tests/compare_computil.py` compares many more.
+
+test "comparguments" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "fn() { local -a a b c d; comparguments -i '' -s '-a[all]' '(-c)-b[bee]:file:_files' '-c+[see]:what:(one two)' '*:rest:_x'; seen=$$?; comparguments -D a b c; seen+=\" $$? $$a/$$b/$$c\"; comparguments -O a b c d; seen+=\" $$? $$a/$$b/$$c/$$d\"; comparguments -s d; seen+=\" $$? $$d\"; all+=\"$$seen;\"; seen=$$all }"
+        assert keys(script, [(.Complete, "foo -b x -a |"), (.Complete, "foo -c|"), (.Complete, "foo -|"), (.Complete, "foo -b |")])? ==
+            "foo -b x -a | 1\nfoo -c| 1\nfoo -| 1\nfoo -b | 1\n0 0 rest/_x/argument-rest 1 rest/_x/argument-rest/ 1 ;0 0 what/(one two)/option-c-1 0 -a:all -b:bee/// 0 ;0 0 rest/_x/argument-rest 0 -a:all -b:bee//-c:see/ 1 ;0 0 file/_files/option-b-1 2 file/_files/option-b-1/ 0 ;"
+    }
+}
+
+test "compdescribe" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "fn() { local -a l a b c o; local x; COLUMNS=60; o=(); l=('start:begin it' 'stop:end it' 'status:begin it'); compdescribe -I '' 40 '-- ' o l -J g; seen=$$?; while compdescribe -g x a b c; do seen+=\"|$$x,$$a,$${(j:.:)b},$${(j:.:)c}\"; done; all+=\"$$seen;\"; seen=$$all }"
+        assert keys(script, [(.Complete, "foo |")])? ==
+            "foo | 1\n0|,-l -J g,start.stop.status,start   -- begin it.stop    -- end it.status  -- begin it;"
+    }
+}
+
+test "comptags and comptry" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "fn() { local x; comptags -i ctx files dirs users; seen=$$?; comptry -m '*rs:the\\ rest files' ; comptry users; while comptags -N; do seen+=\" (\"; for t in files dirs users; do comptags -R $$t && seen+=\" $$t\"; done; while comptags -A dirs x y; do seen+=\" $$x=$$y\"; done; seen+=\" )\"; done; comptags -C x; seen+=\" $$x\"; comptags -T; seen+=\" $$?\"; all+=\"$$seen;\"; seen=$$all }"
+        assert keys(script, [(.Complete, "foo |")])? ==
+            "foo | 1\n0 ( files dirs users the rest=dirs:the rest ) ( users ) ctx 1;"
+    }
+}
+
+test "compvalues" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "fn() { local x y; local -a a b c; local -A h; compvalues -i -s , -S = things 'one[first]' 'two[second]:val:(x y)' '(one)three'; seen=$$?; compvalues -D x y; seen+=\" $$? $$x/$$y\"; compvalues -V a b c; seen+=\" $$? $$a/$$b/$$c\"; compvalues -v h; seen+=\" $${(kv)h} [$$PREFIX]\"; compvalues -d x; seen+=\" $$x\"; all+=\"$$seen;\"; seen=$$all }"
+        assert keys(script, [(.Complete, "foo one,t|"), (.Complete, "foo two=x,|"), (.Complete, "foo two=|")])? ==
+            "foo one,t| 1\nfoo two=x,| 1\nfoo two=| 1\n0 1 / 0 three/two:second/ one  [t] things;0 1 / 0 one:first three// two x [] things;0 0 val/(x y) 0 one:first three/two:second/ two  [] things;"
+    }
+}
+
+test "compfiles and compquote" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "fn() { local -a a k f; local x; a=(''); k=(); f=(); compfiles -p a k '' 'm:{a-z}={A-Z}' '' f '*.c' '*.h'; seen=\"$$? $$a\"; a=(x/y x/z q); compfiles -r a x; seen+=\" $$? $$a\"; x='a b'; a=('=c d'); compquote -p x a; seen+=\" $$? $$x $$a\"; all+=\"$$seen;\"; seen=$$all }"
+        assert keys(script, [(.Complete, "foo ab|"), (.Complete, "foo 'ab|")])? ==
+            "foo ab| 1\nfoo 'ab| 1\n0 [aA][bB]*.c [aA][bB]*.h 1 x/y x/z q 0 a\\ b =c\\ d;0 [aA][bB]*.c [aA][bB]*.h 1 x/y x/z q 0 a b =c d;"
+    }
+}
+
+test "completion helpers outside completion" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("comparguments -D a b c; compdescribe -g a b c d; comptags -N; compvalues -d x; compquote x")? ==
+            "zsh:comparguments:1: can only be called from completion function\nzsh:compdescribe:1: can only be called from completion function\nzsh:comptags:1: can only be called from completion function\nzsh:compvalues:1: can only be called from completion function\nzsh:compquote:1: can only be called from completion function\n=1"
+    }
+}

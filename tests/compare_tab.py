@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Compares what completion keys do in the whole shell with a real zsh.
 
-    tests/compare_tab.py ZSH TABCHECK
+    tests/compare_tab.py ZSH TABCHECK [ZSH_SOURCE]
 
 TABCHECK is the built tools/tabcheck. Each case is a script and then keys: the letter of a widget, and
 the line that it starts with, where `|` is the cursor. Without a line the key goes on from the last one.
 Small letters use the completion function `fn` of the script. What `fn` prints is compared, too.
+
+With ZSH_SOURCE, zsh's own completion functions run, too, for the commands in FUNCTIONS.
 
 Left out, because zsh is wrong or needs compctl: `expand-word` deletes "$HOME"x and an empty "$x".
 """
@@ -177,6 +179,216 @@ Cls $(cat be|
 '''.strip().split('\n')),
 ]
 
+# zsh's own completion functions. What depends on the machine's commands or processes is left out.
+FUNCTIONS = r'''autoload -Uz compinit; compinit -D -u
+fn() { _main_complete; say "$? $compstate[nmatches] $compstate[insert] $compstate[unambiguous] ($words)" }
+_foo() { _arguments -s '-a[all]' '(-c)-b[bee]:file:_files' '-c+[see]:what:(one two three)' '--long=[lng]:v:->st' '*:files:_files'; say "$? $state" }
+_bar() { local -a l; l=('start:begin it' 'stop:end it' 'status:begin it'); _describe -t cmds command l }
+_baz() { _values -s , 'things' 'one[first]' 'two[second]:val:(x y)' 'three[third]' }
+compdef _foo foo; compdef _bar bar; compdef _baz baz
+''', r'''
+cfoo -|
+cfoo -a|
+cfoo -c|
+cfoo -c t|
+cfoo -b al|
+cfoo --l|
+cfoo --long=|
+cfoo di|
+cfoo dir/o|
+cbar st|
+cbar sta|
+cbaz o|
+cbaz one,t|
+cbaz two=|
+cls -|
+cls --c|
+cls --color=|
+ccp al|
+ccp -r d|
+cmv -|
+crm -r|
+cgit |
+cgit -|
+cgit checkout -|
+cgit commit --am|
+cgit log --on|
+cgit log --format=|
+cgit add a|
+cgit remote |
+cgit rem|
+ctar x|
+ctar -x|
+ctar --ex|
+ctar -xf al|
+cfind . -na|
+cfind . -type |
+cfind -|
+cgrep --co|
+cgrep -|
+cssh -|
+cssh -o Str|
+cssh -oS|
+cbindkey -|
+cbindkey |
+czstyle |
+czstyle ':|
+czstyle -|
+ctypeset -|
+ctypeset PA|
+cexport PA|
+cexport FOO=al|
+csetopt |
+cunsetopt autom|
+cautoload -|
+cautoload _ar|
+calias |
+cunalias |
+cfunctions _ma|
+cman l|
+ccd |
+ccd ~|
+ccd ~r|
+ccd ../|
+cpushd -|
+cpopd +|
+cecho $PA|
+cecho ${PA|
+cecho ${(|
+cecho ${(u|
+cecho ${PATH:|
+cecho $fpath[(|
+cecho *(|
+cecho *(.|
+cecho *(o|
+ca=al|
+cFOO=|
+cx=(al|
+cif tr|
+c[[ -|
+c[[ -f al|
+c[[ al -|
+ctest -|
+cprint -P %|
+cprint -|
+cprintf |
+cenv -|
+ccommand -|
+cbuiltin pr|
+c. al|
+csource be|
+ctrap foo I|
+cfg |
+cjobs -|
+culimit -|
+cumask |
+czmodload zsh/|
+czmodload -|
+cemulate |
+cemulate z|
+cread -|
+chash -|
+cvared PA|
+ccompdef _l|
+csed -|
+cawk -|
+csort -k|
+csort -|
+cxargs -|
+cxargs l|
+cdiff -|
+chead -|
+ccat > al|
+ccat < |
+ccat al >> |
+cls | gr|
+cls; ec|
+cls && ec|
+c(ec|
+c{ ec|
+c$(ec|
+cecho `ec|
+cecho "$(ec|
+cecho "al|
+cecho 'al|
+cecho \al|
+cecho al*|
+cls a/b|
+cls /u/l/b|
+cls /u/b/ls|
+cls di/o|
+cls d/|o
+cls al|ha
+cls ne|
+cls ALP|
+cls AL|
+cls "sp|
+cls sp|
+cls sp\ |
+cls 'sp a|
+cls ./|
+cls .|
+cls ..|
+cls -l -|
+cls -- -|
+cchmod |
+cchmod u|
+cchmod +x a|
+cchown r|
+cchown root:|
+cchown |
+cgzip -|
+cvi al|
+cless -|
+cmkdir -|
+crmdir |
+ctouch |
+cln -|
+cdu -|
+cwhich -|
+cwhence -|
+czcompile -|
+czformat -|
+czparseopts -|
+cstty |
+ctty -|
+cbg |
+cnice -|
+ctr -|
+ccut -|
+cwc -|
+cuniq -|
+ctee -|
+cdate -|
+ccmake |
+cpatch -|
+cfile -|
+cod -|
+cwhich al|
+cunset -|
+cshift |
+creturn |
+clet |
+clocal -|
+cdeclare -|
+cdisable -|
+cenable -|
+cset -|
+cset -o |
+cfor i in al|
+cfor |
+ccase |
+c~|
+c~r|
+c=l|
+cecho =l|
+cecho --foo=al|
+cls -al|
+'''.strip().split('\n')
+if len(sys.argv) > 3:
+    dirs = f'fpath=({sys.argv[3]}/Completion {sys.argv[3]}/Completion/**/*(/) {sys.argv[3]}/Functions/**/*(/))\n'
+    CASES.append((dirs + FUNCTIONS[0], FUNCTIONS[1]))
+
 FILES="mkdir w; cd w; : > alpha; : > alpine; : > beta; : > 'sp ace'; mkdir dir direct; : > dir/one; : > dir/two; : > .hid\n"
 
 def zq(s):
@@ -184,9 +396,9 @@ def zq(s):
 
 def ours(code, steps):
     d=tempfile.mkdtemp()
-    open(d+'/s','w').write(f'PATH={zq(os.environ["PATH"])}; LANG=C.UTF-8; LISTMAX=100000; HOME={d}\ncd {d}\n{FILES}say() {{ print -ru9 -- "$@" }}\n{code}\nexec 9>{d}/out 2>&9\n')
+    open(d+'/s','w').write(f'PATH={zq(os.environ["PATH"])}; LANG=C.UTF-8; LISTMAX=100000; COLUMNS=80; HOME={d}\ncd {d}\n{FILES}say() {{ print -ru9 -- "$@" }}\n{code}\nexec 9>{d}/out 2>&9\n')
     open(d+'/c','w').write('\n'.join(steps)+'\n')
-    p=subprocess.run([TABCHECK,d+'/s',d+'/c'],capture_output=True,text=True,timeout=60,errors='replace')
+    p=subprocess.run([TABCHECK,d+'/s',d+'/c'],capture_output=True,text=True,timeout=60,errors='replace',env={'TERM':'xterm','LANG':'C.UTF-8','HOME':d,'PATH':os.environ['PATH']})
     if p.returncode: print('OURS rc',p.returncode,p.stderr[-2000:])
     return open(d+'/out',errors='replace').read().replace(d,'D') if os.path.exists(d+'/out') else '', p.stdout.replace(d,'D')
 
@@ -211,7 +423,7 @@ def theirs(code, steps):
             if select.select([fd],[],[],.05)[0]:
                 try: os.read(fd,65536)
                 except OSError: return
-    wait('/none',.4); os.write(fd,f'source {d}/s\n'.encode()); wait('/ready',5); wait('/none',.2); os.write(fd,b'\x18'); wait('/done',15)
+    wait('/none',.4); os.write(fd,f'source {d}/s\n'.encode()); wait('/ready',30); wait('/none',.2); os.write(fd,b'\x18'); wait('/done',60)
     os.kill(pid,9); os.waitpid(pid,0)
     g=lambda f: open(d+f,errors='replace').read().replace(d,'D') if os.path.exists(d+f) else ''
     return g('/out'),g('/res')

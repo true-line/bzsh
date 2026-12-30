@@ -7,7 +7,7 @@ priv enum Builtin {
     Set, Shift, Typeset, Setopt, Unsetopt, Emulate, Unset, Cd, Pushd, Popd, Dirs, Pwd, Read, Umask,
     Fc, Again, Alias, Unalias, Unfunction, Functions, Whence, Getopts, Zmodload, Strftime, Stat, Sysread, Syswrite,
     Sysopen, Sysseek, Syserror, Zsystem, Zselect, Zstyle, Zformat, Zparseopts, Zregexparse, Limit, Unlimit, Ulimit, Ttyctl, Sched, Log, PcreCompile, PcreMatch, PcreStudy, Chgrp, Chmod, Chown, Ln, Mkdir, Mv, Rm, Rmdir, Sync, Enable, Disable, Hash, Rehash, Unhash, Trap, Times,
-    Echotc, Echoti, Compadd, Compset, Zcompile,
+    Echotc, Echoti, Compadd, Compset, Computil, Zcompile,
     Jobs, Fg, Bg, Disown, Wait, Kill, Suspend,
 }
 
@@ -34,7 +34,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 118] = [
+priv const TABLE: [(str, Builtin, Style); 126] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -114,6 +114,14 @@ priv const TABLE: [(str, Builtin, Style); 118] = [
     ("zsystem", .Zsystem, Style { least: 1, in_module: true }),
     ("compadd", .Compadd, Style { own: true, in_module: true }),
     ("compset", .Compset, Style { least: 1, most: 3, in_module: true }),
+    ("comparguments", .Computil, Style { least: 1, in_module: true }),
+    ("compdescribe", .Computil, Style { least: 3, in_module: true }),
+    ("compfiles", .Computil, Style { least: 1, in_module: true }),
+    ("compgroups", .Computil, Style { least: 1, in_module: true }),
+    ("compquote", .Computil, Style { letters: "p", least: 1, in_module: true }),
+    ("comptags", .Computil, Style { least: 1, in_module: true }),
+    ("comptry", .Computil, Style { least: 0, in_module: true }),
+    ("compvalues", .Computil, Style { least: 1, in_module: true }),
     ("zselect", .Zselect, Style { own: true, in_module: true }),
     ("zstyle", .Zstyle, Style { in_module: true }),
     ("zformat", .Zformat, Style { least: 3, in_module: true }),
@@ -338,6 +346,7 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Zmodload => { run_zmodload(mut sh, name, flags, move args) },
         .Compadd => { run_completion_builtin(mut sh, name, args, true) },
         .Compset => { run_completion_builtin(mut sh, name, args, false) },
+        .Computil => { run_completion_helper(mut sh, name, args, flags) },
         .Strftime => { run_strftime(mut sh, name, flags, args) },
         .Stat => { run_stat(mut sh, name, args) },
         .Sysread => { run_sysread(mut sh, name, flags, args) },

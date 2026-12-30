@@ -173,6 +173,10 @@ priv fn answer_completion(mut sh: Shell, ask: complete.Ask, mut later: Vec<(Vec<
             }
             match found { .Some(f) => if f.mode & KIND == 0x4000 { .Yes } else { .No }, .None => .None }
         },
+        .File { path, follow } => match stat_with(if path.len() > 0 { path.clone() } else { sh.pwd.clone() }, follow) {
+            .Some(f) => .File(complete.File { device: f.device, inode: f.inode, is_dir: f.mode & KIND == 0x4000 }),
+            .None => .None,
+        },
         .IsNotScalar { name } => match sh.params.get(name) {
             .Some(p) => if p.data is .Scalar { .. } { .No } else { .Yes },
             .None => .None,
