@@ -1,0 +1,7 @@
+/// A throwaway job-control shell that proves `bzsys`. It is not the start of the real parser.
+Package {
+    name: "bzdemo"
+    version: "0.1.0"
+    entry: "bzdemo.main"
+    deps: [Dep { name: "bzsys", allow_ffi: true }]
+}
