@@ -194,6 +194,10 @@ priv fn Parser.event_items<N: Names>(mut p: Parser, names: N, end: Tok, mut item
                 fail Bad {}
             },
         }
+        let .Some(c) = move chain else {
+            p.syntax_error()
+            fail Bad {}
+        }
         let run: base.ast.Run = .Wait
         let done = false
         match p.m.tok {
@@ -208,12 +212,11 @@ priv fn Parser.event_items<N: Names>(mut p: Parser, names: N, end: Tok, mut item
             },
             .End => {},
             _ => {
-                if p.m.tok != end { chain = .None }
+                if p.m.tok != end {
+                    p.syntax_error()
+                    fail Bad {}
+                }
             },
-        }
-        let .Some(c) = move chain else {
-            p.syntax_error()
-            fail Bad {}
         }
         items.push(base.ast.Item { run, chain: c })
         if done { return }
@@ -859,7 +862,8 @@ priv fn Parser.simple<N: Names>(mut p: Parser, names: N, mut redirects: Vec<base
         } else if p.m.tok != .Nocorrect {
             break
         }
-        none = false
+        // `nocorrect` alone is no command.
+        if p.m.tok != .Nocorrect { none = false }
         p.lex(names)
         if alias is .None { alias = p.current_alias() }
     }

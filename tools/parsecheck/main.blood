@@ -1,6 +1,9 @@
 /// Checks the parser on whole files. The first argument is a mode:
 /// `text` prints each file as `functions` would, `trip` checks that printing and parsing again gives
 /// the same tree, `lines` feeds a file line by line, and `time` parses each file 100 times.
+/// `batch FILE MODE OPTION...` is for `tests/compare_parser.py`: FILE holds scripts with a NUL after
+/// each, MODE is `zsh`, `sh` or `ksh`, and the options are set. It prints each script or its
+/// messages, with a NUL after each.
 namespace parsecheck
 
 priv fn show_error(file: str, e: view syntax.SyntaxError) needs { std.sys.Stdio } {
@@ -55,10 +58,44 @@ priv fn by_line(text: [u8]) -> u64 fails { syntax.SyntaxError } {
     events
 }
 
+priv fn batch(args: [str]) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let all = std.sys.Fs.read(args[1])?
+    let o = base.Options.new(base.Emulation.from_name(std.bytes.of_str(args[2])))
+    for name in args[3..] {
+        if base.Setting.from_name(name) is .Some(s) { o.set(s.opt, s.on) }
+    }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.bytes.find_byte(all, at, all.len(), 0)
+        try {
+            let p = syntax.parse(base.tok.metafy(all.view_of()[at..end]), syntax.NoNames {}, o, 1)?
+            out.push_bytes(base.tok.unmetafy(syntax.text_of(p.body, 1, 0)))
+        } catch {
+            syntax.SyntaxError { messages } => {
+                for m in messages {
+                    out.push_str("!${m.line}: ")
+                    for c in base.tok.unmetafy(m.text) {
+                        if c == '\n' { out.push_str("\\n") } else if c == '\t' { out.push_str("\\t") } else { out.push(c) }
+                    }
+                    out.push('\n')
+                }
+            },
+        }
+        out.push(0)
+        at = end + 1
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
         let mode = args[0].clone()
+        if mode == "batch" {
+            batch(args)?
+            return 0
+        }
         let failures: u64 = 0
         for file in args.view_of()[1..] {
             let text = read(file)?

@@ -28,9 +28,10 @@ impl Names for NoNames {
 }
 
 pub struct Message {
-    /// Without `zsh:1: ` in front. Metafied.
+    /// Without `zsh:1: ` in front. Metafied. Print control characters as zsh does (`nicezputs`).
     pub text: Vec<u8>,
-    /// What `$LINENO` was, 0 for none.
+    /// What `$LINENO` was, 0 for none. If the body of `name() command` is wrong this is the real line,
+    /// where zsh counts from the start of the function.
     pub line: u64,
 }
 

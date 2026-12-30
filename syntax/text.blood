@@ -35,7 +35,7 @@ pub fn job_text(l: base.ast.List) -> Vec<u8> {
 /// As `job_text`, for one pipeline.
 pub fn pipeline_job_text(p: base.ast.Pipeline) -> Vec<u8> {
     let t = Printer { out: [], job: true, indent: 0, tab: 0, pending: [] }
-    t.pipeline(p)
+    t.pipeline(p, true)
     t.cut()
 }
 
@@ -121,10 +121,10 @@ priv fn Printer.list(mut t: Printer, l: base.ast.List) {
         if i > 0 {
             if t.job && l.items[i - 1].run != .Wait { t.out.push(' ') } else { t.newline() }
         }
-        t.pipeline(l.items[i].chain.first)
+        t.pipeline(l.items[i].chain.first, true)
         for link in l.items[i].chain.rest {
             t.str(if link.join == .Or { " || " } else { " && " })
-            t.pipeline(link.pipeline)
+            t.pipeline(link.pipeline, false)
         }
         match l.items[i].run {
             .Wait => {},
@@ -134,10 +134,12 @@ priv fn Printer.list(mut t: Printer, l: base.ast.List) {
     }
 }
 
-priv fn Printer.pipeline(mut t: Printer, p: base.ast.Pipeline) {
+/// `first` unless it comes after `&&` or `||`.
+priv fn Printer.pipeline(mut t: Printer, p: base.ast.Pipeline, first: bool) {
     if p.negate { t.str("!") }
     if p.coproc { t.str("coproc") }
-    if (p.negate || p.coproc) && p.commands.len() > 0 { t.out.push(' ') }
+    // zsh writes the space after `coproc` even with no command, but only later in a chain.
+    if ((p.negate || p.coproc) && p.commands.len() > 0) || (p.coproc && !first) { t.out.push(' ') }
     for i in 0..p.commands.len() {
         if t.is_full() { return }
         if i > 0 { t.str(" | ") }
@@ -299,7 +301,7 @@ priv fn Printer.kind(mut t: Printer, k: base.ast.Kind) {
             if what is .Some(p) {
                 t.out.push(' ')
                 t.indent += 1
-                t.pipeline(p.view())
+                t.pipeline(p.view(), true)
                 t.indent -= 1
             }
         },

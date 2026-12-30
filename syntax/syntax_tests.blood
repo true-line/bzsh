@@ -44,6 +44,8 @@ test "simple commands and lists" {
     assert text("echo a   'b c' \"$$x\"; ls&") == "echo a 'b c' \"$$x\"\nls &"
     assert text("a && b || ! c | d") == "a && b || ! c | d"
     assert text("x=1 y=(a b) cmd >f 2>&1") == "x=1 y=(a b) cmd > f 2>&1"
+    assert text("a && coproc") == "a && coproc "
+    assert text("coproc; !") == "coproc\n!"
 }
 
 test "compound commands" {
@@ -68,6 +70,7 @@ test "messages" {
     assert text("echo 'a") == "1: unmatched '"
     assert text("a | | b") == "1: parse error near `|'"
     assert text("[[ a b ]]") == "1: parse error: condition expected: a"
+    assert text("nocorrect; a") == "1: parse error near `;'"
 }
 
 test "nesting is limited, and reported once" {
