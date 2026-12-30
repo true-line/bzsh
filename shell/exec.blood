@@ -123,7 +123,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         breaks: 0, continuing: false, loops: 0, returning: false, sourcing: 0, evals: 0, file: name.to_vec(), specials: Specials.new(), look: .{}, screen: Screen.new(), exiting: false, failed: false,
         quiet: false, quiet_until_command: false, item_quiet: false,
         history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, trace: [], own_output: false, given_fds: [], functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
-        calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
+        calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(),
     }
 }
 

@@ -27,10 +27,6 @@ fn Shell.store(mut sh: Shell, target: [u8], move new: New, append: bool) needs {
             fail refuse("read-only variable: ", name, "")
         } else if has_index { store_part(mut sh, target, name, move new, append)? } else { store_whole(mut sh, name, move new, append)? }
     } catch { Refused { message } => { if message.len() > 0 { sh.fail_with(message) } } }
-    if sh.is_live(name) && !sh.failed { sh.wrote(name) }
-    if name == b"dirstack" && sh.is_live(name) { if sh.params.get(name) is .Some(p) && p.data is .Array { items } { sh.dirs = items.clone() } }
-    // What was found along the old path may not be what the new one has.
-    if name == b"PATH" || name == b"path" { sh.commands = Map.new() }
     if name == b"HISTSIZE" || name == b"SAVEHIST" { take_history_sizes(mut sh) }
     share_name(mut sh, name)
     if name.len() > 3 && (name[..3] == b"LC_" || name == b"LANG") { sh.find_locale() }

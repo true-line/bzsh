@@ -235,7 +235,6 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
         body.with { b => run_list(mut sh, b.body, false) }
     }
     sh.params.leave()
-    sh.leave_options(old_opts)
     if sh.history.how_many_back(0, sh.params.level().to_i32()) > 0 { end_local_history(mut sh) }
     if sh.returning {
         sh.returning = false
