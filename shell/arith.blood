@@ -111,17 +111,20 @@ fn Shell.int_style(sh: Shell, group: i32) -> IntStyle {
     IntStyle { c_bases: sh.options.is_on(.CBases), octal_zeroes: sh.options.is_on(.OctalZeroes), group: std.num.max(group, 0).to_u32() }
 }
 
-priv fn write_place(mut sh: Shell, name: [u8], p: Place, n: math.Number) -> math.Kind fails { math.Error } {
+priv fn write_place(mut sh: Shell, name: [u8], p: Place, n: math.Number) -> math.Kind needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { math.Error } {
     let radix = sh.math.radix
     let style = sh.int_style(sh.math.group)
     let posix = sh.options.is_on(.PosixIdentifiers)
     let last_base = sh.math.base
-    try {
+    let is_new = p.at is .None && sh.params.get(name) is .None
+    let kind = try {
         match p.at {
             .Some(at) => { sh.params.set_element(base_of(name), at, number_text(n, radix, style))?; .Other },
             .None => { sh.params.set_number(name, n, radix, style, last_base, posix)? },
         }
     } catch { Refused { message } => { fail math.Error { message: message.clone() } } }
+    if p.at is .None { sh.check_scope(name, "numeric", is_new) }
+    kind
 }
 
 priv fn answer(mut sh: Shell, move ask: math.Ask<Place>, name: [u8]) -> math.Answer<Place>

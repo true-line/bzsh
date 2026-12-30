@@ -1,0 +1,238 @@
+// Ported from `printjob` in zsh 5.9 `Src/jobs.c`. See LICENSE-zsh.
+namespace jobs
+
+/// Why a job is printed.
+@derive(Copy, Eq, Show)
+pub enum When {
+    /// It changed while something else was going on.
+    Notice,
+    /// It changed, and the shell is about to prompt or to wait.
+    Now,
+    /// `jobs` asked.
+    Listing,
+    /// `fg` or `bg` moves it.
+    Moved,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Format {
+    Short,
+    /// One line for each process, with its pid.
+    Long,
+    /// With the process group's id.
+    Group,
+}
+
+/// What `LONG_LIST_JOBS` asks for.
+pub fn Format.usual(o: base.Options) -> Format { if o.is_on(.LongListJobs) { .Long } else { .Short } }
+
+@derive(Copy)
+pub struct How {
+    pub when: When,
+    pub format: Format = .Short,
+    /// Show where the job runs (`jobs -d`).
+    pub dirs: bool = false,
+    /// Running processes are "continued".
+    pub continued: bool = false,
+}
+
+priv fn spaces(mut out: Vec<u8>, n: u64) { for _ in 0..n { out.push(' ') } }
+
+/// `text`, filled up with blanks to `width`.
+priv fn push_wide(mut out: Vec<u8>, text: [u8], width: u64) {
+    out.push_bytes(text)
+    if text.len < width { spaces(mut out, width - text.len) }
+}
+
+/// What a process has come to, as `jobs` puts it.
+priv fn describe(s: State, continued: bool) -> Vec<u8> needs { bzsys.Posix } {
+    match s {
+        .Running => if continued { b"continued".to_vec() } else { b"running".to_vec() },
+        .Exited { status } => {
+            if status == 0 { return b"done".to_vec() }
+            let out: Vec<u8> = []
+            push_wide(mut out, std.bytes.of_str("exit $status"), 9)
+            out
+        },
+        .Stopped { signo } => signal_message(signo),
+        .Killed { signo, core } => {
+            let out = signal_message(signo)
+            if core { out.push_bytes(b" (core dumped)") }
+            out
+        },
+    }
+}
+
+/// Prints a job if there is reason to, and takes it out of the table if it is done. `dir` is where the
+/// shell is. Returns whether anything was printed. (`printjob`)
+pub fn Table.print(mut t: Table, n: u64, how: How, o: base.Options, dir: [u8], mut out: Outcome) -> bool needs { bzsys.Posix, bzsys.Files } {
+    let asked = how.when == .Listing || how.when == .Moved
+    if asked && t.saved is .Some(old) {
+        if n >= old.len() || !old[n].used { return false }
+        let lines = t.lines(old[n], n, how, o, 9)
+        out.out.push(.Text { text: move lines })
+        if how.dirs { say_dir(mut out, "", old[n].dir, dir) }
+        return true
+    }
+    if n >= t.jobs.len() || !t.jobs[n].used { return false }
+    // A sub-job that still runs is what the user wants to know about.
+    let at = n
+    if t.jobs[n].has_sub && t.has_processes(t.jobs[n].other.to_u64()) { at = t.jobs[n].other.to_u64() }
+    let count = t.jobs[at].procs.len()
+    if t.jobs[at].has_sub && count > 0 && t.jobs[at].procs[0].state == .Running { t.jobs[at].procs[count - 1].state = .Running }
+
+    let in_front = t.this == .Some(n)
+    let quiet = t.jobs[n].hidden
+    let width: u64 = 9
+    let notable = false
+    let new_line = false
+    let exit_values = o.is_on(.PrintExitValue) && o.is_on(.ShinStdin)
+    for p in t.jobs[at].procs {
+        match p.state {
+            .Killed { signo, .. } => {
+                let len = describe(p.state, false).len()
+                if len > width { width = len }
+                if signo != number(.Int) && signo != number(.Pipe) { notable = true }
+                if in_front && signo == number(.Int) { new_line = true }
+                if exit_values { notable = true; quiet = false }
+            },
+            .Stopped { signo } => {
+                let len = describe(p.state, false).len()
+                if len > width { width = len }
+                if in_front && signo == number(.Tstp) { new_line = true }
+            },
+            .Exited { status } => { if exit_values && status != 0 { notable = true; quiet = false } },
+            .Running => {},
+        }
+    }
+
+    let printed = false
+    if !quiet {
+        let interactive = o.is_on(.Interactive)
+        let notice = how.when == .Notice
+        if how.when == .Listing
+            || ((interactive || !notice) && o.is_on(.Monitor) && (t.jobs[at].stopped || notable || !in_front)) {
+            let text: Vec<u8> = []
+            if new_line && notice { text.push('\n') }
+            text.push_bytes(t.lines(t.jobs[at], n, how, o, width))
+            printed = text.len() > 0
+            out.out.push(.Text { text: move text })
+        } else if new_line && interactive && notice {
+            printed = true
+            out.out.push(.Text { text: b"\n".to_vec() })
+        }
+        if how.dirs {
+            say_dir(mut out, "", t.jobs[at].dir, dir)
+            printed = true
+        } else if interactive && in_front && t.jobs[at].dir is .Some(d) && d.view_of() != dir {
+            say_dir(mut out, "now", .None, dir)
+            printed = true
+        }
+    }
+    if !t.jobs[at].done {
+        if !quiet { t.jobs[at].changed = false }
+        return printed
+    }
+    if !asked && in_front {
+        let p = t.pipe_status(at)
+        if o.is_on(.PipeFail) && !p.in_shell { out.status = .Some(p.fail_status(0)) }
+        out.pipe = .Some(move p)
+    }
+    if t.delete(at, false, o, mut out) is .Some(job) { out.out.push(.Ended { job }) }
+    t.forget_current(n)
+    printed
+}
+
+priv fn say_dir(mut out: Outcome, word: str, of_job: Option<Vec<u8>>, dir: [u8]) {
+    out.out.push(.Text { text: std.bytes.of_str("(pwd $word: ") })
+    out.out.push(.Dir { path: if of_job is .Some(d) { d.clone() } else { dir.to_vec() } })
+    out.out.push(.Text { text: b")\n".to_vec() })
+}
+
+/// The lines for a job that is shown as number `n`. `width` is that of the longest state.
+priv fn Table.lines(t: Table, job: Job, n: u64, how: How, o: base.Options, width: u64) -> Vec<u8> needs { bzsys.Posix } {
+    let out: Vec<u8> = []
+    // POSIX wants just the command for `fg` and `bg`.
+    let plain = how.when == .Moved && o.is_on(.PosixJobs)
+    let short = t.this == .Some(n) && how.when != .Listing
+    let format = how.format
+    let indent: u64 = 0
+    let i: u64 = 0
+    let count = job.procs.len()
+    while i < count {
+        let state = job.procs[i].state
+        let end = i + 1
+        if format == .Short {
+            // As many processes in the same state as fit on the line.
+            let used = width + if short { 5 } else { 10 }
+            while end < count && job.procs[end].state == state {
+                let len = job.procs[end].text.len()
+                if len + used + (if end + 1 < count { 3 } else { 0 }) > t.columns { break }
+                used += len + 2
+                end += 1
+            }
+        }
+        if !plain {
+            if short && format == .Short {
+                out.push_bytes(b"zsh: ")
+            } else if i == 0 {
+                let mark = if t.current == .Some(n) { "+" } else if t.previous == .Some(n) { "-" } else { " " }
+                out.push_bytes(std.bytes.of_str("[$n]  $mark "))
+            } else {
+                spaces(mut out, if n > 9 { 8 } else { 7 })
+            }
+            match format {
+                .Long => { out.push_bytes(std.bytes.of_str("${job.procs[i].pid} ")) },
+                .Group => {
+                    let id = std.bytes.of_str("${job.leader} ")
+                    out.push_bytes(id)
+                    // The other lines leave room for it.
+                    indent = id.len()
+                    format = .Short
+                },
+                .Short => { spaces(mut out, indent) },
+            }
+            push_wide(mut out, describe(state, how.continued), width + 2)
+        }
+        while i < end {
+            out.push_bytes(base.tok.unmetafy(job.procs[i].text))
+            i += 1
+            if i < count { out.push_bytes(b" | ") }
+        }
+        out.push('\n')
+    }
+    out
+}
+
+/// Prints every job that changed. Call it before a prompt. (`scanjobs`)
+pub fn Table.report(mut t: Table, o: base.Options, dir: [u8], mut out: Outcome) needs { bzsys.Posix, bzsys.Files } {
+    let i: u64 = 1
+    while i < t.jobs.len() {
+        if t.jobs[i].used && t.jobs[i].changed { let _ = t.print(i, How { when: .Now, format: Format.usual(o) }, o, dir, mut out) }
+        i += 1
+    }
+}
+
+/// The value of `$jobstates[n]`.
+pub fn Table.state_text(t: Table, n: u64) -> Option<Vec<u8>> needs { bzsys.Posix } {
+    let .Some(job) = t.look(n) else { return .None }
+    let out = std.bytes.of_str(if job.done { "done" } else if job.stopped { "suspended" } else { "running" })
+    out.push(':')
+    if t.current == .Some(n) { out.push('+') } else if t.previous == .Some(n) { out.push('-') }
+    for p in job.procs {
+        out.push_bytes(std.bytes.of_str(":${p.pid}="))
+        out.push_bytes(if p.state is .Exited { status } && status != 0 { std.bytes.of_str("exit $status") } else { describe(p.state, false) })
+    }
+    .Some(move out)
+}
+
+/// The value of `$jobtexts[n]`, metafied.
+pub fn Table.text(t: Table, n: u64) -> Option<Vec<u8>> {
+    let .Some(job) = t.look(n) else { return .None }
+    let out: Vec<u8> = []
+    for i in 0..job.procs.len() {
+        if i > 0 { out.push_bytes(b" | ") }
+        out.push_bytes(job.procs[i].text)
+    }
+    .Some(move out)
+}

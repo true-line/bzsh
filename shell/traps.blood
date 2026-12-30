@@ -245,6 +245,7 @@ priv fn run_trap(mut sh: Shell, at: u64, t: Trap, function: Option<(Vec<u8>, Fun
     let returning = std.mem.replace(mut sh.returning, false)
     let exiting = std.mem.replace(mut sh.exiting, false)
     let quiet = sh.quiet
+    let quiet_return = sh.quiet_return
     let quiet_until_command = sh.quiet_until_command
     let item_quiet = sh.item_quiet
     let status = sh.status
@@ -284,6 +285,7 @@ priv fn run_trap(mut sh: Shell, at: u64, t: Trap, function: Option<(Vec<u8>, Fun
     sh.traps.in_code = in_code
     sh.traps.level = level
     sh.quiet = quiet
+    sh.quiet_return = quiet_return
     sh.quiet_until_command = quiet_until_command
     sh.item_quiet = item_quiet
     sh.line = line
@@ -312,6 +314,7 @@ priv fn run_debug_trap(mut sh: Shell, item: Option<base.ast.Item>) -> bool needs
     sh.options.set(.ErrExit, false)
     let done = sh.traps.zerr_done
     let quiet = std.mem.replace(mut sh.quiet, true)
+    let quiet_return = std.mem.replace(mut sh.quiet_return, true)
     let name = b"ZSH_DEBUG_CMD".to_vec()
     if item is .Some(i) {
         if i.chain.first.commands.len() > 0 && !sh.in_code_trap() { sh.line = i.chain.first.commands[0].line }
@@ -322,6 +325,7 @@ priv fn run_debug_trap(mut sh: Shell, item: Option<base.ast.Item>) -> bool needs
     let skips = item is .Some(_) && (sh.options.is_on(.ErrExit) || sh.stops())
     sh.options.set(.ErrExit, errexit)
     sh.quiet = quiet
+    sh.quiet_return = quiet_return
     sh.traps.zerr_done = done
     skips
 }

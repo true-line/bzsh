@@ -1,0 +1,154 @@
+// Ported from `singlerefresh` in zsh 5.9 `Src/Zle/zle_refresh.c`. See LICENSE-zsh.
+namespace screen
+
+/// Draws the text on one line that scrolls sideways, for terminals that can't move up and for the
+/// `singlelinezle` option.
+priv fn draw_single(
+    mut s: Screen, caps: term.Caps, look: prompt.Terminal, special: u64, f: Frame, cursor: u64,
+) {
+    s.lines = 1
+    let row: Vec<Cell> = []
+    for _ in 0..s.left_width { row.push(SPACE) }
+    let text = std.mem.take(mut s.text)
+    let col = lay_single(mut s, mut row, text, special, f.combining, cursor)
+    s.text = text
+
+    // Choose the part to show, with the cursor inside it.
+    let fits = s.columns - if caps.auto_margin && s.columns > 1 { 1 } else { 0 }
+    let old_window = s.window
+    let old_prompt = s.window_prompt
+    let start = s.window ?? 0
+    if (start > 0 && col < start + 1) || col + 2 > start + s.columns { start = col.saturating_sub(fits / 2) }
+    start = std.num.min(start, row.len())
+    s.window = .Some(start)
+    if start > 0 && start < row.len() {
+        row[start] = Cell { ch: '<' }
+        // Don't leave half of a wide character. zsh does, and then everything is off by one.
+        if start + 1 < row.len() && row[start + 1].ch == WIDE { row[start + 1] = SPACE }
+    }
+    if row.len() > start + fits {
+        let last = start + fits - 1
+        if row[last].ch == WIDE && last > start {
+            let i = last
+            while i > start && row[i].ch == WIDE { i = i - 1 }
+            for j in i..last { row[j] = SPACE }
+        }
+        row[last] = Cell { ch: '>' }
+        row.truncate(start + fits)
+    }
+    s.new[0].clear()
+    for i in start..row.len() { s.new[0].push(row[i]) }
+    open_row(mut s.new[0], s.columns)
+    s.window_prompt = s.left_width.saturating_sub(start)
+    if old_window != s.window && s.window_prompt > 0 {
+        move_across(mut s, caps, look, 0)
+        send_prompt_part(mut s, start, look.utf8)
+        s.col = s.window_prompt
+    }
+
+    let at = s.window_prompt
+    while true {
+        // Where there used to be a prompt, anything may be on the screen.
+        if at >= old_prompt {
+            while cell(s.new[0], at).ch != 0 && cell(s.old[0], at) == cell(s.new[0], at) { at = at + 1 }
+        }
+        let (c, was) = (cell(s.new[0], at), cell(s.old[0], at))
+        if c.ch == 0 && was.ch == 0 { break }
+        move_across(mut s, caps, look, at)
+        if was.ch == 0 {
+            s.new_row.clear()
+            s.new_row.append_copy(s.new[0])
+            let count = width(s.new_row) - at
+            put_run(mut s, caps, look, at, count)
+            s.col = s.col + count
+            break
+        }
+        if c.ch == 0 {
+            if caps.has(.ClearEol) {
+                send_plain(mut s, caps, look, .ClearEol)
+            } else {
+                for _ in at..width(s.old[0]) {
+                    put(mut s, caps, look, SPACE)
+                    s.col = s.col + 1
+                }
+            }
+            break
+        }
+        put(mut s, caps, look, c)
+        s.col = s.col + 1
+        at = at + 1
+    }
+    move_across(mut s, caps, look, col - start)
+    std.mem.swap(mut s.new, mut s.old)
+}
+
+/// Fills `row` with all of the text, and returns the column of the cursor.
+priv fn lay_single(
+    mut s: Screen, mut row: Vec<Cell>, text: [u32], special: u64, combining: bool, cursor: u64,
+) -> u64 {
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        let (on, off) = s.paint[i]
+        let (all_on, all_off) = special_attr(special, on)
+        let took: u64 = 1
+        let columns = if c < BAD_BYTE { prompt.char_width(c) ?? 0 } else { 0 }
+        if c == '\t' {
+            row.push(SPACE)
+            while row.len() & 7 != 0 { row.push(SPACE) }
+            let last = row.len() - 1
+            row[last].attr = off
+        } else if c == '\n' {
+            row.push(Cell { ch: '\\', attr: all_on })
+            row.push(Cell { ch: 'n', attr: all_on | all_off })
+        } else if is_control(c) {
+            // zsh shows the character after this one instead, and drops this one.
+            row.push(Cell { ch: '^', attr: all_on })
+            row.push(Cell { ch: control_letter(c), attr: all_on | all_off })
+        } else if columns > 0 {
+            if combining { took = glyph_len(text, i) }
+            row.push(glyph_cell(mut s, text[i..i + took], on | off))
+            for _ in 1..columns { row.push(Cell { ch: WIDE, attr: on | off }) }
+        } else {
+            let shown = number_text(c)
+            for j in 0..shown.len() {
+                let last = j + 1 == shown.len()
+                row.push(Cell { ch: shown[j].to_u32(), attr: if last { all_on | all_off } else { all_on } })
+            }
+        }
+        if cursor >= i && cursor < i + took { col = row.len() - 1 }
+        i = i + took
+    }
+    if cursor >= i { row.len() } else { col }
+}
+
+/// The prompt without its first `skip` characters, but with all of what takes no room.
+priv fn send_prompt_part(mut s: Screen, skip: u64, utf8: bool) {
+    let hidden = false
+    let left = skip
+    let i: u64 = 0
+    let d = prompt.Decoder.new(utf8)
+    let start: u64 = 0
+    while i < s.left.text.len() {
+        let c = s.left.text[i]
+        i = i + 1
+        if c == base.tok.INPAR || c == base.tok.OUTPAR || c == base.tok.NULARG {
+            hidden = c == base.tok.INPAR || (hidden && c == base.tok.NULARG)
+            start = i
+            continue
+        }
+        if c == base.tok.META && i < s.left.text.len() {
+            c = s.left.text[i] ^ 32
+            i = i + 1
+        }
+        if hidden {
+            s.out.push(c)
+        } else if d.feed(c) != .More {
+            if left > 0 { left = left - 1 } else { push_text(mut s.out, s.left.text[start..i]) }
+        } else {
+            continue
+        }
+        start = i
+    }
+}

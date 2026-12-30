@@ -40,7 +40,7 @@ fn Shell.trace_end(mut sh: Shell, fd: i32) needs { bzsys.Posix, bzsys.Files, bzs
     if sh.trace.len() == 0 { return }
     sh.trace_text(b"\n")
     let line = std.mem.take(mut sh.trace)
-    let _ = try { bzsys.write_all(fd, line)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { bzsys.write_all(if fd == 2 && sh.trace_to >= 0 { sh.trace_to } else { fd }, line)?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// The words of a command, and then the line is done.

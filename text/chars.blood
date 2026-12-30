@@ -50,12 +50,16 @@ priv fn mode_of(e: Env, o: base.Options) -> Mode {
 
 /// `len` counts metafied bytes.
 @derive(Copy)
-priv struct Char {
-    code: u32,
-    len: u64,
+pub struct Char {
+    /// From `0xdc00` to `0xdcff` for a byte that is not part of a character.
+    pub code: u32
+    pub len: u64
     /// The text ends inside this character. `code` and `len` are for its first byte.
-    cut: bool,
+    pub cut: bool
 }
+
+/// The character at `at` in a metafied string. `at` must be inside it.
+pub fn read_char(s: [u8], at: u64, e: Env, o: base.Options) -> Char { char_at(s, at, mode_of(e, o)) }
 
 /// A byte that is not part of a character, or a token, is read as this plus the byte. No real
 /// character has such a number.
@@ -142,12 +146,12 @@ priv fn is_alnum(code: u32) -> bool {
     if std.text.Char.check(code) is .Some(c) { std.text.is_alphanumeric(c) } else { false }
 }
 
-priv fn lower(code: u32) -> u32 {
+pub fn lower(code: u32) -> u32 {
     if code < 128 { return std.text.ascii_lower(code.to_u8()).to_u32() }
     if std.text.Char.check(code) is .Some(c) { std.text.lower_char(c) } else { code }
 }
 
-priv fn upper(code: u32) -> u32 {
+pub fn upper(code: u32) -> u32 {
     if code < 128 { return std.text.ascii_upper(code.to_u8()).to_u32() }
     if std.text.Char.check(code) is .Some(c) { std.text.upper_char(c) } else { code }
 }

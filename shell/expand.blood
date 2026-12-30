@@ -359,7 +359,9 @@ priv fn expand_node(mut sh: Shell, move s: Vec<u8>, at: u64, mode: Mode, mut fou
             }
         }
         let .Some(text) = output_of(mut sh, cmd) else { return .None }
-        let single = quoted || mode.single
+        // `name=$(...)` is one word for `kshtypeset`.
+        let assigned = mode.magic && sh.options.is_on(.KshTypeset) && from > 0 && (std.bytes.find_byte(s, 1, from, '=') < from || std.bytes.find_byte(s, 1, from, base.tok.EQUALS) < from)
+        let single = quoted || mode.single || assigned
         let parts: Vec<Vec<u8>> = if single { [if text.len() == 0 { [base.tok.NULARG] } else { move text }] } else {
             sh.refresh_env()
             text_split(sh, text)

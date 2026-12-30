@@ -32,12 +32,15 @@ priv struct Lookup {
     inverse: bool,
     /// Before the first element.
     empty: bool,
+    /// `-v` says no to this search in an associative array: nothing matched or, as in zsh, `(I)` or
+    /// `(R)` found only one element.
+    missed: bool,
 }
 
 priv fn whole(name: [u8]) -> Lookup {
     Lookup {
         name: name.to_vec(), own: .None, args: false, attrs: Attrs {}, level: 0, tied: false, unset: false, list: false,
-        at: false, want: Want {}, index_only: false, start: 0, end: -1, inverse: false, empty: false,
+        at: false, want: Want {}, index_only: false, start: 0, end: -1, inverse: false, empty: false, missed: false,
     }
 }
 
@@ -529,6 +532,7 @@ priv fn search(mut sh: Shell, move part: Vec<u8>, mut v: Lookup, o: Search) -> A
     let miss = Arg { at: if o.down { 0 } else { 1 }, inverse: o.inverse }
     if v.list && o.hash {
         let items = search_hash(mut sh, part, prog, v, o)
+        v.missed = items.len() < if o.down && !o.as_pattern { 2 } else { 1 }
         if items.len() == 0 && !o.down { v.own = .Some(.Scalar { text: [] }); v.list = false; v.args = false; return Arg { at: 0, done: true } }
         v.own = .Some(.Array { items: move items })
         v.args = false

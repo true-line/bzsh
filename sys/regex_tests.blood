@@ -1,0 +1,17 @@
+namespace bzsys
+
+priv fn at(from: u64, to: u64) -> Option<Place> { .Some(Place { from, to }) }
+
+test "regular expressions" {
+    provide { Posix } {
+        assert find_regex(b"b(c)(x)?", b"abcd", false) == .Found { places: [at(1, 3), at(2, 3), .None] }
+        assert find_regex(b"B", b"abc", false) == .NotFound
+        assert find_regex(b"B", b"abc", true) == .Found { places: [at(1, 2)] }
+        assert find_regex(b"c", b"ab\0c", false) == .NotFound
+        // More groups than fit without allocating.
+        let many: Vec<u8> = []
+        for _ in 0..40u64 { many.push_bytes(b"(a)") }
+        assert find_regex(many, [97u8 for _ in 0..40u64], false) is .Found { places } && places.len() == 41
+        assert find_regex(b"(", b"a", false) is .BadRegex { text } && text.len() > 0
+    }
+}
