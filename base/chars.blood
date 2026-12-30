@@ -1,0 +1,150 @@
+// Ported from zsh 5.9 `Src/zsh.h`, `Src/ztype.h` and `Src/utils.c`. See LICENSE-zsh.
+namespace base.tok
+
+// Strings inside the shell are "metafied" bytes. A byte from `META` to `MARKER`, or NUL, is stored
+// as `META` and then the byte `^ 32`. That leaves the bare bytes from `POUND` to `MARKER` free to
+// mean "this character was special when it was typed", which is how a quoted `*` is told from a
+// live one long after the quotes are gone.
+
+pub const META: u8 = 0x83
+pub const POUND: u8 = 0x84
+pub const STRING: u8 = 0x85
+pub const HAT: u8 = 0x86
+pub const STAR: u8 = 0x87
+pub const INPAR: u8 = 0x88
+pub const INPARMATH: u8 = 0x89
+pub const OUTPAR: u8 = 0x8a
+pub const OUTPARMATH: u8 = 0x8b
+/// `$` inside double quotes.
+pub const QSTRING: u8 = 0x8c
+pub const EQUALS: u8 = 0x8d
+pub const BAR: u8 = 0x8e
+pub const INBRACE: u8 = 0x8f
+pub const OUTBRACE: u8 = 0x90
+pub const INBRACK: u8 = 0x91
+pub const OUTBRACK: u8 = 0x92
+pub const TICK: u8 = 0x93
+pub const INANG: u8 = 0x94
+pub const OUTANG: u8 = 0x95
+/// The `>` of `>(...)`.
+pub const OUTANG_PROC: u8 = 0x96
+pub const QUEST: u8 = 0x97
+pub const TILDE: u8 = 0x98
+/// A backquote inside double quotes.
+pub const QTICK: u8 = 0x99
+pub const COMMA: u8 = 0x9a
+/// Only in patterns.
+pub const DASH: u8 = 0x9b
+/// Only in patterns.
+pub const BANG: u8 = 0x9c
+/// Where a single quote was.
+pub const SNULL: u8 = 0x9d
+/// Where a double quote was.
+pub const DNULL: u8 = 0x9e
+/// Where a backslash was.
+pub const BNULL: u8 = 0x9f
+/// A backslash to put back, not drop, when the string is printed.
+pub const BNULL_KEEP: u8 = 0xa0
+/// An empty argument that must survive expansion.
+pub const NULARG: u8 = 0xa1
+/// Private to whoever writes it; never leaves that function.
+pub const MARKER: u8 = 0xa2
+
+/// What the tokens from `POUND` to `BNULL` look like as typed, in order.
+pub const TYPED: str = "#$$^*(())$$=|{}[]`<>>?~`,-!'\"\\"
+
+@inline
+pub fn is_token(c: u8) -> bool { c >= POUND && c <= NULARG }
+
+/// `SNULL` to `NULARG`: tokens that stand for no character at all.
+@inline
+pub fn is_null(c: u8) -> bool { c >= SNULL && c <= NULARG }
+
+/// Must be stored with `META` in front.
+@inline
+pub fn is_meta(c: u8) -> bool { c == 0 || (c >= META && c <= MARKER) }
+
+/// Appends one real byte.
+@inline
+pub fn push_meta(mut out: Vec<u8>, c: u8) {
+    if is_meta(c) {
+        out.push(META)
+        out.push(c ^ 32)
+    } else {
+        out.push(c)
+    }
+}
+
+/// Real bytes to the shell's own form.
+pub fn metafy(raw: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(raw.len())
+    for c in raw { push_meta(mut out, c) }
+    out
+}
+
+/// The shell's own form back to real bytes. Tokens pass through unchanged.
+pub fn unmetafy(s: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == META && i + 1 < s.len() {
+            i = i + 1
+            out.push(s[i] ^ 32)
+        } else {
+            out.push(s[i])
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// The byte a token was typed as, or `c` itself.
+@inline
+pub fn typed(c: u8) -> u8 {
+    if c >= POUND && c <= BNULL { TYPED.byte((c - POUND).to_u64()) } else { c }
+}
+
+/// Turns every token back into the character it was typed as, for messages and `text`. Quote marks
+/// and backslashes come back too; use `remove_nulls` first to drop them.
+pub fn untokenize(s: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == META && i + 1 < s.len() {
+            out.push(c)
+            i = i + 1
+            out.push(s[i])
+        } else if c == BNULL_KEEP {
+            out.push('\\')
+        } else if c != NULARG {
+            out.push(typed(c))
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// Drops the marks left by quotes and backslashes.
+pub fn remove_nulls(mut s: Vec<u8>) {
+    let to: u64 = 0
+    for i in 0..s.len() {
+        let c = s[i]
+        if !is_null(c) || c == BNULL_KEEP {
+            s[to] = if c == BNULL_KEEP { '\\' } else { c }
+            to = to + 1
+        }
+    }
+    s.truncate(to)
+}
+
+/// Whether any token is left, so whether expansion has work to do.
+pub fn has_token(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == META { i = i + 2; continue }
+        if is_token(s[i]) { return true }
+        i = i + 1
+    }
+    false
+}

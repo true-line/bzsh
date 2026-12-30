@@ -1,0 +1,97 @@
+// Ported from `inittyptab` in zsh 5.9 `Src/utils.c`. See LICENSE-zsh.
+namespace base.tok
+
+@derive(Copy, Eq, Show)
+pub enum Class {
+    Digit,
+    Alnum,
+    Alpha,
+    /// Letters, digits and `_`.
+    Ident,
+    /// `Ident`, `-` and `.`: what may appear in a user name.
+    User,
+    /// Space and tab.
+    Blank,
+    /// `Blank` and newline.
+    Space,
+    Control,
+    /// Splits words: the ASCII part of `$IFS`.
+    Sep,
+    /// The white space in `$IFS`, where a run counts as one separator.
+    SepSpace,
+    /// Part of a word for the line editor: letters, digits and `$WORDCHARS`.
+    Word,
+    /// Needs quoting to be taken literally on a command line.
+    Special,
+    /// Needs quoting to be taken literally in a pattern.
+    Pattern,
+}
+
+priv fn Class.bit(c: Class) -> u16 {
+    match c {
+        .Digit => 1,
+        .Alnum => 2,
+        .Alpha => 4,
+        .Ident => 8,
+        .User => 16,
+        .Blank => 32,
+        .Space => 64,
+        .Control => 128,
+        .Sep => 256,
+        .SepSpace => 512,
+        .Word => 1024,
+        .Special => 2048,
+        .Pattern => 4096,
+    }
+}
+
+/// `$IFS` before anyone sets it: space, tab, newline and NUL.
+pub const DEFAULT_IFS: str = " \t\n\u{0}"
+pub const DEFAULT_IFS_SH: str = " \t\n"
+pub const DEFAULT_WORDCHARS: str = "*?_-.[]~=/&;!#$$%^(){}<>"
+
+/// Which bytes belong to which `Class`. Rebuilt when `$IFS`, `$WORDCHARS` or the history character
+/// changes. Bytes from 128 up are only ever `Control`; wide characters are the caller's job.
+pub struct Classes { priv bits: [u16; 256] }
+
+/// Takes real bytes, not metafied ones. `history` is the `!` of history expansion while that is on.
+pub fn Classes.new(ifs: [u8], wordchars: [u8], history: Option<u8>) -> Classes {
+    let t = Classes { bits: [0; 256] }
+    for i in 0..256u64 {
+        let c = i.to_u8()
+        if c & 0x7f < 32 || c == 127 { t.add(c, .Control) }
+        let digit = c >= '0' && c <= '9'
+        let alpha = (c | 32) >= 'a' && (c | 32) <= 'z'
+        if digit { t.add(c, .Digit) }
+        if alpha { t.add(c, .Alpha) }
+        if digit || alpha { t.add(c, .Alnum); t.add(c, .Word) }
+        if digit || alpha || c == '_' { t.add(c, .Ident) }
+        if digit || alpha || c == '_' || c == '-' || c == '.' || c == DASH { t.add(c, .User) }
+        if c == ' ' || c == '\t' { t.add(c, .Blank) }
+        if c == ' ' || c == '\t' || c == '\n' { t.add(c, .Space) }
+    }
+    let i: u64 = 0
+    while i < ifs.len() {
+        let c = ifs[i]
+        if c < 128 {
+            t.add(c, .Sep)
+            // White space written twice separates like any other character.
+            if t.is(c, .Space) {
+                if i + 1 < ifs.len() && ifs[i + 1] == c { i = i + 1 } else { t.add(c, .SepSpace) }
+            }
+        }
+        i = i + 1
+    }
+    for c in wordchars { if c < 128 { t.add(c, .Word) } }
+    for c in b"#$^*()=|{}[]`<>?~;&\n\t \\'\"" { t.add(c, .Special) }
+    if history is .Some(c) { t.add(c, .Special) }
+    for c in b"#^*()|[]<>?~\\" { t.add(c, .Pattern) }
+    t
+}
+
+@inline
+pub fn Classes.is(t: Classes, c: u8, class: Class) -> bool { t.bits[c.to_u64()] & class.bit() != 0 }
+
+priv fn Classes.add(mut t: Classes, c: u8, class: Class) {
+    t.bits[c.to_u64()] = t.bits[c.to_u64()] | class.bit()
+}
