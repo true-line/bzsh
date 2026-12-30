@@ -10,7 +10,7 @@ namespace shell
 priv enum Shown { Text, Number, List, Table }
 
 /// The parameters of a widget: `(name, kind, read-only)`.
-priv const WIDGET_PARAMS: [(str, Shown, bool); 38] = [
+priv const WIDGET_PARAMS: [(str, Shown, bool); 39] = [
     ("BUFFER", .Text, false), ("BUFFERLINES", .Number, true), ("CONTEXT", .Text, true), ("CURSOR", .Number, false),
     ("CUTBUFFER", .Text, false), ("HISTNO", .Number, false), ("KEYMAP", .Text, true), ("KEYS", .Text, true),
     ("KEYS_QUEUED_COUNT", .Number, true), ("killring", .List, false), ("LASTABORTEDSEARCH", .Text, true),
@@ -21,6 +21,7 @@ priv const WIDGET_PARAMS: [(str, Shown, bool); 38] = [
     ("YANK_START", .Number, false), ("YANK_END", .Number, false), ("YANK_ACTIVE", .Number, true), ("ISEARCHMATCH_START", .Number, false),
     ("ISEARCHMATCH_END", .Number, false), ("ISEARCHMATCH_ACTIVE", .Number, true), ("SUFFIX_START", .Number, false),
     ("SUFFIX_END", .Number, false), ("SUFFIX_ACTIVE", .Number, true), ("ZLE_RECURSIVE", .Number, true), ("ZLE_STATE", .Text, true),
+    ("region_highlight", .List, false),
 ]
 
 /// A descriptor that `zle -F` watches while a line is typed.
@@ -90,10 +91,8 @@ priv fn call_widget(mut sh: Shell, mut d: Desk, mut e: zle.Editor, name: [u8], a
         sh.options.set(.Xtrace, false)
     }
     let outer = std.mem.replace(mut sh.in_widget, is_widget)
-    sh.params.enter()
     declare_widget_params(mut sh, counted)
     call_function(mut sh, i, name, args.to_vec())
-    if sh.params.leave() { sh.find_locale() }
     sh.in_widget = outer
     if is_widget { sh.options.set(.Xtrace, traced) }
     restore_fds(move io)
@@ -104,14 +103,14 @@ priv fn call_widget(mut sh: Shell, mut d: Desk, mut e: zle.Editor, name: [u8], a
     .Status(result)
 }
 
-/// C: `makezleparams`
+/// They are locals of the function itself, so `local CURSOR` in it is the same one. (C: `makezleparams`)
 priv fn declare_widget_params(mut sh: Shell, counted: bool) {
     let _ = try {
         for (name, kind, readonly) in WIDGET_PARAMS {
             let data: Data = match kind { .Text => .Scalar { text: [] }, .Number => .Int { value: 0 }, .List => .Array { items: [] }, .Table => .Hash { map: std.OrderedMap.new() } }
-            sh.params.declare_local(std.bytes.of_str(name), move data, Attrs { special: true, live: true, readonly, base: if kind == .Number { 10 } else { 0 } }, name != "NUMERIC" || counted)?
+            sh.params.declare_ahead(std.bytes.of_str(name), move data, Attrs { special: true, live: true, readonly, base: if kind == .Number { 10 } else { 0 } }, name != "NUMERIC" || counted)?
         }
-        sh.params.declare_local(b"registers", .Hash { map: std.OrderedMap.new() }, Attrs { special: true, live: true }, true)?
+        sh.params.declare_ahead(b"registers", .Hash { map: std.OrderedMap.new() }, Attrs { special: true, live: true }, true)?
         true
     } catch { Refused { .. } => false }
 }
@@ -172,6 +171,7 @@ priv fn widget_data(mut sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Pos
         "WIDGETSTYLE" => e.running_function().1,
         "ZLE_STATE" => std.bytes.of_str("${if e.skips_foreign { "localhistory" } else { "globalhistory" }} ${if e.inserting { "insert" } else { "overwrite" }}"),
         "killring" => return .Some(.Array { items: e.kill_ring() }),
+        "region_highlight" => return .Some(.Array { items: list_highlights(e, d.looks) }),
         "registers" => {
             let map = std.OrderedMap.new<Vec<u8>, Vec<u8>>()
             for (k, v) in e.registers() { map.insert(k.clone(), v.clone()) }
@@ -213,6 +213,7 @@ priv fn widget_wrote(mut sh: Shell, name: [u8]) -> bool needs { bzsys.Posix, bzs
         "UNDO_LIMIT_NO" => { e.undo.limit = n },
         "YANK_START" => { e.pasted_from = n },
         "YANK_END" => { e.pasted_to = n },
+        "region_highlight" => write_highlights(mut sh, mut e, items),
         "HISTNO" => {
             if std.mem.replace(mut sh.desk, .None) is .Some(d) {
                 if event_near(sh, n, 0, false) is .Some(_) { let _ = e.show_event(n) { x, q => answer_editor(mut sh, mut d, mut x, q) } }
@@ -241,6 +242,7 @@ priv fn widget_unset(mut sh: Shell, name: [u8]) {
         "NUMERIC" => e.set_count(.None),
         "CUTBUFFER" => { e.cuts.main = .None },
         "killring" => e.set_kill_ring([]),
+        "region_highlight" => write_highlights(mut sh, mut e, []),
         _ => {},
     }
     sh.editor = .Some(move e)

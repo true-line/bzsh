@@ -51,6 +51,7 @@ priv fn prompt_terminal(sh: Shell, columns: u64) -> prompt.Terminal {
     if c.colors >= 0 { t.colors = .Some(c.colors.to_u32()) }
     t.sets_fg = c.has(.FgColor)
     t.sets_bg = c.has(.BgColor)
+    if sh.modules.is_loaded("zsh/nearcolor") { t.near = .Some(prompt.Nearest.of(t.colors)) }
     // Without a way up the editor keeps to one line, and zsh changes no attributes.
     if !c.usable { return t }
     t.bold = term.plain(c.text(.Bold))

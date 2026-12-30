@@ -127,6 +127,16 @@ zle-line-init() { BUFFER=:; zle end-of-line; RPS1=$WIDGET }; zle -N zle-line-ini
 zle-line-pre-redraw() { POSTDISPLAY=" ${#BUFFER}" }; zle -N zle-line-pre-redraw; setopt interactivecomments; zle-history-line-set() { zle -M "set $HISTNO $1" }; zle -N zle-history-line-set"""),
     "status after giving up": ([b"ab\x07", b"echo $?\r", b"(exit 3)\r", b"ab\x07", b"echo $?\r", b"(exit 3)\r", b"ab\x18a", b"echo $?\r", b"(exit 3)\r", b"\x18b", b"\x18c", b"\r", b"echo $?\r"], WIDGETS + "a() { : ${x?no} }; w a '^Xa'; b() { zle -M $?; false }; w b '^Xb'; c() { zle send-break }; w c '^Xc'"),
     "keymap hook": ([b"ab\x1b", b"i", b"c\r"], "bindkey -v; zle-keymap-select() { PS1=\"$KEYMAP $1> \"; zle reset-prompt }; zle -N zle-keymap-select"),
+    "highlighted region": ([b"echo a b c\x00\x02\x02\x02", b"\x02", b"\x18r", b"\x18n", b"\x07", b"\x18\x18", b"\x1bxset-mark\t", C], "bindkey '^Xn' select-a-word; r() { REGION_ACTIVE=2 }; zle -N r; bindkey '^Xr' r"),
+    "highlighted paste and characters": ([b"\x1b[200~ab\x01c\x1b[201~", b"d", b"\x16\x01\x16\x1b", b"\x1b[200~x y\x1b[201~", b"\x02", C], ""),
+    "zle_highlight": ([b"ab\x00c\x02\x02", b"\x16\x01", b"\x1b[200~x y\x1b[201~", b"\x15\x12ab", C], "zle_highlight=(region:fg=red,bold special:bg=4 paste:underline isearch:fg=#102030 default:fg=green); print -s 'echo ab'"),
+    "no zle_highlight": ([b"ab\x00c\x02\x02", b"\x16\x01", b"\x1b[200~x y\x1b[201~", C], "zle_highlight=(none)"),
+    "region_highlight": ([b"one two three\x18a", b"\x18s", b"\x02\x02X", b"\x18s", b"\x01\x04\x18s", b"\x1f\x18s", b"\x18b\x18s", b"\x18c\x18s", b"\x18d\x18s", b"\r", b"next\x18s", C], WIDGETS
+        + "s() { zle -M \"${(F)region_highlight}\" }; w s '^Xs'; a() { region_highlight=('0 3 fg=red' '4 7 bold,underline memo=x' '8 99 bg=200' '2 5 standout') }; w a '^Xa'; "
+        + "b() { region_highlight+=('1 2 fg=blue') }; w b '^Xb'; c() { PREDISPLAY=pre; region_highlight[1]='P0 5 fg=#a0b0c0' }; w c '^Xc'; d() { unset region_highlight }; w d '^Xd'"),
+    "highlighting every key": ([b"ls", b" -l", b"\x7f\x7f", b"\x01x", b"\x05 'a", b"\r", b"\r", C],
+        "hl() { region_highlight=('0 2 fg=green'); [[ $BUFFER = *\"'\"* ]] && region_highlight+=(\"${#BUFFER%%\\'*} $#BUFFER fg=yellow\") }; zle -N zle-line-pre-redraw hl"),
+    "nested zle -T": ([b"ab\x18t", b"\x01", b"cd\x05", b"\x18u", b"\x01", C], WIDGETS + "f() { REPLY=\"<$*>\" }; t() { zle -T tc f }; w t '^Xt'; u() { zle -Tr tc }; w u '^Xu'"),
     "change in vi mode": ([b"one two three\x1b0", b"Q", b"w.", b"w3.", b"u", b"\r"], "bindkey -v; q() { zle -f vichange; zle -U \"${NUMERIC-n}\"; zle vi-replace-chars }; zle -N q; bindkey -a Q q"),
     "history from a widget": ([b"x\x18a", b"\x18b", b"\x18s", b"\r"], EVENTS + WIDGETS + "a() { HISTNO=3 }; w a '^Xa'; b() { zle history-search-backward ec; zle -M \"$? $HISTNO\" }; w b '^Xb'"),
     "kill ring and registers": ([b"a b c d e\x17\x02\x17\x02\x17\x18a", b"\x18b", b"\x19", b"\x1by", b"\x18c", b"\x18d", b"\r"], WIDGETS + r"""
@@ -159,6 +169,19 @@ a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=
     "traps": ([b"ab", C, b"sleep 1 &\r", b"ab", *WAIT, b"\r"], "trap 'echo int' INT; trap 'echo chld' CHLD"),
 }
 
+def styles(screen):
+    """The parts of the screen that aren't plain: line, first and last column, and how they look."""
+    out = []
+    for y in range(screen.lines):
+        for x in range(screen.columns):
+            c = screen.buffer[y][x]
+            look = " ".join([f"{k}={v}" for k, v in (("fg", c.fg), ("bg", c.bg)) if v != "default"]
+                            + [k for k in ("bold", "underscore", "reverse") if getattr(c, k)])
+            if not look: continue
+            if out and out[-1][0] == y and out[-1][2] == x - 1 and out[-1][3] == look: out[-1][2] = x
+            else: out.append([y, x, x, look])
+    return out
+
 def run(shell, case, quiet):
     steps, rc, *more = case
     home = tempfile.mkdtemp()
@@ -183,7 +206,7 @@ def run(shell, case, quiet):
         return True
     shown = []
     # Process numbers differ.
-    def look(): shown.append(([re.sub(r"(\[\d+\]) \d+", r"\1 PID", l.rstrip().replace(home, "HOME")) for l in screen.display], (screen.cursor.y, screen.cursor.x)))
+    def look(): shown.append(([re.sub(r"(\[\d+\]) \d+", r"\1 PID", l.rstrip().replace(home, "HOME")) for l in screen.display], (screen.cursor.y, screen.cursor.x), styles(screen)))
     alive = read(quiet * (8 if COMPINIT in rc else 3))
     look()
     for step in steps:
@@ -218,7 +241,7 @@ def check(name, shells, quiet=0.4):
             out.append(f"  after {steps[i]!r}:")
             for who, s in (("ours", x), ("zsh ", y)):
                 if s is None: out.append(f"    {who}: had ended"); continue
-                out += [f"    {who}|{l}" for l in s[0] if l] + [f"    {who} cursor {s[1]}"]
+                out += [f"    {who}|{l}" for l in s[0] if l] + [f"    {who} cursor {s[1]}"] + ([f"    {who} styles {s[2]}"] if x is None or y is None or x[2] != y[2] else [])
             break
     if a[1] != b[1]: out.append(f"  exit status: ours {a[1]}, zsh {b[1]}")
     if a[2] != b[2]: out.append(f"  history file: ours {a[2]!r}, zsh {b[2]!r}")
