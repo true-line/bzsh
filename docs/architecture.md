@@ -1,0 +1,37 @@
+# How the port is put together
+
+bzsh is a port of zsh 5.9 with Apple's patches (`apple-oss-distributions/zsh`, tag `zsh-118`;
+`tests/fetch-zsh.sh` on the test branch fetches it). It is a new Blood program, ported one subsystem
+at a time, and zsh's own test suite decides when a subsystem is done.
+
+## Packages
+
+| package | ports | may use |
+| --- | --- | --- |
+| `base` | `options.c`, `ztype.h`, token bytes and metafying from `zsh.h` and `utils.c`, the syntax tree | nothing |
+| `bzsys` | the OS layer | nothing |
+| `pattern` | `pattern.c` | `base` |
+| `math` | `math.c` | `base` |
+| `syntax` | `lex.c`, `parse.c`, `input.c`, and `text.c` to print a tree again | `base` |
+| `shell` | parameters, expansion, globbing, execution, builtins, jobs | all of the above |
+| `zle` | the line editor and completion | `shell` |
+
+`pattern`, `math` and `syntax` never touch the OS or each other, so they can be ported at the same
+time and tested without a shell.
+
+## Shared rules
+
+- **Strings are metafied bytes**, as in zsh: `[u8]` to read, `Vec<u8>` to own. `base.tok` explains
+  the encoding. Convert at the edges only: input, output, `argv`, file names.
+- **The tree replaces word code.** `base.ast` is the contract between `syntax` and `shell`. It is
+  plain data with no hidden state, so a function body can be shared while it runs.
+- **No global state.** What C keeps in globals is a field of a struct passed as `mut`. A package that
+  needs something from the shell declares a small trait and takes any type that has it, for example
+  `math` reading and assigning parameters.
+- **Errors are values.** C sets `errflag` and prints. Here a function `fails` with a type that holds
+  zsh's exact message, and the shell prints it, because the tests compare messages.
+- **Options are passed in**, as `base.Options`. No package reads the environment.
+- **Better than the original where it is cheap:** bounds are checked, recursion has a limit, and a
+  pattern must not take exponential time where zsh's matcher does. Don't change visible behavior.
+- **Name the C file you ported from** at the top of each file, and mention `LICENSE-zsh`. Keep extra
+  notices that a C file carries, such as the one in `pattern.c`.

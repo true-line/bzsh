@@ -1,0 +1,211 @@
+// The shape of a parsed program. It replaces the word code of zsh 5.9 `Src/parse.c`.
+namespace base.ast
+
+// Every `Vec<u8>` called a word is metafied and may hold tokens (see `base.tok`). The parser never
+// expands anything.
+
+/// A whole script, a function body or anything else between two ends.
+pub struct List { pub items: Vec<Item> }
+
+pub struct Item {
+    pub run: Run,
+    pub chain: Chain,
+}
+
+/// What follows the command: `;` or a newline, `&`, or `&|`.
+@derive(Copy, Eq, Show)
+pub enum Run { Wait, Background, Disown }
+
+/// Pipelines joined by `&&` and `||`, run from left to right.
+pub struct Chain {
+    pub first: Pipeline,
+    pub rest: Vec<Link>,
+}
+
+pub struct Link { pub join: Join, pub pipeline: Pipeline }
+
+@derive(Copy, Eq, Show)
+pub enum Join { And, Or }
+
+/// `commands` is empty for a bare `!` or `coproc`.
+pub struct Pipeline {
+    /// Led by `!`.
+    pub negate: bool,
+    pub coproc: bool,
+    pub commands: Vec<Command>,
+}
+
+/// `|&` appears as a plain `|` with `2>&1` as the first redirection of the command before it.
+pub struct Command {
+    /// Counted from the start of the function or script, first line 1.
+    pub line: u32,
+    pub redirects: Vec<Redirect>,
+    pub kind: Kind,
+}
+
+pub enum Kind {
+    /// Assignments, then words. Either may be empty, and so may both when there are redirections.
+    Simple { assigns: Vec<Assign>, words: Vec<Vec<u8>> },
+    /// `typeset` and its kin used as reserved words: `args` are assignments that don't get split.
+    Typeset { assigns: Vec<Assign>, words: Vec<Vec<u8>>, args: Vec<Assign> },
+    /// `( ... )`
+    Subshell { body: List },
+    /// `{ ... }`, with the list after `always` if there is one.
+    Group { body: List, always: Option<List> },
+    For { names: Vec<Vec<u8>>, over: Over, body: List },
+    /// `for (( init; cond; step ))`
+    ForArith { init: Vec<u8>, cond: Vec<u8>, step: Vec<u8>, body: List },
+    Select { name: Vec<u8>, over: Over, body: List },
+    /// `until` is true for `until`.
+    While { until: bool, cond: List, body: List },
+    Repeat { count: Vec<u8>, body: List },
+    Case { word: Vec<u8>, arms: Vec<Arm> },
+    If { arms: Vec<Branch>, otherwise: Option<List> },
+    Cond { expr: Cond },
+    /// `(( ... ))`
+    Arith { expr: Vec<u8> },
+    /// `time`, alone or with a pipeline.
+    Time { what: Option<Box<Pipeline>> },
+    Function { def: Function },
+}
+
+/// What `for` and `select` walk through.
+pub enum Over {
+    /// No `in`: the positional parameters.
+    Args,
+    Words { words: Vec<Vec<u8>> },
+}
+
+pub struct Branch { pub cond: List, pub body: List }
+
+pub struct Arm {
+    /// Alternatives split at the top-level `|`.
+    pub patterns: Vec<Pattern>,
+    pub body: List,
+    pub then: Then,
+}
+
+/// How a `case` arm ends: `;;`, `;&` or `;|`.
+@derive(Copy, Eq, Show)
+pub enum Then { Stop, FallThrough, KeepTesting }
+
+pub struct Pattern {
+    pub text: Vec<u8>,
+    /// Unique within the enclosing `Program` or function, so that whoever runs it can keep the
+    /// compiled form.
+    pub id: u32,
+}
+
+pub struct Function {
+    /// Empty for an anonymous function, which runs at once with `args`.
+    pub names: Vec<Vec<u8>>,
+    pub body: List,
+    /// How many `Pattern.id`s the body uses, from 0.
+    pub patterns: u32,
+    pub args: Vec<Vec<u8>>,
+    /// `function -T`
+    pub traced: bool,
+    /// The line of the whole program that the body's line 0 stands for.
+    pub line: u32,
+}
+
+/// The result of one parse: a script, one interactive line, or the argument of `eval`.
+pub struct Program {
+    pub body: List,
+    pub patterns: u32,
+}
+
+pub struct Assign {
+    /// With its subscript, if any: `a[1]`.
+    pub name: Vec<u8>,
+    /// `+=`
+    pub append: bool,
+    pub value: Value,
+}
+
+pub enum Value {
+    Scalar { word: Vec<u8> },
+    Array { words: Vec<Vec<u8>> },
+    /// Only after `typeset`: a name with no `=`.
+    Absent,
+}
+
+pub struct Redirect {
+    pub op: Op,
+    /// The descriptor to change; the parser fills in the default 0 or 1.
+    pub fd: i32,
+    /// `{name}>`: open on a new descriptor and store its number in `name`.
+    pub into: Option<Vec<u8>>,
+    /// A file name, a descriptor, or the text of a here-document.
+    pub target: Vec<u8>,
+    /// The end marker as typed, for a here-document; needed to print the command again.
+    pub marker: Option<Vec<u8>>,
+}
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Op {
+    /// `>`
+    Write,
+    /// `>|`
+    WriteNow,
+    /// `>>`
+    Append,
+    /// `>>|`
+    AppendNow,
+    /// `&>`
+    ErrWrite,
+    /// `&>|`
+    ErrWriteNow,
+    /// `&>>`
+    ErrAppend,
+    /// `&>>|`
+    ErrAppendNow,
+    /// `<>`
+    ReadWrite,
+    /// `<`
+    Read,
+    /// `<<<`, and here-documents once their text is read
+    HereString,
+    /// `<&`
+    MergeIn,
+    /// `>&`
+    MergeOut,
+    /// `<&-` and `>&-`
+    Close,
+    /// `< <(...)`
+    InPipe,
+    /// `> >(...)`
+    OutPipe,
+}
+
+/// Inside `[[ ... ]]`.
+pub enum Cond {
+    Not { of: Box<Cond> },
+    And { left: Box<Cond>, right: Box<Cond> },
+    Or { left: Box<Cond>, right: Box<Cond> },
+    /// `=`, `==` and, when `negate`, `!=`. `double` only matters for printing it again.
+    Match { left: Vec<u8>, pattern: Pattern, negate: bool, double: bool },
+    /// `=~`
+    Regex { left: Vec<u8>, right: Vec<u8> },
+    Binary { op: Binary, left: Vec<u8>, right: Vec<u8> },
+    /// `-f file` and the like.
+    Unary { op: u8, arg: Vec<u8> },
+    /// A condition from a module. `infix` is `a -name b`; otherwise `-name args...`.
+    Module { name: Vec<u8>, args: Vec<Vec<u8>>, infix: bool },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Binary {
+    /// `<` and `>` on strings.
+    Before,
+    After,
+    NewerThan,
+    OlderThan,
+    SameFile,
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+}

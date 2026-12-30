@@ -1,0 +1,72 @@
+namespace base
+
+test "option names" {
+    assert Setting.from_name("NO_Ext_ended.glob") is .None
+    assert Setting.from_name("Extended_Glob") == .Some(Setting { opt: .ExtendedGlob, on: true })
+    assert Setting.from_name("noextendedglob") == .Some(Setting { opt: .ExtendedGlob, on: false })
+    // "no" is only a prefix when what follows is an option.
+    assert Setting.from_name("nomatch") == .Some(Setting { opt: .Nomatch, on: true })
+    assert Setting.from_name("nonomatch") == .Some(Setting { opt: .Nomatch, on: false })
+    assert Setting.from_name("nobraceexpand") == .Some(Setting { opt: .IgnoreBraces, on: true })
+    assert Setting.from_name("no") is .None
+}
+
+test "option letters depend on the emulation" {
+    assert Setting.from_letter('e', false) == .Some(Setting { opt: .ErrExit, on: true })
+    assert Setting.from_letter('f', false) == .Some(Setting { opt: .Rcs, on: false })
+    assert Setting.from_letter('f', true) == .Some(Setting { opt: .Glob, on: false })
+    assert Setting.from_letter(':', false) is .None
+}
+
+test "the option table is in enum order" {
+    assert Opt.Aliases.name() == "aliases"
+    assert Opt.HistExpireDupsFirst.name() == "histexpiredupsfirst"
+    assert Opt.WarnNestedVar.name() == "warnnestedvar"
+    assert Opt.Dvorak.name() == "dvorak"
+}
+
+test "emulate" {
+    let o = Options.new(.Zsh)
+    assert o.is_on(.Glob) && o.is_on(.Nomatch) && !o.is_on(.ShWordSplit) && !o.is_on(.Interactive)
+    o.set(.Interactive, true)
+    o.set(.AutoList, false)
+    o.emulate(.Sh, false)
+    assert o.is_on(.ShWordSplit) && o.is_on(.KshArrays) && !o.is_on(.Nomatch)
+    assert o.is_on(.Interactive)
+    // `autolist` doesn't change how scripts run, so only `emulate -R` resets it.
+    assert !o.is_on(.AutoList)
+    o.emulate(.Zsh, true)
+    assert o.is_on(.AutoList) && o.is_on(.Interactive)
+    assert Emulation.from_name("rksh") == .Ksh
+    assert Emulation.from_name("bash") == .Sh
+}
+
+test "metafy round trip" {
+    let all: Vec<u8> = []
+    for i in 0..256u64 { all.push(i.to_u8()) }
+    let m = tok.metafy(all)
+    assert !tok.has_token(m)
+    assert tok.unmetafy(m) == all
+    assert tok.metafy(b"\0") == b"\x83 "
+}
+
+test "tokens" {
+    assert tok.TYPED.len() == (tok.BNULL - tok.POUND).to_u64() + 1
+    let s: Vec<u8> = [tok.SNULL, 'a', tok.SNULL, tok.STAR, tok.OUTANG_PROC, tok.BNULL_KEEP]
+    assert tok.has_token(s)
+    assert tok.untokenize(s) == b"'a'*>\\"
+    tok.remove_nulls(mut s)
+    assert s == ['a', tok.STAR, tok.OUTANG_PROC, '\\']
+}
+
+test "character classes" {
+    let t = tok.Classes.new(b" \n\n:", "-", .Some('!'))
+    assert t.is('_', .Ident) && !t.is('_', .Word) && !t.is('_', .Alnum) && t.is('Z', .Alpha)
+    assert t.is(' ', .Sep) && t.is(' ', .SepSpace)
+    // Doubled in $IFS, a newline is an ordinary separator.
+    assert t.is('\n', .Sep) && !t.is('\n', .SepSpace)
+    assert t.is(':', .Sep) && !t.is(':', .SepSpace) && !t.is('\t', .Sep)
+    assert t.is('-', .Word) && !t.is('.', .Word)
+    assert t.is('!', .Special) && !tok.Classes.new(b"", b"", .None).is('!', .Special)
+    assert t.is(0x85, .Control) && !t.is(0xe9, .Alpha)
+}
