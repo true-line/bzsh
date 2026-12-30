@@ -54,6 +54,24 @@ pub extern service Files {
     fn rand48(mut seed: [i64]) -> f64 = "bzsys_rand48";
     fn has_noatime() -> i32 = "bzsys_has_noatime";
     fn fresh_seed(mut seed: [i64]) = "bzsys_fresh_seed";
+    fn limit_count() -> i32 = "bzsys_limit_count";
+    fn limit_kind(which: i32) -> i32 = "bzsys_limit_kind";
+    fn limit_get(which: i32, wanted: i32, mut out: [u64]) -> i32 fails { std.os.Errno } = "bzsys_limit_get";
+    fn limit_want(which: i32, soft: u64, hard: u64) = "bzsys_limit_want";
+    fn limit_set(which: i32, soft: u64, hard: u64) -> i32 fails { std.os.Errno } = "bzsys_limit_set";
+    // See fileops.blood.
+    fn enter_real(at: i32, @ptr path: [u8], strict: i32) -> i32 fails { std.os.Errno } = "bzsys_enter_real";
+    fn remove_at(at: i32, @ptr path: [u8], dir: i32) -> i32 fails { std.os.Errno } = "bzsys_remove_at";
+    fn chmod_at(at: i32, @ptr path: [u8], mode: i64) -> i32 fails { std.os.Errno } = "bzsys_chmod_at";
+    fn chown_at(at: i32, @ptr path: [u8], uid: i64, gid: i64, follow: i32) -> i32 fails { std.os.Errno } = "bzsys_chown_at";
+    fn may_write_at(at: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_may_write_at";
+    fn make_dir(@ptr path: [u8], mode: i64) -> i32 fails { std.os.Errno } = "bzsys_make_dir";
+    fn link_or_move(what: i32, @ptr old: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "bzsys_link_or_move";
+    fn sync() = "bzsys_sync";
+    fn main_group(uid: i64) -> i64 = "bzsys_main_group";
+    fn open_regular(@ptr path: [u8], write: i32, mut size: [i64]) -> i32 fails { std.os.Errno } = "bzsys_open_regular";
+    fn cut_file(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "bzsys_cut_file";
+    fn language_fact(which: i32, @ptr names: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_language_fact";
     fn wait_many(mut items: [i64], ms: i64) -> i32 fails { std.os.Errno } = "bzsys_wait_many";
 }
 

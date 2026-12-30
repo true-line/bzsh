@@ -311,6 +311,10 @@ static int enter_job(int pgid, int tty) {
 
 /* Fork for a subshell: the child goes on running Blood code.
  * pgid: -1 stay in the parent's group, 0 lead a new one, otherwise join that one. */
+/* modules.c */
+void bzsys_apply_limits(void);
+int bzsys_limits_wait(void);
+
 int bzsys_fork(int pgid, int tty) {
     sigset_t all, old;
     sigfillset(&all);
@@ -328,6 +332,7 @@ int bzsys_fork(int pgid, int tty) {
             wake_fds[0] = wake_fds[1] = -1;
         }
         if (enter_job(pgid, tty) != 0) _exit(126);
+        bzsys_apply_limits();
     } else if (pid > 0 && pgid >= 0) {
         setpgid(pid, pgid); /* the child does this too; whoever is first wins */
     }
@@ -342,7 +347,10 @@ int bzsys_exec(const char *path, const uint8_t *argv, size_t argv_len, const uin
     char **av = split_nul(argv, argv_len);
     if (av == NULL) return -1;
     char **ev = inherit_env ? BZ_ENVIRON : split_nul(env, env_len);
-    if (ev != NULL) execve(path, av, ev);
+    if (ev != NULL) {
+        bzsys_apply_limits();
+        execve(path, av, ev);
+    }
     int saved = errno;
     free(av);
     if (!inherit_env) free(ev);
@@ -409,9 +417,10 @@ int bzsys_spawn(const char *path, const uint8_t *argv, size_t argv_len, const ui
     high = calloc(pairs + 1, sizeof *high);
     if (av == NULL || ev == NULL || high == NULL) goto fail;
 
-    /* Only a fork can move descriptors as if all at once, or take the terminal. */
+    /* Only a fork can move descriptors as if all at once, take the terminal, or give
+     * the new program other limits. */
     sigset_t defaults;
-    if (pairs == 0 && tty < 0 && spawn_defaults(&defaults)) {
+    if (pairs == 0 && tty < 0 && !bzsys_limits_wait() && spawn_defaults(&defaults)) {
         int err = spawn_direct(&pid, path, av, ev, &defaults, pgid);
         if (err != 0) {
             errno = err;
@@ -444,6 +453,7 @@ int bzsys_spawn(const char *path, const uint8_t *argv, size_t argv_len, const ui
             if (bzsys_dup2(high[i], fds[2 * i + 1]) < 0) err = errno;
         }
         if (err == 0) {
+            bzsys_apply_limits();
             sigprocmask(SIG_SETMASK, &old, NULL);
             execve(path, av, ev);
             err = errno;

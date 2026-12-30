@@ -203,6 +203,41 @@ pub fn write_some(fd: i32, bytes: [u8]) -> u64 needs { Posix } fails { std.os.Er
 /// which becomes what it is ready for. Returns how many are ready.
 pub fn wait_many(mut items: [i64], ms: i64) -> i32 needs { Files } fails { std.os.Errno } { Files.wait_many(mut items, ms)? }
 
+// ---- resource limits ----
+
+/// The limits this system has are numbered from 0 up to this.
+pub fn limit_count() -> i32 needs { Files } { Files.limit_count() }
+
+/// Which limit a number stands for, as a place in the list in `modules.c`.
+pub fn limit_kind(which: i32) -> Option<u64> needs { Files } {
+    let k = Files.limit_kind(which)
+    if k < 0 { .None } else { .Some(k.to_u64()) }
+}
+
+/// The largest number stands for no limit.
+pub const NO_LIMIT: u64 = 18446744073709551615
+
+@derive(Copy, Eq, Show)
+pub struct Limit { pub soft: u64, pub hard: u64 }
+
+pub fn limit_of(which: i32) -> Limit needs { Files } fails { std.os.Errno } {
+    let out: Vec<u64> = [0, 0]
+    let _ = Files.limit_get(which, 0, mut out)?
+    Limit { soft: out[0], hard: out[1] }
+}
+
+/// What processes that this one starts will get.
+pub fn wanted_limit(which: i32) -> Limit needs { Files } fails { std.os.Errno } {
+    let out: Vec<u64> = [0, 0]
+    let _ = Files.limit_get(which, 1, mut out)?
+    Limit { soft: out[0], hard: out[1] }
+}
+
+/// Sets a limit for the processes that this one starts, but not for itself.
+pub fn want_limit(which: i32, l: Limit) needs { Files } { Files.limit_want(which, l.soft, l.hard) }
+
+pub fn set_limit(which: i32, l: Limit) needs { Files } fails { std.os.Errno } { let _ = Files.limit_set(which, l.soft, l.hard)? }
+
 // ---- errors ----
 
 /// The names of the error numbers from 1 on, such as `EPERM`; `E41` where there is none.

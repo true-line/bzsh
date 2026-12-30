@@ -3,11 +3,16 @@
 namespace shell
 
 /// The modules there are, with their features in zsh's order. `zsh/main` has none that can change.
-priv const MODULES: [(str, str); 10] = [
+priv const MODULES: [(str, str); 15] = [
     ("zsh/main", ""),
     ("zsh/datetime", "b:strftime p:EPOCHSECONDS p:EPOCHREALTIME p:epochtime"),
+    ("zsh/files", "b:chgrp b:chmod b:chown b:ln b:mkdir b:mv b:rm b:rmdir b:sync b:zf_chgrp b:zf_chmod b:zf_chown b:zf_ln b:zf_mkdir b:zf_mv b:zf_rm b:zf_rmdir b:zf_sync"),
+    ("zsh/langinfo", "p:langinfo"),
+    ("zsh/mapfile", "p:mapfile"),
     ("zsh/mathfunc", "f:abs f:acos f:acosh f:asin f:asinh f:atan f:atanh f:cbrt f:ceil f:copysign f:cos f:cosh f:erf f:erfc f:exp f:expm1 f:fabs f:float f:floor f:fmod f:gamma f:hypot f:ilogb f:int f:j0 f:j1 f:jn f:ldexp f:lgamma f:log f:log10 f:log1p f:log2 f:logb f:nextafter f:rand48 f:rint f:scalb f:signgam f:sin f:sinh f:sqrt f:tan f:tanh f:y0 f:y1 f:yn"),
     ("zsh/parameter", PARAMETER_FEATURES),
+    ("zsh/rlimits", "b:limit b:ulimit b:unlimit"),
+    ("zsh/sched", "b:sched p:zsh_scheduled_events"),
     ("zsh/stat", "b:stat b:zstat"),
     ("zsh/system", "b:syserror b:sysread b:syswrite b:sysopen b:sysseek b:zsystem f:systell p:errnos p:sysparams"),
     ("zsh/termcap", "b:echotc p:termcap"),
@@ -15,6 +20,9 @@ priv const MODULES: [(str, str); 10] = [
     ("zsh/zselect", "b:zselect"),
     ("zsh/zutil", "b:zformat b:zparseopts b:zregexparse b:zstyle"),
 ]
+
+/// Modules whose features load them on first use.
+priv const LOADS_ITSELF: [str; 6] = ["zsh/parameter", "zsh/rlimits", "zsh/sched", "zsh/termcap", "zsh/terminfo", "zsh/zutil"]
 
 priv const PARAMETER_FEATURES: str = "p:aliases p:builtins p:commands p:dirstack p:dis_aliases p:dis_builtins p:dis_functions p:dis_functions_source p:dis_galiases p:dis_patchars p:dis_reswords p:dis_saliases p:funcfiletrace p:funcsourcetrace p:funcstack p:functions p:functions_source p:functrace p:galiases p:history p:historywords p:jobdirs p:jobstates p:jobtexts p:modules p:nameddirs p:options p:parameters p:patchars p:reswords p:saliases p:userdirs p:usergroups"
 
@@ -48,13 +56,19 @@ pub struct Modules {
     priv seed: Vec<i64>,
     /// The rules of each style, the most specific first and older before newer.
     priv styles: Map<Vec<u8>, Vec<StyleRule>>,
+    /// What `sched` will run, the first one first.
+    priv events: Vec<Event>,
+    /// `ttyctl -f`: programs can't change the terminal's settings for the shell.
+    tty_frozen: bool,
 }
 
 pub fn Modules.new() -> Modules {
-    let m = Modules { table: Map.new(), on: Map.new(), stubs: Map.new(), opt_at: 0, locks: [], hashed_path: [], seed: [], styles: Map.new() }
+    let m = Modules { table: Map.new(), on: Map.new(), stubs: Map.new(), opt_at: 0, locks: [], hashed_path: [], seed: [], styles: Map.new(), events: [], tty_frozen: false }
     m.table.insert(b"zsh/main".to_vec(), Module { loaded: true })
     for (name, features) in MODULES {
-        if name != "zsh/parameter" && name != "zsh/termcap" && name != "zsh/terminfo" && name != "zsh/zutil" { continue }
+        let loads = false
+        for m in LOADS_ITSELF { if m == name { loads = true } }
+        if !loads { continue }
         let auto = split_plain(features)
         for f in auto { m.stubs.insert(f.clone(), Stub { module: std.bytes.of_str(name), all: false }) }
         m.table.insert(std.bytes.of_str(name), Module { autoloads: move auto })
