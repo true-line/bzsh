@@ -1,0 +1,492 @@
+// Choosing a match from the list with the keys of the `menuselect` keymap. Ported from `domenuselect`,
+// `menuselect` and `setmstatus` in zsh 5.9 `Src/Zle/complist.c` and `after_complete` in
+// `Src/Zle/compcore.c`. See LICENSE-zsh.
+namespace shell
+
+/// What typed characters do.
+@derive(Copy, Eq)
+priv enum MenuMode {
+    /// They end the selection.
+    No,
+    /// They go into the word, and the list follows. `MM_INTER`
+    Typed,
+    Forward,
+    Back,
+}
+
+priv fn MenuMode.is_search(m: MenuMode) -> bool { m is .Forward | .Back }
+
+/// The state that `undo` goes back to.
+priv struct Earlier {
+    system: complete.Completion
+    line: complete.Line
+    /// The first line of the list that was visible.
+    first: i64
+    mode: MenuMode
+    status: Vec<u8>
+    empty: bool
+    common: complete.Line
+    is_common: bool
+}
+
+/// How a selection ends.
+@derive(Copy, Eq)
+priv enum Selected {
+    /// There was no list to select from.
+    Not,
+    Accepted,
+    Dropped,
+    /// The next key is another completion, which starts again.
+    Handed,
+}
+
+/// How to change the line.
+@derive(Copy, Eq)
+priv enum Pick {
+    /// The match at this place of this group.
+    Match { group: u64, at: u64 },
+    /// So many matches on.
+    Next(i64),
+    /// Begin a new word after the current match.
+    Hold,
+    /// End with the current match.
+    Accept,
+}
+
+priv fn change_match(mut sh: Shell, how: Pick, mut line: complete.Line, suffix: complete.Ask -> complete.Answer)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let later: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
+    let c = take_system(mut sh)
+    let s = completion_setting(mut sh)
+    let e = view_setting(s)
+    match how {
+        .Match { group, at } => c.choose(group, at, mut line, e) { a => answer_either(mut sh, a, mut later, suffix) },
+        .Next(n) => c.next(n, mut line, e) { a => answer_either(mut sh, a, mut later, suffix) },
+        .Hold => c.accept(mut line) { a => answer_either(mut sh, a, mut later, suffix) },
+        .Accept => {
+            c.in_menu = false
+            if c.current() is .Some((group, at)) { c.choose(group, at, mut line, e) { a => answer_either(mut sh, a, mut later, suffix) } }
+            c.invalidate()
+        },
+    }
+    put_system(mut sh, move c)
+}
+
+priv fn pick(mut sh: Shell, mut e: zle.Editor, how: Pick) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let t = e.text()
+    let line = complete.Line { text: t.text.clone(), cursor: t.cursor }
+    let (remove, space) = (text_if_set(sh, "ZLE_REMOVE_SUFFIX_CHARS"), text_if_set(sh, "ZLE_SPACE_SUFFIX_CHARS"))
+    change_match(mut sh, how, mut line) { a => answer_suffix(mut e, a, remove, space) }
+    if line.text != t.text || line.cursor != t.cursor { e.set_text(line.text, line.cursor) }
+}
+
+/// Selects the match that is on the line now.
+priv fn pick_again(mut sh: Shell, mut e: zle.Editor) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if current_match(sh) is .Some((group, at)) { pick(mut sh, mut e, .Match { group, at }) }
+}
+
+priv fn current_match(sh: Shell) -> Option<(u64, u64)> { if sh.assist.system is .Some(c) { c.current() } else { .None } }
+
+/// The digits at the start, as C's `atoi` reads them.
+priv fn count_at_start(s: [u8]) -> i64 {
+    let end: u64 = 0
+    while end < s.len() && is_digit(s[end]) { end += 1 }
+    plain_int(s[..end]) ?? 0
+}
+
+/// Starts a selection after completion has started a menu, if `$MENUSELECT` says so, or in any case
+/// for the widget `menu-select`.
+priv fn select_match(mut sh: Shell, mut d: Desk, mut e: zle.Editor, request: Completing, like: zle.Command, by_widget: bool) -> Selected
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.modules.is_loaded(b"zsh/complist") || !sh.screen.caps.usable || !sh.screen.caps.has(.Up) || !sh.screen.caps.has(.ClearEod) { return .Not }
+    if !by_widget {
+        let .Some(least) = text_if_set(sh, "MENUSELECT") else { return .Not }
+        if !(sh.assist.system is .Some(c) && c.list.count.to_i64() >= count_at_start(least)) { return .Not }
+    }
+    if sh.assist.system is .Some(c) && c.is_unfit() { pick(mut sh, mut e, .Next(1)) }
+    let step: i64 = 1
+    if text_if_set(sh, "MENUSCROLL") is .Some(t) {
+        let room = d.size.rows.to_i64() - d.screen.lines.to_i64()
+        step = sh.arith_int(t) ?? 0
+        sh.failed = false
+        if step == 0 { step = room / 2 } else if step < 0 { step += room }
+        step = std.num.max(step, 1)
+    }
+    sh.assist.menu_step = step
+    if !new_menu(mut sh, d) { return .Not }
+    let mode = MenuMode.No
+    if text_if_set(sh, "MENUMODE") is .Some(t) {
+        if t == b"interactive" { mode = .Typed } else if std.bytes.starts_with(t, b"search") {
+            mode = if std.bytes.find(t, 0, t.len(), b"back") < t.len() { .Back } else { .Forward }
+        }
+    }
+    let status: Vec<u8> = []
+    if mode == .Typed { status = begin_typing(mut sh, mut e, d.size.cols.to_u64()) }
+    if d.screen.list_place == .None && sh.options.is_on(.ListBeep) && sh.options.is_on(.Beep) { send(d, b"\x07") }
+    // The line with what the matches have in common, for a tab while typing.
+    let t = e.text()
+    let common = complete.Line { text: t.text.clone(), cursor: t.cursor }
+    let is_common = false
+    let earlier: Vec<Earlier> = []
+    // Nothing matches what was typed.
+    let empty = false
+    let drawn = false
+    let end = Selected.Dropped
+    let shell_status = sh.status
+    // As in zsh, a page stays as long as it is now if the text gets longer.
+    let space = d.size.rows.to_u64() - std.num.min(d.screen.lines, d.size.rows.to_u64())
+    loop {
+        if !drawn {
+            let above: Vec<u8> = if mode == .Typed { status.clone() } else if sh.assist.menu is .Some(m) && mode.is_search() { m.search_text(mode == .Back) } else { [] }
+            e.status = if mode == .No { .None } else { .Some(zle.decode(above, sh.utf8())) }
+            if !empty { d.screen.list = .Wanted } else { d.screen.clear_list = true }
+            draw(mut sh, mut d, mut e, false)
+            e.status = .None
+            // The text left no room for a list.
+            if !empty && sh.assist.menu is .None { end = .Not; break }
+        }
+        drawn = false
+        e.modifier = .{}
+        let key = e.read_for_list(.Select) { x, q => answer_editor(mut sh, mut d, mut x, q) }
+        if d.gone || sh.exiting { break }
+        if key == .End { sh.status = shell_status }
+        if key == .End || key == .Command(.SendBreak) {
+            let _ = answer_editor(mut sh, mut d, mut e, .Beep)
+            break
+        }
+        let c: zle.Command = if key is .Command(x) { x } else { .Beep }
+        let types = c is .SelfInsert | .SelfInsertUnmeta
+        if empty && c != .Undo && (mode == .No || !(types || c == .BackwardDeleteChar)) {
+            e.unread_command()
+            break
+        }
+        if key is .Other(t) {
+            e.unread_command()
+            end = if e.widgets.widget(t) is .Some(w) && w is .Completion { .. } { .Handed } else { .Accepted }
+            break
+        }
+        if move_of(c) is .Some(to) {
+            mode = .No
+            if sh.assist.menu is .Some(_) { move_menu(mut sh, to, space) }
+            pick_selected(mut sh, mut e)
+            continue
+        }
+        if (c is .HistoryIncrementalSearchForward | .HistoryIncrementalSearchBackward) || (mode.is_search() && (types || c == .BracketedPaste)) {
+            let adds = types || c == .BracketedPaste
+            let typed: Vec<u8> = []
+            if c == .BracketedPaste { typed = e.read_paste() { x, q => answer_editor(mut sh, mut d, mut x, q) } } else if types && e.input.char is .Some(x) { typed = zle.encode([x]) }
+            mode = search_menu(mut sh, mode, adds, c == .HistoryIncrementalSearchBackward, typed)
+            pick_selected(mut sh, mut e)
+            continue
+        }
+        if mode.is_search() && c == .BackwardDeleteChar {
+            if std.mem.replace(mut sh.assist.menu, .None) is .Some(m) {
+                mode = if m.search_back() { .Back } else { .Forward }
+                sh.assist.menu = .Some(move m)
+            }
+            pick_selected(mut sh, mut e)
+            continue
+        }
+        if c is .AcceptLine | .AcceptSearch {
+            if mode.is_search() { mode = .No; continue }
+            end = .Accepted
+            break
+        }
+        if c == .ViInsert {
+            if mode == .Typed { mode = .No; pick_selected(mut sh, mut e) } else {
+                mode = .Typed
+                status = begin_typing(mut sh, mut e, d.size.cols.to_u64())
+            }
+            continue
+        }
+        if c == .AcceptAndInferNextHistory || (mode == .Typed && types) {
+            let is_typed = c != .AcceptAndInferNextHistory
+            earlier.push(earlier_now(mut sh, e, mode, status, empty, common, is_common))
+            e.fix_suffix()
+            e.end_change()
+            let before = original_line(sh)
+            with_system(mut sh) { mut s => { s.invalidate(); s.force_menu = if is_typed { .Typed } else { .Menu } } }
+            sh.assist.menu = .None
+            if is_typed {
+                e.set_text(before.text, before.cursor)
+                let _ = e.run_widget(std.bytes.of_str(if c == .SelfInsert { ".self-insert" } else { ".self-insert-unmeta" }), [], .{}) { x, q => answer_editor(mut sh, mut d, mut x, q) }
+            } else { mode = .No }
+            let saved = e.text()
+            let again = Completing {
+                tab: .Menu, text: saved.text.clone(), cursor: saved.cursor, before: request.before.clone(), function: request.function.clone(), args: request.args.clone(),
+                list_on_screen: d.screen.list_place != .None,
+                shown: if request.function is .Some(f) { shown_values(e, d, saved, f, like.name()) } else { [] },
+            }
+            let (remove, space) = (text_if_set(sh, "ZLE_REMOVE_SUFFIX_CHARS"), text_if_set(sh, "ZLE_SPACE_SUFFIX_CHARS"))
+            let done = sh.complete_line(again) { a => answer_suffix(mut e, a, remove, space) }
+            with_system(mut sh) { mut s => { s.force_menu = .No } }
+            if is_typed {
+                common = complete.Line { text: done.text.clone(), cursor: done.cursor }
+                is_common = true
+                status = typing_status(sh, common, d.size.cols.to_u64())
+                e.set_text(saved.text, saved.cursor)
+                with_system(mut sh) { mut s => s.word_is_typed(false) }
+            } else if done.text != saved.text || done.cursor != saved.cursor { e.set_text(done.text, done.cursor) }
+            empty = current_match(sh) is .None || !new_menu(mut sh, d)
+            if empty {
+                show_no_matches(mut sh, mut d, mut e, if mode == .Typed { .Some(status.clone()) } else { .None })
+                drawn = true
+            }
+            continue
+        }
+        if c is .AcceptAndHold | .AcceptAndMenuComplete {
+            if mode == .Typed { pick_again(mut sh, mut e) }
+            mode = .No
+            earlier.push(earlier_now(mut sh, e, mode, status, empty, common, is_common))
+            pick(mut sh, mut e, .Hold)
+            e.end_change()
+            pick(mut sh, mut e, .Next(1))
+            if !select_current(mut sh, true) { end = .Not; break }
+            continue
+        }
+        if c == .Undo || (mode == .Typed && c == .BackwardDeleteChar) {
+            let .Some(old) = earlier.try_pop() else { break }
+            e.end_change()
+            e.fix_suffix()
+            e.set_text(old.line.text, old.line.cursor)
+            mode = old.mode
+            status = old.status.clone()
+            empty = old.empty
+            common = old.common.clone()
+            is_common = old.is_common
+            put_system(mut sh, old.system.clone())
+            sh.assist.menu = .None
+            if !empty {
+                let _ = new_menu(mut sh, d)
+                if std.mem.replace(mut sh.assist.menu, .None) is .Some(m) { m.show_from(old.first); sh.assist.menu = .Some(move m) }
+                if mode == .No { pick_again(mut sh, mut e) }
+            }
+            continue
+        }
+        if c is .Redisplay | .ClearScreen {
+            let _ = e.run_widget(std.bytes.of_str(if c == .Redisplay { ".redisplay" } else { ".clear-screen" }), [], .{}) { x, q => answer_editor(mut sh, mut d, mut x, q) }
+            continue
+        }
+        if c is .CompleteWord | .ExpandOrComplete | .ExpandOrCompletePrefix | .MenuComplete | .MenuExpandOrComplete | .MenuSelect {
+            if mode == .Typed {
+                e.set_text(common.text, common.cursor)
+                let line = common.clone()
+                with_system(mut sh) { mut s => { s.start_again_from(line); s.word_is_typed(is_common) } }
+                continue
+            }
+            mode = .No
+            next_shown(mut sh, mut e, 1)
+            continue
+        }
+        if c == .ReverseMenuComplete {
+            mode = .No
+            next_shown(mut sh, mut e, -1)
+            continue
+        }
+        if c == .UndefinedKey { mode = .No; continue }
+        e.unread_command()
+        end = if e.widgets.widget(c.thingy()) is .Some(w) && w is .Completion { .. } { .Handed } else { .Accepted }
+        break
+    }
+    sh.assist.menu = .None
+    finish_selection(mut sh, mut d, mut e, end, by_widget, empty)
+    end
+}
+
+priv fn finish_selection(mut sh: Shell, mut d: Desk, mut e: zle.Editor, end: Selected, by_widget: bool, empty: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if end == .Not { return }
+    if end == .Accepted {
+        pick(mut sh, mut e, .Accept)
+    } else if !by_widget || empty {
+        let line = original_line(sh)
+        e.fix_suffix()
+        e.set_text(line.text, line.cursor)
+        with_system(mut sh) { mut s => if end == .Dropped { s.invalidate() } else { s.leave_menu() } }
+    }
+    d.screen.list = if (end == .Handed || by_widget) && end != .Accepted && !empty { .Wanted } else { .None }
+    d.screen.clear_list = d.screen.list == .None
+}
+
+/// Something that the completion system does alone.
+priv fn with_system(mut sh: Shell, f: |mut complete.Completion| -> ()) {
+    let c = take_system(mut sh)
+    f(mut c)
+    put_system(mut sh, move c)
+}
+
+priv fn original_line(sh: Shell) -> complete.Line { if sh.assist.system is .Some(c) { c.before() } else { complete.Line { text: [], cursor: 0 } } }
+
+priv fn earlier_now(mut sh: Shell, e: zle.Editor, mode: MenuMode, status: Vec<u8>, empty: bool, common: complete.Line, is_common: bool) -> Earlier {
+    let c = take_system(mut sh)
+    let t = e.text()
+    let old = Earlier {
+        system: c.clone(), line: complete.Line { text: t.text.clone(), cursor: t.cursor },
+        first: if sh.assist.menu is .Some(m) { m.first_line() } else { 0 }, mode, status: status.clone(), empty, common: common.clone(), is_common,
+    }
+    put_system(mut sh, move c)
+    old
+}
+
+// ---- the list ----
+
+/// Makes the menu for the current list and size of the window, with the current match selected.
+priv fn new_menu(mut sh: Shell, d: Desk) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let (columns, rows) = (d.size.cols.to_u64(), d.size.rows.to_u64())
+    let old = std.mem.replace(mut sh.assist.menu, .None)
+    let .Some(x) = list_extras(mut sh) else { return false }
+    let prompt = text_if_set(sh, "MENUPROMPT")
+    let status: u64 = if prompt is .Some(_) { 1 } else { 0 }
+    if d.screen.lines + status >= rows { return false }
+    let c = take_system(mut sh)
+    let style = listing.Style { caps: sh.screen.caps, look: prompt_terminal(sh, columns) }
+    let made = listing.Menu.new(c, x, prompt, sh.assist.menu_step, page_of(sh, columns, rows), style) { f => file_modes(f) }
+    put_system(mut sh, move c)
+    let .Some(m) = move made else { return false }
+    let keeps = old is .Some(_)
+    if old is .Some(o) { m.go_on(o) }
+    sh.assist.menu = .Some(move m)
+    select_current(mut sh, !keeps)
+}
+
+/// Selects the current match in the list. False if the list doesn't show it.
+priv fn select_current(mut sh: Shell, keep_column: bool) -> bool {
+    let .Some((group, at)) = current_match(sh) else { return false }
+    let .Some(m) = std.mem.replace(mut sh.assist.menu, .None) else { return false }
+    let found = m.select(group, at, keep_column)
+    sh.assist.menu = .Some(move m)
+    found
+}
+
+/// Puts the selected match on the line.
+priv fn pick_selected(mut sh: Shell, mut e: zle.Editor) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let (group, at): (u64, u64) = if sh.assist.menu is .Some(m) { m.selected() } else { return }
+    pick(mut sh, mut e, .Match { group, at })
+    let _ = select_current(mut sh, false)
+}
+
+/// Goes on to the next match, past those that the list leaves out.
+priv fn next_shown(mut sh: Shell, mut e: zle.Editor, by: i64) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let most = if sh.assist.system is .Some(c) { c.list.count + 1 } else { 0 }
+    for _ in 0..most {
+        pick(mut sh, mut e, .Next(by))
+        if select_current(mut sh, true) { return }
+    }
+}
+
+priv fn move_menu(mut sh: Shell, to: listing.Move, space: u64) {
+    let .Some(m) = std.mem.replace(mut sh.assist.menu, .None) else { return }
+    m.go(to, space)
+    sh.assist.menu = .Some(move m)
+}
+
+/// How many lines of the list there is room for, without the status line.
+priv fn room_below(sh: Shell, d: Desk) -> u64 {
+    let rows = d.size.rows.to_u64()
+    let used = d.screen.lines + (if sh.assist.menu is .Some(m) { m.status_lines() } else { 0 })
+    if used < rows { rows - used } else { 0 }
+}
+
+/// Draws the menu below the text. Without room for one line of it, the menu goes.
+priv fn draw_menu(mut sh: Shell, mut d: Desk, mut e: zle.Editor) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let (columns, rows) = (d.size.cols.to_u64(), d.size.rows.to_u64())
+    if sh.assist.menu is .Some(m) && !m.is_for(columns, rows) { let _ = new_menu(mut sh, d) }
+    go_below(mut sh, mut d, mut e, true)
+    let space = room_below(sh, d)
+    let extras = list_extras(mut sh)
+    let .Some(m) = std.mem.replace(mut sh.assist.menu, .None) else { send_up(sh, d, [], d.screen.lines); return }
+    let .Some(x) = move extras else { send_up(sh, d, [], d.screen.lines); return }
+    if space == 0 { send_up(sh, d, [], d.screen.lines); return }
+    m.scroll(space)
+    let c = take_system(mut sh)
+    let (text, lines) = m.draw(c, x, d.screen.lines, listing.Style { caps: sh.screen.caps, look: prompt_terminal(sh, columns) })
+    put_system(mut sh, move c)
+    sh.assist.menu = .Some(move m)
+    end_list(sh, mut d, text, lines, true)
+}
+
+/// Shows the explanations if that is all there is, or else says that nothing matches.
+priv fn show_no_matches(mut sh: Shell, mut d: Desk, mut e: zle.Editor, status: Option<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    e.status = if status is .Some(s) { .Some(zle.decode(s, sh.utf8())) } else { .None }
+    if sh.assist.system is .Some(c) && c.list.messages > 0 {
+        d.screen.list = .Wanted
+        draw(mut sh, mut d, mut e, false)
+    } else {
+        go_below(mut sh, mut d, mut e, true)
+        end_list(sh, mut d, b"no matches", 1, true)
+        let _ = paint_line(mut sh, mut d, e, false)
+    }
+    e.status = .None
+}
+
+// ---- keys ----
+
+priv fn move_of(c: zle.Command) -> Option<listing.Move> {
+    .Some(match c {
+        .DownHistory | .DownLineOrHistory | .DownLineOrSearch | .ViDownLineOrHistory => .Down,
+        .UpHistory | .UpLineOrHistory | .UpLineOrSearch | .ViUpLineOrHistory => .Up,
+        .EmacsForwardWord | .ViForwardWord | .ViForwardWordEnd | .ForwardWord => .PageDown,
+        .EmacsBackwardWord | .ViBackwardWord | .BackwardWord => .PageUp,
+        .BeginningOfHistory => .Top,
+        .EndOfHistory => .Bottom,
+        .ForwardChar | .ViForwardChar => .Right,
+        .BackwardChar | .ViBackwardChar => .Left,
+        .BeginningOfBufferOrHistory | .BeginningOfLine | .BeginningOfLineHist | .ViBeginningOfLine => .LineStart,
+        .EndOfBufferOrHistory | .EndOfLine | .EndOfLineHist | .ViEndOfLine => .LineEnd,
+        .ViForwardBlankWord | .ViForwardBlankWordEnd => .NextGroup,
+        .ViBackwardBlankWord => .LastGroup,
+        _ => return .None,
+    })
+}
+
+/// Searches the list. `adds`: for more text, or else for the next match. The mode after that.
+priv fn search_menu(mut sh: Shell, mode: MenuMode, adds: bool, back: bool, typed: Vec<u8>) -> MenuMode {
+    let .Some(m) = std.mem.replace(mut sh.assist.menu, .None) else { return mode }
+    let c = take_system(mut sh)
+    let was_back = mode == .Back
+    if adds { m.search_more(c, typed, was_back) } else {
+        m.search_next(c, back, if mode.is_search() { .Some(was_back) } else { .None }, sh.assist.last_search)
+    }
+    put_system(mut sh, move c)
+    let word = m.search_word()
+    if word.len() > 0 { sh.assist.last_search = move word }
+    sh.assist.menu = .Some(move m)
+    if adds { mode } else if back { .Back } else { .Forward }
+}
+
+// ---- typing in the menu ----
+
+/// Takes the match off the line again, so that more of the word can be typed. The status to show.
+priv fn begin_typing(mut sh: Shell, mut e: zle.Editor, columns: u64) -> Vec<u8> {
+    let c = take_system(mut sh)
+    let line = c.before()
+    e.set_text(line.text, line.cursor)
+    c.word_is_typed(false)
+    let status = status_of_parts(c.first_prefix, c.first_suffix, columns)
+    put_system(mut sh, move c)
+    status
+}
+
+priv fn typing_status(sh: Shell, line: complete.Line, columns: u64) -> Vec<u8> {
+    let .Some(c) = sh.assist.system else { return [] }
+    let (before, after) = c.word_parts(line)
+    status_of_parts(before, after, columns)
+}
+
+/// `interactive: `, and the word with `[]` at the cursor. `setmstatus` in C.
+priv fn status_of_parts(before: [u8], after: [u8], columns: u64) -> Vec<u8> {
+    let most = std.num.min(columns, 128)
+    if most <= 26 { return [] }
+    let half = (most - 16) / 2
+    let out = b"interactive: ".to_vec()
+    if before.len() > half - 3 {
+        out.push_bytes("...")
+        // zsh goes back 3 bytes instead of leaving room for the dots.
+        out.push_bytes(before[before.len() - std.num.min(half + 3, before.len())..])
+    } else { out.push_bytes(before) }
+    out.push_bytes("[]")
+    if after.len() > half - 3 {
+        out.push_bytes(after[..half - 3])
+        out.push_bytes("...")
+    } else { out.push_bytes(after) }
+    out
+}

@@ -66,6 +66,9 @@ pub fn Editor.read_for_list(mut e: Editor, which: ListMap, ask: (mut Editor, Ask
     if t.id.to_u64() < COUNT && names_command(t) is .Some(c) { .Command(c) } else { .Other(t) }
 }
 
+/// The rest of a paste, after its command was read. Metafied.
+pub fn Editor.read_paste(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> Vec<u8> { base.tok.metafy(pasted_bytes(mut e, ask)) }
+
 /// Puts the keys of the last command back, so that the editor reads them again.
 pub fn Editor.unread_command(mut e: Editor) {
     let keys = e.input.keys.clone()

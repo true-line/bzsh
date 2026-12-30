@@ -5,6 +5,7 @@ namespace shell
 
 /// Shows the matches that completion found, below the text. The caller draws the line again.
 priv fn show_matches_below(mut sh: Shell, mut d: Desk, mut e: zle.Editor) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.assist.menu is .Some(_) { draw_menu(mut sh, mut d, mut e); return }
     let (columns, rows) = (d.size.cols.to_u64(), d.size.rows.to_u64())
     let shown = sh.show_matches(columns, rows, .None)
     if shown is .Nothing {
@@ -21,9 +22,49 @@ priv fn show_matches_below(mut sh: Shell, mut d: Desk, mut e: zle.Editor) needs 
     }
     match shown {
         .List { text, lines } => { end_list(sh, mut d, text, lines, keep) },
+        .Pages(pages) => show_pages(mut sh, mut d, mut e, pages, keep),
         // The answer was no before.
         _ => { send_up(sh, d, [], d.screen.lines) },
     }
+}
+
+/// Shows a list page by page, as `$LISTPROMPT` asks. Keys other than those for more of it end it and are
+/// read again. (C: `asklistscroll`)
+priv fn show_pages(mut sh: Shell, mut d: Desk, mut e: zle.Editor, pages: listing.Paged, keep: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let (columns, rows) = (d.size.cols.to_u64(), d.size.rows.to_u64())
+    let p = pages.clone()
+    let more = rows - 1
+    loop {
+        match sh.next_page(mut p, more, d.screen.lines, columns, rows) {
+            .Last { text, below } => {
+                if !below { end_list(sh, mut d, text, p.lines, keep); return }
+                send(d, text)
+                break
+            },
+            .More { text, prompt } => {
+                send(d, joined(text, prompt))
+                more = 0
+                let status = sh.status
+                let key = e.read_for_list(.Scroll) { x, q => answer_editor(mut sh, mut d, mut x, q) }
+                if d.gone || sh.exiting { return }
+                match key {
+                    .Command(c) => match c {
+                        .AcceptLine | .DownHistory | .DownLineOrHistory | .DownLineOrSearch | .ViDownLineOrHistory => { more = 1 },
+                        .CompleteWord | .ExpandOrComplete | .ExpandOrCompletePrefix | .MenuComplete | .MenuExpandOrComplete | .MenuSelect => { more = rows - 1 },
+                        .SendBreak | .AcceptSearch => {},
+                        _ => e.unread_command(),
+                    },
+                    .Other(_) => e.unread_command(),
+                    // An interrupt only ends the list.
+                    .End => { sh.status = status },
+                }
+                send(d, listing.clear_question(columns))
+                if more == 0 { send(d, p.stop()); break }
+            },
+        }
+    }
+    d.screen.list_place = .Above
+    d.screen.keep_below = false
 }
 
 /// Shows names in columns below the text. The caller draws the line again.
