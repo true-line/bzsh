@@ -2,7 +2,8 @@ namespace bzsys
 
 test "sockets" {
     provide { std.sys.Host, Posix, Files, Dirs } {
-        let t = std.r#test.TempDir.with_prefix("bzsock")?
+        // The usual folder on macOS leaves too little of the 104 bytes for the name.
+        let t = std.r#test.TempDir.new_in("/tmp", "bzsock")?
         defer std.r#test.TempDir.close_quiet(move t)
         for at in [Address.Path { path: std.bytes.of_str("${t.path()}/s") }, .Inet { host: 0x7f000001, port: 0 }] {
             let server = new_socket(at)?
