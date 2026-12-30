@@ -18,8 +18,8 @@ at a time, and zsh's own test suite decides when a subsystem is done.
 | `syntax` | `lex.c`, `parse.c`, `input.c`, and `text.c` to print a tree again | `base` |
 | `prompt` | `prompt.c`, `wcwidth9.h`, `ztrftime` from `utils.c` | `base` |
 | `history` | `hist.c`: the history list, `!` expansion and the history file | `base`, `bzsys` |
-| `jobs` | `jobs.c`: the job table, what `jobs` prints, and moving jobs between front and background | `base`, `bzsys` |
-| `shell` | parameters, expansion, execution, builtins | all of the above |
+| `term` | the terminal parts of `init.c`, `termcap.c`, `terminfo.c`, `zle_main.c` and `zle_refresh.c`, and the terminfo reading that zsh leaves to curses | `bzsys` |
+| `shell` | parameters, expansion, execution, builtins, jobs | all of the above |
 | `bzsh` | the program | `shell`, `bzsys` |
 | `zle` | the line editor and completion | `shell` |
 
