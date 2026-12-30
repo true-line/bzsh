@@ -51,7 +51,6 @@ pub extern service Files {
     priv fn seed_random(seed: i64, fresh: i32) = "bzsys_seed_random";
     priv fn rand() -> i32 = "rand";
     priv fn fact(which: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_fact";
-    priv fn tty_idle() -> i64 = "bzsys_tty_idle";
     priv fn error_name(code: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_error_name";
     priv fn error_count() -> i32 = "bzsys_error_count";
     priv fn acos(a: f64) -> f64 = "acos";
@@ -156,12 +155,13 @@ pub extern service Files {
     priv fn faccessat(at: i32, @ptr path: [u8], mode: i32, flags: i32) -> i32 fails { std.os.Errno } = "faccessat";
     priv fn mkdir(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdir";
     priv fn umask(mask: u32) -> u32 = "umask";
-    priv fn link(@ptr old: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "link";
+    priv fn renameat(at: i32, @ptr old: [u8], to_at: i32, @ptr to: [u8]) -> i32 fails { std.os.Errno } = "renameat";
+    priv fn linkat(at: i32, @ptr old: [u8], to_at: i32, @ptr to: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat";
+    priv fn symlinkat(@ptr target: [u8], at: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlinkat";
     priv fn sync() = "sync";
     priv fn main_group(uid: i64) -> i64 = "bzsys_main_group";
     priv fn cut_file(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate";
     priv fn language_fact(which: i32, @ptr names: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_language_fact";
-    priv fn wait_many(mut items: [i64], ms: i64) -> i32 fails { std.os.Errno } = "bzsys_wait_many";
 }
 
 @derive(Copy, Eq, Show)
@@ -186,7 +186,8 @@ priv fn c_bytes(path: [u8]) -> Vec<u8> fails { std.os.Errno } {
 
 /// Opens a file on a close-on-exec descriptor. A new file can only be read by its owner. `Append` and
 /// `Truncate` fail with `EPERM` on a file of another user, who could read what is written, unless that
-/// user is root, or root is the one who opens it.
+/// user is root, or root is the one who opens it. They follow a link only if it belongs to this user or
+/// root, or leads to a file of its own owner.
 pub fn private_open(path: [u8], how: PrivateOpen) -> i32 needs { Files } fails { std.os.Errno } {
     let p = c_bytes(path)?
     let base = O_NOCTTY | std.os.O_CLOEXEC
@@ -195,23 +196,37 @@ pub fn private_open(path: [u8], how: PrivateOpen) -> i32 needs { Files } fails {
         .Read => Files.open(p, std.os.O_RDONLY | base, 0o600)?,
         .ReadWrite => Files.open(p, std.os.O_RDWR | base, 0o600)?,
         .Fresh => Files.open(p, new | std.os.O_EXCL | base, 0o600)?,
-        .Append => {
-            let fd = Files.open(p, new | std.os.O_APPEND | std.os.O_NONBLOCK | base, 0o600)?
-            own_file(fd, false)?
-        },
-        .Truncate => {
-            let fd = Files.open(p, new | std.os.O_NONBLOCK | base, 0o600)?
-            own_file(fd, true)?
+        .Append | .Truncate => {
+            let owner = link_owner(path)?
+            let follow = if owner is .None { std.os.o_nofollow() } else { 0 }
+            let add = if how == .Append { std.os.O_APPEND } else { 0 }
+            let fd = Files.open(p, new | add | follow | std.os.O_NONBLOCK | base, 0o600)?
+            own_file(fd, how == .Truncate, owner)?
         },
     }
 }
 
+/// Who owns the link at a path, if there is one. Fails with `EPERM` on a stranger's link that doesn't
+/// lead to a file of theirs, before opening it could make a new one.
+priv fn link_owner(path: [u8]) -> Option<i64> needs { Files } fails { std.os.Errno } {
+    let s = status_of(raw_status(path, false) catch { std.os.Errno { .. } => return .None })
+    if s.kind() != .Link { return .None }
+    if !is_trusted(s.uid) {
+        let to = status_of(raw_status(path, true) catch { std.os.Errno { .. } => fail std.os.Errno { code: std.os.EPERM } })
+        if to.uid != s.uid { fail std.os.Errno { code: std.os.EPERM } }
+    }
+    .Some(s.uid)
+}
+
+priv fn is_trusted(uid: i64) -> bool needs { Files } { uid == 0 || uid == effective_user() }
+
 /// Checks who owns an open file and makes it blocking again. Closes it if that fails.
-priv fn own_file(fd: i32, empty: bool) -> i32 needs { Files } fails { std.os.Errno } {
+/// `link` is the owner of the link that led to it.
+priv fn own_file(fd: i32, empty: bool, link: Option<i64>) -> i32 needs { Files } fails { std.os.Errno } {
     errdefer drop_fd(fd)
     let s = status_of(raw_fd_status(fd)?)
-    let me = effective_user()
-    if s.uid != 0 && s.uid != me && me != 0 { fail std.os.Errno { code: std.os.EPERM } }
+    if !is_trusted(s.uid) && effective_user() != 0 { fail std.os.Errno { code: std.os.EPERM } }
+    if link is .Some(owner) && !is_trusted(owner) && s.uid != owner { fail std.os.Errno { code: std.os.EPERM } }
     if empty && s.kind() == .Regular { let _ = Files.cut_file(fd, 0)? }
     let flags = Files.fcntl(fd, std.os.F_GETFL, 0)?
     let _ = Files.fcntl(fd, std.os.F_SETFL, flags & ~std.os.O_NONBLOCK)?

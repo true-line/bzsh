@@ -12,7 +12,6 @@
 #include <grp.h>
 #include <locale.h>
 #include <math.h>
-#include <poll.h>
 #include <pwd.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -227,34 +226,6 @@ int bzsys_error_count(void) {
 /* `which` counts through `FUNCTIONS` in shell/mathfunc.blood. */
 int64_t bzsys_signgam(void) { return signgam; }
 
-/* `items` is pairs of a descriptor and what to wait for: 1 to read, 2 to write, 4 for exceptions. The
- * second of each pair becomes what it is ready for. Returns how many are ready. */
-int bzsys_wait_many(int64_t *items, size_t n, int64_t ms) {
-    size_t count = n / 2;
-    struct pollfd *p = calloc(count ? count : 1, sizeof *p);
-    if (!p) return -1;
-    for (size_t i = 0; i < count; i++) {
-        int64_t want = items[2 * i + 1];
-        p[i].fd = (int)items[2 * i];
-        p[i].events = (short)((want & 1 ? POLLIN : 0) | (want & 2 ? POLLOUT : 0) | (want & 4 ? POLLPRI : 0));
-    }
-    int r = poll(p, (nfds_t)count, ms < 0 ? -1 : ms > INT32_MAX ? INT32_MAX : (int)ms);
-    int saved = errno;
-    for (size_t i = 0; r > 0 && i < count; i++) {
-        int64_t want = items[2 * i + 1];
-        int got = p[i].revents;
-        if (got & POLLNVAL) {
-            r = -1;
-            saved = EBADF;
-            break;
-        }
-        items[2 * i + 1] = want & ((got & (POLLIN | POLLHUP | POLLERR) ? 1 : 0) | (got & (POLLOUT | POLLERR) ? 2 : 0) | (got & POLLPRI ? 4 : 0));
-    }
-    free(p);
-    errno = saved;
-    return r;
-}
-
 void bzsys_fresh_seed(int64_t *seed, size_t n) {
     unsigned short s[3] = {0};
     if (getentropy(s, sizeof s)) {
@@ -270,7 +241,7 @@ void bzsys_fresh_seed(int64_t *seed, size_t n) {
 /* 0, the errno of the group that couldn't be set, or that of the user, negative. */
 int bzsys_become_user(const char *name) {
     struct passwd *p = getpwnam(name);
-    if (!p) return geteuid() == 0 ? -ENOENT : 0;
+    if (!p) return -ENOENT;
     uid_t uid = p->pw_uid;
     gid_t gid = p->pw_gid;
     if (uid == getuid() && uid == geteuid()) return 0;
@@ -325,15 +296,6 @@ void bzsys_seed_random(int64_t seed, int fresh) {
         s = (unsigned int)(now.tv_sec + now.tv_nsec);
     }
     srand(s);
-}
-
-int64_t bzsys_tty_idle(void) {
-    struct stat st;
-    int fd = isatty(0) ? 0 : open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    int bad = fstat(fd, &st);
-    if (fd) close(fd);
-    return bad ? -1 : (int64_t)(time(NULL) - st.st_atime);
 }
 
 /* zsh has all but the first from when it was built. */

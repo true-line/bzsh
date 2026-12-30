@@ -1,0 +1,116 @@
+/// Waiting for descriptors.
+namespace bzsys
+
+/// `std.os` lacks these.
+priv const POLLPRI: i16 = 2
+priv const POLLNVAL: i16 = 32
+
+/// Milliseconds for `poll`, where -1 is for ever.
+priv fn poll_time(ms: i64) -> i32 { if ms < 0 { -1 } else { std.num.min(ms, std.i32.MAX.to_i64()).to_i32() } }
+
+priv fn poll(mut fds: Vec<std.os.PollFd>, ms: i64) -> i32 needs { Posix } fails { std.os.Errno } {
+    let n = std.ffi.CNfds.from_u64(fds.len())
+    Posix.poll(mut fds, n, poll_time(ms))?
+}
+
+/// Waits until `fd` has something to read or is at its end, for at most `ms` milliseconds; -1 waits
+/// for ever. False if the time ran out.
+pub fn ready(fd: i32, ms: i64) -> bool needs { Posix } {
+    let one: Vec<std.os.PollFd> = [std.os.PollFd { fd, events: std.os.POLLIN, revents: 0 }]
+    try { poll(mut one, ms)? > 0 } catch { std.os.Errno { .. } => false }
+}
+
+/// Sleeps, unless a caught signal arrives.
+pub fn pause(ms: u64) needs { Posix } { let _ = ready(-1, std.num.min(ms, 1000000).to_i64()) }
+
+/// What `wait_any` finds.
+pub const READY: i32 = 1
+pub const ERROR: i32 = 2
+pub const HANGUP: i32 = 4
+pub const NOT_OPEN: i32 = 8
+
+/// Waits until one of `fds` has something to read or is broken, for at most `ms` milliseconds; below 0
+/// waits for ever. Gives how many there are, and what each of them has. Fails with `EINTR` when a caught
+/// signal arrives.
+pub fn wait_any(fds: [i32], mut found: [i32], ms: i64) -> i32 needs { Posix } fails { std.os.Errno } {
+    if found.len() < fds.len() { fail std.os.Errno { code: std.os.EINVAL } }
+    let all: Vec<std.os.PollFd> = Vec.with_capacity(fds.len())
+    for i in 0..fds.len() {
+        found[i] = 0
+        all.push(std.os.PollFd { fd: fds[i], events: std.os.POLLIN, revents: 0 })
+    }
+    let n = poll(mut all, ms)?
+    let refused = false
+    for i in 0..fds.len() {
+        let got = all[i].revents
+        if got & std.os.POLLIN != 0 { found[i] = found[i] | READY }
+        if got & std.os.POLLERR != 0 { found[i] = found[i] | ERROR }
+        if got & std.os.POLLHUP != 0 { found[i] = found[i] | HANGUP }
+        if got & POLLNVAL != 0 {
+            found[i] = found[i] | NOT_OPEN
+            if exists(fds[i]) { refused = true }
+        }
+    }
+    if refused && !std.os.linux() { return select_any(fds, mut found, ms)? }
+    n
+}
+
+priv fn exists(fd: i32) -> bool needs { Posix } {
+    try { let _ = Posix.fcntl(fd, F_GETFD, 0)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// How many descriptors `select` can take.
+priv const SELECT_MOST: i32 = 1024
+
+/// `poll` on macOS may refuse terminal devices that `select` takes.
+priv fn select_any(fds: [i32], mut found: [i32], ms: i64) -> i32 needs { Posix } fails { std.os.Errno } {
+    let set: [u64; 16] = [0; 16]
+    let top: i32 = -1
+    for fd in fds {
+        if fd < 0 || fd >= SELECT_MOST { continue }
+        let n = fd.to_u64()
+        set[n / 64] = set[n / 64] | (1u64 << (n % 64))
+        top = std.num.max(top, fd)
+    }
+    let wait = poll_time(ms).to_i64()
+    let time = [wait / 1000, wait % 1000 * 1000]
+    let _ = Posix.select(top + 1, mut set, .None, .None, if ms < 0 { .None } else { .Some(time) })?
+    let count: i32 = 0
+    for i in 0..fds.len() {
+        found[i] = 0
+        if fds[i] < 0 || fds[i] >= SELECT_MOST { continue }
+        let n = fds[i].to_u64()
+        if (set[n / 64] >> (n % 64)) & 1 == 1 {
+            found[i] = READY
+            count += 1
+        }
+    }
+    count
+}
+
+/// Waits until one of several descriptors is ready, for `ms` milliseconds or, if that is negative,
+/// for ever. Each descriptor comes with what to wait for (1 to read, 2 to write, 4 for exceptions),
+/// which becomes what it is ready for. Returns how many are ready.
+pub fn wait_many(mut items: [i64], ms: i64) -> i32 needs { Posix } fails { std.os.Errno } {
+    let all: Vec<std.os.PollFd> = Vec.with_capacity(items.len() / 2)
+    for i in 0..items.len() / 2 {
+        let want = items[2 * i + 1]
+        let events: i16 = 0
+        if want & 1 != 0 { events = events | std.os.POLLIN }
+        if want & 2 != 0 { events = events | std.os.POLLOUT }
+        if want & 4 != 0 { events = events | POLLPRI }
+        all.push(std.os.PollFd { fd: items[2 * i].to_i32(), events, revents: 0 })
+    }
+    let n = poll(mut all, ms)?
+    if n == 0 { return 0 }
+    for i in 0..all.len() {
+        let got = all[i].revents
+        if got & POLLNVAL != 0 { fail std.os.Errno { code: std.os.EBADF } }
+        let has: i64 = 0
+        if got & (std.os.POLLIN | std.os.POLLHUP | std.os.POLLERR) != 0 { has = has | 1 }
+        if got & (std.os.POLLOUT | std.os.POLLERR) != 0 { has = has | 2 }
+        if got & POLLPRI != 0 { has = has | 4 }
+        items[2 * i + 1] = items[2 * i + 1] & has
+    }
+    n
+}

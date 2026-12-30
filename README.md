@@ -54,6 +54,8 @@ fpath=(/opt/homebrew/share/zsh/site-functions $fpath)
 ## Build and test
 
 Needs the Blood version pinned in `workspace.blood`, and on macOS the Xcode Command Line Tools.
+`sh tests/fetch-blood.sh DIR` downloads that version into `DIR`, after checking it against the checksum
+in the script.
 
 ```sh
 blood check && blood lint && blood test

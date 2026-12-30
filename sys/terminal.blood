@@ -1,0 +1,285 @@
+/// Terminals: their settings, their size, and which one this process has.
+namespace bzsys
+
+/// Saved terminal settings, in the platform's own layout.
+pub struct TtyMode {
+    priv raw: std.sys.TtyMode
+}
+
+// `struct termios` is four sets of flags and then the control characters. macOS has 8 bytes for each
+// set, Linux has 4 and one more byte before the characters. `numbers.c` checks all of this against the
+// system's headers.
+
+priv const LINUX: bool = std.os.linux()
+
+/// The sets of flags, in the order both systems have them.
+priv const INPUT: u64 = 0
+priv const OUTPUT: u64 = 1
+priv const LOCAL: u64 = 3
+
+/// Input flags.
+priv const INLCR: u64 = 0x40
+priv const ICRNL: u64 = 0x100
+priv const IXON: u64 = if LINUX { 0x400 } else { 0x200 }
+
+/// Output flags.
+priv const ONLCR: u64 = if LINUX { 4 } else { 2 }
+priv const EXPAND_TABS: u64 = if LINUX { 0x1800 } else { 4 }
+
+/// Local flags.
+priv const ECHO: u64 = 8
+priv const ISIG: u64 = if LINUX { 1 } else { 0x80 }
+priv const ICANON: u64 = if LINUX { 2 } else { 0x100 }
+priv const IEXTEN: u64 = if LINUX { 0x8000 } else { 0x400 }
+priv const FLUSHO: u64 = if LINUX { 0x1000 } else { 0x80_0000 }
+
+/// Control characters.
+priv const CHARACTERS_AT: u64 = if LINUX { 17 } else { 32 }
+priv const VEOF: u64 = if LINUX { 4 } else { 0 }
+priv const VQUIT: u64 = if LINUX { 1 } else { 9 }
+priv const VSUSP: u64 = 10
+priv const VSTART: u64 = if LINUX { 8 } else { 12 }
+priv const VSTOP: u64 = if LINUX { 9 } else { 13 }
+priv const VLNEXT: u64 = if LINUX { 15 } else { 14 }
+priv const VDISCARD: u64 = if LINUX { 13 } else { 15 }
+priv const VMIN: u64 = if LINUX { 6 } else { 16 }
+priv const VTIME: u64 = if LINUX { 5 } else { 17 }
+/// Only macOS has this one.
+priv const VDSUSP: u64 = 11
+/// What a control character is when it is turned off.
+priv const OFF: u8 = if LINUX { 0 } else { 0xff }
+
+/// Where a set of flags is: its word, and how far up in it.
+priv fn place(set: u64) -> (u64, u64) { if LINUX { (set / 2, set % 2 * 32) } else { (set, 0) } }
+
+priv fn TtyMode.has(m: TtyMode, set: u64, flags: u64) -> bool {
+    let (word, up) = place(set)
+    (m.raw.words[word] >> up) & flags == flags
+}
+
+priv fn TtyMode.turn_on(mut m: TtyMode, set: u64, flags: u64) {
+    let (word, up) = place(set)
+    m.raw.words[word] = m.raw.words[word] | (flags << up)
+}
+
+priv fn TtyMode.turn_off(mut m: TtyMode, set: u64, flags: u64) {
+    let (word, up) = place(set)
+    m.raw.words[word] = m.raw.words[word] & ~(flags << up)
+}
+
+priv fn TtyMode.character(m: TtyMode, which: u64) -> u8 {
+    let at = CHARACTERS_AT + which
+    ((m.raw.words[at / 8] >> (at % 8 * 8)) & 0xff).to_u8()
+}
+
+priv fn TtyMode.set_character(mut m: TtyMode, which: u64, to: u8) {
+    let at = CHARACTERS_AT + which
+    let up = at % 8 * 8
+    m.raw.words[at / 8] = (m.raw.words[at / 8] & ~(0xffu64 << up)) | (to.to_u64() << up)
+}
+
+/// `read` returns as soon as there is one byte.
+priv fn TtyMode.byte_by_byte(mut m: TtyMode) {
+    m.turn_off(LOCAL, ICANON)
+    m.set_character(VMIN, 1)
+    m.set_character(VTIME, 0)
+}
+
+pub fn save_mode(tty: i32) -> TtyMode needs { Posix } fails { std.os.Errno } {
+    let raw = std.sys.TtyMode { words: [0; 9] }
+    let _ = Posix.tcgetattr(tty, mut raw)?
+    TtyMode { raw }
+}
+
+/// Waits for the output so far, then changes the settings. A process in the background may do it too:
+/// it isn't stopped for it.
+pub fn restore_mode(tty: i32, m: TtyMode) needs { Posix } fails { std.os.Errno } {
+    let ttou = std.sys.SigSet { words: [0; 16] }
+    ttou.words[0] = 1u64 << 21
+    let before = std.sys.SigSet { words: [0; 16] }
+    let _ = Posix.sigprocmask(std.sys.SIG_BLOCK, ttou, mut before)
+    defer {
+        let now = std.sys.SigSet { words: [0; 16] }
+        let _ = Posix.sigprocmask(std.sys.SIG_SETMASK, before, mut now)
+    }
+    loop {
+        let done = try { let _ = Posix.tcsetattr(tty, std.os.TCSADRAIN, m.raw)?; true } catch { std.os.Errno { code } => {
+            if code != std.os.EINTR { fail std.os.Errno { code } }
+            false
+        } }
+        if done { break }
+    }
+}
+
+/// Turns line input and echo back on in saved settings, in case a program left them off.
+pub fn TtyMode.make_usable(mut m: TtyMode) {
+    m.turn_on(LOCAL, ICANON | ECHO)
+    m.turn_off(LOCAL, FLUSHO)
+}
+
+/// Input comes byte by byte, not line by line.
+pub fn by_key_mode(tty: i32) needs { Posix } fails { std.os.Errno } {
+    let m = save_mode(tty)?
+    m.byte_by_byte()
+    restore_mode(tty, m)?
+}
+
+/// What is typed doesn't show.
+pub fn quiet_mode(tty: i32) needs { Posix } fails { std.os.Errno } {
+    let m = save_mode(tty)?
+    m.turn_off(LOCAL, ECHO)
+    restore_mode(tty, m)?
+}
+
+/// Line-editor mode: no echo, input byte by byte, Ctrl-C and Ctrl-Z as ordinary bytes. Output is
+/// processed as before.
+pub fn raw_mode(tty: i32) needs { Posix } fails { std.os.Errno } {
+    let m = save_mode(tty)?
+    m.turn_off(INPUT, ICRNL | INLCR | IXON)
+    m.turn_off(LOCAL, ECHO | ISIG | IEXTEN)
+    m.byte_by_byte()
+    restore_mode(tty, m)?
+}
+
+/// What the line editor has to know about the terminal's settings.
+@derive(Copy, Eq, Show)
+pub struct EditMode {
+    /// The end-of-file character, or 0 if there is none.
+    pub eof: u8,
+    /// The terminal driver turns tabs into spaces.
+    pub expands_tabs: bool,
+}
+
+/// zsh's line-editor mode, made from the settings that commands get. No echo, input byte by byte with
+/// carriage return and newline exchanged, and Ctrl-C as the only keyboard signal. Ctrl-S and Ctrl-Q
+/// stop and start output only if `flow`. (C: `zsetterm`)
+pub fn edit_mode(tty: i32, saved: TtyMode, flow: bool) -> EditMode needs { Posix } fails { std.os.Errno } {
+    let eof = saved.character(VEOF)
+    let found = EditMode { eof: if eof == OFF { 0 } else { eof }, expands_tabs: saved.has(OUTPUT, EXPAND_TABS) }
+    let m = saved.clone()
+    m.turn_on(INPUT, INLCR | ICRNL)
+    m.turn_off(LOCAL, ECHO | FLUSHO)
+    m.turn_off(OUTPUT, EXPAND_TABS)
+    m.turn_on(OUTPUT, ONLCR)
+    for c in [VQUIT, VSUSP, VDISCARD, VLNEXT] { m.set_character(c, OFF) }
+    if !LINUX { m.set_character(VDSUSP, OFF) }
+    if !flow {
+        m.turn_off(INPUT, IXON)
+        m.set_character(VSTART, OFF)
+        m.set_character(VSTOP, OFF)
+    }
+    m.byte_by_byte()
+    restore_mode(tty, m)?
+    found
+}
+
+@derive(Copy, Eq, Show)
+pub struct TtySize {
+    rows: i32
+    cols: i32
+}
+
+pub fn tty_size(tty: i32) -> TtySize needs { Posix } fails { std.os.Errno } {
+    let v = std.os.SockValue { bytes: [0; 128] }
+    let _ = Posix.ioctl(tty, std.os.TIOCGWINSZ, mut v)?
+    let both = v.load_u32_le(0)
+    TtySize { rows: (both & 0xffff).to_i32(), cols: (both >> 16).to_i32() }
+}
+
+/// How many typed bytes nobody has read yet. (C: `noquery`)
+pub fn waiting_bytes(tty: i32) -> i64 needs { Posix } {
+    let v = std.os.SockValue { bytes: [0; 128] }
+    try { let _ = Posix.ioctl(tty, std.os.FIONREAD, mut v)?; v.load_u32_le(0).to_i64() } catch { std.os.Errno { .. } => 0 }
+}
+
+/// The path of the terminal on `fd`, or nothing.
+priv fn name_of_tty(fd: i32) -> Vec<u8> needs { Posix } {
+    let buf: Vec<u8> = Vec.filled(1024, 0)
+    if Posix.isatty(fd) == 0 || Posix.ttyname_r(fd, mut buf) != 0 { return [] }
+    buf.truncate(std.bytes.find_byte(buf, 0, buf.len(), 0))
+    buf
+}
+
+/// The path of the terminal on standard input, output or error, or nothing.
+pub fn tty_name() -> Vec<u8> needs { Posix } {
+    for fd in 0i32..3 {
+        let name = name_of_tty(fd)
+        if name.len() > 0 { return name }
+    }
+    []
+}
+
+priv fn reads_and_writes(fd: i32) -> bool needs { Posix } {
+    // The low two bits say how it is open.
+    try { Posix.fcntl(fd, std.os.F_GETFL, 0)? & 3 == std.os.O_RDWR } catch { std.os.Errno { .. } => false }
+}
+
+/// Opens the terminal for reading and writing: that of standard input or output, or else the one that
+/// controls the process. The descriptor closes on exec and is numbered 10 or higher. (C: `init_io`)
+pub fn open_terminal() -> i32 needs { Posix } fails { std.os.Errno } {
+    let name = name_of_tty(0)
+    if name.len() > 0 && opened(name) is .Some(fd) { return lift(fd)? }
+    for fd in 0i32..2 {
+        if Posix.isatty(fd) != 0 && reads_and_writes(fd) && copied(fd) is .Some(high) { return high }
+    }
+    lift(Posix.open(b"/dev/tty\0", TERMINAL, 0)?)?
+}
+
+priv const TERMINAL: i32 = std.os.O_RDWR | O_NOCTTY | std.os.O_CLOEXEC
+
+priv fn opened(path: [u8]) -> Option<i32> needs { Posix } {
+    try { .Some(Posix.open(c_bytes(path)?, TERMINAL, 0)?) } catch { std.os.Errno { .. } => .None }
+}
+
+priv fn copied(fd: i32) -> Option<i32> needs { Posix } {
+    try { .Some(Posix.dup_high(fd)?) } catch { std.os.Errno { .. } => .None }
+}
+
+/// Seconds since anything was typed at the terminal; -1 without one.
+pub fn tty_idle() -> i64 needs { Files, Posix } {
+    let own = Posix.isatty(0) == 0
+    let fd: Option<i32> = if own { opened(b"/dev/tty") } else { .Some(0) }
+    if fd is .Some(n) {
+        defer { if own { shut(n) } }
+        let st = std.sys.zero_stat()
+        try { let _ = Posix.fstat(n, mut st)?; now() - status_of(st).atime } catch { std.os.Errno { .. } => -1 }
+    } else { -1 }
+}
+
+test "terminal modes" {
+    provide { Posix, Files } {
+        let p = open_pty()?
+        let tty = lift(Posix.open(c_bytes(p.name)?, TERMINAL, 0)?)?
+        defer { shut(p.fd); shut(tty) }
+        let first = save_mode(tty)?
+        assert first.has(LOCAL, ICANON | ECHO | ISIG) && first.has(INPUT, ICRNL)
+        assert first.character(VEOF) == 4 && first.character(VQUIT) == 0x1c
+
+        by_key_mode(tty)?
+        quiet_mode(tty)?
+        let quiet = save_mode(tty)?
+        assert !quiet.has(LOCAL, ICANON) && !quiet.has(LOCAL, ECHO) && quiet.has(LOCAL, ISIG)
+        assert quiet.character(VMIN) == 1 && quiet.character(VTIME) == 0
+
+        let found = edit_mode(tty, first, false)?
+        assert found.eof == 4 && found.expands_tabs == first.has(OUTPUT, EXPAND_TABS)
+        let edit = save_mode(tty)?
+        assert edit.has(LOCAL, ISIG) && !edit.has(LOCAL, ICANON) && edit.has(INPUT, INLCR | ICRNL)
+        assert !edit.has(INPUT, IXON) && edit.has(OUTPUT, ONLCR) && !edit.has(OUTPUT, EXPAND_TABS)
+        assert edit.character(VQUIT) == OFF && edit.character(VSTART) == OFF && edit.character(VEOF) == 4
+        let _ = edit_mode(tty, first, true)?
+        let flow = save_mode(tty)?
+        assert flow.has(INPUT, IXON) == first.has(INPUT, IXON) && flow.character(VSTART) == first.character(VSTART)
+
+        raw_mode(tty)?
+        let raw = save_mode(tty)?
+        assert !raw.has(LOCAL, ISIG) && !raw.has(LOCAL, IEXTEN) && !raw.has(INPUT, ICRNL)
+        raw.make_usable()
+        assert raw.has(LOCAL, ICANON | ECHO)
+        restore_mode(tty, first)?
+        let last = save_mode(tty)?
+        // macOS turns on PENDIN by itself when line input comes back.
+        if !LINUX { last.turn_off(LOCAL, 0x2000_0000) }
+        assert last.raw.words == first.raw.words
+    }
+}
