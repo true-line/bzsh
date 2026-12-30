@@ -423,6 +423,39 @@ pub fn Params.set_number(mut p: Params, name: [u8], n: math.Number, radix: i32, 
     kind
 }
 
+/// A new value for an integer that is nothing but one. False, with nothing changed, if there is more
+/// to it; `set_number` then does the work.
+fn Params.replace_int(mut p: Params, name: [u8], n: i64, last_base: i32) -> bool {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return false }
+    let q = p.table.values_view_mut()
+    if !q[i].is_plain() || !(q[i].data is .Int { .. }) || (q[i].attrs.base == 0 && last_base > 0) { return false }
+    q[i].data = .Int { value: n }
+    true
+}
+
+/// `name[key]=text` for an associative array that is nothing but one. False, with nothing changed,
+/// if there is more to it.
+fn Params.replace_key(mut p: Params, name: [u8], key: Vec<u8>, text: [u8], append: bool) -> bool {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return false }
+    let q = p.table.values_view_mut()
+    if !q[i].is_plain() || !(q[i].data is .Hash { .. }) { return false }
+    q[i].data = match move std.mem.replace(mut q[i].data, .Int { value: 0 }) {
+        .Hash { map } => {
+            let value: Vec<u8> = if append { map.get_cloned(key) ?? [] } else { [] }
+            value.push_bytes(text)
+            map.insert(key.clone(), move value)
+            .Hash { map: move map }
+        },
+        other => other,
+    }
+    true
+}
+
+/// Set, free to change, and of no interest to anything but the script.
+priv fn Param.is_plain(p: Param) -> bool {
+    p.is_set && !p.attrs.readonly && !p.attrs.restricted && !p.attrs.special && !p.attrs.live && p.tied is .None
+}
+
 /// How a result of arithmetic is written. A `radix` of 0 means it didn't ask for one.
 pub fn number_text(n: math.Number, radix: i32, style: IntStyle) -> Vec<u8> {
     match n {

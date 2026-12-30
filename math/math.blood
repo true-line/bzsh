@@ -77,6 +77,9 @@ pub trait Shell {
     /// The value of the parameter `name` if it is set and holds a number as it is. `.None` sends the
     /// evaluation to `Ask.Read`, so this only saves time.
     fn number(sh: Self, name: [u8]) -> Option<Number> { .None }
+    /// Gives the parameter `name` a new value if that takes nothing but storing it, because it is an
+    /// integer already. False sends the evaluation to `Ask.Assign`, so this too only saves time.
+    fn set_integer(mut sh: Self, name: [u8], n: i64) -> bool { false }
 }
 
 /// What an expression asks of the shell, about the name or message that comes with it. `P` is a

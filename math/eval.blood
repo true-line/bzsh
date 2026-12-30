@@ -486,8 +486,9 @@ priv fn Eval.store<P: std.Storable, S: Shell + std.Storable + ?Discard>(
 ) -> Number fails { Error, E } {
     let .Some(span) = to.name else { fail Error { message: b"bad math expression: lvalue required" } }
     if e.skip > 0 { return n }
-    e.lend(mut sh)
     let name = src[span.from..span.to]
+    if place is .None && n is .Int(i) && name[name.len() - 1] != ']' && sh.set_integer(name, i) { return n }
+    e.lend(mut sh)
     match move place {
         .Some(known) => {
             if ask(mut sh, .Write { place: move known, value: n }, name)? is .Done { return n }
