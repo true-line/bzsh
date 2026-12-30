@@ -12,11 +12,12 @@ at a time, and zsh's own test suite decides when a subsystem is done.
 | `bzsys` | the OS layer | nothing |
 | `pattern` | `pattern.c` | `base` |
 | `math` | `math.c` | `base` |
+| `text` | string helpers from `utils.c`, `hist.c`, `subst.c` and `sort.c`, and brace expansion from `glob.c` | `base` |
 | `syntax` | `lex.c`, `parse.c`, `input.c`, and `text.c` to print a tree again | `base` |
 | `shell` | parameters, expansion, globbing, execution, builtins, jobs | all of the above |
 | `zle` | the line editor and completion | `shell` |
 
-`pattern`, `math` and `syntax` never touch the OS or each other, so they can be ported at the same
+`pattern`, `math`, `text` and `syntax` never touch the OS or each other, so they can be ported at the same
 time and tested without a shell.
 
 ## Shared rules

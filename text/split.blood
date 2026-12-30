@@ -1,0 +1,220 @@
+// Ported from zsh 5.9 `Src/utils.c` (`spacesplit`, `findsep`, `findword`, `wordcount`, `sepjoin`,
+// `sepsplit`). See LICENSE-zsh.
+namespace text
+
+// Splitting by `$IFS` marks an empty word with `NULARG` so that later expansion keeps it. A bare
+// empty string stands for white space at an end, and is dropped unless it is quoted.
+
+priv fn is_sep(code: u32, e: Env) -> bool {
+    if code < 128 { e.classes.is(code.to_u8(), .Sep) } else { !is_stray(code) && e.wide_ifs.contains(code) }
+}
+
+/// Moves past separators that are white space, and says how many there were.
+priv fn skip_space(s: [u8], mut at: u64, e: Env) -> u64 {
+    let n: u64 = 0
+    while at < s.len() {
+        let next = at
+        if base.tok.is_token(s[at]) || !e.classes.is(next_real(s, mut next), .SepSpace) { break }
+        at = next
+        n += 1
+    }
+    n
+}
+
+/// Moves past one separator, if there is one.
+priv fn skip_sep(s: [u8], mut at: u64, e: Env, m: Mode) -> bool {
+    if at >= s.len() { return false }
+    let c = char_at(s, at, m)
+    if !is_sep(c.code, e) { return false }
+    at += c.len
+    true
+}
+
+/// Moves to the next separator.
+priv fn find_sep(s: [u8], mut at: u64, e: Env, m: Mode) {
+    while at < s.len() {
+        let c = char_at(s, at, m)
+        if is_sep(c.code, e) { return }
+        at += c.len
+    }
+}
+
+/// Reads up to the next separator that has no backslash, and drops the backslashes that quote.
+priv fn quoted_word(s: [u8], mut at: u64, e: Env, m: Mode) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while at < s.len() {
+        if s[at] == '\\' && at + 1 < s.len() {
+            let c = char_at(s, at + 1, m)
+            if s[at + 1] == '\\' || is_sep(c.code, e) {
+                out.push_bytes(s[at + 1..at + 1 + c.len])
+                at += 1 + c.len
+                continue
+            }
+        }
+        let c = char_at(s, at, m)
+        if is_sep(c.code, e) { break }
+        out.push_bytes(s[at..at + c.len])
+        at += c.len
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Blanks {
+    /// Mark empty words, as `${=name}` and `$(...)` do.
+    Mark,
+    /// Give empty words as they are.
+    Keep,
+    /// The same, and a backslash quotes a separator, as when the line editor reads `$killring`.
+    KeepQuoted,
+}
+
+/// Splits by `$IFS`.
+pub fn split_words(s: [u8], blanks: Blanks, e: Env, o: base.Options) -> Vec<Vec<u8>> {
+    let m = mode_of(e, o)
+    let mark = blanks is .Mark
+    let out: Vec<Vec<u8>> = []
+    if s.len() == 1 && s[0] == base.tok.NULARG { return out }
+    let i: u64 = 0
+    let spaces = skip_space(s, mut i, e)
+    let first = i
+    if skip_sep(s, mut first, e, m) {
+        out.push(if mark { [base.tok.NULARG] } else { [] })
+    } else if mark && spaces > 0 {
+        out.push([])
+    }
+    let trailing = spaces > 0
+    while i < s.len() {
+        if skip_sep(s, mut i, e, m) {
+            let _ = skip_space(s, mut i, e)
+        } else if blanks is .KeepQuoted && s[i] == '\\' {
+            i += 1
+            let _ = skip_space(s, mut i, e)
+        }
+        let from = i
+        let word = if blanks is .KeepQuoted {
+            quoted_word(s, mut i, e, m)
+        } else {
+            find_sep(s, mut i, e, m)
+            s[from..i].to_vec()
+        }
+        if mark && word.len() == 0 { word.push(base.tok.NULARG) }
+        out.push(move word)
+        trailing = skip_space(s, mut i, e) > 0
+    }
+    if mark && trailing { out.push([]) }
+    out
+}
+
+/// Splits wherever `sep` is: the `(s)` and `(f)` flags. An empty `sep` splits every character.
+pub fn split_on(s: [u8], sep: [u8], e: Env, o: base.Options) -> Vec<Vec<u8>> {
+    let m = mode_of(e, o)
+    let out: Vec<Vec<u8>> = []
+    let i: u64 = if s.len() == 1 && s[0] == base.tok.NULARG { 1 } else { 0 }
+    if sep.len() == 0 {
+        while i < s.len() {
+            let c = char_at(s, i, m)
+            out.push(s[i..i + c.len].to_vec())
+            i += c.len
+        }
+        if out.len() == 0 { out.push([]) }
+        return out
+    }
+    loop {
+        let from = i
+        let found = find(s, mut i, sep, m)
+        out.push(s[from..i].to_vec())
+        if !found { return out }
+        i += sep.len()
+    }
+}
+
+/// Moves to the next `sep`, or to the end.
+priv fn find(s: [u8], mut at: u64, sep: [u8], m: Mode) -> bool {
+    while at < s.len() {
+        if s[at] == sep[0] && starts_with(s[at..], sep) { return true }
+        at += char_at(s, at, m).len
+    }
+    false
+}
+
+/// How many words `split_words` would find: `(w)`, or `(W)` if `empty` ones count too.
+pub fn count_words(s: [u8], empty: bool, e: Env, o: base.Options) -> u64 {
+    let m = mode_of(e, o)
+    let n: u64 = 0
+    let i: u64 = 0
+    if !empty { let _ = skip_space(s, mut i, e) }
+    let first = i
+    if skip_sep(s, mut first, e, m) { n += 1 }
+    while i < s.len() {
+        if skip_sep(s, mut i, e, m) && !empty { let _ = skip_space(s, mut i, e) }
+        find_sep(s, mut i, e, m)
+        if !empty { let _ = skip_space(s, mut i, e) }
+        n += 1
+    }
+    n
+}
+
+/// The same for a given separator.
+pub fn count_on(s: [u8], sep: [u8], empty: bool, e: Env, o: base.Options) -> u64 {
+    let m = mode_of(e, o)
+    let n: u64 = 1
+    let i: u64 = 0
+    while i < s.len() {
+        let from = i
+        if sep.len() == 0 {
+            i += char_at(s, i, m).len
+            if i < s.len() { n += 1 }
+            continue
+        }
+        if !find(s, mut i, sep, m) { break }
+        if i > from || empty { n += 1 }
+        i += sep.len()
+    }
+    n
+}
+
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64 }
+
+/// The next word at or after `at`, for `:w` and for subscripts such as `[(w)2]`. Moves to its end.
+pub fn next_word(s: [u8], mut at: u64, e: Env, o: base.Options) -> Option<Span> {
+    if at >= s.len() { return .None }
+    let m = mode_of(e, o)
+    while skip_sep(s, mut at, e, m) {}
+    let from = at
+    find_sep(s, mut at, e, m)
+    .Some(Span { from, to: at })
+}
+
+/// The same for a given separator.
+pub fn next_word_on(s: [u8], mut at: u64, sep: [u8], e: Env, o: base.Options) -> Option<Span> {
+    if at >= s.len() { return .None }
+    let m = mode_of(e, o)
+    let from = at
+    if sep.len() == 0 {
+        at += char_at(s, at, m).len
+        return .Some(Span { from, to: at })
+    }
+    while find(s, mut at, sep, m) && at == from {
+        at += sep.len()
+        from = at
+    }
+    .Some(Span { from, to: at })
+}
+
+/// The first character of `$IFS`, which joins words and pads strings.
+pub fn first_ifs(e: Env, o: base.Options) -> [u8] {
+    if e.ifs.len() == 0 { return e.ifs[..] }
+    e.ifs[..char_at(e.ifs, 0, mode_of(e, o)).len]
+}
+
+/// The `(j)` flag. Without it, words are joined with `first_ifs`.
+pub fn join(words: [Vec<u8>], sep: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..words.len() {
+        if i > 0 { out.push_bytes(sep) }
+        out.push_bytes(words[i])
+    }
+    out
+}

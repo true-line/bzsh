@@ -5,6 +5,7 @@ Blood Z-Shell: a zsh-compatible shell for macOS, written in [Blood](https://bloo
 Early work. There is no usable shell yet, only the layer it will stand on:
 
 - `base/`: options, token bytes, character classes and the syntax tree, ported from zsh.
+- `text/`: quoting, case, padding, sorting, splitting, path modifiers and brace expansion.
 - `sys/` (`bzsys`): processes, job control, signals, descriptors and terminals. The rest of the shell
   goes through it and never calls the OS for these directly. `bzsys.c` holds the parts that need C
   headers or run between `fork` and `exec`.
