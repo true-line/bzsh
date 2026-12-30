@@ -474,7 +474,7 @@ priv fn run_coproc(mut sh: Shell, p: base.ast.Pipeline) needs { bzsys.Posix, bzs
             return
         }
         let began = bzsys.clock_us()
-        let side = sh.fork_into(if monitor { .New } else { .Same }, false) catch { std.os.Errno { code } => {
+        let side = sh.fork_into(if monitor { .New } else { .Same }, .None, false) catch { std.os.Errno { code } => {
             for fd in [from.r, from.w, to.r, to.w] { close_quietly(fd) }
             sh.drop_job(n, outer)
             sh.fork_failed(code)
