@@ -5,7 +5,7 @@ namespace shell
 priv enum Builtin {
     True, False, Echo, Print, Pushln, Printf, Exit, Return, Break, Continue, Exec, Eval, Dot, Let, Test,
     Set, Shift, Typeset, Setopt, Unsetopt, Emulate, Unset, Cd, Pushd, Popd, Dirs, Pwd, Read, Umask,
-    Fc, Again, Alias, Unalias, Unfunction, Functions, Whence, Trap,
+    Fc, Again, Alias, Unalias, Unfunction, Functions, Whence, Trap, Echotc, Echoti,
 }
 
 /// How a builtin takes its options.
@@ -29,7 +29,7 @@ priv struct Style {
     most: u64 = 1000000000,
 }
 
-priv const TABLE: [(str, Builtin, Style); 54] = [
+priv const TABLE: [(str, Builtin, Style); 56] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -67,6 +67,8 @@ priv const TABLE: [(str, Builtin, Style); 54] = [
     ("pushd", .Pushd, Style { letters: "qsPL", skip_invalid: true, skip_dash: true, dashes_end: true, most: 2 }),
     ("popd", .Popd, Style { letters: "q", skip_invalid: true, skip_dash: true, dashes_end: true, most: 1 }),
     ("dirs", .Dirs, Style { letters: "clpv" }),
+    ("echotc", .Echotc, Style { least: 1 }),
+    ("echoti", .Echoti, Style { least: 1 }),
     ("pwd", .Pwd, Style { letters: "rLP", most: 0 }),
     ("read", .Read, Style { letters: "cd:ek:%lnpqrst:%zu:AE" }),
     ("umask", .Umask, Style { letters: "S", most: 1 }),
@@ -228,6 +230,7 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
             here.push('\n')
             say(mut sh, name, 1, base.tok.unmetafy(here))
         },
+        .Echotc | .Echoti => { run_echo_cap(mut sh, name, args, b == .Echotc) },
         .Read => { run_read(mut sh, name, flags, move args) },
         .Umask => { run_umask(mut sh, name, flags, args) },
         .Fc | .Again => { run_fc(mut sh, name, flags, move args, b == .Again) },
@@ -238,7 +241,7 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Unset => { run_unset(mut sh, name, flags, args) },
         .Exec => {
             if args.len() == 0 { sh.status = 0; return true }
-            run_program(mut sh, [], args, true, How {})
+            run_program(mut sh, [], args, true, How {}, 2)
         },
     }
     false
@@ -282,8 +285,15 @@ priv fn run_leave(mut sh: Shell, b: Builtin, name: [u8], args: Vec<Vec<u8>>) nee
 /// Writes real bytes for a builtin, and sets `$?`.
 priv fn say(mut sh: Shell, name: [u8], fd: i32, text: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.status = try { bzsys.write_all(fd, text)?; 0 } catch { std.os.Errno { code } => {
-        sh.warn_from(name, joined("write error: ", error_text(code)))
-        1
+        let m = joined("write error: ", error_text(code))
+        // `print >&-` says nothing, and with it closed before that is no failure.
+        if fd == 1 && code == std.os.EBADF {
+            if !sh.own_output { sh.warn(m) }
+            0
+        } else {
+            sh.warn_from(name, m)
+            1
+        }
     } }
 }
 
@@ -337,9 +347,12 @@ priv fn run_print(mut sh: Shell, name: [u8], b: format.Builtin, move flags: form
             return
         },
         .Coproc => {
-            sh.warn_from(name, "-p: no coprocess")
-            sh.status = 1
-            return
+            let .Some(c) = sh.coproc else {
+                sh.warn_from(name, "-p: no coprocess")
+                sh.status = 1
+                return
+            }
+            c.w
         },
         .Buffer => { sh.unported("print -z"); return },
         .History | .HistoryLine => {

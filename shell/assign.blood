@@ -9,17 +9,49 @@ priv enum New { Text { text: Vec<u8> }, Items { items: Vec<Vec<u8>> } }
 fn Shell.store(mut sh: Shell, target: [u8], move new: New, append: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let open: u64 = 0
     while open < target.len() && !is_open(target[open]) { open += 1 }
-    let name = target[..open].to_vec()
+    let name = target[..open]
     let has_index = open < target.len()
     try {
-        if name == b"argv" || name == b"@" || name == b"*" || (is_digit(at_or_0(name, 0)) && name != b"0") {
+        if !has_index && !append && keeps_type(sh, name, new) {
+            match move new {
+                .Text { text } => { sh.params.set_scalar(name, move text)? },
+                .Items { items } => { sh.params.set_array(name, move items)? },
+            }
+        } else if name == b"argv" || name == b"@" || name == b"*" || (is_digit(at_or_0(name, 0)) && name != b"0") {
             store_args(mut sh, target, name, has_index, move new, append)?
         } else if sh.params.find(name) is .None && sh.computed(name) is .Some(_) {
             fail refuse("read-only variable: ", name, "")
         } else if has_index { store_part(mut sh, target, name, move new, append)? } else { store_whole(mut sh, name, move new, append)? }
     } catch { Refused { message } => { if message.len() > 0 { sh.fail_with(message) } } }
     if name == b"HISTSIZE" || name == b"SAVEHIST" { take_history_sizes(mut sh) }
+    share_name(mut sh, name)
     if name.len() > 3 && (name[..3] == b"LC_" || name == b"LANG") { sh.find_locale() }
+}
+
+/// Some parameters have several names.
+priv fn share_name(mut sh: Shell, name: [u8]) {
+    let c = at_or_0(name, 0)
+    if c != 'P' && c != 'p' && c != 'H' && c != 'h' { return }
+    for group in [["PS1", "PROMPT", "prompt"], ["PS2", "PROMPT2", ""], ["PS3", "PROMPT3", ""], ["PS4", "PROMPT4", ""], ["HISTCHARS", "histchars", ""]] {
+        let here = false
+        for n in group { if name == std.bytes.of_str(n) { here = true } }
+        if !here { continue }
+        let value = match sh.params.get(name) { .Some(p) => p.text(), .None => return }
+        for n in group {
+            if n.len() == 0 || name == std.bytes.of_str(n) { continue }
+            let _ = try { sh.params.set_scalar(n, value.clone())?; true } catch { Refused { .. } => false }
+        }
+    }
+}
+
+/// Whether this puts a string into a string or a list into an array, which needs no more thought.
+priv fn keeps_type(sh: Shell, name: [u8], new: New) -> bool {
+    if name.len() == 0 || is_digit(name[0]) || name == b"argv" { return false }
+    let .Some(p) = sh.params.get(name) else { return false }
+    match new {
+        .Text { .. } => p.data is .Scalar { .. },
+        .Items { .. } => p.data is .Array { .. },
+    }
 }
 
 /// The message is out already.
@@ -49,7 +81,7 @@ priv fn store_whole(mut sh: Shell, name: [u8], move new: New, append: bool) need
                     sum.push(')')
                     n = sh.arith(sum) ?? n
                 }
-                sh.params.set_number(name, n, 0, .{}, sh.math.base, false)?
+                let _ = sh.params.set_number(name, n, 0, .{}, sh.math.base, false)?
             } else if append && list {
                 let items = sh.params.take_items(name)?
                 if sh.options.is_on(.KshArrays) && items.len() > 0 { items[0].push_bytes(text) } else { items.push(move text) }
