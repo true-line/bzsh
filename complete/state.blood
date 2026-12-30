@@ -34,6 +34,8 @@ pub struct Word {
     pub before: Vec<Brace> = []
     /// `brend`, the last one first.
     pub after: Vec<Brace> = []
+    /// The word is inside a brace that isn't closed, or has one.
+    pub in_braces: bool = false
     /// What the line has up to the last brace before the cursor, and from the first one after it.
     pub pre: Option<Vec<u8>> = .None
     pub post: Option<Vec<u8>> = .None
@@ -435,8 +437,11 @@ pub enum Ask {
     AddSuffix { chars: Vec<u8>, len: Option<u64> },
     /// `Line`: this one after `iremovesuffix(c, 1)`.
     RemoveSuffix { before: u8, line: Line },
-    /// `Lexed`: the words of this text, split as on a command line. For `compset -q`.
-    Split { text: Vec<u8>, cursor: u64 },
+    /// `Yes` if there is a command with this name and no other that begins with it, `No` if there are
+    /// others, and `None` if it isn't one.
+    IsOnlyCommand { name: Vec<u8> },
+    /// The same for a parameter that is set.
+    IsOnlyParameter { name: Vec<u8> },
 }
 
 pub enum Answer {
@@ -446,17 +451,6 @@ pub enum Answer {
     Text(Vec<u8>),
     Words(Vec<Vec<u8>>),
     Line(Line),
-    Lexed(Lexed),
-}
-
-/// Text as the lexer splits it. There is an `x` at the cursor that isn't part of the text.
-pub struct Lexed {
-    /// With tokens and quotes.
-    pub words: Vec<Vec<u8>>
-    /// The one with the cursor, and where it is in the text. `wb` and `we`
-    pub current: u64
-    pub from: u64
-    pub to: u64
 }
 
 /// How `compadd` or `compset` went. The shell prints each message after the name of the builtin.

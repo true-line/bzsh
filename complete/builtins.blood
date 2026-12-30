@@ -43,7 +43,9 @@ priv fn argument_of(c: u8) -> Option<[u8]> {
 priv fn set_first(mut to: Option<Vec<u8>>, s: [u8]) { if to is .None { to = .Some(s.to_vec()) } }
 
 /// Runs `compadd`. The arguments are metafied and come without the name.
-pub fn Completion.add(mut c: Completion, argv: [Vec<u8>], e: Env, ask: Ask -> Answer) -> Ran {
+pub fn Completion.add(mut c: Completion, argv: [Vec<u8>], given: Env, ask: Ask -> Answer) -> Ran {
+    let e = given
+    e.commas = c.in_braces
     let d = Add {}
     let specs: Vec<u8> = []
     // `-o` keeps its first argument, even a wrong one, and reads that each time. A wrong one means
@@ -180,7 +182,9 @@ priv fn matchers_for(mut c: Completion, specs: [u8], e: Env) -> Vec<u64> fails {
 pub enum Test { Range, Between, PrefixLength, Prefix, SuffixLength, Suffix }
 
 /// Runs `compset`.
-pub fn Completion.change(mut c: Completion, argv: [Vec<u8>], e: Env, ask: Ask -> Answer) -> Ran {
+pub fn Completion.change(mut c: Completion, argv: [Vec<u8>], given: Env, ask: Ask -> Answer) -> Ran {
+    let e = given
+    e.commas = c.in_braces
     if argv.len() == 0 { return refused(b"not enough arguments") }
     if byte_at(argv[0], 0) != '-' { return refused(b"missing option") }
     let o = byte_at(argv[0], 1)
@@ -191,7 +195,7 @@ pub fn Completion.change(mut c: Completion, argv: [Vec<u8>], e: Env, ask: Ask ->
         'P' => .Prefix,
         's' => .SuffixLength,
         'S' => .Suffix,
-        'q' => { return Ran { status: if split_word(mut c, e, ask) { 0 } else { 1 } } },
+        'q' => { return Ran { status: if split_word(mut c, e) { 0 } else { 1 } } },
         _ => { return if o == 0 { refused(b"bad option -") } else { about_option(b"bad option -", o) } },
     }
     let args: Vec<Vec<u8>> = []

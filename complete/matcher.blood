@@ -12,6 +12,9 @@ pub struct Env {
     pub pattern: view pattern.Env
     pub options: view base.Options
     pub rules: view pattern.Rules
+    /// Set here, not by the caller: the word is in a brace that isn't closed, so commas are quoted.
+    /// `makecommaspecial`
+    pub commas: bool = false
 }
 
 /// One element of a specification, for one character. `struct cpattern` in C.
