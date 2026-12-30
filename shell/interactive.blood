@@ -180,6 +180,7 @@ priv fn send(d: Desk, text: [u8]) needs { bzsys.Posix } {
 
 /// Lets the user type a line. `before` is what has been read of the command.
 fn Shell.edit_line(mut sh: Shell, before: [u8]) -> Entry needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.modules.is_loaded(b"zsh/zle") { let _ = require(mut sh, b"zsh/zle", .None, true) }
     let first = before.len() == 0
     if !sh.options.is_on(.Zle) { return unedited_line(mut sh, first) }
     let .Some(e) = std.mem.replace(mut sh.editor, .None) else { return .End }

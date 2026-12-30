@@ -3,7 +3,7 @@
 namespace shell
 
 /// The modules there are, with their features in zsh's order. `zsh/main` has none that can change.
-priv const MODULES: [(str, str); 28] = [
+priv const MODULES: [(str, str); 30] = [
     ("zsh/main", ""),
     ("zsh/attr", "b:zdelattr b:zgetattr b:zlistattr b:zsetattr"),
     // For a kind of capabilities that macOS never had. There zsh has them only in name, too.
@@ -29,6 +29,8 @@ priv const MODULES: [(str, str); 28] = [
     ("zsh/termcap", "b:echotc p:termcap"),
     ("zsh/terminfo", "b:echoti p:terminfo"),
     ("zsh/watch", "b:log p:WATCH p:watch"),
+    ("zsh/zle", "b:bindkey b:zle"),
+    ("zsh/zleparameter", "p:keymaps p:widgets"),
     ("zsh/zprof", "b:zprof"),
     ("zsh/zpty", "b:zpty"),
     ("zsh/zselect", "b:zselect"),
@@ -36,7 +38,7 @@ priv const MODULES: [(str, str); 28] = [
 ]
 
 /// Modules whose features load them on first use.
-priv const LOADS_ITSELF: [str; 11] = ["zsh/complete", "zsh/computil", "zsh/param/private", "zsh/parameter", "zsh/rlimits", "zsh/sched", "zsh/termcap", "zsh/terminfo", "zsh/watch", "zsh/zleparameter", "zsh/zutil"]
+priv const LOADS_ITSELF: [str; 12] = ["zsh/complete", "zsh/computil", "zsh/param/private", "zsh/parameter", "zsh/rlimits", "zsh/sched", "zsh/termcap", "zsh/terminfo", "zsh/watch", "zsh/zle", "zsh/zleparameter", "zsh/zutil"]
 
 priv const PARAMETER_FEATURES: str = "p:aliases p:builtins p:commands p:dirstack p:dis_aliases p:dis_builtins p:dis_functions p:dis_functions_source p:dis_galiases p:dis_patchars p:dis_reswords p:dis_saliases p:funcfiletrace p:funcsourcetrace p:funcstack p:functions p:functions_source p:functrace p:galiases p:history p:historywords p:jobdirs p:jobstates p:jobtexts p:modules p:nameddirs p:options p:parameters p:patchars p:reswords p:saliases p:userdirs p:usergroups"
 
