@@ -4,31 +4,35 @@ namespace bzsys
 // ---- time ----
 
 /// The time zone for everything that shows a local time; `.None` for the system's.
-pub fn set_zone(zone: Option<Vec<u8>>) needs { Files } fails { std.os.Errno } {
+pub fn set_zone(zone: Option<Vec<u8>>) needs { Files, Posix } fails { std.os.Errno } {
+    // The C library takes the zone from the environment.
     match zone {
-        .Some(z) => { let _ = Files.set_zone(c_bytes(z)?, 1)? },
-        .None => { let _ = Files.set_zone(b"\0", 0)? },
+        .Some(z) => { let _ = Files.setenv(b"TZ\0", c_bytes(z)?, 1)? },
+        .None => { let _ = Files.unsetenv(b"TZ\0")? },
     }
+    Posix.tzset()
 }
 
 /// The language of month names and such. Fails if the system doesn't have it.
-pub fn set_time_locale(name: [u8]) needs { Files } fails { std.os.Errno } {
-    let _ = Files.set_time_locale(c_bytes(name)?)?
+pub fn set_time_locale(name: [u8]) needs { Files, Posix } fails { std.os.Errno } {
+    let text = c_bytes(name)?
+    Posix.need_locale()
+    // `LC_TIME`
+    if Files.setlocale(if std.os.linux() { 2 } else { 5 }, text) == 0 { fail std.os.Errno { code: std.os.EINVAL } }
 }
 
+/// `std.os` lacks this one.
+priv const EOVERFLOW: i32 = if std.os.linux() { 75 } else { 84 }
+
 /// The same fields as `local_now`, for any time.
-pub fn time_fields(seconds: i64, gmt: bool) -> Vec<i64> needs { Files } fails { std.os.Errno } {
-    let out: Vec<i64> = Vec.filled(9, 0)
-    let _ = Files.time_fields(seconds, if gmt { 1 } else { 0 }, mut out)?
-    out
+pub fn time_fields(seconds: i64, gmt: bool) -> Vec<i64> needs { Posix } fails { std.os.Errno } {
+    let .Some(raw) = raw_time(seconds, gmt) else { fail std.os.Errno { code: EOVERFLOW } }
+    time_numbers(raw, seconds, 0)[..].to_vec()
 }
 
 /// `strftime`. Empty if the result has more than `most` bytes.
-pub fn time_text_in(seconds: i64, gmt: bool, format: [u8], most: u64) -> Vec<u8> needs { Files } {
-    let buf: Vec<u8> = Vec.filled(most + 1, 0)
-    let n = Files.time_text_in(seconds, if gmt { 1 } else { 0 }, until_nul(format), mut buf)
-    buf.truncate(n.to_u64())
-    buf
+pub fn time_text_in(seconds: i64, gmt: bool, format: [u8], most: u64) -> Vec<u8> needs { Posix } {
+    formatted(seconds, gmt, until_nul(format), most)
 }
 
 /// `strptime`: the time, and how many bytes of `text` it used. Fails if the format doesn't match.
@@ -128,11 +132,12 @@ pub fn users() -> Vec<Vec<u8>> needs { Files } {
     all
 }
 
-/// Who logged in, which `su` and `sudo` don't change, or nothing.
+/// Who logged in, which `su` and `sudo` don't change, or nothing. Unlike asking for the user's name,
+/// this doesn't wait for a server on macOS, which takes over a millisecond.
 pub fn login_name() -> Vec<u8> needs { Files } {
     let buf: Vec<u8> = Vec.filled(256, 0)
-    let n = Files.login_name(mut buf)
-    buf.truncate(n.to_u64())
+    if Files.getlogin_r(mut buf) != 0 { return [] }
+    buf.truncate(std.bytes.find_byte(buf, 0, buf.len(), 0))
     buf
 }
 
@@ -176,21 +181,51 @@ pub fn become_user(name: [u8]) -> (UserStep, i32) needs { Files } fails { std.os
 
 /// Starts `next_random` from a seed, or from one nobody can guess.
 pub fn seed_random(seed: Option<i64>) needs { Files } {
-    match seed { .Some(n) => { Files.seed_random(n, 0) }, .None => { Files.seed_random(0, 1) } }
+    let n = seed ?? {
+        let r = chance(4)
+        r[0].to_i64() | r[1].to_i64() << 8 | r[2].to_i64() << 16 | r[3].to_i64() << 24
+    }
+    Files.srand((n & 0xffffffff).to_u32())
+}
+
+/// `n` bytes that nobody can guess, or some from the clock if the system has none.
+priv fn chance(n: u64) -> Vec<u8> needs { Files } {
+    let out: Vec<u8> = Vec.filled(n, 0)
+    try { let _ = Files.getentropy(mut out)? } catch { std.os.Errno { .. } => {
+        let now = try { let (s, ns) = time_now()?; s + ns } catch { std.os.Errno { .. } => 0 }
+        for i in 0..n { out[i] = ((now >> (8 * (i % 4)).to_i64()) & 0xff).to_u8() }
+    } }
+    out
 }
 
 /// The C library's own sequence, 0 to 32767, so that scripts get what zsh gives them for a seed.
 pub fn next_random() -> i64 needs { Files } { (Files.rand() & 0x7fff).to_i64() }
 
-/// What `$CPUTYPE`, `$MACHTYPE`, `$OSTYPE` and `$VENDOR` say, in the order `modules.c` numbers them.
-@derive(Copy, Eq, Show, std.arena.Ordinal)
+/// What `$CPUTYPE`, `$MACHTYPE`, `$OSTYPE` and `$VENDOR` say.
+@derive(Copy, Eq, Show)
 pub enum Fact { Cpu, Machine, System, Vendor }
 
 pub fn fact(which: Fact) -> Vec<u8> needs { Files } {
-    let out: Vec<u8> = Vec.filled(256, 0)
-    let n = Files.fact(std.arena.Ordinal.index(which).to_i32(), mut out) catch { std.os.Errno { .. } => return b"unknown".to_vec() }
-    out.truncate(n.to_u64())
-    out
+    // `struct utsname`: five texts of the same size. The third is the release, the fifth the machine.
+    let size: u64 = if std.os.linux() { 65 } else { 256 }
+    let all: Vec<u8> = Vec.filled(6 * size, 0)
+    try { let _ = Files.uname(mut all)? } catch { std.os.Errno { .. } => return b"unknown".to_vec() }
+    match which {
+        .Cpu | .Machine => until_byte(all[4 * size..5 * size], 0).to_vec(),
+        .Vendor => std.bytes.of_str(if std.os.linux() { "pc" } else { "apple" }),
+        .System => {
+            if std.os.linux() { return b"linux-gnu".to_vec() }
+            // Apple's zsh was built on the first release of each system, and says so.
+            let out = b"darwin".to_vec()
+            for c in until_byte(until_byte(all[2 * size..3 * size], 0), '.') { out.push(c) }
+            out.push('.')
+            out.push('0')
+            out
+        },
+    }
+}
+
+priv fn until_byte(text: [u8], b: u8) -> [u8] from { text } { text[..std.bytes.find_byte(text, 0, text.len(), b)] 
 }
 
 // ---- descriptors ----
@@ -260,12 +295,16 @@ pub fn write_some(fd: i32, bytes: [u8]) -> u64 needs { Posix } fails { std.os.Er
 // ---- resource limits ----
 
 /// The limits this system has are numbered from 0 up to this.
-pub fn limit_count() -> i32 needs { Files } { Files.limit_count() }
+pub fn limit_count() -> i32 { if std.os.linux() { 16 } else { 9 } }
 
-/// Which limit a number stands for, as a place in the list in `modules.c`.
-pub fn limit_kind(which: i32) -> Option<u64> needs { Files } {
-    let k = Files.limit_kind(which)
-    if k < 0 { .None } else { .Some(k.to_u64()) }
+priv const LIMIT_KINDS: [u64; 16] = if std.os.linux() { [0, 1, 2, 3, 4, 7, 8, 5, 9, 6, 10, 11, 12, 13, 14, 15] } else { [0, 1, 2, 3, 4, 6, 9, 8, 5, 0, 0, 0, 0, 0, 0, 0] }
+
+/// Which limit a number stands for, as a place in this list: processor time, file size, data, stack,
+/// core files, open files, address space, resident size, processes, locked memory, file locks, waiting
+/// signals, message queues, niceness, real-time priority and real-time processor time. macOS has one
+/// number for resident size and address space, and nothing after locked memory.
+pub fn limit_kind(which: i32) -> Option<u64> {
+    if which < 0 || which >= limit_count() { .None } else { .Some(LIMIT_KINDS[which.to_u64()]) }
 }
 
 /// The largest number stands for no limit.
@@ -301,7 +340,9 @@ pub struct Login { pub at: i64, pub name: Vec<u8>, pub line: Vec<u8>, pub host: 
 pub fn Login.order(a: Login, b: Login) -> std.Ordering { if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { std.bytes.cmp(a.line, b.line) } }
 
 /// When the system's list of users last changed. Fails if it has none.
-pub fn logins_changed() -> i64 needs { Files } fails { std.os.Errno } { Files.logins_changed()? }
+pub fn logins_changed() -> i64 needs { Files } fails { std.os.Errno } {
+    status_of(raw_status(if std.os.linux() { b"/var/run/utmp"[..] } else { b"/var/run/utmpx"[..] }, true)?).mtime
+}
 
 /// Everyone who is logged in, by time and then by line.
 pub fn logins() -> Vec<Login> needs { Files } {
@@ -411,7 +452,6 @@ pub fn rand48(mut seed: [i64]) -> f64 needs { Files } {
 
 /// A seed for `rand48` that nobody can guess.
 pub fn fresh_seed() -> Vec<i64> needs { Files } {
-    let out: Vec<i64> = [0, 0, 0]
-    Files.fresh_seed(mut out)
-    out
+    let r = chance(6)
+    [r[0].to_i64() | r[1].to_i64() << 8, r[2].to_i64() | r[3].to_i64() << 8, r[4].to_i64() | r[5].to_i64() << 8]
 }

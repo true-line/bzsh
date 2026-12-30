@@ -24,3 +24,41 @@ test "users, the mask and times" {
         assert now() - clock() <= 1 && now() > 1700000000
     }
 }
+
+test "a time in parts and as text" {
+    provide { Posix, Files } {
+        // Tuesday 29 February 2000, 13:05:09.
+        assert time_fields(951829509, true)? == [951829509, 0, 2000, 1, 29, 13, 5, 9, 2]
+        assert time_fields(-1, true)? == [-1, 0, 1969, 11, 31, 23, 59, 59, 3]
+        assert time_text_in(951829509, true, b"%Y-%m-%d %H:%M:%S %j", 64) == b"2000-02-29 13:05:09 060"
+        assert time_text_in(951829509, true, b"%Y-%m-%d", 9).len() == 0
+        assert time_text_in(951829509, true, b"%Y-%m-%d", 10).len() == 10
+        // A year that `struct tm` has no room for.
+        assert (try { let _ = time_fields(9223372036854775807, true)?; 0 } catch { std.os.Errno { code } => code }) == EOVERFLOW
+        let now: Vec<i64> = Vec.filled(9, 0)
+        assert local_now(mut now) && now[2] > 2020 && now[1] < 1000000000
+        assert time_fields(now[0], false)?[2..] == now[2..]
+    }
+}
+
+test "limits and what the system calls itself" {
+    provide { Posix, Files } {
+        let seen: Vec<bool> = Vec.filled(16, false)
+        for i in 0..limit_count() {
+            let _ = limit_of(i)?
+            let k = limit_kind(i) ?? 99
+            assert k < 16 && !seen[k]
+            seen[k] = true
+        }
+        assert limit_kind(-1) is .None && limit_kind(limit_count()) is .None
+        assert fact(.Cpu).len() > 0 && fact(.Cpu) == fact(.Machine)
+        let system = fact(.System)
+        assert std.bytes.starts_with(system, if std.os.linux() { b"linux-gnu"[..] } else { b"darwin2"[..] })
+        assert host_name().len() > 0
+        seed_random(.Some(7))
+        let first = next_random()
+        seed_random(.Some(7))
+        assert next_random() == first
+        assert fresh_seed() != fresh_seed()
+    }
+}
