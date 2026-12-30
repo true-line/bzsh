@@ -238,15 +238,37 @@ priv fn unedited_line(mut sh: Shell, first: bool) -> Entry needs { bzsys.Posix, 
     sh.note_hangup()
     if sh.hung_up { return .End }
     let _ = bzsys.take_signals()
+    watch_signals(sh, .Catch)
+    let entry = read_unedited(mut sh, 0)
+    watch_signals(sh, .Default)
+    entry
+}
+
+/// A line as the terminal gives it. News about jobs and traps don't wait for its end.
+priv fn read_unedited(mut sh: Shell, fd: i32) -> Entry needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let line: Vec<u8> = []
     let one: Vec<u8> = [0]
+    let found: Vec<i32> = [0, 0]
     let broken = false
+    let signals = try { bzsys.signal_fd()? } catch { std.os.Errno { .. } => -1 }
+    // What ended before anyone listened.
+    while sh.reap_child(false) {}
     loop {
-        let n = try { bzsys.read(0, mut one)? } catch { std.os.Errno { code } => {
+        sh.note_hangup()
+        if sh.hung_up { return .End }
+        let n = try {
+            let _ = bzsys.wait_any([fd, signals], mut found, -1)?
+            if found[1] != 0 { fail std.os.Errno { code: std.os.EINTR } }
+            bzsys.read(fd, mut one)?
+        } catch { std.os.Errno { code } => {
             if code != std.os.EINTR { return .End }
-            sh.note_hangup()
-            if sh.hung_up { return .End }
-            if bzsys.take_signals().has(.Int) { sh.status = 130; broken = true }
+            let set = bzsys.take_signals()
+            if set.has(.Hup) { hang_up(mut sh) }
+            if set.has(.Chld) { while sh.reap_child(false) {} }
+            let trapped = sh.trapped((bzsys.signal_number("INT") ?? 2).to_u64())
+            sh.poll_traps()
+            if sh.exiting { return .End }
+            if set.has(.Int) && !trapped { sh.status = 130; broken = true }
             continue
         } }
         if n == 0 { return if line.len() == 0 { .End } else { .Line(move line) } }
