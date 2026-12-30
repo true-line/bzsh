@@ -65,7 +65,7 @@ priv fn forget_quietly(mut sh: Shell, name: [u8]) { let _ = try { sh.params.unse
 
 /// Gives a parameter named by an argument its value. (C: `setsparam`, `setaparam`)
 priv fn set_named(mut sh: Shell, name: [u8], move new: New) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    if !is_target(name) { sh.fail_with(joined("not an identifier: ", name)); return }
+    if !is_target(sh, name) { sh.fail_with(joined("not an identifier: ", name)); return }
     sh.store(name, move new, false)
 }
 
