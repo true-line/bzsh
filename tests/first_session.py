@@ -50,22 +50,26 @@ class Session:
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
 
     def until(self, want, start, limit=20.0):
-        """Reads until `want` shows after `start`; false when the time is up."""
+        """Reads until the texts in `want` show in that order after `start`; false when the time is up."""
         end = time.time() + limit
-        while want not in plain(self.all[start:]):
+        shown = re.compile(b".*?".join(map(re.escape, want)), re.S)
+        while not shown.search(plain(self.all[start:])):
             if time.time() > end:
                 return False
             if select.select([self.fd], [], [], 0.1)[0]:
                 try:
                     self.all += os.read(self.fd, 65536)
                 except OSError:
-                    return want in plain(self.all[start:])
+                    return bool(shown.search(plain(self.all[start:])))
         return True
 
     def type(self, keys):
-        # Keys after Enter are for what starts then, so give it time.
-        for part in re.split(rb"(?<=\r)", keys):
+        # Keys after Enter are for what starts then, so give it time. Those after Ctrl-C are for the next prompt.
+        for part in re.split(rb"(?<=[\r\x03])", keys):
+            start = len(self.all)
             os.write(self.fd, part)
+            if part.endswith(b"\x03"):
+                self.until([READY], start)
             time.sleep(0.4)
 
 
@@ -78,13 +82,13 @@ def main():
         with open(home + "/only-file", "w") as f:
             f.write("inside the file\n")
         s = Session(os.path.abspath(sys.argv[1]), home)
-        if not s.until(READY, 0, 60):
+        if not s.until([READY], 0, 60):
             failures.append("no prompt")
         else:
             for name, keys, want in STEPS:
                 start = len(s.all)
                 s.type(keys)
-                ok = s.until(want, start) and s.until(READY, start)
+                ok = s.until([want, READY], start)
                 print("ok  " if ok else "FAIL", name)
                 if not ok:
                     failures.append(name)
@@ -93,7 +97,7 @@ def main():
             os.write(s.fd, b"exit 3\r")
             end, status = time.time() + 10, None
             while status is None and time.time() < end:
-                s.until(b"\0", len(s.all), 0.1)
+                s.until([b"\0"], len(s.all), 0.1)
                 pid, code = os.waitpid(s.pid, os.WNOHANG)
                 status = os.waitstatus_to_exitcode(code) if pid else None
             if status != 3:
