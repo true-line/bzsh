@@ -163,6 +163,24 @@ test "caught signals are recorded, wake the descriptor and reset in children" {
     }
 }
 
+test "a signal right after a fork reaches the child, though the parent ignores it" {
+    provide { Posix } {
+        on_signal(.Term, .Ignore)?
+        for _ in 0u64..300 {
+            match fork(.Same, .None)? {
+                .Child => { let none: [i32; 0] = []; let found: [i32; 0] = []; let _ = try { wait_any(none, mut found, 3000)? } catch { std.os.Errno { .. } => 0 }; exit_now(0) },
+                .Parent { pid } => {
+                    kill(pid, .Term)?
+                    assert wait(pid)?.change is .Killed { .. }
+                },
+            }
+        }
+        // Still ignored here.
+        kill(pid(), .Term)?
+        on_signal(.Term, .Default)?
+    }
+}
+
 test "a forked child keeps running Blood code, nested" {
     provide { Posix } {
         for round in 0u64..50 {
