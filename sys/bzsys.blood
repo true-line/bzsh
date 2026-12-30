@@ -484,6 +484,16 @@ pub fn TtyMode.make_usable(mut m: TtyMode) needs { Posix } fails { std.os.Errno 
     let _ = Posix.tty_make_usable(mut m.raw)?
 }
 
+/// Opens the terminal for reading and writing: that of standard input or output, or else the one that
+/// controls the process. The descriptor closes on exec and is numbered 10 or higher.
+pub fn open_terminal() -> i32 needs { Posix } fails { std.os.Errno } { Posix.tty_open()? }
+
+/// Input comes byte by byte, not line by line.
+pub fn by_key_mode(tty: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.tty_keys(tty, 1, 0)? }
+
+/// What is typed doesn't show.
+pub fn quiet_mode(tty: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.tty_keys(tty, 0, 1)? }
+
 /// Line-editor mode: no echo, input byte by byte, Ctrl-C and Ctrl-Z as ordinary bytes.
 pub fn raw_mode(tty: i32) needs { Posix } fails { std.os.Errno } {
     let _ = Posix.tty_raw(tty)?

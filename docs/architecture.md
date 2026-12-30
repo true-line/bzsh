@@ -32,6 +32,8 @@ and runs shell code in qualifiers through a closure from its caller. `zle` works
 asks its caller for keys, widgets that are functions, history and completion through one closure
 (`Ask` and `Answer`), so it can be tested without a terminal. `complete` asks its caller the same way.
 `shell/interactive.blood` answers `zle` and draws with `screen`; it has the loop of an interactive shell.
+`shell/complete.blood` is that caller: the line editor gives it a line and a key (`Shell.complete_line`)
+and gets the new line back. `tests/compare_tab.py` compares it with zsh.
 
 ## Shared rules
 
