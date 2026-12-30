@@ -19,7 +19,22 @@ priv fn read_char(fd: i32, utf8: bool) -> Vec<u8> needs { bzsys.Posix, bzsys.Fil
 }
 
 /// Words come off the input one after the other.
-priv struct Reader { fd: i32, utf8: bool, delim: Vec<u8>, raw: bool, done: bool, at_end: bool, escaped: bool, first: bool }
+priv struct Reader {
+    fd: i32,
+    /// What is left of the text to read instead, for `-z`.
+    typed: Option<Vec<u8>>,
+    at: u64,
+    utf8: bool, delim: Vec<u8>, raw: bool, done: bool, at_end: bool, escaped: bool, first: bool,
+}
+
+priv fn Reader.next(mut r: Reader) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(text) = r.typed else { return read_char(r.fd, r.utf8) }
+    if r.at >= text.len() { return [] }
+    let n = char_len(text, r.at, r.utf8)
+    let c = base.tok.unmetafy(text[r.at..r.at + n])
+    r.at += n
+    c
+}
 
 /// Whether a separator is at the start of `c`, a character in real bytes.
 priv fn is_sep(c: [u8], space: bool, env: pattern.Env) -> bool { sep_len(base.tok.metafy(c), 0, env, space) > 0 }
@@ -29,11 +44,12 @@ priv fn Reader.word(mut r: Reader, last: bool, env: pattern.Env) -> Vec<u8> need
     let out: Vec<u8> = []
     r.escaped = false
     while !r.done {
-        let c = read_char(r.fd, r.utf8)
+        let c = r.next()
         if c.len() == 0 { r.done = true; r.at_end = true; break }
         let ends = c == r.delim
         if r.escaped && ends { r.escaped = false; continue }
-        if ends { r.done = true; break }
+        // The last word takes in all that is left of the line editor's text.
+        if ends && !(last && r.typed is .Some(_)) { r.done = true; break }
         if !r.escaped && is_sep(c, false, env) && (!last || out.len() == 0) {
             let space = is_sep(c, true, env)
             if last {
@@ -56,7 +72,7 @@ priv fn Reader.word(mut r: Reader, last: bool, env: pattern.Env) -> Vec<u8> need
 
 priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.status = 1
-    for c in b"lcz" { if flags.has(c) { sh.unported("read -l, -c and -z"); return } }
+    for c in b"lc" { if flags.has(c) { sh.unported("read -l and -c"); return } }
     let from_coproc = flags.has('p') || flags.value('u') == .Some(b"p".to_vec())
     let count: i64 = 1
     if flags.value('k') is .Some(v) {
@@ -112,7 +128,8 @@ priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<
     if flags.value('d') is .Some(v) {
         delim = if v.len() == 0 { [0u8] } else { base.tok.unmetafy(v[..char_len(v, 0, utf8)]) }
     }
-    let r = Reader { fd, utf8, delim: move delim, raw: flags.has('r'), done: false, at_end: false, escaped: false, first: true }
+    let typed: Option<Vec<u8>> = if flags.has('z') { .Some(sh.buffer.pop() ?? []) } else { .None }
+    let r = Reader { fd, typed: move typed, at: 0, utf8, delim: move delim, raw: flags.has('r'), done: false, at_end: false, escaped: false, first: true }
     if into_array {
         let items: Vec<Vec<u8>> = []
         while !r.done {
@@ -142,6 +159,8 @@ priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<
         all.truncate(last_kept)
         if show { shown.push_bytes(base.tok.unmetafy(all)); shown.push('\n') }
         if keep { sh.assign(target, move all) }
+        // The end of the line editor's text is only an error if there was none.
+        if r.typed is .Some(t) { r.at_end = t.len() == 0 }
     }
     if show { say(mut sh, name, 1, shown) }
     sh.status = if r.at_end || sh.failed { 1 } else { 0 }

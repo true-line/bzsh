@@ -188,6 +188,12 @@ priv fn run_select(mut sh: Shell, name: [u8], over: base.ast.Over, body: base.as
         let reply: Vec<u8> = []
         let ended = false
         while reply.len() == 0 {
+            if sh.buffer.len() > 0 {
+                let text = sh.buffer.pop() ?? []
+                reply = base.tok.unmetafy(text[..std.bytes.find_byte(text, 0, text.len(), '\n')])
+                if reply.len() == 0 { more = show_menu(mut sh, items, more) }
+                continue
+            }
             let asks = match sh.params.get("PROMPT3") { .Some(p) => p.text(), .None => [] }
             let line = sh.expand_prompt(asks)
             let _ = try { bzsys.write_all(2, line)?; true } catch { std.os.Errno { .. } => false }

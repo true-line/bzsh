@@ -85,6 +85,8 @@ pub linear struct Shell {
     /// A background job changed, and the trap for `CHLD` has not run yet.
     priv child_due: bool,
     priv history: history.History,
+    /// Text for the line editor to start with, newest last. (C: `bufstack`)
+    priv buffer: Vec<Vec<u8>>,
     /// The number of the command line that is running.
     priv typed_event: i64,
     priv names: NameTable,
@@ -138,6 +140,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
     add_specials(mut params, options)
     Shell {
         params: move params, utf8_locale: false,
+        buffer: [],
         env: pattern.Env.new(base.tok.DEFAULT_IFS, base.tok.DEFAULT_WORDCHARS, options), env_ifs: move ifs, env_chars: std.bytes.of_str(base.tok.DEFAULT_WORDCHARS), patterns: pattern.Cache.new(), pwd: [], old_pwd: [], dirs: [], last_from: .None, last_to: [], options: options.clone(), pid: bzsys.pid(),
         quiet_return: false, keeps_line: false, nested_here: false, trace_to: -1, warned_off: false, math: math.State.new(), name: name.to_vec(), arg0: name.to_vec(), args: [],
         status: 0, output_status: 0, pipe_status: [], last_background: 0, line: 0, subshell: 0, fork_level: 0,

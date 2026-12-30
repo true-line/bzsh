@@ -90,8 +90,9 @@ priv fn answer_prompt(mut sh: Shell, ask: prompt.Ask) -> prompt.Answer needs { b
             let s = sh.screen.caps.color(index, foreground)
             if s.len() > 0 { .Text(base.tok.metafy(s)) } else { .None }
         },
-        // These wait for history, jobs, spelling correction and `%_`.
-        .History | .Jobs => .Number(0),
+        .History => .Number(sh.history.current()),
+        // These wait for jobs, spelling correction and `%_`.
+        .Jobs => .Number(0),
         .Suggestion | .Typed | .Constructs | .NearColor { .. } => .None,
     }
 }
