@@ -32,3 +32,10 @@ test "readonly -p leaves out what a module made read-only" {
             "typeset -r foo=bar\ntypeset -A aliases\n=0"
     }
 }
+
+test "a script can't close a descriptor of the shell's own" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        // While the braces run, the shell keeps its own input on one of these.
+        assert output("print kept | { { for n in {10..20}; do { exec {n}<&- } 2>/dev/null; done } </dev/null; read v; print $$v }")? == "kept\n=0"
+    }
+}

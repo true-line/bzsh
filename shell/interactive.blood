@@ -177,6 +177,8 @@ priv fn run_editing(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs 
 
 /// What happens before the prompt of a new command. (C: `preprompt`)
 priv fn before_prompt(mut sh: Shell, after_end: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    // The last command may have left this off, and the next one gets the same input. (C: `setblock_stdin`)
+    let _ = try { bzsys.make_blocking(0)?; true } catch { std.os.Errno { .. } => false }
     let .Some(d) = std.mem.replace(mut sh.desk, .None) else { return }
     measure_window(mut sh, mut d)
     // After the end-of-file key this would hide the message about it.

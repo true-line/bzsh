@@ -57,6 +57,7 @@ pub extern service Posix {
     fn pipe(mut r: i32, mut w: i32) -> i32 fails { std.os.Errno } = "bzsys_pipe";
     fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "bzsys_dup2";
     fn dup_high(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_dup_high";
+    fn is_private(fd: i32) -> i32 = "bzsys_is_private";
     fn open(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "bzsys_open";
     fn temp(data: [u8]) -> i32 fails { std.os.Errno } = "bzsys_temp";
     fn strerror(code: i32, mut buf: [u8]) -> i64 = "bzsys_strerror";
@@ -451,6 +452,9 @@ pub fn dup2(from: i32, to: i32) needs { Posix } fails { std.os.Errno } {
 
 /// Copies `fd` to a close-on-exec descriptor numbered 10 or higher, to restore it later.
 pub fn dup_high(fd: i32) -> i32 needs { Posix } fails { std.os.Errno } { Posix.dup_high(fd)? }
+
+/// Whether the shell opened this descriptor for itself. Scripts must not close or copy those.
+pub fn is_private(fd: i32) -> bool needs { Posix } { Posix.is_private(fd) == 1 }
 
 /// Lets the programs we start see a descriptor that would close.
 pub fn share(fd: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.share(fd)? }
