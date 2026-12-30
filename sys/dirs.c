@@ -208,24 +208,38 @@ int64_t bzsys_own_id(int group) {
 
 /* ---- sorting ---- */
 
+/* `setlocale` reads several files, which most scripts have no use for, so it waits for the first
+ * function that depends on the locale. */
+static int locale_due;
+
+void bzsys_need_locale(void) {
+    if (!locale_due) return;
+    locale_due = 0;
+    setlocale(LC_ALL, "");
+}
+
 int bzsys_collate(const char *a, const char *b) {
+    bzsys_need_locale();
     int c = strcoll(a, b);
     return (c > 0) - (c < 0);
 }
 
 /* Whether `bzsys_collate` only compares bytes, so there is no need to call it. */
 int bzsys_collates_bytes(void) {
+    bzsys_need_locale();
     const char *name = setlocale(LC_COLLATE, NULL);
     return name == NULL || strcmp(name, "C") == 0 || strcmp(name, "POSIX") == 0;
 }
 
 /* Takes the locale from the environment, as a shell does when it starts. */
 int bzsys_use_locale(void) {
-    return setlocale(LC_ALL, "") == NULL ? -1 : 0;
+    locale_due = 1;
+    return 0;
 }
 
 /* Changes how strings sort and what counts as a letter. A name the system doesn't know changes nothing. */
 int bzsys_set_locale(const char *sorting, const char *letters) {
+    bzsys_need_locale(); /* so that it can't undo this later */
     const char *a = setlocale(LC_COLLATE, sorting);
     const char *b = setlocale(LC_CTYPE, letters);
     return a == NULL || b == NULL ? -1 : 0;

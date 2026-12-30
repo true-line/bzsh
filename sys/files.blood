@@ -34,6 +34,7 @@ pub extern service Files {
     fn users_start() = "bzsys_users_start";
     fn users_next(mut out: [u8]) -> i64 = "bzsys_users_next";
     fn users_end() = "bzsys_users_end";
+    fn login_name(mut out: [u8]) -> i64 = "bzsys_login_name";
     fn ppid() -> i32 = "bzsys_ppid";
     fn id(which: i32) -> i64 = "bzsys_id";
     fn set_id(which: i32, id: i64) -> i32 fails { std.os.Errno } = "bzsys_set_id";

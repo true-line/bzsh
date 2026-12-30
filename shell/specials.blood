@@ -82,12 +82,30 @@ priv fn plain_number(text: [u8]) -> i64 {
 }
 
 /// What the environment may replace.
-priv fn add_defaults(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+///
+/// Looking up the user takes longer on macOS than all the rest, so that waits until it is needed.
+priv fn add_defaults(mut sh: Shell, env: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     for (name, n) in [("MAILCHECK", 60i64), ("KEYTIMEOUT", 40), ("LISTMAX", 100)] {
         let _ = try { sh.params.set_int(std.bytes.of_str(name), n)?; true } catch { Refused { .. } => false }
     }
     sh.assign("TMPPREFIX", b"/tmp/zsh".to_vec())
-    sh.assign("LOGNAME", base.tok.metafy(bzsys.user_name()))
+    if !has_entry(env, b"LOGNAME=") {
+        let login = bzsys.login_name()
+        sh.assign("LOGNAME", base.tok.metafy(if login.len() > 0 { move login } else { bzsys.user_name() }))
+    }
+    if sh.options.emulation == .Zsh && !has_entry(env, b"HOME=") {
+        sh.assign("HOME", base.tok.metafy(bzsys.home_of_user(bzsys.user_name()) ?? b"/".to_vec()))
+        if sh.params.find("HOME") is .Some(p) {
+            let attrs = p.attrs
+            attrs.exported = true
+            sh.params.set_attrs("HOME", attrs)
+        }
+    }
+}
+
+priv fn has_entry(env: Vec<Vec<u8>>, start: [u8]) -> bool {
+    for e in env { if e.len() >= start.len() && e[..start.len()] == start { return true } }
+    false
 }
 
 /// What the environment can't replace: the machine, the terminal and this shell.

@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+void bzsys_need_locale(void); /* in dirs.c */
+
 /* Matches `text` against the extended expression `re`. Puts the start and end of the match and then
  * of each group in `out`, -1 for a group that took no part. Returns the number of these pairs, 0 if
  * nothing matched, -1 if `re` is wrong and -2 if matching failed. Then `msg` has the reason, ending in
@@ -12,6 +14,7 @@ int64_t bzsys_regex(const char *re, const char *text, int any_case, int64_t *out
     enum { FEW = 16 };
     regmatch_t few[FEW], *found = few;
     regex_t r;
+    bzsys_need_locale();
     int rc = regcomp(&r, re, REG_EXTENDED | (any_case ? REG_ICASE : 0));
     if (rc != 0) {
         regerror(rc, &r, msg, m);

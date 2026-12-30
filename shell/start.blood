@@ -25,7 +25,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     let sh = Shell.new(b"zsh", base.Options.new(e))
     // Messages about the command line have no line number and always start with "zsh: ".
     sh.options.set(.ShinStdin, true)
-    add_defaults(mut sh)
+    add_defaults(mut sh, env)
     for e in env { import(mut sh, e) }
     sh.find_encoding()
     bzsys.use_locale()
