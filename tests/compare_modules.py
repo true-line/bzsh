@@ -17,6 +17,9 @@ zmodload zsh/system; sysopen -r -u 7 /etc/passwd; sysread -i 7 -s 4 v; print -r 
 zmodload zsh/system; sysopen -o cloexec,nofollow,sync,noatime -r -u f /dev/null; print $?; sysseek -u 0 5; print $?
 zmodload zsh/mathfunc; print $(( gamma(5) )) $(( lgamma(10.5) )) $(( erf(.5) )) $(( j0(1) )) $(( yn(2, 3) )) $(( cbrt(27) )) $(( ilogb(1000) )) $(( rint(2.5) )) $(( nextafter(1, 2) )) $(( scalb(1, 4) ))
 RANDOM=42; print $RANDOM $RANDOM $RANDOM; print $OSTYPE $VENDOR $CPUTYPE; print $signals; print $UID $EUID $GID $EGID $USERNAME
+printf '%05c|%-5c|%5c|%05s|%05d\n' a b c d 7; print $?
+for LC_ALL in en_US.UTF-8 C; do print '\u00e9|\u20ac|\U0001f600'; print $?; printf '\ud800|\uffff|\U00110000\n' | od -An -tx1; print $?; done
+LC_ALL=en_US.UTF-8; print -o b A a B _ 10 9 é z Z .x -- -y; print -O b A a B _ 10 9 é z; print -io b A a B; LC_ALL=C; print -o b A a B _ 10 9
 zmodload zsh/zselect; zselect -t 1; print $?
 ulimit -a; limit; limit -h; ulimit -v 99999999; print $?; limit stack 1m; sh -c 'ulimit -s'; ulimit -n 50; ulimit -n; ulimit -N 7
 disable log; print $?; enable log; TZ=UTC; watch=(all); log; print $?; WATCHFMT='%n|%a|%l|%m|%M|%T|%t|%W|%w|%D{%H}|%(l.%(m.<%m>.-).none)'; log; watch=(notme); log
