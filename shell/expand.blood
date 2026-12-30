@@ -1,0 +1,537 @@
+// Ported from `prefork`, `stringsubst`, `multsub` and `filesub` in zsh 5.9 `Src/subst.c`, and from
+// `getoutput` in `Src/exec.c`. See LICENSE-zsh.
+namespace shell
+
+/// How words are expanded. (`PREFORK_*`)
+@derive(Copy)
+priv struct Mode {
+    /// The result is one word, whatever happens.
+    single: bool = false,
+    /// Split the text itself on `$IFS`, as for `${=x:-a b}`.
+    split: bool = false,
+    /// Split unquoted parameters.
+    split_params: bool = false,
+    /// Don't, even if `shwordsplit` is on.
+    no_split_params: bool = false,
+    /// Directly inside `${...}`.
+    nested: bool = false,
+    assign: bool = false,
+}
+
+/// What expansion tells its caller besides the words. (`MULTSUB_*` and `LF_ARRAY`)
+@derive(Copy)
+priv struct Found {
+    space_first: bool = false,
+    space_last: bool = false,
+    /// `${(P)...}` inside another `${...}`: the text is the name of a parameter.
+    is_name: bool = false,
+    /// The result is a list even if it has one word or none.
+    list: bool = false,
+}
+
+// ---- for the rest of the shell ----
+
+pub fn Shell.utf8(sh: Shell) -> bool { sh.utf8_locale && sh.options.is_on(.Multibyte) }
+
+/// Whether the locale's characters are UTF-8, from the variables that choose it.
+pub fn Shell.find_locale(mut sh: Shell) {
+    let name: Vec<u8> = []
+    for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if name.len() == 0 && sh.params.get(std.bytes.of_str(var)) is .Some(p) { name = p.text() }
+    }
+    let low: Vec<u8> = []
+    for c in name { if c != '-' { low.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) } }
+    let n = low.len()
+    sh.utf8_locale = false
+    if n >= 4 { for i in 0..n - 3 { if low[i..i + 4] == b"utf8" { sh.utf8_locale = true } } }
+}
+
+/// `$IFS`, metafied.
+pub fn Shell.ifs(sh: Shell) -> Vec<u8> {
+    match sh.params.get(b"IFS") { .Some(p) => p.text(), .None => [] }
+}
+
+/// What `$IFS` joins with: a space while it is unset, nothing while it is empty.
+pub fn Shell.join_ifs(sh: Shell) -> Vec<u8> { if sh.params.get(b"IFS") is .None { [' '] } else { sh.ifs() } }
+
+priv fn text_split(sh: Shell, s: [u8]) -> Vec<Vec<u8>> { text.split_words(s, .Mark, sh.text_env(), sh.options) }
+
+/// Brings `sh.env` up to date with the parameters it is made from.
+fn Shell.refresh_env(mut sh: Shell) {
+    let same = true
+    if sh.params.get(b"IFS") is .Some(p) {
+        same = p.data is .Scalar { text } && text == sh.env_ifs
+    } else { same = sh.env_ifs.len() == 0 }
+    if sh.params.get(b"WORDCHARS") is .Some(p) {
+        if !(p.data is .Scalar { text } && text == sh.env_chars) { same = false }
+    } else if sh.env_chars.len() > 0 { same = false }
+    if !same { sh.renew_env() }
+}
+
+/// The same after an option changed that patterns keep.
+fn Shell.renew_env(mut sh: Shell) {
+    let ifs = sh.ifs()
+    let chars: Vec<u8> = []
+    if sh.params.get(b"WORDCHARS") is .Some(p) { chars = p.text() }
+    sh.env = pattern.Env.new(base.tok.unmetafy(ifs), base.tok.unmetafy(chars), sh.options)
+    sh.env_ifs = move ifs
+    sh.env_chars = move chars
+}
+
+/// Makes plain text a pattern.
+pub fn Shell.make_pattern(sh: Shell, mut s: Vec<u8>) {
+    pattern.tokenize(mut s, .{ sh_glob: sh.options.is_on(.ShGlob), keep_backslash: false })
+}
+
+/// `.None`, with a message, if `text` is no pattern.
+pub fn Shell.compile(mut sh: Shell, text: [u8]) -> Option<pattern.Prog> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let rules = pattern.Rules.new(sh.options, pattern.Disabled.new(), sh.utf8())
+    sh.refresh_env()
+    try { .Some(pattern.compile(text, rules, .{})?) } catch { pattern.BadPattern { .. } => {
+        let plain = base.tok.untokenize(text)
+        sh.fail_with(joined("bad pattern: ", plain))
+        .None
+    } }
+}
+
+/// Whether metafied `text` matches. Sets `$match` and `$MATCH` if the pattern asks for it.
+pub fn Shell.matches(mut sh: Shell, p: pattern.Prog, text: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !p.sets_match() { return p.matches(text, sh.env) }
+    let raw = base.tok.unmetafy(text)
+    let m = pattern.Matcher.new()
+    if !m.run(p, raw, .{}, sh.env) { return false }
+    sh.set_match(p, raw, m.hit(p))
+    true
+}
+
+/// Sets `$match`, `$MATCH` and their places for a match in the real bytes of `raw`.
+fn Shell.set_match(mut sh: Shell, p: pattern.Prog, raw: [u8], hit: pattern.Hit) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let refs = p.refs(raw, hit, if sh.options.is_on(.KshArrays) { 0 } else { 1 })
+    if refs.whole is .Some(r) {
+        sh.store(b"MATCH", .Text { text: base.tok.metafy(r.text) }, false)
+        sh.store_int(b"MBEGIN", r.begin)
+        sh.store_int(b"MEND", r.end)
+    }
+    if refs.groups.len() == 0 { return }
+    sh.store(b"match", .Items { items: [base.tok.metafy(r.text) for r in refs.groups] }, false)
+    sh.store(b"mbegin", .Items { items: [std.bytes.of_str("${r.begin}") for r in refs.groups] }, false)
+    sh.store(b"mend", .Items { items: [std.bytes.of_str("${r.end}") for r in refs.groups] }, false)
+}
+
+fn Shell.store_int(mut sh: Shell, name: [u8], n: i64) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    try { sh.params.set_int(name, n)? } catch { Refused { message } => { sh.fail_with(message) } }
+}
+
+/// Expands the words of a command. `.None` after an error, whose message is out.
+priv fn expand_words(mut sh: Shell, words: Vec<Vec<u8>>, assign: bool) -> Option<Vec<Vec<u8>>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out = Vec.with_capacity<Vec<u8>>(words.len())
+    let tally = glob.Tally {}
+    for w in words {
+        if !base.tok.has_token(w) { out.push(w.clone()); continue }
+        let found = Found {}
+        let .Some(list) = expand_list(mut sh, [w.clone()], Mode { assign }, mut found) else { return .None }
+        for x in move list {
+            if !base.tok.has_token(x) { out.push(move x); continue }
+            let .Some(files) = glob_word(mut sh, x, mut tally) else { return .None }
+            out.append_move(move files)
+        }
+    }
+    if tally == (glob.Tally { failed: true }) { sh.fail_with("no match"); return .None }
+    .Some(out)
+}
+
+/// Expands one word to one word and leaves its tokens, for patterns. (`singsub`)
+pub fn Shell.expand_single(mut sh: Shell, word: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !base.tok.has_token(word) { return .Some(word.to_vec()) }
+    let found = Found {}
+    let .Some(list) = expand_list(mut sh, [word.to_vec()], Mode { single: true }, mut found) else { return .None }
+    .Some(list.pop() ?? [])
+}
+
+/// The same as plain text, as for `x=word`.
+pub fn Shell.expand_text(mut sh: Shell, word: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match sh.expand_single(word) { .Some(w) => .Some(base.tok.untokenize(w)), .None => .None }
+}
+
+/// The value of `name=word`: `~` counts after `=` and `:`.
+priv fn expand_assigned(mut sh: Shell, word: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !base.tok.has_token(word) { return .Some(word.to_vec()) }
+    let found = Found {}
+    let .Some(list) = expand_list(mut sh, [word.to_vec()], Mode { single: true, assign: true }, mut found) else { return .None }
+    let one = list.pop() ?? []
+    .Some(base.tok.untokenize(one))
+}
+
+// ---- words ----
+
+/// `prefork`: everything but file name generation. The words keep their tokens.
+priv fn expand_list(mut sh: Shell, move words: Vec<Vec<u8>>, mode: Mode, mut found: Found) -> Option<Vec<Vec<u8>>>
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let early = sh.options.is_on(.ShFileExpansion)
+    let nodes: Vec<Vec<u8>> = []
+    for w in move words {
+        if mode.assign && !mode.single && w.len() > 0 && w[0] == base.tok.INBRACK && has_key(w) {
+            sh.unported("[key]=value elements")
+            return .None
+        }
+        if early && !expand_tilde(mut sh, mut w, mode.assign) { return .None }
+        let .Some(got) = expand_node(mut sh, move w, 0, Mode { assign: false, ..mode }, mut found) else { return .None }
+        nodes.append_move(move got)
+    }
+    let out = Vec.with_capacity<Vec<u8>>(nodes.len())
+    for w in move nodes {
+        if w.len() == 0 {
+            if mode.single { out.push(move w) }
+            continue
+        }
+        drop_nulls(mut w)
+        let pieces: Vec<Vec<u8>> = []
+        if !mode.single && !sh.options.is_on(.IgnoreBraces) && has_brace(w) {
+            let warnings: Vec<Vec<u8>> = []
+            pieces = text.expand_braces(w, sh.text_env(), sh.options, mut warnings)
+            for m in warnings { sh.warn(m) }
+        } else { pieces.push(move w) }
+        for piece in move pieces {
+            if !early && !expand_tilde(mut sh, mut piece, mode.assign) { return .None }
+            out.push(move piece)
+        }
+    }
+    .Some(out)
+}
+
+priv fn has_key(w: [u8]) -> bool {
+    for i in 1..w.len() {
+        if w[i] == base.tok.OUTBRACK {
+            return i + 1 < w.len() && (w[i + 1] == base.tok.EQUALS
+                || (w[i + 1] == '+' && i + 2 < w.len() && w[i + 2] == base.tok.EQUALS))
+        }
+    }
+    false
+}
+
+priv fn has_brace(w: [u8]) -> bool {
+    for c in w { if c == base.tok.INBRACE { return true } }
+    false
+}
+
+/// `stringsubst` for one word from `at` on: every word it becomes.
+priv fn expand_node(mut sh: Shell, move s: Vec<u8>, at: u64, mode: Mode, mut found: Found) -> Option<Vec<Vec<u8>>>
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<Vec<u8>> = []
+    let i = at
+    for k in at..s.len() {
+        let c = s[k]
+        if (c == base.tok.INANG || c == base.tok.OUTANG_PROC || (k == 0 && c == base.tok.EQUALS))
+            && k + 1 < s.len() && s[k + 1] == base.tok.INPAR {
+            sh.unported("process substitution")
+            return .None
+        }
+    }
+    while i < s.len() {
+        let c = s[i]
+        let quoted = c == base.tok.QSTRING || c == base.tok.QTICK
+        if c == base.tok.STRING || c == base.tok.QSTRING {
+            let next: u8 = if i + 1 < s.len() { s[i + 1] } else { 0 }
+            if next == base.tok.INPARMATH || next == base.tok.INBRACK {
+                let (open, close) = if next == base.tok.INBRACK { (base.tok.INBRACK, base.tok.OUTBRACK) } else {
+                    (base.tok.INPARMATH, base.tok.OUTPARMATH)
+                }
+                let .Some(end) = closing(s, i + 1, open, close) else {
+                    sh.fail_with(if next == base.tok.INBRACK { "closing bracket missing" } else {
+                        "failed to find end of math substitution"
+                    })
+                    return .None
+                }
+                // `$((` and `))` are two characters each, with only one of them marked.
+                let inner = if next == base.tok.INBRACK { s[i + 2..end].to_vec() } else { s[i + 3..end - 1].to_vec() }
+                let .Some(text) = sh.expand_text(inner) else { return .None }
+                let .Some(n) = sh.arith(text) else { return .None }
+                let shown = number_text(n, sh.math.radix, sh.int_style(sh.math.group))
+                let rest = s[end + 1..].to_vec()
+                s.truncate(i)
+                s.push_bytes(shown)
+                i = s.len()
+                s.push_bytes(rest)
+                continue
+            }
+            if next == base.tok.SNULL {
+                let text: Vec<u8> = []
+                let (end, ok) = syntax.dollar_quoted(s, i + 2, sh.options.is_on(.PosixStrings), mut text)
+                if !ok { sh.fail_with("character not in range"); return .None }
+                if i == 0 && end >= s.len() && text.len() == 0 { text.push(base.tok.NULARG) }
+                let rest = s[end..].to_vec()
+                s.truncate(i)
+                s.push_bytes(text)
+                i = s.len()
+                s.push_bytes(rest)
+                continue
+            }
+            if next != base.tok.INPAR {
+                let m = mode
+                if mode.split || (sh.options.is_on(.ShWordSplit) && !mode.no_split_params) { m.split_params = true }
+                let .Some(step) = expand_param(mut sh, s, i, quoted, m, mut found) else { return .None }
+                let Step { words, resume, again } = move step
+                if again {
+                    // `${(e)...}`: what came out is expanded in its turn.
+                    for w in move words {
+                        let .Some(got) = expand_node(mut sh, move w, 0, m, mut found) else { return .None }
+                        out.append_move(move got)
+                    }
+                    return .Some(out)
+                }
+                if words.len() == 0 { return .Some(out) }
+                s = words.pop() ?? []
+                out.append_move(move words)
+                i = resume
+                continue
+            }
+        } else if c != base.tok.TICK && c != base.tok.QTICK {
+            i += 1
+            continue
+        }
+        // `$(...)` or `` `...` ``
+        if !quoted { found.list = true }
+        let from = i
+        let cmd: Vec<u8> = []
+        let end: u64 = 0
+        if c == base.tok.STRING || c == base.tok.QSTRING {
+            let .Some(e) = closing(s, i + 1, base.tok.INPAR, base.tok.OUTPAR) else {
+                sh.fail_with("failed to find end of command substitution")
+                return .None
+            }
+            end = e
+            for x in s[i + 2..e] { cmd.push(if base.tok.is_token(x) && x != base.tok.NULARG { base.tok.typed(x) } else { x }) }
+        } else {
+            end = i + 1
+            while end < s.len() && s[end] != c { end += 1 }
+            if end == s.len() { sh.fail_with("failed to find end of command substitution"); return .None }
+            for k in i + 1..end {
+                let x = s[k]
+                let y = s[k + 1]
+                if x == base.tok.BNULL && (y == '$' || y == '\\' || y == '`' || (quoted && y == '"')) { continue }
+                cmd.push(if base.tok.is_token(x) && x != base.tok.NULARG { base.tok.typed(x) } else { x })
+            }
+        }
+        let .Some(text) = output_of(mut sh, cmd) else { return .None }
+        let single = quoted || mode.single
+        let parts: Vec<Vec<u8>> = if single { [if text.len() == 0 { [base.tok.NULARG] } else { move text }] } else {
+            sh.refresh_env()
+            text_split(sh, text)
+        }
+        let glob = !quoted && sh.options.is_on(.GlobSubst)
+        let rest = s[end + 1..].to_vec()
+        s.truncate(from)
+        for k in 0..parts.len() {
+            let p = std.mem.take(mut parts[k])
+            if glob { sh.make_pattern(mut p) }
+            if k > 0 { out.push(move s); s = [] }
+            s.push_bytes(p)
+        }
+        i = s.len()
+        s.push_bytes(rest)
+    }
+    out.push(move s)
+    .Some(out)
+}
+
+/// Where the bracket opened at `at` is closed.
+priv fn closing(s: [u8], at: u64, open: u8, close: u8) -> Option<u64> {
+    let depth: u64 = 0
+    for i in at..s.len() {
+        if s[i] == open { depth += 1 } else if s[i] == close {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Runs `cmd` and returns what it printed, without the newlines at the end. (`getoutput`)
+priv fn output_of(mut sh: Shell, cmd: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let p = syntax.parse(cmd, syntax.NoNames {}, sh.options, std.num.max(sh.line, 1).to_u64()) catch {
+        syntax.SyntaxError { messages } => {
+            sh.bad_syntax(messages)
+            sh.warn("parse error in command substitution")
+            return .None
+        },
+    }
+    if file_only(p) is .Some(target) {
+        let .Some(path) = sh.expand_text(target) else { return .None }
+        let text = read_file(path) catch { std.os.Errno { code } => {
+            sh.warn_errno(code, path)
+            sh.status = 1
+            sh.output_status = 1
+            return .Some([])
+        } }
+        trim(mut text)
+        return .Some(text)
+    }
+    try {
+        let pipe = bzsys.pipe()?
+        match sh.fork()? {
+            .Child => {
+                try {
+                    bzsys.close(pipe.r)?
+                    if pipe.w != 1 { bzsys.dup2(pipe.w, 1)?; bzsys.close(pipe.w)? }
+                } catch { std.os.Errno { .. } => { bzsys.exit_now(1) } }
+                sh.loops = 0
+                sh.run(p, true)
+                sh.leave_child()
+                .None
+            },
+            .Parent { pid } => {
+                bzsys.close(pipe.w)?
+                let text = read_all(pipe.r)
+                close_quietly(pipe.r)
+                sh.status = wait_for(pid)
+                sh.output_status = sh.status
+                trim(mut text)
+                .Some(text)
+            },
+        }
+    } catch { std.os.Errno { code } => { sh.fork_failed(code); .None } }
+}
+
+priv fn trim(mut text: Vec<u8>) {
+    let n = text.len()
+    while n > 0 && text[n - 1] == '\n' { n -= 1 }
+    text.truncate(n)
+}
+
+/// `$(<file)`: the file's name.
+priv fn file_only(p: base.ast.Program) -> Option<Vec<u8>> {
+    if p.body.items.len() != 1 { return .None }
+    let item = p.body.items[0]
+    if item.run != .Wait || item.chain.rest.len() > 0 || item.chain.first.negate || item.chain.first.commands.len() != 1 {
+        return .None
+    }
+    let c = item.chain.first.commands[0]
+    if c.redirects.len() != 1 || c.redirects[0].op != .Read || c.redirects[0].fd != 0 || c.redirects[0].into is .Some(_) { return .None }
+    match c.kind {
+        .Simple { assigns, words } => if assigns.len() == 0 && words.len() == 0 { .Some(c.redirects[0].target.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Everything `fd` gives, metafied.
+priv fn read_all(fd: i32) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let raw: Vec<u8> = []
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    while true {
+        let n = try { bzsys.read(fd, mut buf)? } catch {
+            std.os.Errno { code } => { if code == std.os.EINTR { continue } else { break } },
+        }
+        if n == 0 { break }
+        raw.push_bytes(buf[..n])
+    }
+    base.tok.metafy(raw)
+}
+
+/// What an expansion inside `${...}` came to.
+priv struct Inner {
+    /// 1 if `items` counts, 0 if `text` does.
+    list: i32,
+    items: Vec<Vec<u8>>,
+    text: Vec<u8>,
+    /// There was no word at all.
+    nothing: bool,
+}
+
+/// `multsub`: expands text that stands inside another expansion.
+priv fn expand_inner(mut sh: Shell, move text: Vec<u8>, mode: Mode, wants_list: bool, mut found: Found) -> Option<Inner>
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let words: Vec<Vec<u8>> = []
+    if mode.split {
+        sh.refresh_env()
+        let utf8 = sh.utf8()
+        let i = skip_space(text, 0, sh.env)
+        if i > 0 { found.space_first = true }
+        let from = i
+        let in_quote = false
+        let parens: i64 = 0
+        while i < text.len() {
+            if text[i] == base.tok.DASH { text[i] = '-' }
+            let c = text[i]
+            if c == base.tok.DNULL || c == base.tok.SNULL || c == base.tok.TICK { in_quote = !in_quote } else if c == base.tok.INPAR { parens += 1 } else if c == base.tok.OUTPAR { parens -= 1 } else if c == base.tok.BNULL || c == base.tok.BNULL_KEEP {
+                i += 1
+                if i >= text.len() { break }
+            } else if !in_quote && parens == 0 && !base.tok.is_token(c) {
+                let n = sep_len(text, i, sh.env, false)
+                if n > 0 {
+                    let end = i
+                    while n > 0 { i += n; n = sep_len(text, i, sh.env, false) }
+                    words.push(text[from..end].to_vec())
+                    from = i
+                    if i >= text.len() { found.space_last = true }
+                    continue
+                }
+            }
+            i += char_len(text, i, utf8)
+        }
+        if from < text.len() || words.len() == 0 { words.push(text[std.num.min(from, text.len())..].to_vec()) }
+    } else { words.push(move text) }
+    found.list = false
+    let .Some(list) = expand_list(mut sh, move words, mode, mut found) else { return .None }
+    let is_list = found.list
+    if wants_list && (list.len() > 1 || is_list) { return .Some(Inner { list: 1, items: move list, text: [], nothing: false }) }
+    let nothing = list.len() == 0
+    let one = if list.len() > 1 { join(list, .None, sh.join_ifs(), sh.utf8()) } else { list.pop() ?? [] }
+    .Some(Inner { list: 0, items: [], text: move one, nothing })
+}
+
+// ---- ~ and = ----
+
+/// `filesub`: `~`, `~+`, `~user` and `=command` at the start, and after `:` in an assignment.
+priv fn expand_tilde(mut sh: Shell, mut w: Vec<u8>, assign: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !tilde_at(mut sh, mut w, 0, assign) { return false }
+    if !assign { return true }
+    let i: u64 = 0
+    while i + 1 < w.len() {
+        if w[i] == ':' && (w[i + 1] == base.tok.TILDE || w[i + 1] == base.tok.EQUALS) {
+            if !tilde_at(mut sh, mut w, i + 1, true) { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn tilde_at(mut sh: Shell, mut w: Vec<u8>, at: u64, assign: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if at >= w.len() { return true }
+    let end = at + 1
+    if w[at] == base.tok.EQUALS {
+        if !sh.options.is_on(.Equals) || end == w.len() || w[end] == base.tok.INPAR { return true }
+        while end < w.len() && w[end] != base.tok.INPAR && !(assign && w[end] == ':') { end += 1 }
+        let name = as_number(w[at + 1..end])
+        for path in move candidates(sh, name, false) {
+            if runs(path) { put(mut w, at, end, path); return true }
+        }
+        if sh.options.is_on(.Nomatch) { sh.fail_with(joined(name, " not found")); return false }
+        return true
+    }
+    if w[at] != base.tok.TILDE { return true }
+    if end < w.len() && (w[end] == '=' || w[end] == base.tok.EQUALS) { return true }
+    while end < w.len() && w[end] != '/' && w[end] != base.tok.INPAR && !(assign && w[end] == ':') { end += 1 }
+    let name = base.tok.untokenize(w[at + 1..end])
+    let var: [u8] = if name.len() == 0 { b"HOME" } else if name == b"+" { b"PWD" } else if name == b"-" { b"OLDPWD" } else { b"" }
+    if var.len() > 0 {
+        let dir = match sh.params.get(var) { .Some(p) => p.text(), .None => [] }
+        put(mut w, at, end, dir)
+        return true
+    }
+    if !is_name(name[0]) && name[0] != '[' && !(name.len() > 1 && (name[0] == '+' || name[0] == '-')) { return true }
+    sh.unported("~name")
+    false
+}
+
+/// Puts `text` in place of `w[from..to]`.
+priv fn put(mut w: Vec<u8>, from: u64, to: u64, text: [u8]) {
+    let rest = w[to..].to_vec()
+    w.truncate(from)
+    w.push_bytes(text)
+    w.push_bytes(rest)
+}
+
+priv fn runs(path: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let p = std.text.from_utf8_lossy(base.tok.unmetafy(path))
+    bzsys.is_executable(p)
+}
