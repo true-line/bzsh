@@ -52,8 +52,10 @@ priv struct Flags {
     want: Want,
     type_only: bool = false,
     percent: u32 = 0,
-    escapes: bool = false,
-    words: bool = false,
+    /// `(g)`
+    escapes: Option<format.Escapes> = .None,
+    /// `(z)` and `(Z)`
+    words: Option<syntax.WordRules> = .None,
     unique: bool = false,
     code: bool = false,
 }
@@ -190,6 +192,8 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
                 w.text = str_value(sh, v)
                 name_text = .Some(w.text.clone())
                 have_text = true
+                // The outer expansion refuses an array here, so it has to see one.
+                if by_name && mode.nested { place = .Some(move v) }
             },
             .None => { unset = 1 },
         }
@@ -255,9 +259,11 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
             return .None
         }
     }
+    let was_list = false
     if w.list != 0 {
         if no_join != 0 { w.list = -1 }
         if quoted && count == 0 && w.list > 0 {
+            was_list = true
             w.text = join(w.items, f.join, sh.join_ifs(), utf8)
             w.list = 0
         }
@@ -287,6 +293,8 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
     let body: Vec<u8> = if braces { s[i..stop].to_vec() } else { [] }
     let op = base.tok.typed(at_or_0(body, 0))
     let ss = marks
+    // `"${a:1:2}"` counts elements, though the quotes have joined them.
+    let rejoin: Option<Option<Vec<u8>>> = if was_list && unset == 0 { .Some(f.join.clone()) } else { .None }
     if braces && body.len() > 0 && (op == '+' || op == '-' || op == ':' || op == '=' || op == '%' || op == '#' || op == '?' || op == '/') {
         if colon && unset == 0 {
             let blank = if w.list != 0 { w.items.len() == 0 } else { w.text.len() == 0 || (w.text.len() == 1 && w.text[0] == base.tok.NULARG) }
@@ -320,7 +328,7 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
                 return .None
             }
         } else if op == ':' {
-            if !modify_value(mut sh, ident, body, mut unset, check_set, args_hack, mut w, false) { return .None }
+            if !modify_value(mut sh, ident, body, mut unset, check_set, args_hack, rejoin, mut w, false) { return .None }
         } else {
             if unset > 0 && !sh.options.is_on(.Unset) { return not_set(mut sh, ident) }
             if unset != 0 { w.text = []; w.list = 0 }
@@ -338,7 +346,7 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
             w.list = 0
         }
         if colon && braces {
-            if !modify_value(mut sh, ident, body, mut unset, check_set, args_hack, mut w, true) { return .None }
+            if !modify_value(mut sh, ident, body, mut unset, check_set, args_hack, rejoin, mut w, true) { return .None }
         } else if colon {
             rest_from = i - 1
             if !sh.options.is_on(.KshArrays) && is_modifier(at_or_0(s, i)) && !modify(mut sh, s, mut rest_from, false, mut w) { return .None }
@@ -392,15 +400,26 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
         found.list = w.list != 0
     }
     if f.case != .Asis || f.capital { apply_case(sh, f, mut w) }
-    if f.escapes { sh.unported("the (g) flag"); return .None }
+    if f.escapes is .Some(how) && !apply_escapes(mut sh, how, mut w) { return .None }
     if f.percent > 0 { apply_prompt(mut sh, f.percent > 1, mut w) }
     if f.quotes > 0 { apply_quotes(sh, f, mut w) }
     if f.quotes < 0 {
         if w.list != 0 { for k in 0..w.items.len() { if !unquote(mut sh, mut w.items[k], f.report) { return .None } } } else if !unquote(mut sh, mut w.text, f.report) { return .None }
     }
-    if f.named_dirs { sh.unported("the (D) flag"); return .None }
+    if f.named_dirs {
+        if w.list != 0 { for k in 0..w.items.len() { w.items[k] = named_and_quoted(mut sh, w.items[k]) } } else { w.text = named_and_quoted(mut sh, w.text) }
+    }
     if f.visible { apply_visible(sh, mut w) }
-    if f.words { sh.unported("the (z) and (Z) flags"); return .None }
+    if f.words is .Some(rules) {
+        let words: Vec<Vec<u8>> = []
+        if w.list != 0 { for x in w.items { words.append_move(syntax.words_of(x, rules, sh.names, sh.options)) } } else { words = syntax.words_of(w.text, rules, sh.names, sh.options) }
+        w = Work { text: [], items: [], list: 0 }
+        if words.len() == 1 { w.text = words.pop() ?? [] } else if words.len() > 1 {
+            w.items = move words
+            w.list = if no_join != 0 { 1 } else { 2 }
+            found.list = true
+        }
+    }
     if w.list != 0 && mode.single {
         w.text = join(w.items, .None, sh.join_ifs(), utf8)
         w.list = 0
@@ -408,6 +427,9 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
     }
 
     // ---- putting it in place ----
+    // `:s/a/${b}/` puts in an expansion that is still to run. As in zsh, it does so for an array, and
+    // for a single value only if nothing stands around it.
+    let pending = colon && (holds_expansion(w.text) || w.items.any(|x| holds_expansion(x)))
     let prefix = whole_word[..at].to_vec()
     let suffix = s[rest_from..].to_vec()
     let before: Vec<Vec<u8>> = []
@@ -430,7 +452,7 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
                 suffix.consume(1)
             }
             if items.len() > 0 { prefix.push_bytes(items[0]) }
-            let resume = prefix.len()
+            let resume = if pending { 0 } else { prefix.len() }
             prefix.push_bytes(suffix)
             return finish(mut sh, move before, [move prefix], move after, resume, mode, mut found)
         }
@@ -447,7 +469,8 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
         if f.eval {
             let .Some(x) = marked_again(mut sh, items[k].clone(), quoted && no_join == 0, f.report) else { return .None }
             items[k] = move x
-        } else if glob != 0 { sh.make_pattern(mut items[k]) }
+        }
+        if glob != 0 { sh.make_pattern(mut items[k]) }
     }
     let null_words = quoted && w.list != 2
     if w.list != 0 && distribute {
@@ -479,7 +502,7 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
             out.push(if null_words && t.len() == 0 { [base.tok.NULARG] } else { t.clone() })
         }
         let end = if out.len() > 0 { out[out.len() - 1].len() } else { 0 }
-        return .Some(Step { words: move out, resume: end, again: f.eval })
+        return .Some(Step { words: move out, resume: end, again: f.eval || pending })
     }
     let last = items.len() - 1
     let resume: u64 = 0
@@ -501,6 +524,12 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
         if after is .Some(a) { before.push(a.clone()) }
         return .Some(Step { words: move before, resume: 0, again: true })
     }
+    if pending && w.list != 0 {
+        for x in move items { before.push(move x) }
+        if after is .Some(a) { before.push(a.clone()) }
+        return .Some(Step { words: move before, resume: 0, again: true })
+    }
+    if pending && prefix.len() == 0 && suffix.len() == 0 { resume = 0 }
     finish(mut sh, move before, move items, move after, resume, mode, mut found)
 }
 
@@ -530,6 +559,11 @@ priv fn counts(s: [u8], i: u64) -> bool {
     let after = at_or_0(s, i + 2)
     is_name(c) || t == '*' || c == '@' || t == '?' || t == '$' || (t == '#' && after == base.tok.OUTBRACE) || is_dash(c)
         || (c == ':' && is_dash(after))
+}
+
+priv fn holds_expansion(s: [u8]) -> bool {
+    for c in s { if c == base.tok.STRING || c == base.tok.QSTRING || c == base.tok.TICK || c == base.tok.QTICK { return true } }
+    false
 }
 
 priv fn is_modifier(c: u8) -> bool {
@@ -686,14 +720,18 @@ priv fn read_flags(mut sh: Shell, s: [u8], mut i: u64, mut f: Flags, at: u64) ->
             '%' => { f.percent += 1 },
             'g' | 'Z' | '_' => {
                 match delimited(s, i + 1, utf8) {
-                    .Some((_, _, next)) => {
-                        if s[i] == 'g' { f.escapes = true } else if s[i] == 'Z' { f.words = true }
+                    .Some((a, b, next)) => {
+                        let flag = s[i]
                         i = next - 1
+                        for k in a..b {
+                            if !flag_letter(mut f, flag, s[k]) { good = false; i = k; break }
+                        }
+                        if flag == 'g' && f.escapes is .None { f.escapes = .Some(.Chosen { keys: false, octal: false, control: false }) }
                     },
-                    .None => { good = false },
+                    .None => { good = false; i += 1 },
                 }
             },
-            'z' => { f.words = true },
+            'z' => { f.words = .Some(syntax.WordRules {}) },
             'u' => { f.unique = true },
             '#' => { f.code = true },
             _ => { good = false },
@@ -710,6 +748,31 @@ priv fn read_flags(mut sh: Shell, s: [u8], mut i: u64, mut f: Flags, at: u64) ->
         i += 1
     }
     i += 1
+    true
+}
+
+/// A letter in the argument of `(g)` or `(Z)`. False if it means nothing there.
+priv fn flag_letter(mut f: Flags, flag: u8, c: u8) -> bool {
+    if flag == 'g' {
+        let (keys, octal, control) = if f.escapes is .Some(.Chosen { keys, octal, control }) { (keys, octal, control) } else { (false, false, false) }
+        match c {
+            'e' => { keys = true },
+            'o' => { octal = true },
+            'c' => { control = true },
+            _ => return false,
+        }
+        f.escapes = .Some(.Chosen { keys, octal, control })
+        return true
+    }
+    if flag != 'Z' { return false }
+    let r = f.words ?? syntax.WordRules {}
+    match c {
+        'c' => { r.keep_comments = true },
+        'C' => { r.strip_comments = true },
+        'n' => { r.newlines = true },
+        _ => return false,
+    }
+    f.words = .Some(r)
     true
 }
 
@@ -942,7 +1005,7 @@ priv fn combine(mut sh: Shell, ident: [u8], body: [u8], unset: i32, mut w: Work)
 }
 
 /// `${x:offset:length}`, then modifiers. `body` is what follows the colon.
-priv fn modify_value(mut sh: Shell, ident: [u8], body: [u8], mut unset: i32, check_set: bool, args_hack: bool, mut w: Work, ready: bool) -> bool
+priv fn modify_value(mut sh: Shell, ident: [u8], body: [u8], mut unset: i32, check_set: bool, args_hack: bool, rejoin: Option<Option<Vec<u8>>>, mut w: Work, ready: bool) -> bool
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !ready {
         if check_set {
@@ -971,6 +1034,7 @@ priv fn modify_value(mut sh: Shell, ident: [u8], body: [u8], mut unset: i32, che
             length = .Some(n)
         } else if sh.failed { return false }
     }
+    if rejoin is .Some(_) && !check_set { w.list = 1 }
     let total: i64 = 0
     let with_zero = false
     if w.list != 0 {
@@ -1003,6 +1067,10 @@ priv fn modify_value(mut sh: Shell, ident: [u8], body: [u8], mut unset: i32, che
         let b = a
         while n > 0 { b += char_len(w.text, b, utf8); n -= 1 }
         w.text = w.text[a..b].to_vec()
+    }
+    if rejoin is .Some(sep) && !check_set {
+        w.text = join(w.items, sep, sh.join_ifs(), sh.utf8())
+        w.list = 0
     }
     if end < body.len() { return rest_modifiers(mut sh, body, end, mut w) }
     true
@@ -1072,8 +1140,11 @@ priv fn length(mut sh: Shell, w: Work, count: u32, f: Flags) -> i64 {
 
 /// `${(Q)x}`
 priv fn unquote(mut sh: Shell, mut text: Vec<u8>, report: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let marked = syntax.mark_word(text, sh.names, sh.options, sh.line.to_u64()) catch { syntax.SyntaxError { .. } => {
-        if report { sh.fail_with("parse error in parameter value"); return false }
+    let marked = syntax.mark_word(text, sh.names, sh.options, sh.line.to_u64()) catch { syntax.SyntaxError { messages } => {
+        if report {
+            if messages.len() == 0 { sh.fail_with("parse error in parameter value") } else { sh.bad_syntax(messages) }
+            return false
+        }
         return true
     } }
     drop_nulls(mut marked)

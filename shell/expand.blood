@@ -82,7 +82,7 @@ fn Shell.renew_env(mut sh: Shell) {
 
 /// Makes plain text a pattern.
 pub fn Shell.make_pattern(sh: Shell, mut s: Vec<u8>) {
-    pattern.tokenize(mut s, .{ sh_glob: sh.options.is_on(.ShGlob), keep_backslash: false })
+    pattern.tokenize(mut s, .{ sh_glob: sh.options.is_on(.ShGlob), keep_backslash: true })
 }
 
 /// `.None`, with a message, if `text` is no pattern.
@@ -638,7 +638,9 @@ priv fn put(mut w: Vec<u8>, from: u64, to: u64, text: [u8]) {
     w.push_bytes(rest)
 }
 
+/// Whether `path` is a file that can be run; a directory isn't. (C: `iscom`)
 priv fn runs(path: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !(stat(path) is .Some(s) && s.mode & KIND == 0x8000) { return false }
     let p = std.text.from_utf8_lossy(base.tok.unmetafy(path))
     bzsys.is_executable(p)
 }
