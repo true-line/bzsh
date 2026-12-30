@@ -72,6 +72,8 @@ pub struct Modules {
     priv seed: Vec<i64>,
     /// The rules of each style, the most specific first and older before newer.
     priv styles: Map<Vec<u8>, Vec<StyleRule>>,
+    /// The function from `zle -T tc`.
+    priv rewriter: Option<Vec<u8>> = .None,
     /// What `sched` will run, the first one first.
     priv events: Vec<Event>,
     /// `ttyctl -f`: programs can't change the terminal's settings for the shell.

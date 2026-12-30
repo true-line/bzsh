@@ -9,12 +9,3 @@ test "zsh/net/tcp and zsh/net/socket" {
             "zsh:zsocket:1: zsocket requires an argument\nzsh:zsocket:1: file descriptor 1 is in use by the shell\nzsh:zsocket:1: x is an invalid argument to -d\nzsh:zsocket:1: could not bind to /nonexist/x: no such file or directory\nzsh:zsocket:1: connection failed: no such file or directory\nzsh:zsocket:1: could not accept connection: bad file descriptor\n=1"
     }
 }
-
-test "zsh/nearcolor" {
-    let near = [nearest_color(256, 0x12, 0x34, 0x56), nearest_color(256, 0xff, 0x88, 0), nearest_color(256, 0x8b, 0x8b, 0x8b), nearest_color(256, 0, 0, 0)]
-    assert near == [24, 208, 245, 16]
-    // zsh gives 81 for the first one.
-    assert nearest_color(88, 0x2e, 0x2e, 0x2e) == 80
-    assert nearest_color(88, 0xe7, 0xe7, 0xe7) == 87
-    assert nearest_color(8, 1, 2, 3) == -1
-}

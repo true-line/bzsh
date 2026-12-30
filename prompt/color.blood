@@ -54,6 +54,8 @@ pub struct Terminal {
     /// Whether the terminal has a string for `Ask.SetColor`.
     pub sets_fg: bool,
     pub sets_bg: bool,
+    /// Set to replace colors given as red, green and blue by the nearest one the terminal has.
+    pub near: Option<Nearest>,
     pub fg: ColorCodes,
     pub bg: ColorCodes,
     pub bold: Vec<u8>,
@@ -72,11 +74,24 @@ pub struct Terminal {
 /// A terminal that nothing is known about.
 pub fn Terminal.dumb(columns: u64, utf8: bool) -> Terminal {
     Terminal {
-        columns, utf8, colors: .None, sets_fg: false, sets_bg: false,
+        columns, utf8, colors: .None, sets_fg: false, sets_bg: false, near: .None,
         fg: ColorCodes.foreground(), bg: ColorCodes.background(),
         bold: [], standout: [], standout_end: [], underline: [], underline_end: [], plain: [], clear_to_end: [],
         standout_glitch: 0, underline_glitch: 0,
     }
+}
+
+/// The color to use for `p`, or `.Keep` if the terminal doesn't have it.
+priv fn resolve(t: Terminal, p: Paint, foreground: bool) -> Paint {
+    let color = p
+    if t.near is .Some(near) {
+        if p is .To(.Rgb { red, green, blue }) {
+            let .Some(n) = near.find(red, green, blue) else { return .Keep }
+            color = .To(.Index(n))
+        }
+    }
+    if color is .To(.Index(n)) && !t.has_color(n, foreground) { return .Keep }
+    color
 }
 
 /// Whether the terminal takes this color. One that says nothing about colors gets the benefit of the doubt.
@@ -140,14 +155,13 @@ pub fn read_highlight(s: [u8], mut at: u64, term: Terminal) -> (Look, Change) {
         if std.bytes.starts_with(rest, b"fg=") || std.bytes.starts_with(rest, b"bg=") {
             let foreground = rest[0] == 'f'
             at = at + 3
-            let paint = read_color(s, mut at)
+            let paint = resolve(term, read_color(s, mut at), foreground)
             if byte_at(s, at) == ',' {
                 at = at + 1
             } else if at < s.len() && s[at] != ' ' {
                 break
             }
             found = true
-            if paint is .To(.Index(n)) && !term.has_color(n, foreground) { paint = .Keep }
             if paint == .Keep { continue }
             let color: Option<Color> = if paint is .To(c) { .Some(c) } else { .None }
             if foreground { look.fg = color; change.fg = paint } else { look.bg = color; change.bg = paint }

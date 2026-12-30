@@ -1,0 +1,39 @@
+// `$region_highlight`, ported from `get_region_highlight` and `set_region_highlight` in zsh 5.9
+// `Src/Zle/zle_refresh.c`. See LICENSE-zsh.
+namespace shell
+
+/// `$region_highlight` as an array. The editor moves the positions when the text changes, and `looks`
+/// has the rest of each entry, in the same order.
+priv fn list_highlights(e: zle.Editor, looks: Vec<screen.Highlight>) -> Vec<Vec<u8>> {
+    [h.describe() for h in placed_highlights(e, looks)]
+}
+
+/// The entries with their positions as they are now, for drawing.
+priv fn placed_highlights(e: zle.Editor, looks: Vec<screen.Highlight>) -> Vec<screen.Highlight> {
+    let out: Vec<screen.Highlight> = []
+    for i in 0..std.num.min(looks.len(), e.highlights.len()) {
+        let h = looks[i].clone()
+        h.start = e.highlights[i].start
+        h.end = e.highlights[i].end
+        out.push(move h)
+    }
+    out
+}
+
+/// Assigns `$region_highlight`. Unsetting it is the same as making it empty.
+priv fn set_highlights(mut e: zle.Editor, mut looks: Vec<screen.Highlight>, items: Vec<Vec<u8>>, t: prompt.Terminal) {
+    looks.clear()
+    e.highlights.clear()
+    for s in items {
+        let h = screen.Highlight.read(s, t)
+        e.highlights.push(zle.Mark { start: h.start, end: h.end, with_before: h.with_before })
+        looks.push(move h)
+    }
+}
+
+/// The same for the line in the shell, whose editor is `e`.
+priv fn write_highlights(mut sh: Shell, mut e: zle.Editor, items: Vec<Vec<u8>>) {
+    let .Some(d) = std.mem.replace(mut sh.desk, .None) else { return }
+    set_highlights(mut e, mut d.looks, items, prompt_terminal(sh, d.size.cols.to_u64()))
+    sh.desk = .Some(move d)
+}

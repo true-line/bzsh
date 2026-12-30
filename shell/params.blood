@@ -82,12 +82,14 @@ pub struct Params {
     priv privates: Vec<Vec<u8>>,
     /// Those of the functions that called it, out of `table` until they go on.
     priv shelf: Vec<Shelved>,
+    /// The names that `declare_ahead` keeps for the next function.
+    priv ahead: Vec<Vec<u8>>,
     /// The `restricted` option.
     pub restricted: bool,
 }
 
 pub fn Params.new() -> Params {
-    Params { table: Map.new(), locals: [], privates: [], shelf: [], restricted: false }
+    Params { table: Map.new(), locals: [], ahead: [], privates: [], shelf: [], restricted: false }
 }
 
 @inline
@@ -96,7 +98,7 @@ pub fn Params.level(p: Params) -> u32 { p.locals.len().to_u32() }
 /// Starts a function.
 pub fn Params.enter(mut p: Params) {
     if p.privates.len() > 0 { p.shelve() }
-    p.locals.push([])
+    p.locals.push(std.mem.replace(mut p.ahead, []))
 }
 
 /// Takes the private parameters away, and shows what they hide.
@@ -403,6 +405,20 @@ pub fn Params.may_change(p: Params, name: [u8]) fails { Refused } {
 pub fn Params.declare_local(mut p: Params, name: [u8], move data: Data, attrs: Attrs, is_set: bool)
     fails { Refused } {
     let level = p.level()
+    p.declare_at(level, name, move data, attrs, is_set)?
+}
+
+/// Creates a parameter that belongs to the next function, before `enter` starts it.
+pub fn Params.declare_ahead(mut p: Params, name: [u8], move data: Data, attrs: Attrs, is_set: bool)
+    fails { Refused } {
+    // Before `enter`, or it would take these for what the private ones hide.
+    if p.privates.len() > 0 { p.shelve() }
+    let level = p.level() + 1
+    p.declare_at(level, name, move data, attrs, is_set)?
+}
+
+priv fn Params.declare_at(mut p: Params, level: u32, name: [u8], move data: Data, attrs: Attrs, is_set: bool)
+    fails { Refused } {
     let hidden: Option<Box<Param>> = .None
     if p.table.index_of_slice_opt(name) is .Some(i) {
         if p.table.values_view()[i].level == level {
@@ -415,7 +431,7 @@ pub fn Params.declare_local(mut p: Params, name: [u8], move data: Data, attrs: A
         }
         if p.table.remove(name.to_vec()) is .Some(old) { hidden = .Some(Box.new(move old)) }
     }
-    if level > 0 { p.locals[level.to_u64() - 1].push(name.to_vec()) }
+    if level > p.level() { p.ahead.push(name.to_vec()) } else if level > 0 { p.locals[level.to_u64() - 1].push(name.to_vec()) }
     p.table.insert(name.to_vec(), Param { data: move data, attrs, is_set, level, tied: .None, join: ':', hidden: move hidden })
 }
 
