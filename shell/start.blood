@@ -178,6 +178,8 @@ priv fn write_out(mut sh: Shell, text: [u8]) -> i32 needs { bzsys.Posix, bzsys.F
 }
 
 priv fn run_start(mut sh: Shell, start: Start) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    // Job control needs a terminal to hand over.
+    if sh.jobs.tty is .None { sh.options.set(.Monitor, false) }
     let interactive = start.command is .None && start.script is .None && bzsys.is_tty(0) && bzsys.is_tty(2)
     if interactive || (sh.options.is_on(.Interactive) && start.command is .None && start.script is .None && bzsys.is_tty(0)) {
         sh.warn("interactive use on a terminal is not ported yet; give -c or a script")

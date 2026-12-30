@@ -68,6 +68,9 @@ pub linear struct Shell {
     /// The command that just ran reported its failures itself.
     priv item_quiet: bool,
 
+    pub jobs: jobs.Table,
+    /// The status of the last job that ended or stopped, in front or not.
+    pub job_status: i32,
     priv history: history.History,
     /// The number of the command line that is running.
     priv typed_event: i64,
@@ -106,7 +109,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         status: 0, output_status: 0, pipe_status: [], last_background: 0, line: 0, subshell: 0, fork_level: 0,
         breaks: 0, continuing: false, loops: 0, returning: false, sourcing: 0, evals: 0, file: name.to_vec(), started: seconds_now(), look: .{}, exiting: false, failed: false,
         quiet: false, quiet_until_command: false, item_quiet: false,
-        history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
+        jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(),
     }
 }
@@ -279,11 +282,21 @@ priv fn chain_part(mut sh: Shell, p: base.ast.Pipeline, outer: bool, is_end: boo
 }
 
 priv fn run_background(mut sh: Shell, c: base.ast.Chain) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let side = sh.fork(false) catch { std.os.Errno { code } => { sh.fork_failed(code); return } }
+    let outer = sh.jobs.this
+    let monitor = sh.options.is_on(.Monitor)
+    let .Some(n) = sh.jobs.begin() else { sh.fail_with(jobs.TABLE_FULL); return }
+    let began = bzsys.clock_us()
+    let side = sh.fork_into(if monitor { .New } else { .Same }, false) catch { std.os.Errno { code } => {
+        let out = jobs.Outcome {}
+        let _ = sh.jobs.delete(n, false, sh.options, mut out)
+        sh.jobs.this = outer
+        sh.fork_failed(code)
+        return
+    } }
     match side {
         .Child => {
             // Without job control a background command must not eat the script's input.
-            if !sh.options.is_on(.Monitor) {
+            if !monitor {
                 try {
                     let null = bzsys.open(b"/dev/null\0", .Read)?
                     bzsys.dup2(null, 0)?
@@ -292,7 +305,7 @@ priv fn run_background(mut sh: Shell, c: base.ast.Chain) needs { bzsys.Posix, bz
                     bzsys.exit_now(1)
                 } }
             }
-            if !sh.options.is_on(.Monitor) {
+            if !monitor {
                 for name in ["INT", "QUIT"] {
                     if trap_place(std.bytes.of_str(name)) is .Some(at) { let _ = set_trap(mut sh, at, Trap { kind: .Ignored, ..Trap.none() }) }
                 }
@@ -303,6 +316,13 @@ priv fn run_background(mut sh: Shell, c: base.ast.Chain) needs { bzsys.Posix, bz
         .Parent { pid } => {
             sh.last_background = pid
             sh.status = 0
+            let text = syntax.job_text(base.ast.List { items: [base.ast.Item { run: .Wait, chain: c.clone() }] })
+            sh.jobs.add(n, pid, move text, began, .None)
+            let out = jobs.Outcome {}
+            sh.jobs.send_back(sh.options, mut out)
+            let fd = report_fd(sh)
+            sh.apply_jobs(move out, [], fd)
+            sh.jobs.this = outer
         },
     }
 }
@@ -311,11 +331,16 @@ priv fn run_background(mut sh: Shell, c: base.ast.Chain) needs { bzsys.Posix, bz
 
 /// `keep_traps` is for one side of a pipeline, which isn't a subshell of its own.
 fn Shell.fork(mut sh: Shell, keep_traps: bool) -> bzsys.Forked needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
-    let side = bzsys.fork(.Same, .None)?
+    sh.fork_into(.Same, keep_traps)?
+}
+
+fn Shell.fork_into(mut sh: Shell, group: bzsys.Group, keep_traps: bool) -> bzsys.Forked needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let side = bzsys.fork(group, .None)?
     if side == .Child {
         sh.inherit_traps(keep_traps)
         sh.subshell = sh.subshell + 1
         sh.fork_level = sh.params.level()
+        sh.jobs.enter_subshell(sh.options)
         sh.options.set(.Monitor, false)
     }
     side
