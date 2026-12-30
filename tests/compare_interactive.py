@@ -9,10 +9,9 @@ The second form makes up sessions in which a match is chosen from a list.
 ZSH is a zsh 5.9 built with zle. Needs `pyte`, a terminal emulator. After each step both screens must
 show the same text with the cursor in the same place, and at the end both shells must have the same
 exit status. A step is keys to type, or a new `(rows, columns)` for the window."""
-import fcntl, os, pty, re, select, shutil, signal, struct, sys, tempfile, termios, time
+import fcntl, os, pty, random, re, select, shutil, signal, struct, sys, tempfile, termios, time
 from concurrent.futures import ThreadPoolExecutor
 import pyte
-import random
 
 UP, DOWN, LEFT = b"\x1b[A", b"\x1b[B", b"\x1b[D"
 C, D, L, Z = b"\x03", b"\x04", b"\x0c", b"\x1a"

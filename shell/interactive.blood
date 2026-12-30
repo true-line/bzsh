@@ -601,6 +601,7 @@ priv fn next_key(mut sh: Shell, mut d: Desk, mut e: zle.Editor, timed: bool) -> 
                     show_prompts(mut sh, mut d, mut e)
                     d.screen.redisplay(sh.screen.caps, prompt_terminal(sh, d.size.cols.to_u64()))
                     d.screen.resized = true
+                    if sh.assist.menu is .Some(_) { d.screen.list = .Wanted }
                     draw(mut sh, mut d, mut e, false)
                 }
                 if set.has(.Hup) { hang_up(mut sh) }

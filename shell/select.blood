@@ -413,7 +413,7 @@ priv fn show_no_matches(mut sh: Shell, mut d: Desk, mut e: zle.Editor, status: O
     } else {
         go_below(mut sh, mut d, mut e, true)
         end_list(sh, mut d, b"no matches", 1, true)
-        let _ = paint_line(mut sh, mut d, e, false)
+        let _ = paint_line(mut sh, mut d, mut e, false)
     }
     e.status = .None
 }
