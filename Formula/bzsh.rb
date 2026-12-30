@@ -26,6 +26,19 @@ class Bzsh < Formula
     prefix.install "LICENSE-zsh"
   end
 
+  def caveats
+    <<~EOS
+      To make bzsh your login shell:
+        echo #{opt_bin}/bzsh | sudo tee -a /etc/shells
+        chsh -s #{opt_bin}/bzsh
+      Use that path, not one with "Cellar" in it: an upgrade removes those, and
+      then new terminals can't start.
+
+      Before you uninstall bzsh, switch back:
+        chsh -s /bin/zsh
+    EOS
+  end
+
   test do
     assert_equal "b2a2", shell_output("#{bin}/bzsh -fc 'a=(b.x a.x); print -n ${(oj:2:)a:r}2'")
   end

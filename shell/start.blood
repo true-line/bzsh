@@ -27,6 +27,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     sh.options.set(.ShinStdin, true)
     if bzsys.is_elevated() { sh.options.set(.Privileged, true) }
     add_defaults(mut sh, env)
+    find_functions(mut sh)
     for e in env { import(mut sh, e) }
     sh.find_encoding()
     bzsys.use_locale()
@@ -84,6 +85,26 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     bzsys.exit_now(sh.status & 255)
     sh.close()
 }
+
+/// A macOS update may bring another version of zsh, and with it another folder for its functions.
+priv fn find_functions(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if is_dir("$ZSH_SHARE/5.9/functions", true) { return }
+    let versions: Vec<Vec<u8>> = try {
+        let at = bzsys.At.here().enter("$ZSH_SHARE\0")?
+        defer at.leave()
+        names_in(at)?
+    } catch { std.os.Errno { .. } => [] }
+    for v in versions {
+        let dir = joined("$ZSH_SHARE/", v)
+        dir.push_bytes("/functions")
+        if v.len() > 0 && v[0] >= '0' && v[0] <= '9' && is_dir(dir, true) {
+            sh.assign("FPATH", joined("/usr/local/share/zsh/site-functions:$ZSH_SHARE/site-functions:", dir))
+            return
+        }
+    }
+}
+
+priv const ZSH_SHARE: str = "/usr/share/zsh"
 
 /// Sets the parameters that `main` sets, for tools that run a shell of their own.
 pub fn Shell.add_parameters(mut sh: Shell, env: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {

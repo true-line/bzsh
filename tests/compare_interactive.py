@@ -304,7 +304,7 @@ a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=
     "paste after an error": ([b"echo 'a\r", paste("b\nc") + b"'", b"\r"], ""),
     "paste in vared": ([b"vared -c x\r", paste("a\nb é"), b"\r", b"typeset -p x\r"], ""),
     "paste codes": ([paste("a b") + b"\r", b"zle_bracketed_paste=()\r", paste("a") + C], ""),
-    "quoted insert": ([b"echo '\x16\x0a\x16\x0d\x16\t\x16\x7f\x16\x03'", LEFT * 3, b"\x05" + C], ""),
+    "quoted insert": ([b"echo '\x16\x0a\x16\x0d\x16\t\x16\x7f", b"\x16", b"\x03'", LEFT * 3, b"\x05" + C], ""),
     "quoted insert of wide text": ([b"echo \x16" + "é".encode(), b"\x16" + "中".encode() + b"x", LEFT * 2, b"\r"], ""),
     "quoted insert with a count": ([b"echo \x1b3\x16a", b"\x1b2\x16" + "é".encode(), b"\x1b0\x16b", b"\x1b-2\x16c", b"\r"], ""),
     "quoted insert waits": ([b"echo \x16", b"\x1b", b"[A", b"\x16", b"\x00", LEFT * 2, b"\x1f" + C], ""),
