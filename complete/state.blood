@@ -98,6 +98,9 @@ pub enum Key {
     ListMax, LastPrompt, ToEnd, OldList, OldInsert, Vared, ListLines, AllQuotes, Ignored,
 }
 
+/// How many there are.
+pub const KEY_COUNT: u64 = 26
+
 priv const KEYS: [str; 26] = [
     "nmatches", "context", "parameter", "redirect", "quote", "quoting", "restore", "list", "insert", "exact",
     "exact_string", "pattern_match", "pattern_insert", "unambiguous", "unambiguous_cursor",
