@@ -177,9 +177,11 @@ test "pipelines" {
         // The last part runs in this shell: echo a | { cat; exit 4; }; echo no
         let ends = item(chain(pipe_of([s("echo a"), group([one(s("cat")), one(s("exit 4"))])])))
         assert result([ends, one(s("echo no"))], [])? == "a\n=4"
-        // A writer nobody reads from must not hang.
-        assert result([item(chain(pipe_of([s("yes"), s("true")])))], [])? == "=0"
-        assert result([item(chain(pipe_of([s("yes"), s("head -n 1")])))], [])? == "y\n=0"
+        // A writer nobody reads from must not hang. It may complain: where SIGPIPE was ignored from the
+        // start, as on CI runners, programs see a write error instead, in zsh too.
+        let yes = to(s("yes"), .Write, 2, "/dev/null")
+        assert result([item(chain(pipe_of([yes.clone(), s("true")])))], [])? == "=0"
+        assert result([item(chain(pipe_of([yes, s("head -n 1")])))], [])? == "y\n=0"
     }
 }
 
