@@ -406,7 +406,14 @@ priv fn substitute_process(mut sh: Shell, s: [u8], at: u64) -> Option<(Vec<u8>, 
     }
     let .Some((p, end)) = process_text(mut sh, s, at) else { return .None }
     try {
-        if s[at] == base.tok.EQUALS { return .Some((output_file(mut sh, p)?, end)) }
+        if s[at] == base.tok.EQUALS {
+            let file = output_file(mut sh, p) catch { std.os.Errno { code } => {
+                sh.fail_with(joined("process substitution failed: ", error_text(code)))
+                sh.status = 1
+                return .None
+            } }
+            return .Some((move file, end))
+        }
         let reads = s[at] == base.tok.INANG
         let (pid, fd) = start_process(mut sh, p, reads)?
         bzsys.share(fd)?
