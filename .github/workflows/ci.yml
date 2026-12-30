@@ -92,3 +92,6 @@ jobs:
         run: |
           python3 tests/first_session.py /bin/zsh
           python3 tests/first_session.py "$(brew --prefix)/bin/bzsh"
+      - name: Use it as the login shell, and upgrade it while it runs
+        if: ${{ !cancelled() }}
+        run: python3 tests/login_shell.py "$(brew --prefix)/opt/bzsh/bin/bzsh" /bin/zsh --during "brew reinstall true-line/bzsh/bzsh" --login
