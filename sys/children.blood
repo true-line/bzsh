@@ -1,0 +1,102 @@
+namespace bzsys
+
+// ---- signals by name and number ----
+
+/// The highest signal number that has a name.
+pub fn signal_count() -> i32 needs { Posix } { Posix.signal_count() }
+
+/// The name zsh shows for a signal, such as `INT`; empty if the number has none.
+pub fn signal_name(signo: i32) -> Vec<u8> needs { Posix } {
+    let buf: Vec<u8> = Vec.filled(16, 0)
+    let n = Posix.signal_name(signo, mut buf)
+    buf.truncate(n.to_u64())
+    buf
+}
+
+/// The number of a signal. The name is in capitals, with or without `SIG` in front, and may be one of
+/// the older ones: `IOT`, `CLD`, `POLL`.
+pub fn signal_number(name: [u8]) -> Option<i32> needs { Posix } {
+    let short = if name.len >= 3 && name[..3] == b"SIG" { name[3..] } else { name }
+    let n = Posix.signal_number(short)
+    if n > 0 { .Some(n) } else { .None }
+}
+
+/// `kill(2)` with any signal number; 0 only checks that the target is there.
+pub fn kill_number(target: i32, signo: i32) needs { Posix } fails { std.os.Errno } {
+    let _ = Posix.kill(target, signo)?
+}
+
+// ---- children with what they used ----
+
+/// What `getrusage` tells. Times are in microseconds and sizes in kilobytes.
+@derive(Eq, Show)
+pub struct Usage {
+    pub user: i64 = 0,
+    pub system: i64 = 0,
+    pub max_rss: i64 = 0,
+    pub shared: i64 = 0,
+    pub data: i64 = 0,
+    pub stack: i64 = 0,
+    pub minor_faults: i64 = 0,
+    pub major_faults: i64 = 0,
+    pub swaps: i64 = 0,
+    pub blocks_in: i64 = 0,
+    pub blocks_out: i64 = 0,
+    pub sent: i64 = 0,
+    pub received: i64 = 0,
+    pub signals: i64 = 0,
+    pub waits: i64 = 0,
+    pub preempted: i64 = 0,
+}
+
+priv fn usage_of(raw: [i64]) -> Usage {
+    Usage {
+        user: raw[0], system: raw[1], max_rss: raw[2], shared: raw[3], data: raw[4], stack: raw[5],
+        minor_faults: raw[6], major_faults: raw[7], swaps: raw[8], blocks_in: raw[9], blocks_out: raw[10],
+        sent: raw[11], received: raw[12], signals: raw[13], waits: raw[14], preempted: raw[15],
+    }
+}
+
+/// What this process used, or, with `children`, the ones it has waited for.
+pub fn usage(children: bool) -> Usage needs { Posix } fails { std.os.Errno } {
+    let raw: Vec<i64> = Vec.filled(16, 0)
+    let _ = Posix.usage(if children { 1 } else { 0 }, mut raw)?
+    usage_of(raw)
+}
+
+/// Microseconds since 1970.
+pub fn clock_us() -> i64 needs { Posix } {
+    let us: i64 = 0
+    try { let _ = Posix.clock_us(mut us)?; us } catch { std.os.Errno { .. } => 0 }
+}
+
+/// A child that changed state.
+@derive(Eq, Show)
+pub struct Reaped {
+    pub pid: i32,
+    pub change: Change,
+    /// It was killed and left a core dump.
+    pub core: bool,
+    /// When it was noticed, as `clock_us` counts.
+    pub at: i64,
+    pub usage: Usage,
+}
+
+/// `wait` or, without `block`, `poll_child`, with what the child used. `.None` means that nothing has
+/// changed. Fails as `wait` does.
+pub fn reap(target: i32, block: bool) -> Option<Reaped> needs { Posix } fails { std.os.Errno } {
+    let raw: Vec<i64> = Vec.filled(20, 0)
+    let pid = Posix.reap(target, if block { 0 } else { 1 }, mut raw)?
+    if pid == 0 { return .None }
+    let value = raw[1].to_i32()
+    let change: Change = match raw[0] {
+        0 => .Exited { status: value },
+        1 => .Killed { signo: value },
+        2 => .Stopped { signo: value },
+        _ => .Continued,
+    }
+    .Some(Reaped { pid, change, core: raw[2] != 0, at: raw[3], usage: usage_of(raw[4..]) })
+}
+
+/// How many finished children POSIX has a shell remember.
+pub fn child_max() -> u64 needs { Posix } { Posix.child_max().to_u64() }
