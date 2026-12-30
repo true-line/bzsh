@@ -1,0 +1,299 @@
+// The state behind zsh 5.9 `Src/lex.c`, `Src/parse.c` and `Src/input.c`. See LICENSE-zsh.
+namespace syntax
+
+/// What an alias stands for.
+pub struct Alias {
+    pub text: Vec<u8>,
+    /// Made with `alias -g`: replaced anywhere on the line.
+    pub global: bool,
+}
+
+/// What the lexer must ask the shell. Answer only with names that are enabled.
+pub trait Names {
+    fn alias(n: Self, name: [u8]) -> Option<Alias>
+    /// `alias -s`: the command for files whose names end in `.suffix`.
+    fn suffix_alias(n: Self, suffix: [u8]) -> Option<Vec<u8>>
+    /// Whether `disable -r` turned a reserved word off.
+    fn is_disabled(n: Self, word: [u8]) -> bool
+}
+
+/// No aliases, and every reserved word on.
+@derive(Copy)
+pub struct NoNames {}
+
+impl Names for NoNames {
+    fn alias(_n: NoNames, _name: [u8]) -> Option<Alias> { .None }
+    fn suffix_alias(_n: NoNames, _suffix: [u8]) -> Option<Vec<u8>> { .None }
+    fn is_disabled(_n: NoNames, _word: [u8]) -> bool { false }
+}
+
+pub struct Message {
+    /// Without `zsh:1: ` in front. Metafied. Print control characters as zsh does (`nicezputs`).
+    pub text: Vec<u8>,
+    /// What `$LINENO` was, 0 for none. If the body of `name() command` is wrong this is the real line,
+    /// where zsh counts from the start of the function.
+    pub line: u64,
+}
+
+/// Everything zsh prints when a parse fails, in order. Usually one message; there may be none.
+pub struct SyntaxError { pub messages: Vec<Message> }
+
+/// Where the text of a `Parser` comes from.
+@derive(Copy, Eq, Show)
+pub enum Source {
+    /// A string that is all there: `eval`, `-c`, `$(...)`, a function body.
+    Text,
+    /// A script file, read whole. Aliases that one line defines apply from the next.
+    File,
+    /// A terminal or pipe: `Parser.feed` adds lines as they come.
+    Lines,
+}
+
+/// The options that change how text is read, looked up once.
+@derive(Copy)
+priv struct Flags {
+    aliases: bool,
+    alias_func_def: bool,
+    comments: bool,
+    csh_loops: bool,
+    csh_quotes: bool,
+    exec: bool,
+    ignore_braces: bool,
+    ignore_close: bool,
+    ksh_glob: bool,
+    multi_func: bool,
+    multibyte: bool,
+    posix_aliases: bool,
+    posix_builtins: bool,
+    posix_ident: bool,
+    posix_strings: bool,
+    rc_quotes: bool,
+    sh_glob: bool,
+    short_loops: bool,
+    short_repeat: bool,
+}
+
+fn Flags.of(o: base.Options, source: Source) -> Flags {
+    Flags {
+        aliases: o.is_on(.Aliases),
+        alias_func_def: o.is_on(.AliasFuncDef),
+        comments: o.is_on(.InteractiveComments) || source == .Text
+            || !(o.is_on(.Interactive) && o.is_on(.ShinStdin)),
+        csh_loops: o.is_on(.CshJunkieLoops),
+        csh_quotes: o.is_on(.CshJunkieQuotes),
+        exec: o.is_on(.Exec),
+        ignore_braces: o.is_on(.IgnoreBraces),
+        ignore_close: o.is_on(.IgnoreCloseBraces),
+        ksh_glob: o.is_on(.KshGlob),
+        multi_func: o.is_on(.MultiFuncDef),
+        multibyte: o.is_on(.Multibyte),
+        posix_aliases: o.is_on(.PosixAliases),
+        posix_builtins: o.is_on(.PosixBuiltins),
+        posix_ident: o.is_on(.PosixIdentifiers),
+        posix_strings: o.is_on(.PosixStrings),
+        rc_quotes: o.is_on(.RcQuotes),
+        sh_glob: o.is_on(.ShGlob),
+        short_loops: o.is_on(.ShortLoops),
+        short_repeat: o.is_on(.ShortRepeat),
+    }
+}
+
+/// Which text a message about the current token quotes.
+@derive(Copy, Eq)
+priv enum Shown { Nothing, Word, Symbol { tok: Tok } }
+
+/// Lexer and parser state that a nested parse, such as one for `$(...)`, must not disturb.
+@derive(Copy)
+priv struct Modes {
+    tok: Tok,
+    shown: Shown,
+    /// `word` belongs to `tok`.
+    has_word: bool,
+    /// The digit before a redirection, or -1.
+    fd: i32,
+    /// The line `tok` starts on.
+    tok_line: u64,
+    /// Out of input. Reads return a space from here on.
+    stop: bool,
+    /// Inside `for ((`.
+    in_arith: bool,
+    /// How many `$(` deep; the text read is kept as typed when not 0.
+    raw: u32,
+    /// Bits from `LEX_*`.
+    lex_flags: u8,
+    no_aliases: bool,
+    /// A command word comes next.
+    cmd_pos: bool,
+    after_redirect: bool,
+    old_cmd_pos: bool,
+    /// 1 inside `[[ ]]`, more after a binary operator, where parentheses belong to a pattern.
+    cond: i32,
+    /// 1 if a `case` pattern comes next, -1 if it might, else 0.
+    case_pat: i32,
+    /// `tok` was a newline: 1 if it ended the input so far, -1 if not. Otherwise 0.
+    newline: i32,
+    /// Expressions left in `for ((;;))`.
+    in_for: u32,
+    /// Words since `repeat`, from 1; 0 if it wasn't seen.
+    repeat: u32,
+    typeset: bool,
+    /// Inside `time`, where another `time` is an ordinary word.
+    in_time: bool,
+    /// `Pattern.id`s handed out.
+    patterns: u32,
+    depth: u32,
+}
+
+/// Come from the line editor or `${(z)...}` instead of input to run.
+priv const LEX_ACTIVE: u8 = 1
+priv const LEX_KEEP_COMMENTS: u8 = 2
+priv const LEX_STRIP_COMMENTS: u8 = 4
+/// Newlines are white space.
+priv const LEX_NEWLINE: u8 = 8
+
+/// A here-document whose text starts after the next newline.
+priv struct Pending {
+    /// Index in `docs`.
+    slot: u64,
+    marker: Vec<u8>,
+    dash: bool,
+}
+
+/// How deep commands, conditions and quotes may nest. zsh has no limit and crashes instead.
+pub const MAX_DEPTH: u32 = 1000
+
+/// Turns text into `base.ast`. One lives as long as its input does.
+pub struct Parser {
+    /// The innermost text being read; see `Parser.push_input`.
+    priv buf: Vec<u8>,
+    priv pos: u64,
+    priv flags: u8,
+    /// Where `pos` was when an alias in front of it ran out.
+    priv back: Option<u64>,
+    /// Text that continues after `buf`, outermost first. Entries from `top` on are used up, but an
+    /// `unget` may need them again.
+    priv levels: Vec<Level>,
+    priv top: u64,
+    /// The end of what there is ends the input; nothing more can come.
+    priv whole: bool,
+    priv source: Source,
+    /// Ran out of `Lines`.
+    priv starved: bool,
+    priv open_at_end: Vec<Open>,
+
+    priv m: Modes,
+    priv opts: Flags,
+    /// The text of the current token, or of the last that had any.
+    priv word: Vec<u8>,
+    /// The input since the outermost `$(`.
+    priv raw: Vec<u8>,
+    priv scratch: Vec<u8>,
+    priv pending: Vec<Pending>,
+    /// Texts of here-documents; `Redirect.target` holds an index until the tree is done.
+    priv docs: Vec<Vec<u8>>,
+    priv open: Vec<Open>,
+    /// An alias just ended in a space, so the next word may be one too.
+    priv more_aliases: bool,
+    /// Offsets of `((` that turned out not to start an expression.
+    priv not_math: Vec<u64>,
+    /// The nesting limit was met, and reported.
+    priv too_deep: bool,
+    /// Parsing for `test`, whose words come from `test_args`, last first.
+    priv testing: bool,
+    priv test_args: Vec<Vec<u8>>,
+
+    /// As `$LINENO`: inside a function, counted from its start.
+    priv line: u64,
+    /// The line of the whole program where the innermost function starts.
+    priv line_base: u64,
+    priv messages: Vec<Message>,
+    priv failed: bool,
+
+    /// Treat `#` as an ordinary character, as interactive shells do inside `$(...)`.
+    pub no_comments: bool,
+    /// The third character of `$histchars`.
+    pub comment_char: u8,
+    /// The last event began with an alias that starts with a space, so history should skip it.
+    pub alias_space: bool,
+}
+
+/// `text` is metafied. Its first line is number `line`.
+pub fn Parser.new(move text: Vec<u8>, source: Source, line: u64) -> Parser {
+    Parser {
+        buf: text,
+        pos: 0,
+        flags: IN_LINES,
+        back: .None,
+        levels: [],
+        top: 0,
+        whole: source == .Text,
+        source,
+        starved: false,
+        open_at_end: [],
+        m: Modes {
+            tok: .End,
+            shown: .Nothing,
+            has_word: false,
+            fd: -1,
+            tok_line: line,
+            stop: false,
+            in_arith: false,
+            raw: 0,
+            lex_flags: 0,
+            no_aliases: false,
+            cmd_pos: true,
+            after_redirect: false,
+            old_cmd_pos: true,
+            cond: 0,
+            case_pat: 0,
+            newline: 0,
+            in_for: 0,
+            repeat: 0,
+            typeset: false,
+            in_time: false,
+            patterns: 0,
+            depth: 0,
+        },
+        opts: Flags.of(base.Options.new(.Zsh), source),
+        word: [],
+        raw: [],
+        scratch: [],
+        pending: [],
+        docs: [],
+        open: [],
+        more_aliases: false,
+        not_math: [],
+        too_deep: false,
+        testing: false,
+        test_args: [],
+        line,
+        line_base: 0,
+        messages: [],
+        failed: false,
+        no_comments: false,
+        comment_char: '#',
+        alias_space: false,
+    }
+}
+
+/// Clears what each parse starts from (`init_parse_status`).
+fn Parser.reset_modes(mut p: Parser) {
+    p.m.case_pat = 0
+    p.m.cond = 0
+    p.m.after_redirect = false
+    p.m.in_for = 0
+    p.m.typeset = false
+    p.m.repeat = 0
+    p.m.cmd_pos = true
+}
+
+/// Records a message, unless an earlier one already ended the parse, and ends it (`zerr`).
+fn Parser.error(mut p: Parser, move text: Vec<u8>) {
+    p.warn(move text)
+    p.failed = true
+}
+
+/// Records a message (`zwarn`).
+fn Parser.warn(mut p: Parser, move text: Vec<u8>) {
+    if !p.failed && !p.too_deep { p.messages.push(Message { text, line: p.line }) }
+}

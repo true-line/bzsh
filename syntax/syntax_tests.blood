@@ -1,0 +1,193 @@
+namespace syntax
+
+// Expected texts and messages are those of zsh 5.9.
+
+@derive(Copy)
+priv struct Fixture {}
+
+/// `ll` is an alias, `G` a global one, `sudo` one that ends in a space. `repeat` is disabled.
+impl Names for Fixture {
+    fn alias(_n: Fixture, name: [u8]) -> Option<Alias> {
+        if name == b"ll" { return .Some(Alias { text: b"ls -l".to_vec(), global: false }) }
+        if name == b"G" { return .Some(Alias { text: b"| grep".to_vec(), global: true }) }
+        if name == b"sudo" { return .Some(Alias { text: b"sudo ".to_vec(), global: false }) }
+        .None
+    }
+    fn suffix_alias(_n: Fixture, suffix: [u8]) -> Option<Vec<u8>> {
+        if suffix == b"txt" { .Some(b"less".to_vec()) } else { .None }
+    }
+    fn is_disabled(_n: Fixture, word: [u8]) -> bool { word == b"repeat" }
+}
+
+priv fn zsh() -> base.Options { base.Options.new(.Zsh) }
+
+/// The text of the tree of `s`, or its messages, each after its line number.
+priv fn shown<N: Names>(s: str, names: N) -> str {
+    let out: Vec<u8> = []
+    try {
+        out = base.tok.unmetafy(text_of(parse(base.tok.metafy(std.bytes.of_str(s)), names, zsh(), 1)?.body, 0, 0))
+    } catch {
+        SyntaxError { messages } => {
+            for m in messages {
+                out.push_u64(m.line)
+                out.push_bytes(b": ")
+                out.push_bytes(m.text)
+            }
+        },
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn text(s: str) -> str { shown(s, NoNames {}) }
+
+test "simple commands and lists" {
+    assert text("echo a   'b c' \"$$x\"; ls&") == "echo a 'b c' \"$$x\"\nls &"
+    assert text("a && b || ! c | d") == "a && b || ! c | d"
+    assert text("x=1 y=(a b) cmd >f 2>&1") == "x=1 y=(a b) cmd > f 2>&1"
+    assert text("a && coproc") == "a && coproc "
+    assert text("coproc; !") == "coproc\n!"
+}
+
+test "compound commands" {
+    assert text("if a; then b; else c; fi") == "if a\nthen\n\tb\nelse\n\tc\nfi"
+    assert text("for i in 1 2; do echo $$i; done") == "for i in 1 2\ndo\n\techo $$i\ndone"
+    assert text("case x in a|b) c;; esac") == "case x in\n\t(a | b) c ;;\nesac"
+    assert text("[[ -f a && b == c* ]]") == "[[ -f a && b == c* ]]"
+}
+
+test "aliases" {
+    assert shown("ll a", Fixture {}) == "ls -l a"
+    assert shown("echo ll", Fixture {}) == "echo ll"
+    assert shown("echo a G b", Fixture {}) == "echo a | grep b"
+    assert shown("sudo ll", Fixture {}) == "sudo ls -l"
+    assert shown("\\ll", Fixture {}) == "\\ll"
+    assert shown("notes.txt", Fixture {}) == "less notes.txt"
+    assert shown("repeat 3", Fixture {}) == "repeat 3"
+}
+
+test "messages" {
+    assert text("a\nif b; fi") == "2: parse error near `fi'"
+    assert text("echo 'a") == "1: unmatched '"
+    assert text("a | | b") == "1: parse error near `|'"
+    assert text("[[ a b ]]") == "1: parse error: condition expected: a"
+    assert text("nocorrect; a") == "1: parse error near `;'"
+}
+
+test "nesting is limited, and reported once" {
+    let deep: Vec<u8> = []
+    for _ in 0..(MAX_DEPTH.to_u64() + 100) { deep.push_bytes(b"{ ") }
+    assert text(std.text.from_utf8_lossy(deep)) == "1: parse error: nested too deeply"
+    let subst: Vec<u8> = b"echo ".to_vec()
+    for _ in 0..(MAX_DEPTH.to_u64() + 100) { subst.push_bytes(b"$(") }
+    assert text(std.text.from_utf8_lossy(subst)) == "1: parse error: nested too deeply"
+}
+
+test "nested $(( that are not arithmetic take linear time" {
+    let s: Vec<u8> = b"echo ".to_vec()
+    for _ in 0..40u64 { s.push_bytes(b"$((a) ; ") }
+    s.push_bytes(b"b")
+    for _ in 0..40u64 { s.push(')') }
+    assert parse(s, NoNames {}, zsh(), 1)?.body.items.len() == 1
+}
+
+test "a file gives one event for each line, and says where it ends" {
+    let p = Parser.new(b"a; b\n\nif c\nthen d\nfi\ne".to_vec(), .File, 1)
+    let o = zsh()
+    assert p.event(NoNames {}, o)? is .Program { program } && program.body.items.len() == 2
+    assert p.offset() == 5 && p.line() == 2
+    assert p.event(NoNames {}, o)? is .Blank
+    assert p.event(NoNames {}, o)? is .Program { .. }
+    assert p.line() == 6
+    assert p.event(NoNames {}, o)? is .Program { .. }
+    assert p.event(NoNames {}, o)? is .End
+}
+
+test "fed lines ask for more" {
+    let p = Parser.new([], .Lines, 1)
+    let o = zsh()
+    assert p.event(NoNames {}, o)? is .End
+    p.feed(b"while a\n")
+    assert p.event(NoNames {}, o)? is .More { open } && open.len() == 1
+    p.feed(b"do cat <<E\n")
+    assert p.event(NoNames {}, o)? is .More { .. }
+    p.feed(b"x\nE\ndone\n")
+    assert p.event(NoNames {}, o)? is .Program { .. }
+    assert p.event(NoNames {}, o)? is .End
+}
+
+test "an unfinished command at the real end is an error" {
+    let p = Parser.new([], .Lines, 1)
+    p.feed(b"if a\n")
+    assert p.event(NoNames {}, zsh())? is .More { .. }
+    p.close_input()
+    let failed = try { p.event(NoNames {}, zsh())?; false } catch { SyntaxError { .. } => true }
+    assert failed
+}
+
+test "here-documents" {
+    let prog = parse(b"cat <<-E\n\ta $b\n\tE\n", NoNames {}, zsh(), 1)?
+    let r = prog.body.items[0].chain.first.commands[0].redirects[0]
+    assert r.marker == .Some(b"E".to_vec())
+    assert base.tok.untokenize(r.target) == b"a $b\n"
+}
+
+/// The shape of what `test` was asked, or its complaint.
+priv fn asked(args: [str]) -> str {
+    let words: Vec<Vec<u8>> = []
+    for a in args { words.push(std.bytes.of_str(a)) }
+    try {
+        let t = parse_test(words, zsh())?
+        let not = if t.negate { "not " } else { "" }
+        match t.cond {
+            .Unary { op, .. } => "${not}unary $op",
+            .Match { .. } => "${not}match",
+            .And { .. } => "${not}and",
+            .Not { .. } => "${not}!",
+            _ => "other",
+        }
+    } catch {
+        BadTest { text } => text,
+        SyntaxError { messages } => std.text.from_utf8_lossy(messages[0].text),
+    }
+}
+
+test "arguments of test" {
+    assert asked(["a"]) == "unary 110"
+    assert asked(["-z", "("]) == "unary 122"
+    assert asked(["(", "=", ")"]) == "match"
+    assert asked(["(", "a", ")"]) == "unary 110"
+    assert asked(["!", "-a", "a"]) == "and"
+    assert asked(["!", "a", "=", "a"]) == "not match"
+    assert asked(["a", "b"]) == "parse error: condition expected: a"
+    assert asked(["a", "b", "c"]) == "condition expected: b"
+}
+
+/// The part of `s` before `end`, or `-` if it isn't there.
+priv fn before(s: str, end: u8) -> str {
+    let found = subscript(std.bytes.of_str(s), false, end, NoNames {}, zsh())
+    if found is .Some(x) { std.text.from_utf8_lossy(base.tok.untokenize(x.text)) } else { "-" }
+}
+
+test "a subscript may end at any character" {
+    assert before("1:3", ':') == "1"
+    assert before("ab,c", ',') == "ab"
+    assert before("a[b:c]", ':') == "a[b"
+    assert before("$${x:-1}:3", ':') == "$${x:-1}"
+    assert before("a[1]]", ']') == "a[1]"
+    assert before("123", ':') == "-"
+}
+
+/// `$'...'` decoded, from after its first quote, and unmetafied.
+priv fn decoded(s: str, posix: bool) -> str {
+    let out: Vec<u8> = []
+    let _ = dollar_quoted(std.bytes.of_str(s), 0, posix, mut out)
+    std.text.from_utf8_lossy(base.tok.unmetafy(out))
+}
+
+test "a NUL ends a posix string" {
+    assert decoded(r"a\0b", false) == "a\0b"
+    assert decoded(r"a\0b", true) == "a"
+    assert decoded(r"a\x00b\0c", true) == "a"
+    assert decoded(r"a\u0000b", true) == "a"
+    assert decoded(r"ab", true) == "ab"
+}
