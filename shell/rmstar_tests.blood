@@ -62,6 +62,11 @@ priv fn answered(keys: str) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs
         // What is typed before the question is thrown away.
         bzsys.pause(200)
         bzsys.write_all(pty.fd, keys)?
+        // On macOS the terminal's mode can't be put back until someone has read the answer it shows.
+        while seen[seen.len() - 1] != '\n' {
+            let n = bzsys.read(pty.fd, mut buf)?
+            seen.push_bytes(buf[..n])
+        }
     } catch { std.os.Errno { .. } => { bzsys.exit_now(1) } }
     bzsys.exit_now(0)
     false

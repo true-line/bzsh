@@ -63,14 +63,19 @@ class Session:
                     return bool(shown.search(plain(self.all[start:])))
         return True
 
+    def pause(self, seconds):
+        """Waits, but reads on: on macOS the shell can't change the terminal's mode before its output is read."""
+        self.until([b"\0"], len(self.all), seconds)
+
     def type(self, keys):
+        self.pause(0.3)
         # Keys after Enter are for what starts then, so give it time. Those after Ctrl-C are for the next prompt.
         for part in re.split(rb"(?<=[\r\x03])", keys):
             start = len(self.all)
             os.write(self.fd, part)
             if part.endswith(b"\x03"):
                 self.until([READY], start)
-            time.sleep(0.4)
+            self.pause(0.4)
 
 
 def main():
@@ -93,11 +98,11 @@ def main():
                 if not ok:
                     failures.append(name)
                     os.write(s.fd, b"\x03")
-                    time.sleep(0.5)
+                    s.pause(0.5)
             os.write(s.fd, b"exit 3\r")
             end, status = time.time() + 10, None
             while status is None and time.time() < end:
-                s.until([b"\0"], len(s.all), 0.1)
+                s.pause(0.1)
                 pid, code = os.waitpid(s.pid, os.WNOHANG)
                 status = os.waitstatus_to_exitcode(code) if pid else None
             if status != 3:
