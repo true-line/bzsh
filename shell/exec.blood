@@ -8,8 +8,24 @@ pub linear struct Shell {
     /// `$$`: the first process, also inside subshells.
     pub pid: i32,
     priv math: math.State,
-    /// `$0` as messages show it: the script, or the function that is running.
+    priv utf8_locale: bool,
+    /// What patterns and word splitting need to know, made from `env_ifs`.
+    priv env: pattern.Env,
+    priv env_ifs: Vec<u8>,
+    priv env_chars: Vec<u8>,
+    /// The status of the last command substitution.
+    pub output_status: i32,
+    /// `$PWD` and `$OLDPWD`, whatever happens to the parameters, and the directory stack.
+    pub pwd: Vec<u8>,
+    pub old_pwd: Vec<u8>,
+    priv dirs: Vec<Vec<u8>>,
+    /// The two sides of the last `:s`.
+    priv last_from: Option<Vec<u8>>,
+    priv last_to: Vec<u8>,
+    /// What messages start with: the script, or the function that is running.
     pub name: Vec<u8>,
+    /// `$0`
+    pub arg0: Vec<u8>,
     /// The positional parameters.
     pub args: Vec<Vec<u8>>,
     /// `$?`
@@ -31,6 +47,16 @@ pub linear struct Shell {
     pub continuing: bool,
     pub loops: u32,
     pub returning: bool,
+    /// How many `source`d files are running.
+    priv sourcing: u32,
+    /// How many `eval`s are running.
+    priv evals: u32,
+    /// The script or `source`d file that is running.
+    priv file: Vec<u8>,
+    /// When the shell started, in seconds since 1970.
+    priv started: i64,
+    /// What prompts have set the terminal to.
+    priv look: prompt.Look,
     pub exiting: bool,
     /// An error message was printed, so everything up to the prompt is abandoned.
     pub failed: bool,
@@ -42,18 +68,57 @@ pub linear struct Shell {
     /// The command that just ran reported its failures itself.
     priv item_quiet: bool,
 
+    priv history: history.History,
+    /// The number of the command line that is running.
+    priv typed_event: i64,
     priv functions: Map<Vec<u8>, u64>,
     priv bodies: Vec<Shared<base.ast.Function>>,
 }
 
-pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix } {
+pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let params = Params.new()
+    let ifs = base.tok.metafy(base.tok.DEFAULT_IFS)
+    // Neither can be refused in an empty table.
+    let _ = try {
+        params.set_scalar("IFS", ifs.clone())?
+        params.set_scalar("WORDCHARS", std.bytes.of_str(base.tok.DEFAULT_WORDCHARS))?
+        true
+    } catch { Refused { .. } => false }
+    add_specials(mut params, options)
     Shell {
-        params: Params.new(), options: options.clone(), pid: bzsys.pid(),
-        math: math.State.new(), name: name.to_vec(), args: [],
-        status: 0, pipe_status: [], last_background: 0, line: 0, subshell: 0, fork_level: 0,
-        breaks: 0, continuing: false, loops: 0, returning: false, exiting: false, failed: false,
+        params: move params, utf8_locale: false,
+        env: pattern.Env.new(base.tok.DEFAULT_IFS, base.tok.DEFAULT_WORDCHARS, options), env_ifs: move ifs, env_chars: std.bytes.of_str(base.tok.DEFAULT_WORDCHARS), pwd: [], old_pwd: [], dirs: [], last_from: .None, last_to: [], options: options.clone(), pid: bzsys.pid(),
+        math: math.State.new(), name: name.to_vec(), arg0: name.to_vec(), args: [],
+        status: 0, output_status: 0, pipe_status: [], last_background: 0, line: 0, subshell: 0, fork_level: 0,
+        breaks: 0, continuing: false, loops: 0, returning: false, sourcing: 0, evals: 0, file: name.to_vec(), started: seconds_now(), look: .{}, exiting: false, failed: false,
         quiet: false, quiet_until_command: false, item_quiet: false,
-        functions: Map.new(), bodies: Vec.new_linear(),
+        history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, functions: Map.new(), bodies: Vec.new_linear(),
+    }
+}
+
+/// Parameters that are there from the start. The rest come with what they control.
+priv fn add_specials(mut params: Params, o: base.Options) {
+    let pairs = [
+        ("PATH", "path"), ("CDPATH", "cdpath"), ("FPATH", "fpath"), ("FIGNORE", "fignore"), ("MAILPATH", "mailpath"),
+        ("PSVAR", "psvar"), ("MODULE_PATH", "module_path"), ("MANPATH", "manpath"),
+    ]
+    for (scalar, array) in pairs {
+        let a = std.bytes.of_str(scalar)
+        let b = std.bytes.of_str(array)
+        let attrs = Attrs { special: true, restricted: scalar == "PATH" || scalar == "MODULE_PATH" }
+        // `sh` and `ksh` have no arrays for these.
+        let arrays = o.emulation == .Zsh || o.emulation == .Csh
+        if !arrays && scalar == "MANPATH" { continue }
+        let _ = try {
+            params.declare(a, .Scalar { text: [] }, attrs, true)?
+            if arrays { params.declare(b, .Array { items: [] }, attrs, true)?; params.tie(a, b, ':') }
+            true
+        } catch { Refused { .. } => false }
+    }
+    let _ = try { params.set_scalar("PATH", b"/bin:/usr/bin:/usr/ucb:/usr/local/bin".to_vec())?; true } catch { Refused { .. } => false }
+    for (name, value) in [("HISTSIZE", DEFAULT_HISTSIZE), ("SAVEHIST", 0i64)] {
+        let attrs = Attrs { special: true, restricted: true }
+        let _ = try { params.declare(std.bytes.of_str(name), .Int { value }, attrs, true)?; true } catch { Refused { .. } => false }
     }
 }
 
@@ -66,7 +131,7 @@ pub fn Shell.close(move sh: Shell) -> i32 {
 
 /// Runs a whole program. `last` means nothing follows, so that its final command may replace this
 /// process instead of getting one of its own.
-pub fn Shell.run(mut sh: Shell, p: base.ast.Program, last: bool) needs { bzsys.Posix } {
+pub fn Shell.run(mut sh: Shell, p: base.ast.Program, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     run_list(mut sh, p.body, last)
 }
 
@@ -76,32 +141,32 @@ priv const ENOEXEC: i32 = 8
 // ---- messages ----
 
 /// `name:line: message` on standard error, without stopping anything.
-pub fn Shell.warn(mut sh: Shell, message: [u8]) needs { bzsys.Posix } { sh.warn_from([], message) }
+pub fn Shell.warn(mut sh: Shell, message: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } { sh.warn_from([], message) }
 
 /// `name:command:line: message`, for a builtin.
-pub fn Shell.warn_from(mut sh: Shell, command: [u8], message: [u8]) needs { bzsys.Posix } {
+pub fn Shell.warn_from(mut sh: Shell, command: [u8], message: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out: Vec<u8> = []
     let at_prompt = sh.options.is_on(.ShinStdin) && sh.params.level() == 0
-    if at_prompt { out.push_bytes("zsh: ") } else {
+    if at_prompt { out.push_bytes(if command.len() > 0 { base.tok.unmetafy(command) } else { b"zsh".to_vec() }); out.push_bytes(": ") } else {
         out.push_bytes(base.tok.unmetafy(sh.name))
         out.push(':')
         if command.len() > 0 { out.push_bytes(command); out.push(':') }
         if sh.line > 0 { out.push_bytes("${sh.line}: ") } else { out.push(' ') }
     }
-    out.push_bytes(base.tok.unmetafy(message))
+    format.push_nice(mut out, base.tok.unmetafy(message), .{ utf8: sh.utf8_locale, eight_bit: sh.options.is_on(.PrintEightBit) })
     out.push('\n')
     // There is nowhere left to report that standard error is closed.
     let _ = try { bzsys.write_all(2, out)?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// `warn`, and give up on the current command line. Only the first message of a line shows.
-pub fn Shell.fail_with(mut sh: Shell, message: [u8]) needs { bzsys.Posix } {
+pub fn Shell.fail_with(mut sh: Shell, message: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !sh.failed { sh.warn(message) }
     sh.failed = true
 }
 
 /// zsh prints system errors with a small first letter, except this one.
-priv fn error_text(code: i32) -> Vec<u8> needs { bzsys.Posix } {
+priv fn error_text(code: i32) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let m = bzsys.error_text(code)
     if code != std.os.EIO && m.len() > 0 && m[0] >= 'A' && m[0] <= 'Z' { m[0] = m[0] + 32 }
     m
@@ -113,14 +178,14 @@ priv fn joined(a: [u8], b: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn Shell.warn_errno(mut sh: Shell, code: i32, about: [u8]) needs { bzsys.Posix } {
+fn Shell.warn_errno(mut sh: Shell, code: i32, about: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let m = error_text(code)
     m.push_bytes(": ")
     m.push_bytes(about)
     sh.warn(m)
 }
 
-priv fn Shell.unported(mut sh: Shell, what: str) needs { bzsys.Posix } {
+fn Shell.unported(mut sh: Shell, what: str) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.fail_with(std.bytes.of_str("not ported yet: $what"))
     sh.status = 1
 }
@@ -128,9 +193,9 @@ priv fn Shell.unported(mut sh: Shell, what: str) needs { bzsys.Posix } {
 // ---- lists ----
 
 @inline
-priv fn Shell.stops(sh: Shell) -> bool { sh.breaks > 0 || sh.returning || sh.exiting || sh.failed }
+pub fn Shell.stops(sh: Shell) -> bool { sh.breaks > 0 || sh.returning || sh.exiting || sh.failed }
 
-priv fn run_list(mut sh: Shell, list: base.ast.List, last: bool) needs { bzsys.Posix } {
+priv fn run_list(mut sh: Shell, list: base.ast.List, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let outer = sh.quiet
     let until = sh.quiet_until_command
     if list.items.len() == 0 { sh.status = 0 }
@@ -158,7 +223,7 @@ priv fn run_list(mut sh: Shell, list: base.ast.List, last: bool) needs { bzsys.P
 }
 
 /// Returns true when the last pipeline did not run, so `$?` belongs to a condition.
-priv fn run_chain(mut sh: Shell, c: base.ast.Chain, outer: bool, last: bool) -> bool needs { bzsys.Posix } {
+priv fn run_chain(mut sh: Shell, c: base.ast.Chain, outer: bool, last: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let n = c.rest.len()
     chain_part(mut sh, c.first, outer, n == 0, last && n == 0)
     let skipped = false
@@ -172,7 +237,7 @@ priv fn run_chain(mut sh: Shell, c: base.ast.Chain, outer: bool, last: bool) -> 
 }
 
 priv fn chain_part(mut sh: Shell, p: base.ast.Pipeline, outer: bool, is_end: bool, last: bool)
-    needs { bzsys.Posix } {
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !outer { sh.quiet = !is_end }
     if p.negate {
         if is_end { sh.item_quiet = true }
@@ -183,7 +248,7 @@ priv fn chain_part(mut sh: Shell, p: base.ast.Pipeline, outer: bool, is_end: boo
     if p.negate && is_end { sh.item_quiet = true }
 }
 
-priv fn run_background(mut sh: Shell, c: base.ast.Chain) needs { bzsys.Posix } {
+priv fn run_background(mut sh: Shell, c: base.ast.Chain) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let side = sh.fork() catch { std.os.Errno { code } => { sh.fork_failed(code); return } }
     match side {
         .Child => {
@@ -209,7 +274,7 @@ priv fn run_background(mut sh: Shell, c: base.ast.Chain) needs { bzsys.Posix } {
 
 // ---- processes ----
 
-priv fn Shell.fork(mut sh: Shell) -> bzsys.Forked needs { bzsys.Posix } fails { std.os.Errno } {
+fn Shell.fork(mut sh: Shell) -> bzsys.Forked needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
     let side = bzsys.fork(.Same, .None)?
     if side == .Child {
         sh.subshell = sh.subshell + 1
@@ -219,17 +284,17 @@ priv fn Shell.fork(mut sh: Shell) -> bzsys.Forked needs { bzsys.Posix } fails { 
     side
 }
 
-priv fn Shell.fork_failed(mut sh: Shell, code: i32) needs { bzsys.Posix } {
+fn Shell.fork_failed(mut sh: Shell, code: i32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.fail_with(joined("fork failed: ", error_text(code)))
     sh.status = 1
 }
 
-priv fn Shell.leave_child(sh: Shell) needs { bzsys.Posix } {
+fn Shell.leave_child(sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     bzsys.exit_now(if sh.failed && sh.status == 0 { 1 } else { sh.status })
 }
 
 /// The status of a child once it ends. A stopped child is waited for further.
-priv fn wait_for(pid: i32) -> i32 needs { bzsys.Posix } {
+priv fn wait_for(pid: i32) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     while true {
         let got: Option<bzsys.Waited> = try { .Some(bzsys.wait(pid)?) } catch {
             std.os.Errno { code } => if code == std.os.EINTR { .None } else { return 127 },
@@ -246,7 +311,7 @@ priv fn wait_for(pid: i32) -> i32 needs { bzsys.Posix } {
 
 /// Every command but the last runs in a process of its own; the last runs in this shell, so that
 /// `cmd | read x` sets `x` here.
-priv fn run_pipeline(mut sh: Shell, p: base.ast.Pipeline, last: bool) needs { bzsys.Posix } {
+priv fn run_pipeline(mut sh: Shell, p: base.ast.Pipeline, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let n = p.commands.len()
     if n == 0 {
         sh.status = if p.negate { 1 } else { 0 }
@@ -295,7 +360,7 @@ priv fn run_pipeline(mut sh: Shell, p: base.ast.Pipeline, last: bool) needs { bz
 }
 
 /// For descriptors that may be closed already.
-priv fn close_quietly(fd: i32) needs { bzsys.Posix } {
+priv fn close_quietly(fd: i32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let _ = try { bzsys.close(fd)?; true } catch { std.os.Errno { .. } => false }
 }
 
@@ -310,19 +375,19 @@ priv struct Saved {
 }
 
 /// Points `to` at `from` and closes `from`, keeping the old `to` in `saved`.
-priv fn replace_fd(mut saved: Vec<Saved>, from: i32, to: i32) needs { bzsys.Posix } fails { std.os.Errno } {
+priv fn replace_fd(mut saved: Vec<Saved>, from: i32, to: i32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
     save_fd(mut saved, to)
     bzsys.dup2(from, to)?
     bzsys.close(from)?
 }
 
-priv fn save_fd(mut saved: Vec<Saved>, fd: i32) needs { bzsys.Posix } {
+priv fn save_fd(mut saved: Vec<Saved>, fd: i32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     for s in saved { if s.fd == fd { return } }
     let copy: Option<i32> = try { .Some(bzsys.dup_high(fd)?) } catch { std.os.Errno { .. } => .None }
     saved.push(Saved { fd, copy })
 }
 
-priv fn restore_fds(move saved: Vec<Saved>) needs { bzsys.Posix } {
+priv fn restore_fds(move saved: Vec<Saved>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     for s in move saved {
         match s.copy {
             .Some(old) => {
@@ -335,7 +400,7 @@ priv fn restore_fds(move saved: Vec<Saved>) needs { bzsys.Posix } {
 }
 
 /// `exec >file`: the change stays.
-priv fn forget_fds(move saved: Vec<Saved>) needs { bzsys.Posix } {
+priv fn forget_fds(move saved: Vec<Saved>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     for s in move saved { if s.copy is .Some(old) { close_quietly(old) } }
 }
 
@@ -351,10 +416,10 @@ priv fn number(word: [u8]) -> Option<i32> {
 }
 
 /// Applies redirections in order. False means one failed and its message is out.
-priv fn redirect(mut sh: Shell, rs: Vec<base.ast.Redirect>, mut saved: Vec<Saved>) -> bool needs { bzsys.Posix } {
+priv fn redirect(mut sh: Shell, rs: Vec<base.ast.Redirect>, mut saved: Vec<Saved>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     for r in rs {
-        if r.into is .Some(_) { sh.unported("{name}> redirections"); return false }
-        let word = if r.op == .HereString { expand_text(r.target) } else { expand_word(r.target) }
+        if r.into is .Some(var) { if !redirect_into(mut sh, r, var) { return false }; continue }
+        let .Some(word) = sh.expand_text(r.target) else { return false }
         let op = r.op
         if op == .MergeOut || op == .MergeIn {
             if word == b"-" {
@@ -416,6 +481,36 @@ priv fn redirect(mut sh: Shell, rs: Vec<base.ast.Redirect>, mut saved: Vec<Saved
 }
 
 /// NUL-terminated real bytes, for the system. The shell's own strings can hold a NUL; C's cannot.
+/// `{name}>file` and `{name}>&-`: these stay after the command.
+priv fn redirect_into(mut sh: Shell, r: base.ast.Redirect, var: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(word) = sh.expand_text(r.target) else { return false }
+    if (r.op == .MergeOut || r.op == .MergeIn) && word == b"-" {
+        let text = if sh.params.get(var) is .Some(p) { p.text() } else { Vec.new<u8>() }
+        let .Some(fd) = number(text) else {
+            sh.warn(joined("parameter ", joined(var, " does not contain a file descriptor")))
+            return false
+        }
+        if fd < 10 { sh.warn(std.bytes.of_str("file descriptor $fd used by shell, not closed")); return false }
+        close_quietly(fd)
+        return true
+    }
+    if sh.params.find(var) is .Some(p) && p.attrs.readonly {
+        sh.warn(joined("can't allocate file descriptor to readonly parameter ", var))
+        return false
+    }
+    let copy: Vec<Saved> = []
+    // Opened in the usual way on a free descriptor, then kept.
+    let plain = r.clone()
+    plain.into = .None
+    let spare = try { bzsys.dup_high(2)? } catch { std.os.Errno { code } => { sh.warn_errno(code, var); return false } }
+    plain.fd = spare
+    let ok = redirect(mut sh, [move plain], mut copy)
+    forget_fds(move copy)
+    if !ok { close_quietly(spare); return false }
+    sh.assign(var, int_text(spare.to_i64(), 0, .{}))
+    !sh.failed
+}
+
 priv fn c_string(s: [u8]) -> Vec<u8> fails { std.os.Errno } {
     let out = base.tok.unmetafy(s)
     for c in out { if c == 0 { fail std.os.Errno { code: std.os.EINVAL } } }
@@ -423,14 +518,14 @@ priv fn c_string(s: [u8]) -> Vec<u8> fails { std.os.Errno } {
     out
 }
 
-priv fn open(path: [u8], how: bzsys.Open) -> i32 needs { bzsys.Posix } fails { std.os.Errno } {
+priv fn open(path: [u8], how: bzsys.Open) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
     bzsys.open(c_string(path)?, how)?
 }
 
 // ---- commands ----
 
 /// `input` becomes standard input for this command only.
-priv fn run_command(mut sh: Shell, c: base.ast.Command, input: Option<i32>, last: bool) needs { bzsys.Posix } {
+priv fn run_command(mut sh: Shell, c: base.ast.Command, input: Option<i32>, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.line = c.line
     if sh.quiet_until_command {
         sh.quiet = false
@@ -457,7 +552,7 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, input: Option<i32>, last
     }
     let keep = false
     match c.kind {
-        .Simple { assigns, words } => { keep = run_simple(mut sh, assigns, words, last) },
+        .Simple { assigns, words } => { keep = run_simple(mut sh, assigns, words, c.redirects, last) },
         .Subshell { body } => { run_subshell(mut sh, body, last) },
         .Group { body, always } => {
             match always {
@@ -474,9 +569,13 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, input: Option<i32>, last
             sh.unported("time")
             if what is .Some(_) { sh.status = 1 }
         },
-        .Typeset { .. } => { sh.unported("typeset") },
-        .Case { .. } => { sh.unported("case") },
-        .Cond { .. } => { sh.unported("[[ ]]") },
+        .Typeset { assigns, words, args } => {
+            let saved_params = assign_for_now(mut sh, assigns)
+            if !sh.failed { typeset_word(mut sh, words, args) }
+            undo_assigns(mut sh, move saved_params)
+        },
+        .Case { word, arms } => { run_case(mut sh, word, arms, false) },
+        .Cond { expr } => { run_cond(mut sh, expr) },
         .Arith { expr } => { run_arith(mut sh, expr) },
         .ForArith { init, cond, step, body } => { run_for_arith(mut sh, init, cond, step, body) },
         .Select { .. } => { sh.unported("select") },
@@ -494,7 +593,7 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, input: Option<i32>, last
     }
 }
 
-priv fn run_subshell(mut sh: Shell, body: base.ast.List, last: bool) needs { bzsys.Posix } {
+priv fn run_subshell(mut sh: Shell, body: base.ast.List, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     // A subshell that ends right after this one needs no process of its own.
     if last && sh.subshell > 0 {
         sh.subshell = sh.subshell + 1
@@ -514,7 +613,7 @@ priv fn run_subshell(mut sh: Shell, body: base.ast.List, last: bool) needs { bzs
 }
 
 /// `{ body } always { after }`
-priv fn run_always(mut sh: Shell, body: base.ast.List, after: base.ast.List) needs { bzsys.Posix } {
+priv fn run_always(mut sh: Shell, body: base.ast.List, after: base.ast.List) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     run_list(mut sh, body, false)
     let status = if sh.status != 0 { sh.status } else if sh.failed { 1 } else { 0 }
     let failed = sh.failed
@@ -540,7 +639,7 @@ priv fn run_always(mut sh: Shell, body: base.ast.List, after: base.ast.List) nee
     if !sh.exiting || exiting { sh.status = status }
 }
 
-priv fn run_if(mut sh: Shell, arms: Vec<base.ast.Branch>, otherwise: Option<base.ast.List>) needs { bzsys.Posix } {
+priv fn run_if(mut sh: Shell, arms: Vec<base.ast.Branch>, otherwise: Option<base.ast.List>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let outer = sh.quiet
     for arm in arms {
         sh.quiet = true
@@ -569,7 +668,7 @@ priv fn leaves_loop(mut sh: Shell) -> bool {
     sh.failed || sh.returning || sh.exiting
 }
 
-priv fn run_while(mut sh: Shell, until: bool, cond: base.ast.List, body: base.ast.List) needs { bzsys.Posix } {
+priv fn run_while(mut sh: Shell, until: bool, cond: base.ast.List, body: base.ast.List) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let outer = sh.quiet
     let result: i32 = 0
     sh.loops = sh.loops + 1
@@ -590,10 +689,13 @@ priv fn run_while(mut sh: Shell, until: bool, cond: base.ast.List, body: base.as
     sh.loops = sh.loops - 1
 }
 
-priv fn run_for(mut sh: Shell, names: Vec<Vec<u8>>, over: base.ast.Over, body: base.ast.List) needs { bzsys.Posix } {
+priv fn run_for(mut sh: Shell, names: Vec<Vec<u8>>, over: base.ast.Over, body: base.ast.List) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let values: Vec<Vec<u8>> = match over {
         .Args => sh.args.clone(),
-        .Words { words } => expand_words(words),
+        .Words { words } => {
+            let .Some(all) = expand_words(mut sh, words, false) else { sh.status = 1; return }
+            all
+        },
     }
     if values.len() == 0 { sh.status = 0 }
     sh.loops = sh.loops + 1
@@ -611,8 +713,8 @@ priv fn run_for(mut sh: Shell, names: Vec<Vec<u8>>, over: base.ast.Over, body: b
     sh.loops = sh.loops - 1
 }
 
-priv fn run_repeat(mut sh: Shell, count: [u8], body: base.ast.List) needs { bzsys.Posix } {
-    let .Some(n) = sh.arith_int(expand_word(count)) else { sh.status = 1; return }
+priv fn run_repeat(mut sh: Shell, count: [u8], body: base.ast.List) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(n) = sh.arith_int(sh.expand_text(count) ?? []) else { sh.status = 1; return }
     sh.status = 0
     sh.loops = sh.loops + 1
     while n > 0 {
@@ -628,16 +730,16 @@ priv fn run_repeat(mut sh: Shell, count: [u8], body: base.ast.List) needs { bzsy
 /// The default `FUNCNEST`: 500 in zsh's own build, 700 in Apple's.
 pub const MAX_DEPTH: u32 = 700
 
-priv fn run_function_def(mut sh: Shell, def: base.ast.Function) needs { bzsys.Posix } {
+priv fn run_function_def(mut sh: Shell, def: base.ast.Function) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if def.names.len() == 0 {
-        let args = expand_words(def.args)
+        let .Some(args) = expand_words(mut sh, def.args, false) else { sh.status = 1; return }
         let body = Shared.new(def.clone())
         call(mut sh, b"(anon)", move args, body)
         body.release()
         return
     }
     for word in def.names {
-        let name = expand_word(word)
+        let .Some(name) = sh.expand_text(word) else { sh.status = 1; return }
         let body = Shared.new(def.clone())
         match sh.functions.index_of_slice_opt(name) {
             .Some(i) => {
@@ -656,11 +758,14 @@ priv fn run_function_def(mut sh: Shell, def: base.ast.Function) needs { bzsys.Po
 /// Calls a function with `args` as its positional parameters. It may redefine itself meanwhile: this
 /// call holds on to the old body.
 priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<base.ast.Function>)
-    needs { bzsys.Posix } {
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let old_args = std.mem.replace(mut sh.args, move args)
     let old_name = std.mem.replace(mut sh.name, name.to_vec())
+    let old_arg0 = sh.arg0.clone()
+    if sh.options.is_on(.FunctionArgzero) { sh.arg0 = name.to_vec() }
     let old_line = sh.line
     let old_loops = sh.loops
+    let old_options = sh.options.clone()
     sh.params.enter()
     if sh.params.level() > MAX_DEPTH {
         sh.fail_with("maximum nested function level reached; increase FUNCNEST?")
@@ -669,6 +774,7 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
         body.with { f => run_list(mut sh, f.body, false) }
     }
     sh.params.leave()
+    if sh.history.how_many_back(0, sh.params.level().to_i32()) > 0 { end_local_history(mut sh) }
     if sh.returning {
         sh.returning = false
         sh.item_quiet = false
@@ -682,130 +788,224 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
         sh.continuing = false
         sh.loops = old_loops
     }
+    if sh.options.is_on(.LocalOptions) {
+        // The one thing that may not come back.
+        let restricted = sh.options.is_on(.Restricted)
+        sh.options = move old_options
+        if restricted { sh.options.set(.Restricted, true) }
+        sh.renew_env()
+    }
     sh.line = old_line
     sh.args = move old_args
     sh.name = move old_name
+    sh.arg0 = move old_arg0
 }
 
 // ---- simple commands ----
 
 /// `name=value` with zsh's message if it is refused.
-pub fn Shell.assign(mut sh: Shell, name: [u8], move value: Vec<u8>) needs { bzsys.Posix } {
-    try { sh.params.set_scalar(name, move value)? } catch { Refused { message } => { sh.fail_with(message) } }
+pub fn Shell.assign(mut sh: Shell, name: [u8], move value: Vec<u8>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.store(name, .Text { text: move value }, false)
 }
 
-priv fn Shell.assign_one(mut sh: Shell, a: base.ast.Assign) needs { bzsys.Posix } {
-    if a.append { sh.unported("+="); return }
+priv fn Shell.assign_one(mut sh: Shell, a: base.ast.Assign) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     match a.value {
-        .Scalar { word } => { sh.assign(a.name, expand_word(word)) },
+        .Scalar { word } => {
+            let .Some(text) = expand_assigned(mut sh, word) else { return }
+            sh.store(a.name, .Text { text: move text }, a.append)
+        },
         .Array { words } => {
-            try { sh.params.set_array(a.name, expand_words(words))? } catch {
-                Refused { message } => { sh.fail_with(message) },
-            }
+            let .Some(items) = expand_words(mut sh, words, true) else { return }
+            sh.store(a.name, .Items { items: move items }, a.append)
         },
         .Absent => {},
     }
 }
 
+/// What words such as `command` in front of a command change.
+priv struct How {
+    builtin: bool = false,
+    command: bool = false,
+    exec: bool = false,
+    no_glob: bool = false,
+    /// `-`: the program's name starts with a dash.
+    dash: bool = false,
+    /// `exec -c`
+    clear_env: bool = false,
+    /// `command -p`
+    usual_path: bool = false,
+    /// `exec -a name`
+    shown: Option<Vec<u8>> = .None,
+}
+
+/// Takes `builtin`, `command`, `exec`, `noglob` and `-` off the front. Only words without expansions
+/// count. False after an error.
+priv fn take_prefix(mut sh: Shell, mut words: Vec<Vec<u8>>, mut how: How) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    // How many words are taken so far.
+    let used: u64 = 0
+    while used < words.len() && !base.tok.has_token(plain_dash(words[used])) {
+        let w = plain_dash(words[used])
+        if how.exec && sh.options.is_on(.PosixBuiltins) { break }
+        if !how.builtin && !how.command && sh.functions.index_of_slice_opt(w) is .Some(_) { break }
+        let next = how.clone()
+        next.builtin = false
+        next.command = false
+        if w == b"-" { next.dash = true } else if w == b"builtin" { next.builtin = true } else if w == b"command" { next.command = true }
+        else if w == b"exec" { next.exec = true } else if w == b"noglob" { next.no_glob = true } else { break }
+        used += 1
+        how = move next
+        if how.command {
+            let at = used
+            let path = false
+            while at < words.len() {
+                let a = plain_dash(words[at])
+                if a.len() < 2 || a[0] != '-' || a == b"--" { break }
+                let good = true
+                let tell = false
+                for c in a[1..] { if c == 'p' { path = true } else if c == 'v' || c == 'V' { tell = true } else { good = false } }
+                if !good { path = false; break }
+                if tell { sh.unported("command -v"); return false }
+                at += 1
+            }
+            used = at
+            if used < words.len() && plain_dash(words[used]) == b"--" { used += 1 }
+            how.usual_path = path
+            if !sh.options.is_on(.PosixBuiltins) { break }
+        } else if w == b"exec" {
+            while used < words.len() {
+                let a = plain_dash(words[used])
+                if a.len() < 2 || a[0] != '-' { break }
+                used += 1
+                if used == words.len() { sh.fail_with("exec requires a command to execute"); return false }
+                if a == b"--" { break }
+                let i: u64 = 1
+                while i < a.len() {
+                    match a[i] {
+                        'a' => {
+                            if i + 1 < a.len() { how.shown = .Some(a[i + 1..].to_vec()) } else {
+                                if words.len() < used + 2 { sh.fail_with("exec flag -a requires a parameter"); return false }
+                                let word = words[used].clone()
+                                used += 1
+                                let .Some(shown) = sh.expand_text(word) else { return false }
+                                how.shown = .Some(move shown)
+                            }
+                            i = a.len()
+                        },
+                        'c' => { how.clear_env = true },
+                        'l' => { how.dash = true },
+                        c => { sh.fail_with(joined("unknown exec flag -", [c])); return false },
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+    drop_front(mut words, used)
+    true
+}
+
+/// A word with its marked dashes made plain.
+priv fn plain_dash(w: [u8]) -> Vec<u8> { [if c == base.tok.DASH { '-' } else { c } for c in w] }
+
 /// Returns true for `exec` with only redirections, which stay in place.
-priv fn run_simple(mut sh: Shell, assigns: Vec<base.ast.Assign>, words: Vec<Vec<u8>>, last: bool) -> bool
-    needs { bzsys.Posix } {
-    let argv = expand_words(words)
+priv fn run_simple(mut sh: Shell, assigns: Vec<base.ast.Assign>, typed: Vec<Vec<u8>>, rs: Vec<base.ast.Redirect>, last: bool) -> bool
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let words = typed.clone()
+    let how = How {}
+    if !take_prefix(mut sh, mut words, mut how) { sh.status = 1; return false }
+    // `name=~/x` counts as an assignment for these.
+    let assigning = sh.options.is_on(.MagicEqualSubst)
+    if words.len() > 0 && !how.command && find_builtin(words[0]) is .Some(at) && TABLE[at].1 == .Typeset { assigning = true }
+    let glob = sh.options.is_on(.Glob)
+    if how.no_glob { sh.options.set(.Glob, false) }
+    sh.output_status = 0
+    let got = expand_words(mut sh, words, assigning)
+    if how.no_glob { sh.options.set(.Glob, glob) }
+    let .Some(argv) = move got else { sh.status = 1; return false }
     if argv.len() == 0 {
-        sh.status = 0
+        if how.exec { sh.status = 0; return true }
+        if how.command || how.builtin || how.dash || how.no_glob {
+            if rs.len() > 0 { sh.fail_with("redirection with no command"); sh.status = 1 } else { sh.status = 0 }
+            return false
+        }
         for a in assigns {
             sh.assign_one(a)
             if sh.failed { sh.status = 1; return false }
         }
-        return false
+        // Substitutions decide the status, if there were any. Until here `$?` is the previous one.
+        sh.status = sh.output_status
+        if rs.len() == 0 || assigns.len() > 0 { return false }
+        // A redirection alone runs `$NULLCMD`, or `$READNULLCMD` for one `<`.
+        let text: Vec<u8> = if sh.params.get("NULLCMD") is .Some(p) { p.text() } else { Vec.new<u8>() }
+        if text.len() == 0 || sh.options.is_on(.CshNullcmd) { sh.fail_with("redirection with no command"); sh.status = 1; return false }
+        if sh.options.is_on(.ShNullcmd) { sh.status = 0; return false }
+        if rs.len() == 1 && rs[0].op == .Read && sh.params.get("READNULLCMD") is .Some(p) {
+            let reader = p.text()
+            if reader.len() > 0 { text = move reader }
+        }
+        argv.push(move text)
     }
-    if sh.functions.index_of_slice_opt(argv[0]) is .Some(i) {
-        if assigns.len() > 0 { sh.unported("assignments before a function"); return false }
+    if !how.builtin && !how.command && sh.functions.index_of_slice_opt(argv[0]) is .Some(i) {
+        let saved_params = assign_for_now(mut sh, assigns)
+        if sh.failed { undo_assigns(mut sh, move saved_params); return false }
         let body = sh.bodies[sh.functions.values_view()[i]].share()
         let name = argv.remove(0) ?? []
         call(mut sh, name, move argv, body)
         body.release()
+        undo_assigns(mut sh, move saved_params)
+        if how.exec { leave_shell(mut sh) }
         return false
     }
-    if Builtin.find(argv[0]) is .Some(b) {
-        // These matter to the few builtins that read parameters, none of which are here yet.
-        if assigns.len() > 0 { sh.unported("assignments before a builtin"); return false }
-        return run_builtin(mut sh, b, argv)
+    if (!how.command || sh.options.is_on(.PosixBuiltins)) && find_builtin(argv[0]) is .Some(b) {
+        let saved_params = assign_for_now(mut sh, assigns)
+        let keep = false
+        if sh.failed { sh.status = 1 } else { keep = run_builtin(mut sh, b, argv) }
+        undo_assigns(mut sh, move saved_params)
+        if how.exec && !keep { leave_shell(mut sh) }
+        return keep
     }
-    run_program(mut sh, assigns, argv, last)
+    if how.builtin {
+        sh.warn(joined("no such builtin: ", argv[0]))
+        sh.status = 1
+        return false
+    }
+    run_program(mut sh, assigns, argv, last || how.exec, how)
     false
 }
 
-@derive(Copy)
-priv enum Builtin { True, False, Echo, Exit, Return, Break, Continue, Exec }
+/// What parameters were before the assignments in front of a command.
+priv struct Before { name: Vec<u8>, old: Option<Param> }
 
-priv fn Builtin.find(name: [u8]) -> Option<Builtin> {
-    if name == b":" || name == b"true" { return .Some(.True) }
-    if name == b"false" { return .Some(.False) }
-    if name == b"echo" { return .Some(.Echo) }
-    if name == b"exit" { return .Some(.Exit) }
-    if name == b"return" { return .Some(.Return) }
-    if name == b"break" { return .Some(.Break) }
-    if name == b"continue" { return .Some(.Continue) }
-    if name == b"exec" { return .Some(.Exec) }
-    .None
+/// `name=value` in front of a builtin or function: set and exported until it ends. (C: `save_params`)
+priv fn assign_for_now(mut sh: Shell, assigns: Vec<base.ast.Assign>) -> Vec<Before> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<Before> = []
+    for a in assigns {
+        let open: u64 = 0
+        while open < a.name.len() && !is_open(a.name[open]) { open += 1 }
+        let name = a.name[..open].to_vec()
+        let known = false
+        for b in out { if b.name == name { known = true } }
+        if !known {
+            let old: Option<Param> = .None
+            if sh.params.find(name) is .Some(p) { old = .Some(p.to_owned()) }
+            out.push(Before { name: name.clone(), old: move old })
+        }
+        sh.assign_one(a)
+        if sh.failed { sh.status = 1; break }
+        if sh.params.find(name) is .Some(p) {
+            let attrs = p.attrs
+            attrs.exported = true
+            sh.params.set_attrs(name, attrs)
+        }
+    }
+    out
 }
 
-/// Just enough to exercise the executor. `builtin.c` replaces it.
-priv fn run_builtin(mut sh: Shell, b: Builtin, argv: Vec<Vec<u8>>) -> bool needs { bzsys.Posix } {
-    // An argument that makes no sense counts as 0, once its message is out.
-    let count: Option<i32> = if argv.len() > 1 && b is .Exit | .Return | .Break | .Continue {
-        .Some((sh.arith_int(argv[1]) ?? 0).to_i32())
-    } else { .None }
-    match b {
-        .True => { sh.status = 0 },
-        .False => { sh.status = 1 },
-        .Echo => {
-            let out: Vec<u8> = []
-            for i in 1..argv.len() {
-                if i > 1 { out.push(' ') }
-                out.push_bytes(base.tok.unmetafy(argv[i]))
-            }
-            out.push('\n')
-            sh.status = try { bzsys.write_all(1, out)?; 0 } catch { std.os.Errno { code } => {
-                sh.warn(joined("write error: ", error_text(code)))
-                1
-            } }
-        },
-        .Exit => {
-            sh.status = count ?? sh.status
-            leave_shell(mut sh)
-        },
-        .Return => {
-            sh.status = count ?? sh.status
-            // Outside a function this ends the script.
-            if sh.params.level() > 0 { sh.returning = true } else { leave_shell(mut sh) }
-        },
-        .Break | .Continue => {
-            if count is .Some(n) && n <= 0 {
-                sh.warn_from(argv[0], std.bytes.of_str("argument is not positive: $n"))
-                sh.failed = true
-                sh.status = 1
-                return false
-            }
-            if sh.loops == 0 {
-                sh.warn_from(argv[0], "not in while, until, select, or repeat loop")
-                sh.failed = true
-                sh.status = 1
-                return false
-            }
-            sh.breaks = std.num.min((count ?? 1).to_u32(), sh.loops)
-            sh.continuing = b is .Continue
-            sh.status = 0
-        },
-        .Exec => {
-            if argv.len() == 1 { sh.status = 0; return true }
-            let rest = argv.clone()
-            let _ = rest.remove(0) ?? []
-            run_program(mut sh, [], rest, true)
-        },
+priv fn undo_assigns(mut sh: Shell, move saved: Vec<Before>) {
+    for b in move saved {
+        let Before { name, old } = move b
+        sh.params.put_back(name, move old)
     }
-    false
 }
 
 /// Even a bad argument doesn't change the status that was settled on.
@@ -815,10 +1015,10 @@ priv fn leave_shell(mut sh: Shell) {
 }
 
 /// The environment for a program: exported parameters, then this command's own assignments.
-priv fn environment(mut sh: Shell, assigns: Vec<base.ast.Assign>) -> Vec<u8> {
+priv fn environment(mut sh: Shell, assigns: Vec<base.ast.Assign>) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let own: Map<Vec<u8>, Vec<u8>> = Map.new()
     for a in assigns {
-        if a.value is .Scalar { word } { own.insert(a.name.clone(), expand_word(word)) }
+        if a.value is .Scalar { word } { own.insert(a.name.clone(), expand_assigned(mut sh, word) ?? []) }
     }
     let out: Vec<u8> = []
     sh.params.for_exported { name, text => {
@@ -840,16 +1040,19 @@ priv fn push_env(mut out: Vec<u8>, name: [u8], text: [u8]) {
 }
 
 /// Runs an external program, or becomes it when `last`.
-priv fn run_program(mut sh: Shell, assigns: Vec<base.ast.Assign>, argv: Vec<Vec<u8>>, last: bool)
-    needs { bzsys.Posix } {
+priv fn run_program(mut sh: Shell, assigns: Vec<base.ast.Assign>, argv: Vec<Vec<u8>>, last: bool, how: How)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let name = argv[0]
     // What the last directory that has the file said, if none of them could run it.
     let problem: Option<i32> = .None
     try {
         let args: Vec<u8> = []
-        for a in argv { args.push_bytes(c_string(a)?) }
-        let env = environment(mut sh, assigns)
-        for path in candidates(sh, name) {
+        for i in 0..argv.len() {
+            if i == 0 && how.dash { args.push('-') }
+            if i == 0 && how.shown is .Some(other) { args.push_bytes(c_string(other)?) } else { args.push_bytes(c_string(argv[i])?) }
+        }
+        let env: Vec<u8> = if how.clear_env { Vec.new<u8>() } else { environment(mut sh, assigns) }
+        for path in candidates(sh, name, how.usual_path) {
             let p = c_string(path)?
             let ran = try {
                 if last { bzsys.exec_raw(p, args, env)? } else { sh.status = wait_for(bzsys.spawn_raw(p, args, env)?) }
@@ -878,7 +1081,7 @@ priv fn run_program(mut sh: Shell, assigns: Vec<base.ast.Assign>, argv: Vec<Vec<
 }
 
 /// Where a command may live: itself if it has a slash, otherwise each directory of `$PATH`.
-priv fn candidates(sh: Shell, name: [u8]) -> Vec<Vec<u8>> {
+priv fn candidates(sh: Shell, name: [u8], usual: bool) -> Vec<Vec<u8>> {
     for c in name { if c == '/' { return [name.to_vec()] } }
     let out: Vec<Vec<u8>> = []
     let path: Vec<u8> = match sh.params.get("PATH") {
@@ -888,6 +1091,7 @@ priv fn candidates(sh: Shell, name: [u8]) -> Vec<Vec<u8>> {
         },
         .None => b"/bin:/usr/bin:/usr/ucb:/usr/local/bin".to_vec(),
     }
+    if usual { path = b"/bin:/usr/bin:/usr/ucb:/usr/local/bin".to_vec() }
     let from: u64 = 0
     for i in 0..path.len() + 1 {
         if i == path.len() || path[i] == ':' {
@@ -900,15 +1104,3 @@ priv fn candidates(sh: Shell, name: [u8]) -> Vec<Vec<u8>> {
     }
     out
 }
-
-// ---- words, until `subst.c` is ported ----
-
-priv fn expand_text(word: [u8]) -> Vec<u8> {
-    let w = word.to_vec()
-    base.tok.remove_nulls(mut w)
-    base.tok.untokenize(w)
-}
-
-priv fn expand_word(word: [u8]) -> Vec<u8> { expand_text(word) }
-
-priv fn expand_words(words: Vec<Vec<u8>>) -> Vec<Vec<u8>> { [expand_text(w) for w in words] }
