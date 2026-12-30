@@ -72,6 +72,9 @@ pub linear struct Shell {
     /// The number of the command line that is running.
     priv typed_event: i64,
     priv names: NameTable,
+    priv traps: Traps,
+    /// What `emulate ... -c` runs under. Functions it defines keep that.
+    priv sticky: Option<Sticky>,
     priv functions: Map<Vec<u8>, FuncEntry>,
     priv bodies: Vec<Shared<base.ast.Function>>,
     /// Places in `bodies` that nothing uses.
@@ -103,7 +106,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         status: 0, output_status: 0, pipe_status: [], last_background: 0, line: 0, subshell: 0, fork_level: 0,
         breaks: 0, continuing: false, loops: 0, returning: false, sourcing: 0, evals: 0, file: name.to_vec(), started: seconds_now(), look: .{}, exiting: false, failed: false,
         quiet: false, quiet_until_command: false, item_quiet: false,
-        history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
+        history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(),
     }
 }
@@ -216,18 +219,33 @@ priv fn run_list(mut sh: Shell, list: base.ast.List, last: bool) needs { bzsys.P
         if sh.stops() { return }
         let item = list.items[i]
         sh.item_quiet = false
+        let before = sh.options.is_on(.DebugBeforeCmd)
+        let skips = sh.traps.count > 0 && before && sh.trapped(signal_places() + 1) && run_debug_trap(mut sh, .Some(item.clone()))
+        sh.traps.zerr_done = false
         let skipped = false
-        if item.run == .Wait {
+        if skips { skipped = true } else if item.run == .Wait {
             skipped = run_chain(mut sh, item.chain, outer, last && i + 1 == n)
         } else {
             run_background(mut sh, item.chain)
         }
         if !until { sh.quiet = outer }
+        if sh.traps.count > 0 {
+            run_pending_traps(mut sh)
+            if !before { let _ = run_debug_trap(mut sh, .None) }
+            let zerr = signal_places()
+            if !sh.item_quiet && !skipped && !sh.traps.zerr_done && sh.status != 0 && !sh.quiet && !sh.failed && sh.trapped(zerr) {
+                sh.do_trap(zerr)
+                sh.traps.zerr_done = true
+            }
+        }
         if !sh.item_quiet && !skipped && sh.status != 0 && !sh.quiet && !sh.failed {
             let inside = sh.options.is_on(.Interactive) || sh.params.level() > 0
             if sh.options.is_on(.ErrReturn) && inside {
                 sh.returning = true
             } else if sh.options.is_on(.ErrExit) || sh.options.is_on(.ErrReturn) {
+                // This ends the shell without going through its functions.
+                sh.run_exit_trap()
+                sh.traps.saved = []
                 sh.exiting = true
             }
         }
@@ -261,7 +279,7 @@ priv fn chain_part(mut sh: Shell, p: base.ast.Pipeline, outer: bool, is_end: boo
 }
 
 priv fn run_background(mut sh: Shell, c: base.ast.Chain) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let side = sh.fork() catch { std.os.Errno { code } => { sh.fork_failed(code); return } }
+    let side = sh.fork(false) catch { std.os.Errno { code } => { sh.fork_failed(code); return } }
     match side {
         .Child => {
             // Without job control a background command must not eat the script's input.
@@ -274,8 +292,13 @@ priv fn run_background(mut sh: Shell, c: base.ast.Chain) needs { bzsys.Posix, bz
                     bzsys.exit_now(1)
                 } }
             }
+            if !sh.options.is_on(.Monitor) {
+                for name in ["INT", "QUIT"] {
+                    if trap_place(std.bytes.of_str(name)) is .Some(at) { let _ = set_trap(mut sh, at, Trap { kind: .Ignored, ..Trap.none() }) }
+                }
+            }
             let _ = run_chain(mut sh, c, false, true)
-            sh.leave_child()
+            sh.leave_child(true)
         },
         .Parent { pid } => {
             sh.last_background = pid
@@ -286,9 +309,11 @@ priv fn run_background(mut sh: Shell, c: base.ast.Chain) needs { bzsys.Posix, bz
 
 // ---- processes ----
 
-fn Shell.fork(mut sh: Shell) -> bzsys.Forked needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+/// `keep_traps` is for one side of a pipeline, which isn't a subshell of its own.
+fn Shell.fork(mut sh: Shell, keep_traps: bool) -> bzsys.Forked needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
     let side = bzsys.fork(.Same, .None)?
     if side == .Child {
+        sh.inherit_traps(keep_traps)
         sh.subshell = sh.subshell + 1
         sh.fork_level = sh.params.level()
         sh.options.set(.Monitor, false)
@@ -301,7 +326,9 @@ fn Shell.fork_failed(mut sh: Shell, code: i32) needs { bzsys.Posix, bzsys.Files,
     sh.status = 1
 }
 
-fn Shell.leave_child(sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+/// Ends a forked shell. `is_list` says that it ran a list of commands, so that an `EXIT` trap counts.
+fn Shell.leave_child(mut sh: Shell, is_list: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if is_list || sh.exiting { sh.run_exit_trap() }
     bzsys.exit_now(if sh.failed && sh.status == 0 { 1 } else { sh.status })
 }
 
@@ -319,6 +346,18 @@ priv fn wait_for(pid: i32) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs }
         }
     }
     127
+}
+
+/// The last part of a pipeline in a process of its own, as other shells have it.
+priv fn run_last_apart(mut sh: Shell, c: base.ast.Command, input: Option<i32>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let side = sh.fork(false) catch { std.os.Errno { code } => { sh.fork_failed(code); return } }
+    match side {
+        .Child => {
+            run_command(mut sh, c, input, true)
+            sh.leave_child(true)
+        },
+        .Parent { pid } => { sh.status = wait_for(pid) },
+    }
 }
 
 /// Every command but the last runs in a process of its own; the last runs in this shell, so that
@@ -339,7 +378,8 @@ priv fn run_pipeline(mut sh: Shell, p: base.ast.Pipeline, last: bool) needs { bz
         for i in 0..n - 1 {
             try {
                 let next = bzsys.pipe()?
-                match sh.fork()? {
+                let subshell = p.commands[i].kind is .Subshell { .. }
+                match sh.fork(!subshell)? {
                     .Child => {
                         try {
                             bzsys.close(next.r)?
@@ -348,7 +388,7 @@ priv fn run_pipeline(mut sh: Shell, p: base.ast.Pipeline, last: bool) needs { bz
                             bzsys.close(next.w)?
                         } catch { std.os.Errno { .. } => { bzsys.exit_now(1) } }
                         run_command(mut sh, p.commands[i], .None, true)
-                        sh.leave_child()
+                        sh.leave_child(subshell || p.commands[i].kind is .Group { .. })
                     },
                     .Parent { pid } => { pids.push(pid) },
                 }
@@ -357,7 +397,10 @@ priv fn run_pipeline(mut sh: Shell, p: base.ast.Pipeline, last: bool) needs { bz
                 input = .Some(next.r)
             } catch { std.os.Errno { code } => { sh.fork_failed(code); break } }
         }
-        if !sh.failed { run_command(mut sh, p.commands[n - 1], input, false) }
+        if !sh.failed {
+            if sh.options.emulation == .Sh { run_last_apart(mut sh, p.commands[n - 1], input) }
+            else { run_command(mut sh, p.commands[n - 1], input, false) }
+        }
         // Closed before waiting, so that a writer nobody reads from any more gets SIGPIPE.
         if input is .Some(fd) { close_quietly(fd) }
         let all = [wait_for(pid) for pid in pids]
@@ -538,7 +581,7 @@ priv fn open(path: [u8], how: bzsys.Open) -> i32 needs { bzsys.Posix, bzsys.File
 
 /// `input` becomes standard input for this command only.
 priv fn run_command(mut sh: Shell, c: base.ast.Command, input: Option<i32>, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    sh.line = c.line
+    if !sh.in_code_trap() { sh.line = c.line }
     if sh.quiet_until_command {
         sh.quiet = false
         sh.quiet_until_command = false
@@ -606,18 +649,18 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, input: Option<i32>, last
 
 priv fn run_subshell(mut sh: Shell, body: base.ast.List, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     // A subshell that ends right after this one needs no process of its own.
-    if last && sh.subshell > 0 {
+    if last && sh.subshell > 0 && sh.traps.count == 0 {
         sh.subshell = sh.subshell + 1
         run_list(mut sh, body, true)
         sh.exiting = true
         return
     }
-    let side = sh.fork() catch { std.os.Errno { code } => { sh.fork_failed(code); return } }
+    let side = sh.fork(false) catch { std.os.Errno { code } => { sh.fork_failed(code); return } }
     match side {
         .Child => {
             sh.loops = 0
             run_list(mut sh, body, true)
-            sh.leave_child()
+            sh.leave_child(true)
         },
         .Parent { pid } => { sh.status = wait_for(pid) },
     }
@@ -1039,7 +1082,7 @@ priv fn run_program(mut sh: Shell, assigns: Vec<base.ast.Assign>, argv: Vec<Vec<
         for path in candidates(sh, name, how.usual_path) {
             let p = c_string(path)?
             let ran = try {
-                if last { bzsys.exec_raw(p, args, env)? } else { sh.status = wait_for(bzsys.spawn_raw(p, args, env)?) }
+                if last && (how.exec || !sh.trapped(EXIT)) { bzsys.exec_raw(p, args, env)? } else { sh.status = wait_for(bzsys.spawn_raw(p, args, env)?) }
                 true
             } catch { std.os.Errno { code } => {
                 if code != std.os.ENOENT && code != std.os.ENOTDIR { problem = .Some(code) }

@@ -5,7 +5,7 @@ namespace shell
 priv enum Builtin {
     True, False, Echo, Print, Pushln, Printf, Exit, Return, Break, Continue, Exec, Eval, Dot, Let, Test,
     Set, Shift, Typeset, Setopt, Unsetopt, Emulate, Unset, Cd, Pushd, Popd, Dirs, Pwd, Read, Umask,
-    Fc, Again, Alias, Unalias, Unfunction, Functions, Whence,
+    Fc, Again, Alias, Unalias, Unfunction, Functions, Whence, Trap,
 }
 
 /// How a builtin takes its options.
@@ -29,7 +29,7 @@ priv struct Style {
     most: u64 = 1000000000,
 }
 
-priv const TABLE: [(str, Builtin, Style); 53] = [
+priv const TABLE: [(str, Builtin, Style); 54] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -74,6 +74,7 @@ priv const TABLE: [(str, Builtin, Style); 53] = [
     ("history", .Fc, Style { letters: "adDEfiLmnpPrt:", always: "l" }),
     ("r", .Again, Style { letters: "IlLnr" }),
     ("logout", .Exit, Style { most: 1 }),
+    ("trap", .Trap, Style {}),
     ("alias", .Alias, Style { letters: "Lgmrs", plus: true }),
     ("unalias", .Unalias, Style { letters: "ams" }),
     ("functions", .Functions, Style { letters: "ckmMstTuUWx:z", plus: true }),
@@ -205,6 +206,7 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         },
         .Printf => { run_print(mut sh, name, .Printf, move flags, move args) },
         .Exit | .Return | .Break | .Continue => { run_leave(mut sh, b, name, args) },
+        .Trap => { run_trap_builtin(mut sh, name, args) },
         .Eval => { run_eval(mut sh, args) },
         .Dot => { run_source(mut sh, name, args) },
         .Test => { run_test(mut sh, name, args) },
@@ -254,6 +256,7 @@ priv fn run_leave(mut sh: Shell, b: Builtin, name: [u8], args: Vec<Vec<u8>>) nee
     if b == .Return {
         sh.status = count ?? sh.status
         // Outside a function this ends the script.
+        sh.note_return(count is .None)
         if sh.params.level() > 0 || sh.sourcing > 0 { sh.returning = true } else { leave_shell(mut sh) }
         return
     }

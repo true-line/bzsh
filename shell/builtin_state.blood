@@ -144,11 +144,76 @@ priv fn run_emulate(mut sh: Shell, name: [u8], flags: format.Flags, move args: V
         sh.unported("emulate -l")
         return
     }
-    if args.len() > 1 { sh.unported("emulate with options or a command"); return }
+    let before = sh.options.clone()
     sh.options.emulate(e, fully)
+    let command: Option<Vec<u8>> = .None
+    let sticky = Sticky { emulation: e, fully, changed: [] }
+    if args.len() > 1 {
+        sh.status = 1
+        let good = emulate_options(mut sh, name, args, mut command, mut sticky)
+        if good && command is .Some(_) && local { sh.warn_from(name, "option -L incompatible with -c"); good = false }
+        if !good {
+            sh.options = move before
+            sh.renew_env()
+            return
+        }
+    }
+    if command is .Some(code) {
+        sh.renew_env()
+        let outer = std.mem.replace(mut sh.sticky, .Some(move sticky))
+        run_eval(mut sh, [code.clone()])
+        sh.sticky = move outer
+        sh.options = move before
+        sh.renew_env()
+        return
+    }
     if local { for opt in [base.Opt.LocalOptions, .LocalTraps, .LocalPatterns] { sh.options.set(opt, true) } }
     sh.renew_env()
     sh.status = 0
+}
+
+/// The options after the name in `emulate`. False after a message. (C: `parseopts`)
+priv fn emulate_options(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>, mut command: Option<Vec<u8>>, mut sticky: Sticky) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let wants_command = false
+    let at: u64 = 1
+    let ended = false
+    while !ended && at < args.len() && (at_or_0(args[at], 0) == '-' || at_or_0(args[at], 0) == '+') {
+        let arg = args[at].clone()
+        let on = arg[0] == '-'
+        at += 1
+        if arg.len() == 1 || (arg.len() == 2 && arg[1] == '-') { break }
+        let i: u64 = 1
+        while i < arg.len() {
+            let c = arg[i]
+            i += 1
+            if c == '-' { sh.warn_from(name, joined("bad option string: '", joined(arg, "'"))); return false }
+            if c == 'b' && !sh.options.is_on(.ShOptionLetters) { ended = true; continue }
+            if c == 'c' { wants_command = true; continue }
+            let setting: Option<base.Setting> = .None
+            if c == 'o' {
+                let long = arg[i..].to_vec()
+                i = arg.len()
+                if long.len() == 0 {
+                    if at >= args.len() { sh.warn_from(name, "string expected after -o"); return false }
+                    long = args[at].clone()
+                    at += 1
+                }
+                setting = base.Setting.from_name(long)
+                if !option_by(mut sh, name, setting, "", long, on, false) { return false }
+            } else {
+                setting = base.Setting.from_letter(c, sh.options.is_on(.ShOptionLetters))
+                if !option_by(mut sh, name, setting, "-", [c], on, false) { return false }
+            }
+            if setting is .Some(s) { sticky.changed.push((s.opt, sh.options.is_on(s.opt))) }
+        }
+    }
+    if wants_command {
+        if at >= args.len() { sh.warn_from(name, "string expected after -c"); return false }
+        command = .Some(args[at].clone())
+        at += 1
+    }
+    if at < args.len() { sh.warn_from(name, joined("unknown argument ", args[at])); return false }
+    true
 }
 
 // ---- positional parameters ----

@@ -35,6 +35,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
         if start.stdin && arg0.len() > 0 { sh.name = arg0.clone() }
         if sh.arg0.len() == 0 { sh.arg0 = move arg0 }
         run_start(mut sh, start)
+        sh.run_exit_trap()
     }
     sh.close()
 }

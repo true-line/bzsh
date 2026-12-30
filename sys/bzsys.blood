@@ -39,6 +39,8 @@ pub extern service Posix {
     fn signo(tag: i32) -> i32 fails { std.os.Errno } = "bzsys_signo";
     fn signal(tag: i32, action: i32) -> i32 fails { std.os.Errno } = "bzsys_signal";
     fn signals_take() -> u32 = "bzsys_signals_take";
+    fn trap_signal(signo: i32, action: i32) -> i32 fails { std.os.Errno } = "bzsys_trap_signal";
+    fn traps_take() -> u64 = "bzsys_traps_take";
     fn signal_fd() -> i32 fails { std.os.Errno } = "bzsys_signal_fd";
 
     fn pipe(mut r: i32, mut w: i32) -> i32 fails { std.os.Errno } = "bzsys_pipe";
@@ -328,6 +330,15 @@ pub fn SignalSet.has(set: SignalSet, s: Signal) -> bool {
 }
 
 pub fn take_signals() -> SignalSet needs { Posix } { SignalSet { bits: Posix.signals_take() } }
+
+/// Sets what a signal with any number does, for `trap`. What a handler recorded that is taken away
+/// again happens after all. Nothing can be done about `KILL` and `STOP`.
+pub fn trap_signal(signo: i32, a: Action) needs { Posix } {
+    let _ = try { Posix.trap_signal(signo, std.arena.Ordinal.index(a).to_i32())? } catch { std.os.Errno { .. } => 0 }
+}
+
+/// The signals caught since the last call, as a bit for each number.
+pub fn take_traps() -> u64 needs { Posix } { Posix.traps_take() }
 
 /// A descriptor that turns readable when a caught signal arrives, for `poll`.
 pub fn signal_fd() -> i32 needs { Posix } fails { std.os.Errno } { Posix.signal_fd()? }

@@ -58,7 +58,14 @@ priv fn resolve(mut sh: Shell, name: [u8]) -> Place needs { bzsys.Posix, bzsys.F
 /// The number a parameter holds. Text is an expression of its own.
 priv fn read_place(mut sh: Shell, p: Place) -> Option<math.Number> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { math.Error } {
     let text: Vec<u8> = match sh.params.get(p.name) {
-        .None => return .None,
+        .None => {
+            if p.at is .Some(_) { return .None }
+            match sh.computed(p.name) {
+                .Some(.Int { value }) => { return .Some(.Int { value }) },
+                .Some(.Scalar { text }) => text,
+                _ => { return .None },
+            }
+        },
         .Some(q) => match p.at {
             .Some(at) => match q.element(at) {
                 .Some(t) => t,
