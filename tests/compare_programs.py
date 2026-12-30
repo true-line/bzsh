@@ -6,12 +6,18 @@ usage: compare_programs.py BZSH ZSH
 The program notes what it was handed: the terminal's modes and owner, open files, signals. It then switches
 to raw mode, starts a server in a session of its own as well as short commands, asks the terminal questions
 and reads keys. It fails the test if the modes change meanwhile or a key or an answer goes missing."""
-import os, pty, select, shutil, sys, tempfile, termios, time
+import os, pty, select, shutil, sys, tempfile, termios, threading, time
+from concurrent.futures import ThreadPoolExecutor
 
 PROGRAM = r'''
 import fcntl, os, select, signal, subprocess, sys, termios, time, tty
 note = open(os.environ["NOTES"], "w")
-mode = termios.tcgetattr(0)
+def modes():
+    m = termios.tcgetattr(0)
+    # macOS notes here that typed keys are to be looked at again.
+    m[3] &= ~getattr(termios, "PENDIN", 0x20000000 if sys.platform == "darwin" else 0)
+    return m
+mode = modes()
 print("modes", [hex(m) for m in mode[:4]], mode[4:], file=note)
 print("owns the terminal", os.tcgetpgrp(0) == os.getpgrp() == os.getpid(), file=note)
 files = []
@@ -24,13 +30,13 @@ print("blocked", sorted(map(int, signal.pthread_sigmask(signal.SIG_BLOCK, []))),
 print("environment", sorted(k for k in os.environ if k not in ("SHLVL", "_", "OLDPWD", "__CF_USER_TEXT_ENCODING")), file=note)
 server = subprocess.Popen(["sleep", "30"], start_new_session=True)
 tty.setraw(0)
-raw = termios.tcgetattr(0)
+raw = modes()
 os.write(1, b"\x1b[?1049h\x1b[c\x1b[6n<ready>")
 got, end = b"", time.time() + 10
 while b"q" not in got and time.time() < end:
     subprocess.run(["true"])
     if select.select([0], [], [], 0.05)[0]: got += os.read(0, 99)
-    if termios.tcgetattr(0) != raw: print("the modes changed", termios.tcgetattr(0)[:4], file=note); break
+    if modes() != raw: print("the modes changed", modes()[:4], file=note); break
 print("read", got, file=note)
 note.close()
 server.kill()
@@ -39,6 +45,7 @@ termios.tcsetattr(0, termios.TCSADRAIN, mode)
 os.write(1, b"\x1b[?1049l<done>")
 '''
 RAW = "import os, signal, tty; tty.setraw(0); os.kill(os.getpid(), signal."
+FORKING = threading.Lock()
 # How the shell is started: by the terminal, from zsh, or in place of zsh.
 STARTS = {"directly": b"", "from zsh": b"$SHELL_HERE -l\r", "with exec": b"exec $SHELL_HERE -l\r"}
 BEFORE = {
@@ -46,6 +53,7 @@ BEFORE = {
     "after a program that left raw mode on": [b"python3 -c 'import tty; tty.setraw(0)'\r"],
     "after a killed one": [f"python3 -c '{RAW}SIGKILL)'\r".encode()],
     "after a stopped one": [f"python3 -c '{RAW}SIGSTOP)'\r".encode()],
+    "after one that left its input non-blocking": [b"python3 -c 'import os; os.set_blocking(0, False)'\r", b"python3 -c 'import os; print(os.get_blocking(0))'\r"],
     "with a job in the background": [b"sleep 1 &\r"],
     "with other modes set": [b"stty -isig -icanon\r"],
 }
@@ -55,7 +63,10 @@ def run(shell, zsh, start, before):
     home = tempfile.mkdtemp(prefix="programs.")
     open(home + "/.zshrc", "w").write("PROMPT='ready> '\n")
     open(home + "/program.py", "w").write(PROGRAM)
-    pid, fd = pty.fork()
+    with FORKING:
+        pid, fd = pty.fork()
+        # The shells of other cases must not get it.
+        if pid != 0: os.set_inheritable(fd, False)
     if pid == 0:
         os.chdir(home)
         env = {"HOME": home, "TERM": "xterm-256color", "LANG": "en_US.UTF-8", "PATH": os.environ["PATH"], "NOTES": home + "/notes", "SHELL_HERE": shell}
@@ -104,11 +115,13 @@ def run(shell, zsh, start, before):
 def main():
     ours, zsh = map(os.path.abspath, sys.argv[1:3])
     bad = 0
-    for how, start in STARTS.items():
-        for name, before in BEFORE.items():
-            want, got = run(zsh, zsh, start, before), run(ours, zsh, start, before)
+    cases = [(how, start, name, before) for how, start in STARTS.items() for name, before in BEFORE.items()]
+    with ThreadPoolExecutor(6) as pool:
+        both = [[pool.submit(run, shell, zsh, start, before) for shell in (zsh, ours)] for _, start, _, before in cases]
+        for (how, _, name, _), results in zip(cases, both):
+            want, got = (r.result() for r in results)
             fine = want == got and "typed keys q" in got and "the modes changed" not in got
-            print("ok  " if fine else "FAIL", f"started {how}, {name}", flush=True)
+            print("ok  " if fine else "FAIL", f"started {how}, {name}")
             if not fine:
                 bad += 1
                 print("zsh:\n" + want + "bzsh:\n" + got)

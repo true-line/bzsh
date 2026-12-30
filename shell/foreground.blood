@@ -5,7 +5,7 @@ namespace shell
 /// Opens the terminal of an interactive shell and, unless `monitor` is off, leads a process group of
 /// its own there.
 fn Shell.open_terminal(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    sh.jobs.tty = try { .Some(bzsys.dup_high(0)?) } catch { std.os.Errno { .. } => .None }
+    sh.jobs.tty = try { .Some(bzsys.open_terminal()?) } catch { std.os.Errno { .. } => .None }
     let .Some(tty) = sh.jobs.tty else { return }
     let _ = try {
         for s in [bzsys.Signal.Quit, .Term] { bzsys.on_signal(s, .Ignore)? }

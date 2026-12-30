@@ -63,6 +63,11 @@ priv fn not_found(o: base.Options, s: [u8]) -> NoJob {
 
 fn Table.last_slot(t: Table) -> u64 { if t.saved is .Some(old) { old.len() - 1 } else { t.jobs.len() - 1 } }
 
+/// Whether a job's command starts with `name`.
+pub fn Table.has_name(t: Table, name: [u8], o: base.Options) -> bool {
+    try { let _ = t.find_name(name, o)?; true } catch { NoJob { .. } => false }
+}
+
 /// The newest job whose command starts with `name`. (`findjobnam`)
 priv fn Table.find_name(t: Table, name: [u8], o: base.Options) -> u64 fails { NoJob } {
     let i = t.last_slot()
