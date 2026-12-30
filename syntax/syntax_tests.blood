@@ -191,3 +191,25 @@ test "a NUL ends a posix string" {
     assert decoded(r"a\u0000b", true) == "a"
     assert decoded(r"ab", true) == "ab"
 }
+
+/// The words of `s`, with `|` between them.
+priv fn split(s: str, rules: WordRules) -> str {
+    let out: Vec<u8> = []
+    for w in words_of(std.bytes.of_str(s), rules, NoNames {}, zsh()) {
+        if out.len() > 0 { out.push('|') }
+        out.push_bytes(w)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+test "text splits as a command line does" {
+    assert split("a 'b c' \"d e\"f;g", .{}) == "a|'b c'|\"d e\"f|;|g"
+    assert split("x=(1 2) y 2>&1 z", .{}) == "x=(|1|2|)|y|2>&|1|z"
+    assert split("a # b", .{}) == "a|#|b"
+    assert split("a # b", .{ keep_comments: true }) == "a|# b"
+    assert split("a # b\nc", .{ strip_comments: true }) == "a|;|c"
+    assert split("a\nb", .{ newlines: true }) == "a|b"
+    assert split("for ((a;b;c)) d", .{}) == "for|((|a;|b;|c|))|d"
+    assert split("a 'open x", .{}) == "a|'open x"
+    assert split("", .{}) == ""
+}

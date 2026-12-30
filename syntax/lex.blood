@@ -57,7 +57,7 @@ fn Parser.lex<N: Names>(mut p: Parser, names: N) {
 }
 
 /// `lex` for callers that don't parse: works out by itself where commands start (`ctxtlex`).
-priv fn Parser.lex_alone<N: Names>(mut p: Parser, names: N) {
+fn Parser.lex_alone<N: Names>(mut p: Parser, names: N) {
     p.lex(names)
     let t = p.m.tok
     match t {
