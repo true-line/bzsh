@@ -344,7 +344,7 @@ priv fn live_set(mut sh: Shell, name: [u8], key: [u8], move value: Vec<u8>) need
 
 /// `functions[name]=text`. (C: `setfunction`)
 priv fn set_function(mut sh: Shell, name: [u8], text: [u8], off: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let parsed: Option<base.ast.Program> = try { .Some(syntax.parse(text, sh.names, sh.options, 1)?) } catch {
+    let parsed: Option<base.ast.Program> = try { .Some(sh.parse_code(text, 1)?) } catch {
         syntax.SyntaxError { messages } => { sh.bad_syntax(messages); .None },
     }
     let .Some(p) = move parsed else { sh.warn("invalid function definition"); return }

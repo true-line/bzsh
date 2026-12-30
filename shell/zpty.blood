@@ -82,7 +82,7 @@ priv fn start_pty(mut sh: Shell, name: [u8], args: [Vec<u8>], echo: bool, no_wai
     let renames = sh.options.is_on(.EvalLineno)
     if renames { sh.name = b"(zpty)".to_vec() }
     let code = join(args[1..], .Some(b" ".to_vec()), b" ", false)
-    let parsed: Option<base.ast.Program> = try { .Some(syntax.parse(code, sh.names, sh.options, line.to_u64())?) } catch {
+    let parsed: Option<base.ast.Program> = try { .Some(sh.parse_code(code, line.to_u64())?) } catch {
         syntax.SyntaxError { messages } => { sh.bad_syntax(messages); sh.failed = false; .None },
     }
     if parsed is .Some(p) {

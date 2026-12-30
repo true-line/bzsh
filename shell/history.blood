@@ -136,6 +136,8 @@ priv fn run_hook(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) -> i32 needs { b
     for f in names {
         if sh.find_function(f) is .Some(i) {
             call_function(mut sh, i, f, args.clone())
+            // `exit` in a hook ends the shell with its status.
+            if sh.exiting { return sh.status }
             if result == 0 { result = sh.status }
         }
     }
@@ -172,6 +174,19 @@ priv fn show_prompt(mut sh: Shell, first: bool) needs { bzsys.Posix, bzsys.Files
     let _ = try { bzsys.write_all(2, line)?; true } catch { std.os.Errno { .. } => false }
 }
 
+/// Takes away `$KEYBOARD_HACK` at the end of a typed line: that key is next to Return. A quote stays
+/// if it closes one. (C: `inputline`)
+priv fn drop_slip(sh: Shell, mut line: Vec<u8>) {
+    let c = at_or_0(text_of(sh, "KEYBOARD_HACK"), 0)
+    let n = line.len()
+    if c == 0 || n < 3 || line[n - 1] != '\n' || line[n - 2] != c || sh.jobs.tty is .None { return }
+    let count: u64 = 0
+    for x in line { if x == c { count += 1 } }
+    if (c == '\'' || c == '"' || c == '`') && count % 2 == 0 { return }
+    line.truncate(n - 2)
+    line.push('\n')
+}
+
 /// Reads one command with history, and runs it. False at the end of the input.
 priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let prog = ignored_history(mut sh)
@@ -187,6 +202,8 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
     let wrong = false
     let depth = sh.around.len()
     loop {
+        let (_, _, comment) = sh.hist_chars()
+        parser.comment_char = comment
         let e = parser.event(sh.names, sh.options) catch {
             syntax.SyntaxError { messages } => { sh.bad_syntax(messages); wrong = true; break },
         }
@@ -214,10 +231,13 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
                         },
                     }
                     if line.len() == 0 { ended = true; parser.close_input(); break }
+                    drop_slip(sh, mut line)
                     // The list is out of the shell meanwhile, because the answers need the shell.
                     let list = std.mem.replace(mut sh.history, history.History.new(1, 0))
                     let refused: Option<Vec<u8>> = .None
-                    again = list.read_line(mut typed, line, .{}, opts) { ask => answer_history(mut sh, ask) } catch {
+                    let (first_char, second, _) = sh.hist_chars()
+                    let bang = history.Bang { bang: first_char, hat: second }
+                    again = list.read_line(mut typed, line, bang, opts) { ask => answer_history(mut sh, ask) } catch {
                         history.Refused { message } => { refused = .Some(message.clone()); false },
                     }
                     sh.history = move list
@@ -289,6 +309,9 @@ priv fn run_interactive(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.D
         // An error only ends the command it is in.
         sh.failed = false
         sh.returning = false
+        sh.run_prompt_hooks()
+        if sh.exiting { break }
+        sh.failed = false
         if !run_typed(mut sh, mut parser, mut lines) { break }
     }
     save_history(mut sh)

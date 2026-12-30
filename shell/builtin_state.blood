@@ -16,6 +16,7 @@ fn Shell.change_option(mut sh: Shell, s: base.Setting, on: bool) -> bool needs {
         .Zle => { if value && !sh.options.is_on(.Interactive) { return sh.options.is_on(s.opt) } },
         .Emacs => { if value { sh.options.set(.Vi, false) } },
         .Vi => { if value { sh.options.set(.Emacs, false) } },
+        .SunKeyboardHack => { let _ = try { sh.params.set_scalar("KEYBOARD_HACK", if value { b"`".to_vec() } else { [] })?; true } catch { Refused { .. } => false } },
         _ => {},
     }
     sh.options.set(s.opt, value)

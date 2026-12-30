@@ -358,7 +358,7 @@ priv fn process_text(mut sh: Shell, s: [u8], at: u64) -> Option<(base.ast.Progra
         sh.fail_with(joined("unterminated `", joined(base.tok.untokenize(s[at..std.num.min(at + 2, s.len())]), "...)'")))
         return .None
     }
-    let p = syntax.parse(s[at + 2..end], sh.names, sh.options, std.num.max(sh.line, 1).to_u64()) catch { syntax.SyntaxError { messages } => {
+    let p = sh.parse_code(s[at + 2..end], std.num.max(sh.line, 1).to_u64()) catch { syntax.SyntaxError { messages } => {
         sh.bad_syntax(messages)
         sh.fail_with("parse error in process substitution")
         return .None

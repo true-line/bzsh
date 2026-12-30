@@ -6,8 +6,9 @@ namespace shell
 /// and `+` for `[key]+=value`, then the key, then the value.
 priv enum New { Text { text: Vec<u8> }, Items { items: Vec<Vec<u8>> } }
 
-/// `target=new` or, with `append`, `target+=new`. `target` may have a subscript.
-fn Shell.store(mut sh: Shell, target: [u8], move new: New, append: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+/// `target=new` or, with `adds`, `target+=new`. `target` may have a subscript.
+fn Shell.store(mut sh: Shell, target: [u8], move new: New, adds: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let append = adds
     let open: u64 = 0
     while open < target.len() && !is_open(target[open]) { open += 1 }
     let name = target[..open]
@@ -15,6 +16,13 @@ fn Shell.store(mut sh: Shell, target: [u8], move new: New, append: bool) needs {
     let kind = if new is .Text { .. } { "scalar" } else { "array" }
     sh.params.wake(name)
     let is_new = !has_index && sh.params.get(name) is .None
+    if !has_index && new is .Text { text } && (name == b"histchars" || name == b"HISTCHARS" || name == b"KEYBOARD_HACK") && sh.params.find(name) is .Some(p) && p.attrs.special {
+        let all = if append { joined(p.text(), text) } else { text.clone() }
+        append = false
+        let .Some(kept) = few_chars(mut sh, name, all) else { return }
+        new = .Text { text: move kept }
+    }
+    if name == b"HOME" && !has_index && !append && sh.options.is_on(.ChaseLinks) && new is .Text { text } { new = .Text { text: tidy(text) } }
     try {
         if !has_index && !append && keeps_type(sh, name, new) {
             match move new {
@@ -44,7 +52,6 @@ fn Shell.store(mut sh: Shell, target: [u8], move new: New, append: bool) needs {
         sh.params.set_attrs(name, attrs)
     }
     if name == b"HISTSIZE" || name == b"SAVEHIST" { take_history_sizes(mut sh) }
-    share_name(mut sh, name)
     if names_locale(name) { sh.find_locale() }
 }
 
@@ -64,21 +71,24 @@ fn Shell.check_scope(mut sh: Shell, name: [u8], kind: str, is_new: bool) needs {
     }
 }
 
-/// Some parameters have several names.
-priv fn share_name(mut sh: Shell, name: [u8]) {
-    let known = name == b"PS1" || name == b"PROMPT" || name == b"prompt" || name == b"PS2" || name == b"PROMPT2" || name == b"PS3"
-        || name == b"PROMPT3" || name == b"PS4" || name == b"PROMPT4" || name == b"HISTCHARS" || name == b"histchars"
-    if !known { return }
-    for group in [["PS1", "PROMPT", "prompt"], ["PS2", "PROMPT2", ""], ["PS3", "PROMPT3", ""], ["PS4", "PROMPT4", ""], ["HISTCHARS", "histchars", ""]] {
-        let here = false
-        for n in group { if name == std.bytes.of_str(n) { here = true } }
-        if !here { continue }
-        let value = match sh.params.get(name) { .Some(p) => p.text(), .None => return }
-        for n in group {
-            if n.len() == 0 || name == std.bytes.of_str(n) { continue }
-            let _ = try { sh.params.set_scalar(n, value.clone())?; true } catch { Refused { .. } => false }
-        }
+/// What `$histchars` or `$KEYBOARD_HACK` becomes when `text` is assigned: only so many characters count,
+/// and only ASCII. `.None` after a warning. (C: `histcharssetfn`, `keyboardhacksetfn`)
+priv fn few_chars(mut sh: Shell, name: [u8], text: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let most: u64 = if name == b"KEYBOARD_HACK" { 1 } else { 3 }
+    let plain = base.tok.unmetafy(text)
+    if most == 1 && plain.len() > 1 { sh.warn("Only one KEYBOARD_HACK character can be defined") }
+    let kept = plain[..std.num.min(plain.len(), most)].to_vec()
+    for c in kept {
+        if c >= 128 { sh.warn(if most == 1 { "KEYBOARD_HACK can only contain ASCII characters" } else { "HISTCHARS can only contain ASCII characters" }); return .None }
     }
+    .Some(move kept)
+}
+
+/// The characters for the history, for `^old^new` and for comments. 0 is for one that is off.
+fn Shell.hist_chars(sh: Shell) -> (u8, u8, u8) {
+    let .Some(p) = sh.params.find("histchars") else { return ('!', '^', '#') }
+    let s = p.text()
+    (at_or_0(s, 0), at_or_0(s, 1), at_or_0(s, 2))
 }
 
 /// Whether this puts a string into a string or a list into an array, which needs no more thought.

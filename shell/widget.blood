@@ -48,7 +48,7 @@ fn Shell.make_room(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs }
     if !has_line(sh) { return }
     let .Some(e) = std.mem.replace(mut sh.editor, .None) else { return }
     if std.mem.replace(mut sh.desk, .None) is .Some(d) {
-        draw(mut sh, mut d, e, true)
+        draw(mut sh, mut d, mut e, true)
         sh.desk = .Some(move d)
     }
     sh.editor = .Some(move e)
@@ -67,7 +67,7 @@ priv fn while_typing(mut sh: Shell, mut d: Desk, mut e: zle.Editor, what: Meanwh
         },
     }
     take_back(mut sh, mut d, mut e)
-    if d.screen.reset && !sh.stops() { draw(mut sh, mut d, e, false) }
+    if d.screen.reset && !sh.stops() { draw(mut sh, mut d, mut e, false) }
 }
 
 priv enum Meanwhile { Traps, Events, Ready { function: Vec<u8>, args: Vec<Vec<u8>> } }
@@ -159,7 +159,7 @@ priv fn widget_data(mut sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Pos
         "PREBUFFER" => d.before.clone(),
         "PREDISPLAY" => zle.encode(e.before),
         "POSTDISPLAY" => zle.encode(e.after),
-        "CONTEXT" => if d.before.len() > 0 { b"cont".to_vec() } else { b"start".to_vec() },
+        "CONTEXT" => if d.vared is .Some(_) { b"vared".to_vec() } else if d.before.len() > 0 { b"cont".to_vec() } else { b"start".to_vec() },
         "CUTBUFFER" => e.cut_buffer(),
         "KEYMAP" => e.keymaps.selected.clone(),
         "KEYS" => base.tok.metafy(e.input.keys),
@@ -180,6 +180,17 @@ priv fn widget_data(mut sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Pos
         _ => return .None,
     }
     .Some(.Scalar { text: move text })
+}
+
+/// Gives the line back what a function hid with `local BUFFER` and the like, once it has returned.
+priv fn restore_line(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let level = sh.params.level()
+    let names: Vec<Vec<u8>> = []
+    while sh.covered.try_pop() is .Some((at, name)) {
+        if at <= level { sh.covered.push((at, name.clone())); break }
+        names.push(name.clone())
+    }
+    for i in 0..names.len() { let _ = widget_wrote(mut sh, names[names.len() - 1 - i]) }
 }
 
 /// Acts on a new value of a widget's parameter. False if it is no such parameter.
@@ -259,16 +270,23 @@ priv fn run_on_line(mut sh: Shell, name: [u8], op: u8, flags: format.Flags, args
     let status: i32 = 0
     match op {
         'M' => {
-            show_message(mut sh, mut d, e, args[0])
-            if !sh.in_widget { draw(mut sh, mut d, e, false) }
+            show_message(mut sh, mut d, mut e, args[0])
+            if !sh.in_widget { draw(mut sh, mut d, mut e, false) }
         },
         'U' => e.input.push_back(base.tok.unmetafy(args[0])),
         'K' => { status = if e.select_keymap(args[0], { x, q => answer_editor(mut sh, mut d, mut x, q) }) { 0 } else { 1 } },
         'R' => {
             let old = e.status.clone()
             e.status = if args.len() > 0 && args[0].len() > 0 { .Some(zle.decode(args[0], sh.utf8())) } else { .None }
-            if flags.has('c') { d.screen.clear_list = true }
-            draw(mut sh, mut d, e, false)
+            if args.len() > 1 {
+                show_names_below(mut sh, mut d, mut e, args.view_of()[1..].to_vec(), 1)
+                d.screen.list = .None
+                d.screen.list_place = .None
+            } else if flags.has('c') {
+                d.screen.clear_list = true
+                if args.len() == 0 { d.screen.list_place = .Below }
+            }
+            draw(mut sh, mut d, mut e, false)
             e.status = move old
         },
         'f' => for a in args {

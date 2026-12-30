@@ -1,0 +1,59 @@
+// The texts are what zsh 5.9 shows. `tests/compare_interactive.py` compares whole sessions.
+namespace shell
+
+/// Runs `script`, while a child at the other end of a terminal types `keys` once it sees `mark`.
+/// Gives the value of `$result` and the status.
+priv fn vared_on_pty(script: str, mark: str, keys: str) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs }
+    fails { std.os.Errno, syntax.SyntaxError } {
+    let program = syntax.parse(std.bytes.of_str(script), NameTable.new(), base.Options.new(.Zsh), 1)?
+    let pty = bzsys.open_pty()?
+    let held = bzsys.open(pty.name, .ReadWrite)?
+    let side = bzsys.fork(.Same, .None)?
+    if side is .Parent { pid } {
+        let sh = Shell.new("zsh", base.Options.new(.Zsh))
+        sh.assign("tty", pty.name[..pty.name.len() - 1].to_vec())
+        sh.assign("TERM", b"dumb".to_vec())
+        sh.run(program, false)
+        let out = std.text.from_utf8_lossy(text_of(sh, "result"))
+        let status = move sh.close()
+        let _ = bzsys.wait(pid)?
+        bzsys.close(held)?
+        bzsys.close(pty.fd)?
+        return "$out=$status"
+    }
+    let seen: Vec<u8> = []
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let sign = std.bytes.of_str(mark)
+    try {
+        while std.bytes.find(seen, 0, seen.len(), sign) >= seen.len() {
+            let n = bzsys.read(pty.fd, mut buf)?
+            seen.push_bytes(buf[..n])
+        }
+        bzsys.write_all(pty.fd, keys)?
+        // What the editor draws has to go somewhere.
+        while bzsys.ready(pty.fd, 1000) { if bzsys.read(pty.fd, mut buf)? == 0 { break } }
+    } catch { std.os.Errno { .. } => { bzsys.exit_now(1) } }
+    bzsys.exit_now(0)
+    ""
+}
+
+test "vared changes a parameter" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert vared_on_pty("result=abc; vared -t $$tty -p 'p> ' result", "p> abc", "d\r")? == "abcd=0"
+        assert vared_on_pty("a=(1 '2 3'); vared -t $$tty a; result=$${(j:|:)a}", r"1 2\ 3", " 4\r")? == "1|2 3|4=0"
+        assert vared_on_pty("vared -t $$tty -Ac -p 'p> ' m; result=$$m[k]", "p> ", "k v\r")? == "v=0"
+        assert vared_on_pty("result=abc; vared -t $$tty result", "abc", "\x1b[200~d\ne\x1b[201~\r")? == "abcd\ne=0"
+    }
+}
+
+test "what vared refuses" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("vared nosuch")? == "zsh:vared:1: no such variable: nosuch\n=1"
+        assert output("vared -c 'x[1]'")? == "zsh:vared:1: invalid parameter name: x[1]\n=1"
+        assert output("x=1; vared 'x y'")? == "zsh:vared:1: not an identifier: `x y'\n=1"
+        assert output("vared -acA x")? == "zsh:vared:1: specify only one of -a and -A\n=1"
+        assert output("x=1; vared -t /dev/null x")? == "zsh:vared:1: /dev/null: not a terminal\n=1"
+        assert output("x=1; vared -t /nosuch x")? == "zsh:vared:1: can't access terminal\n=1"
+        assert output("x=1; TERM=emacs; vared x")? == "zsh:vared:1: ZLE not enabled\n=1"
+    }
+}

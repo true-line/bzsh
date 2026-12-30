@@ -30,7 +30,7 @@ priv const MODULES: [(str, str); 31] = [
     ("zsh/termcap", "b:echotc p:termcap"),
     ("zsh/terminfo", "b:echoti p:terminfo"),
     ("zsh/watch", "b:log p:WATCH p:watch"),
-    ("zsh/zle", "b:bindkey b:zle"),
+    ("zsh/zle", "b:bindkey b:vared b:zle"),
     ("zsh/zleparameter", "p:keymaps p:widgets"),
     ("zsh/zprof", "b:zprof"),
     ("zsh/zpty", "b:zpty"),
@@ -84,6 +84,9 @@ pub struct Modules {
     /// The sockets of `ztcp`, oldest first.
     priv sessions: Vec<Session>,
     priv profile: Profile,
+    /// When `periodic` ran and when mail was looked for, in seconds since 1970.
+    last_periodic: i64 = 0,
+    last_mail: i64 = 0,
     priv watching: Watching,
 }
 

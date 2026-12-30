@@ -514,7 +514,7 @@ priv fn closing(s: [u8], at: u64, open: u8, close: u8) -> Option<u64> {
 
 /// Runs `cmd` and returns what it printed, without the newlines at the end. (`getoutput`)
 priv fn output_of(mut sh: Shell, cmd: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let p = syntax.parse(cmd, sh.names, sh.options, std.num.max(sh.line, 1).to_u64()) catch {
+    let p = sh.parse_code(cmd, std.num.max(sh.line, 1).to_u64()) catch {
         syntax.SyntaxError { messages } => {
             sh.bad_syntax(messages)
             sh.warn("parse error in command substitution")

@@ -117,6 +117,8 @@ pub linear struct Shell {
     priv spare_editors: Vec<zle.Editor>,
     /// `zle -F`
     priv watchers: Vec<Watcher>,
+    /// Parameters of the editor that are local once more, and the level of the function that did it.
+    priv covered: Vec<(u32, Vec<u8>)>,
     /// Collects news about jobs while a line is being edited, instead of printing it.
     priv held_news: Option<Vec<u8>>,
     /// `.None` until lines are read from a terminal.
@@ -172,12 +174,6 @@ pub linear struct Shell {
 pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let params = Params.new()
     let ifs = base.tok.metafy(base.tok.DEFAULT_IFS)
-    // Neither can be refused in an empty table.
-    let _ = try {
-        params.set_scalar("IFS", ifs.clone())?
-        params.set_scalar("WORDCHARS", std.bytes.of_str(base.tok.DEFAULT_WORDCHARS))?
-        true
-    } catch { Refused { .. } => false }
     add_specials(mut params, options)
     Shell {
         params: move params, utf8_locale: false,
@@ -192,7 +188,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, broken: false, trace: [], own_output: false, capture: .None, given_fds: [], functions: Map.new(), moving: .None, bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, contents: [], commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
         assist: Assist {},
-        editor: .None, desk: .None, tty_mode: .None, leave_warned: 0, editing: false, in_widget: false, spare_editors: [], watchers: [], held_news: .None,
+        editor: .None, desk: .None, tty_mode: .None, leave_warned: 0, editing: false, in_widget: false, spare_editors: [], watchers: [], covered: [], held_news: .None,
     }
 }
 
@@ -222,6 +218,7 @@ priv fn add_specials(mut params: Params, o: base.Options) {
         let _ = try { params.set_scalar(std.bytes.of_str(name), std.bytes.of_str(value))?; true } catch { Refused { .. } => false }
     }
     add_numbers(mut params)
+    add_strings(mut params, o)
     for (name, value) in [("HISTSIZE", DEFAULT_HISTSIZE), ("SAVEHIST", 0i64), ("FUNCNEST", MAX_DEPTH)] {
         let attrs = Attrs { special: true, restricted: name != "FUNCNEST", base: 10 }
         let _ = try { params.declare(std.bytes.of_str(name), .Int { value }, attrs, true)?; true } catch { Refused { .. } => false }
@@ -428,6 +425,7 @@ fn Shell.fork_into(mut sh: Shell, group: bzsys.Group, tty: Option<i32>, keep_tra
         sh.jobs.enter_subshell(sh.options, false)
         sh.options.set(.Monitor, false)
         sh.catch_hangup()
+        sh.options.set(.Zle, false)
     }
     side
 }
@@ -1025,6 +1023,10 @@ priv fn run_simple(mut sh: Shell, assigns: Vec<base.ast.Assign>, typed: Vec<Vec<
         sh.status = sh.output_status
         return false
     }
+    if rs.len() == 0 && argv.len() == 1 && !how.exec && !how.builtin && sh.options.is_on(.AutoCd) && sh.options.is_on(.ShinStdin) && means_cd(mut sh, argv[0]) {
+        how.command = false
+        argv = [b"cd".to_vec(), b"--".to_vec(), argv[0].clone()]
+    }
     run_words(mut sh, assigns, move argv, last, how, mut io)
 }
 
@@ -1287,7 +1289,7 @@ priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, la
                         .Nothing => {},
                     }
                 }
-                if code != std.os.ENOENT && code != std.os.ENOTDIR { problem = .Some(code) }
+                if (code != std.os.ENOENT && code != std.os.ENOTDIR) || path == name { problem = .Some(code) }
                 false
             } }
             if ran {

@@ -145,10 +145,7 @@ priv fn find_dir(mut sh: Shell, name: [u8], dest: [u8], strict: bool, mut chase:
         }
     }
     if sh.options.is_on(.CdableVars) {
-        let end: u64 = 0
-        while end < dest.len() && dest[end] != '/' { end += 1 }
-        if sh.params.get(dest[..end]) is .Some(p) && p.data is .Scalar { text: dir } && at_or_0(dir, 0) == '/' {
-            let full = joined(dir, dest[end..])
+        if under_named_dir(mut sh, dest) is .Some(full) {
             if try_dir(mut sh, .None, full, strict, mut chase, mut code) is .Some(d) { tell += 1; return .Some(d.clone()) }
             if code != std.os.ENOENT { worst = code }
         }
@@ -158,6 +155,42 @@ priv fn find_dir(mut sh: Shell, name: [u8], dest: [u8], strict: bool, mut chase:
     m.push_bytes(dest)
     sh.warn_from(name, m)
     .None
+}
+
+/// Whether a command that is only this word means `cd` to it, with `autocd`. (C: `cancd`)
+priv fn means_cd(mut sh: Shell, word: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if word.len() == 0 || sh.find_function(word) is .Some(_) || sh.find_builtin(word) is .Some(_) || sh.modules.has_stub('b', word) { return false }
+    let has_slash = std.bytes.find_byte(word, 0, word.len(), '/') < word.len()
+    if !has_slash && word != b".." {
+        for path in candidates(sh, word, false, .None) { if stat(path) is .Some(s) && s.mode & KIND == 0x8000 && may(path, 1) { return false } }
+    }
+    if is_dir_for_cd(sh, word) { return true }
+    if word[0] == '/' || may(word, 1) { return false }
+    let is_dot = word == b"." || (word.len() > 1 && word[..2] == b"./") || (word.len() > 2 && word[..3] == b"../")
+    if !is_dot && sh.params.get("cdpath") is .Some(p) {
+        for place in data_items(p.data, whole([])) {
+            if is_dir_for_cd(sh, if place.len() > 0 { joined(place, joined("/", word)) } else { word.to_vec() }) { return true }
+        }
+    }
+    if !sh.options.is_on(.CdableVars) { return false }
+    if under_named_dir(mut sh, word) is .Some(full) { is_dir_for_cd(sh, full) } else { false }
+}
+
+/// `name/rest` with the directory that `~name` stands for. (C: `cd_able_vars`)
+priv fn under_named_dir(mut sh: Shell, path: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let end: u64 = 0
+    while end < path.len() && path[end] != '/' { end += 1 }
+    match sh.named_dir(path[..end]) { .Some(dir) => .Some(joined(dir, path[end..])), .None => .None }
+}
+
+/// C: `cancd2`
+priv fn is_dir_for_cd(sh: Shell, path: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let full = path.to_vec()
+    if !sh.options.is_on(.ChaseDots) && !sh.options.is_on(.ChaseLinks) {
+        if path[0] != '/' { full = joined(if sh.pwd == b"/" { Vec.new<u8>() } else { sh.pwd.clone() }, joined("/", path)) }
+        full = fix_dir(sh, full).0
+    }
+    stat(full) is .Some(s) && s.mode & KIND == 0x4000 && may(full, 1)
 }
 
 priv fn run_cd(mut sh: Shell, b: Builtin, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
