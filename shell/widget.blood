@@ -108,9 +108,8 @@ priv fn call_widget(mut sh: Shell, mut d: Desk, mut e: zle.Editor, name: [u8], a
     .Status(result)
 }
 
-/// They are locals of the function itself, so `local CURSOR` in it is the same one. With `fixed`,
-/// none of them but `$registers` can be changed. (C: `makezleparams`)
-priv fn declare_widget_params(mut sh: Shell, counted: bool, fixed: bool) {
+/// They are locals of the function itself, so `local CURSOR` in it is the same one. (C: `makezleparams`)
+priv fn declare_widget_params(mut sh: Shell, counted: bool) {
     let _ = try {
         for (name, kind, readonly) in WIDGET_PARAMS {
             let data: Data = match kind { .Text => .Scalar { text: [] }, .Number => .Int { value: 0 }, .List => .Array { items: [] }, .Table => .Hash { map: std.OrderedMap.new() } }

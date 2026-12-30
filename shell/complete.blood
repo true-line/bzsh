@@ -694,7 +694,6 @@ priv fn complete_once(mut sh: Shell, ask: Completing, takes_tab: bool, move same
         sh.options.set(.Xtrace, false)
         let outer = std.mem.replace(mut sh.in_widget, false)
         if sh.find_function(name) is .Some(i) {
-            if ask.in_editor { declare_widget_params(mut sh, ask.counted, true) }
             call_function(mut sh, i, name, ask.args.clone())
             status = sh.status
         }
