@@ -804,7 +804,8 @@ priv fn hold_event(mut sh: Shell, mut d: Desk, number: i64) {
 priv fn push_line(mut sh: Shell, mut d: Desk, mut e: zle.Editor, n: i64) -> i32 {
     if n < 0 { return 1 }
     sh.buffer.push(zle.encode(e.line))
-    for _ in 1..n { sh.buffer.push([]) }
+    // zsh has no limit here and would use up the memory.
+    for _ in 1..std.num.min(n, 10000) { sh.buffer.push([]) }
     d.next_cursor = .Some(if e.is_command_mode() { std.num.min(e.cursor + 1, e.line.len().to_i64()) } else { e.cursor })
     e.set_text(b"", 0)
     e.clear_list = true

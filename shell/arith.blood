@@ -56,6 +56,22 @@ priv fn is_involved(sh: Shell, base_name: [u8], inside: [u8]) -> bool {
     std.bytes.find_byte(inside, 0, inside.len(), ',') < inside.len()
 }
 
+/// Whether the subscript that starts at `open` has its `]`. The expression may end before it.
+priv fn is_closed(name: [u8], open: u64) -> bool {
+    let depth: u64 = 0
+    let i = open
+    while i < name.len() {
+        let c = name[i]
+        if c == '[' { depth += 1 }
+        if c == ']' {
+            depth -= 1
+            if depth == 0 { return i + 1 == name.len() }
+        }
+        i += if c == '\\' { 2 } else { 1 }
+    }
+    false
+}
+
 /// `name[subscript]` without the subscript.
 priv fn base_of(name: [u8]) -> [u8] from { name } {
     let open: u64 = 0
@@ -101,6 +117,11 @@ priv fn resolve(mut sh: Shell, name: [u8]) -> Place needs { bzsys.Posix, bzsys.F
         if !is_ksh_list(sh, name) { return Place { at: .None } }
         let from: u64 = 0
         return Place { at: .None, look: boxed(fetch(mut sh, name, mut from, 0, .{}, false)) }
+    }
+    if !is_closed(name, open) {
+        // As in zsh, that is an error only if there is something to take a part of.
+        if sh.params.get(base_name) is .None && sh.computed(base_name) is .None && base_name != b"argv" { return Place { at: .None } }
+        fail bad("invalid subscript")
     }
     let inside = name[open + 1..name.len() - 1]
     if is_involved(sh, base_name, inside) {
@@ -172,6 +193,8 @@ fn Shell.int_style(sh: Shell, group: i32) -> IntStyle {
 
 /// `known` is set when the expression has used the old value: then only a new parameter gets a warning.
 priv fn write_place(mut sh: Shell, name: [u8], p: Place, n: math.Number, known: bool) -> math.Kind needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { math.Error } {
+    let open = base_of(name).len()
+    if open < name.len() && !is_closed(name, open) { fail math.Error { message: joined("not an identifier: ", name) } }
     let radix = sh.math.radix
     let style = sh.int_style(sh.math.group)
     let posix = sh.options.is_on(.PosixIdentifiers)
@@ -214,7 +237,7 @@ priv fn answer(mut sh: Shell, move ask: math.Ask<Place>, name: [u8]) -> math.Ans
         .Assign { value } => {
             let open = base_of(name).len()
             // Storing works out the subscript itself.
-            if if open < name.len() { is_involved(sh, name[..open], name[open + 1..name.len() - 1]) } else { is_ksh_list(sh, name) } {
+            if if open < name.len() { is_closed(name, open) && is_involved(sh, name[..open], name[open + 1..name.len() - 1]) } else { is_ksh_list(sh, name) } {
                 let text = number_text(value, sh.math.radix, sh.int_style(sh.math.group))
                 sh.store(name, .Text { text: move text }, false)
                 if sh.failed { fail math.Error { message: [] } }
@@ -227,6 +250,8 @@ priv fn answer(mut sh: Shell, move ask: math.Ask<Place>, name: [u8]) -> math.Ans
             .Assigned { kind }
         },
         .Text => {
+            let open = base_of(name).len()
+            if open < name.len() && !is_closed(name, open) { return .Missing }
             let place = resolve(mut sh, name)?
             if place.look is .Some(v) { return .Text { text: look_text(sh, v.view()) } }
             match sh.params.get(base_of(name)) {

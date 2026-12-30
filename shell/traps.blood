@@ -122,7 +122,11 @@ priv fn tell_system(at: u64, action: bzsys.Action) needs { bzsys.Posix } {
 
 /// What a signal does without a trap. Some of them an interactive shell needs itself.
 priv fn untrap_signal(sh: Shell, at: u64) needs { bzsys.Posix } {
+    let is_pipe = bzsys.signal_number("PIPE") == .Some(at.to_i32())
+    // One that came while its trap ran must not end a shell that goes on without the trap.
+    if is_pipe && survives_broken_pipe(sh) { tell_system(at, .Ignore) }
     tell_system(at, .Default)
+    if is_pipe { sh.catch_broken_pipe(); return }
     if bzsys.signal_number("HUP") is .Some(n) && n.to_u64() == at {
         let _ = try { bzsys.on_signal(.Hup, .Catch)?; true } catch { std.os.Errno { .. } => false }
         return
@@ -190,6 +194,15 @@ fn Shell.catch_hangup(mut sh: Shell) needs { bzsys.Posix } {
     if bzsys.was_ignored(.Hup) || sh.trapped((bzsys.signal_number("HUP") ?? 1).to_u64()) { return }
     let _ = try { bzsys.on_signal(.Hup, .Catch)?; true } catch { std.os.Errno { .. } => false }
 }
+
+/// An interactive shell goes on after writing to something that nobody reads: the write fails instead.
+/// Programs and subshells still get the signal. Without a terminal it ends the shell, as in zsh.
+fn Shell.catch_broken_pipe(sh: Shell) needs { bzsys.Posix } {
+    if !survives_broken_pipe(sh) || sh.trapped((bzsys.signal_number("PIPE") ?? 13).to_u64()) { return }
+    let _ = try { bzsys.on_signal(.Pipe, .Catch)?; true } catch { std.os.Errno { .. } => false }
+}
+
+priv fn survives_broken_pipe(sh: Shell) -> bool { sh.options.is_on(.Interactive) && sh.jobs.tty is .Some(_) && sh.subshell == 0 }
 
 /// Ends the shell if `HUP` came and has no trap. (C: `zhandler`)
 @inline

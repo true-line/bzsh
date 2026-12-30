@@ -112,7 +112,7 @@ priv fn call_widget(mut sh: Shell, mut d: Desk, mut e: zle.Editor, name: [u8], a
 priv fn put_input_aside(mut io: Io) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let typed = bzsys.is_tty(0)
     save_fd(mut io, 0)
-    let _ = try { let null = bzsys.open(b"/dev/null", .Read)?; bzsys.dup2(null, 0)?; bzsys.close(null)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { let null = bzsys.open(b"/dev/null\0", .Read)?; bzsys.dup2(null, 0)?; bzsys.close(null)?; true } catch { std.os.Errno { .. } => false }
     typed
 }
 

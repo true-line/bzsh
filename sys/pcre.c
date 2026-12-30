@@ -1,5 +1,6 @@
 /* C half of `pcre.blood`: Perl's regular expressions. The library is only opened when a script needs
- * it: PCRE2, or on macOS the PCRE that comes with the system, which its own zsh uses. */
+ * it. On macOS that is the PCRE that comes with the system, which its own zsh uses, and never one from
+ * a folder that other users can write to. Elsewhere it is PCRE2 if there is one. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -86,7 +87,6 @@ int bzsys_pcre_version(void) {
     if (version >= 0) return version;
 #ifdef __APPLE__
     if (open_one("/usr/lib/libpcre.0.dylib")) return version = 1;
-    if (open_two("/opt/homebrew/lib/libpcre2-8.0.dylib") || open_two("/usr/local/lib/libpcre2-8.0.dylib")) return version = 2;
 #else
     if (open_two("libpcre2-8.so.0")) return version = 2;
     if (open_one("libpcre.so.3") || open_one("libpcre.so.1")) return version = 1;
