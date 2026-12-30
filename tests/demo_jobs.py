@@ -11,6 +11,7 @@ import sys
 import termios
 import time
 
+MODE_CHANGED = 99
 PROMPT = re.compile(rb"\[(\d+)\]> $")
 
 
@@ -21,10 +22,37 @@ class Shell:
         self.before = termios.tcgetattr(self.slave)
         self.pid = os.fork()
         if self.pid == 0:
-            os.close(self.master)
-            os.login_tty(self.slave)
-            os.execv(path, [path])
+            self.run_session(path)
         self.seen = b""
+
+    def run_session(self, path):
+        """Runs the shell under a session leader, as Terminal does with login(1).
+
+        macOS tears the terminal down when the session leader exits, so the leader checks the
+        settings the shell left behind.
+        """
+        os.close(self.master)
+        os.login_tty(self.slave)
+        shell = os.fork()
+        if shell == 0:
+            os.execv(path, [path])
+        _, status = os.waitpid(shell, 0)
+        code = os.waitstatus_to_exitcode(status)
+        os._exit(code if code != 0 else MODE_CHANGED if termios.tcgetattr(0) != self.before else 0)
+
+    def finish(self, timeout=10):
+        """Waits for the session to end. Keeps reading, because macOS drains output before exit."""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                return os.waitstatus_to_exitcode(status)
+            if select.select([self.master], [], [], 0.05)[0]:
+                try:
+                    os.read(self.master, 65536)
+                except OSError:  # Linux reports the closed terminal as EIO
+                    pass
+        raise AssertionError("the shell did not exit")
 
     def until(self, pattern, timeout=10):
         end = time.monotonic() + timeout
@@ -118,9 +146,9 @@ def main(path):
     check("a job's terminal changes do not leak", termios.tcgetattr(sh.slave) == sh.before)
 
     sh.send(b"exit\n")
-    _, status = os.waitpid(sh.pid, 0)
-    check("exit", os.waitstatus_to_exitcode(status) == 0, status)
-    check("terminal settings are restored", termios.tcgetattr(sh.slave) == sh.before)
+    code = sh.finish()
+    check("exit", code in (0, MODE_CHANGED), code)
+    check("terminal settings are restored", code == 0, code)
     print(f"{passed} passed")
 
 
