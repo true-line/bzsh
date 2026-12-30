@@ -116,13 +116,6 @@ priv fn run_rmdir(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.P
 @derive(Copy)
 priv struct MoveHow { how: bzsys.Transfer, no_dirs: bool = false, force: bool = false, ask: bool = false, ask_readonly: bool = false }
 
-/// What follows the last `/`.
-priv fn last_part(path: [u8]) -> Vec<u8> {
-    let i = path.len()
-    while i > 0 && path[i - 1] != '/' { i -= 1 }
-    path[i..].to_vec()
-}
-
 priv fn run_ln(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>, moves: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.status = 1
     let force = flags.has('f')
@@ -149,7 +142,7 @@ priv fn run_ln(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>
         }
     }
     if n > 2 { sh.warn_from(name, "last of many arguments must be a directory"); return }
-    let to = if n == 2 { target.clone() } else { last_part(args[0]) }
+    let to = if n == 2 { target.clone() } else { last_part(args[0]).to_vec() }
     if move_one(mut sh, name, args[0], to, how) { sh.status = 0 }
 }
 

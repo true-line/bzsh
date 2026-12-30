@@ -6,8 +6,8 @@ priv enum Builtin {
     Bindkey, Zle, True, False, Echo, Print, Pushln, Printf, Exit, Return, Break, Continue, Exec, Eval, Dot, Let, Test,
     Set, Shift, Typeset, Setopt, Unsetopt, Emulate, Unset, Cd, Pushd, Popd, Dirs, Pwd, Read, Umask,
     Fc, Again, Alias, Unalias, Unfunction, Functions, Whence, Getopts, Zmodload, Strftime, Stat, Sysread, Syswrite,
-    Sysopen, Sysseek, Syserror, Zsystem, Zselect, Zstyle, Zformat, Zparseopts, Zregexparse, Enable, Disable, Hash, Rehash, Unhash, Trap, Times,
-    Echotc, Echoti, Compadd, Compset, Zcompile,
+    Sysopen, Sysseek, Syserror, Zsystem, Zselect, Zstyle, Zformat, Zparseopts, Zregexparse, Limit, Unlimit, Ulimit, Ttyctl, Sched, Log, PcreCompile, PcreMatch, PcreStudy, Chgrp, Chmod, Chown, Ln, Mkdir, Mv, Rm, Rmdir, Sync, Enable, Disable, Hash, Rehash, Unhash, Trap, Times,
+    Echotc, Echoti, Compadd, Compset,
     Jobs, Fg, Bg, Disown, Wait, Kill, Suspend,
 }
 
@@ -34,7 +34,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 90] = [
+priv const TABLE: [(str, Builtin, Style); 116] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
