@@ -1,0 +1,77 @@
+// Puts the texts of here-documents where they belong, as `setheredoc` does in zsh 5.9
+// `Src/parse.c`. See LICENSE-zsh.
+namespace syntax
+
+priv fn fill_list(mut l: base.ast.List, mut docs: Vec<Vec<u8>>) {
+    for item in mut l.items {
+        fill_pipeline(mut item.chain.first, mut docs)
+        for link in mut item.chain.rest { fill_pipeline(mut link.pipeline, mut docs) }
+    }
+}
+
+priv fn fill_pipeline(mut p: base.ast.Pipeline, mut docs: Vec<Vec<u8>>) {
+    for c in mut p.commands {
+        for r in mut c.redirects { fill_redirect(mut r, mut docs) }
+        let kind = std.mem.replace(mut c.kind, base.ast.Kind.Arith { expr: [] })
+        c.kind = filled_kind(move kind, mut docs)
+    }
+}
+
+priv fn fill_redirect(mut r: base.ast.Redirect, mut docs: Vec<Vec<u8>>) {
+    if r.marker is .None { return }
+    let slot: u64 = 0
+    for i in 0..8u64 { slot = slot | (r.target[i].to_u64() << (i * 8)) }
+    r.target = std.mem.take(mut docs[slot])
+}
+
+priv fn filled(move l: base.ast.List, mut docs: Vec<Vec<u8>>) -> base.ast.List {
+    fill_list(mut l, mut docs)
+    l
+}
+
+priv fn filled_option(move l: Option<base.ast.List>, mut docs: Vec<Vec<u8>>) -> Option<base.ast.List> {
+    match move l {
+        .Some(inner) => .Some(filled(move inner, mut docs)),
+        .None => .None,
+    }
+}
+
+/// An enum's payload can't be changed in place, so this takes the command apart.
+priv fn filled_kind(move k: base.ast.Kind, mut docs: Vec<Vec<u8>>) -> base.ast.Kind {
+    match move k {
+        .Subshell { body } => .Subshell { body: filled(move body, mut docs) },
+        .Group { body, always } => {
+            let body = filled(move body, mut docs)
+            .Group { body, always: filled_option(move always, mut docs) }
+        },
+        .For { names, over, body } => .For { names, over, body: filled(move body, mut docs) },
+        .ForArith { init, cond, step, body } => .ForArith { init, cond, step, body: filled(move body, mut docs) },
+        .Select { name, over, body } => .Select { name, over, body: filled(move body, mut docs) },
+        .While { until, cond, body } => {
+            let cond = filled(move cond, mut docs)
+            .While { until, cond, body: filled(move body, mut docs) }
+        },
+        .Repeat { count, body } => .Repeat { count, body: filled(move body, mut docs) },
+        .Case { word, arms } => {
+            for a in mut arms { fill_list(mut a.body, mut docs) }
+            .Case { word, arms }
+        },
+        .If { arms, otherwise } => {
+            for b in mut arms {
+                fill_list(mut b.cond, mut docs)
+                fill_list(mut b.body, mut docs)
+            }
+            .If { arms, otherwise: filled_option(move otherwise, mut docs) }
+        },
+        .Time { what: .Some(w) } => {
+            let p = w.take()
+            fill_pipeline(mut p, mut docs)
+            .Time { what: .Some(Box.new(move p)) }
+        },
+        .Function { def } => {
+            fill_list(mut def.body, mut docs)
+            .Function { def }
+        },
+        other => other,
+    }
+}

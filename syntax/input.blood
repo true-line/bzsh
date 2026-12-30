@@ -1,0 +1,186 @@
+// Ported from the stack of texts in zsh 5.9 `Src/input.c`. See LICENSE-zsh.
+namespace syntax
+
+/// Comes from an alias, or from text inside one.
+priv const IN_ALIAS: u8 = 1
+/// Goes on with the text below when it ends.
+priv const IN_CONT: u8 = 2
+/// Below an alias: `Level.alias` says which.
+priv const IN_UNDER_ALIAS: u8 = 4
+/// Newlines count for `$LINENO` even in a string.
+priv const IN_LINES: u8 = 8
+/// Belongs in `raw` although it comes from an alias.
+priv const IN_KEEP_RAW: u8 = 16
+
+/// Text to go on with once the one above it ends.
+priv struct Level {
+    buf: Vec<u8>,
+    pos: u64,
+    flags: u8,
+    back: Option<u64>,
+    /// How much was left when something was put on top.
+    left: u64,
+    /// The alias put on top, which is in use while this entry is below `top`.
+    alias: Option<InUse>,
+}
+
+@derive(Eq)
+priv struct InUse {
+    name: Vec<u8>,
+    suffix: bool,
+    ends_in_space: bool,
+}
+
+/// The next character, or a space with `m.stop` set at the end.
+@inline
+fn Parser.get(mut p: Parser) -> u8 {
+    if p.pos < p.buf.len() && !p.m.stop {
+        let c = p.buf[p.pos]
+        if !base.tok.is_token(c) {
+            p.pos += 1
+            if c == '\n' { p.count_line() }
+            if p.m.raw > 0 { p.raw.push(c) }
+            return c
+        }
+    }
+    p.get_slow()
+}
+
+priv fn Parser.count_line(mut p: Parser) {
+    if p.flags & IN_LINES != 0 || !p.whole { p.line += 1 }
+}
+
+@cold
+priv fn Parser.get_slow(mut p: Parser) -> u8 {
+    if p.m.stop { return ' ' }
+    while true {
+        while p.pos < p.buf.len() {
+            let c = p.buf[p.pos]
+            p.pos += 1
+            if base.tok.is_token(c) { continue }
+            if c == '\n' { p.count_line() }
+            if p.m.raw > 0 { p.raw.push(c) }
+            return c
+        }
+        if (p.whole || p.failed) && !p.has_more() { break }
+        if p.flags & IN_CONT == 0 {
+            if p.source == .Lines && !p.starved {
+                p.starved = true
+                p.open_at_end = p.open.clone()
+            }
+            break
+        }
+        p.pop_level()
+    }
+    p.m.stop = true
+    ' '
+}
+
+/// Whether anything is left to read before the text, or the line of a file, ends (`inbufct`).
+fn Parser.has_more(p: Parser) -> bool {
+    let i = p.top
+    let flags = p.flags
+    if i > 0 && p.pos < p.buf.len() { return true }
+    while i > 0 && flags & IN_CONT != 0 {
+        i -= 1
+        flags = p.levels[i].flags
+        if i > 0 && p.levels[i].pos < p.levels[i].buf.len() { return true }
+        if i == 0 { return left_on_line(p.levels[0].buf, p.levels[0].pos, p.whole) }
+    }
+    p.top == 0 && left_on_line(p.buf, p.pos, p.whole)
+}
+
+/// The bottom text holds many lines where zsh would have read just one.
+priv fn left_on_line(buf: [u8], pos: u64, whole: bool) -> bool {
+    pos < buf.len() && (whole || pos == 0 || buf[pos - 1] != '\n')
+}
+
+/// Puts the last character back. As in zsh, `c` only matters at the start of an alias.
+fn Parser.unget(mut p: Parser, c: u8) {
+    if p.m.stop { return }
+    if p.pos > 0 {
+        p.pos -= 1
+        if c == '\n' && (p.flags & IN_LINES != 0 || !p.whole) { p.line -= 1 }
+    } else if p.flags & IN_CONT == 0 {
+        return
+    } else {
+        // It came from the text below, but an alias has started since.
+        p.push_input([c], IN_CONT, .None)
+    }
+    if p.flags & IN_UNDER_ALIAS != 0 && p.back == .Some(p.pos) {
+        // Back at the end of an alias: it is in use again, and so are those that ended with it.
+        let buf = std.mem.take(mut p.buf)
+        p.levels[p.top].buf = move buf
+        p.levels[p.top].pos = p.pos
+        p.top += 1
+        while p.top < p.levels.len() && p.levels[p.top].flags & IN_UNDER_ALIAS != 0 && p.levels[p.top].left == 0 {
+            p.top += 1
+        }
+        p.flags = IN_CONT | IN_ALIAS
+        p.pos = 0
+        p.back = .None
+    }
+    if p.m.raw > 0 { let _ = p.raw.try_pop() }
+}
+
+/// Reads `text` next. With `IN_CONT` what is left of the current text follows it.
+fn Parser.push_input(mut p: Parser, move text: Vec<u8>, flags: u8, move alias: Option<InUse>) {
+    let below = p.flags & ~IN_UNDER_ALIAS
+    let own = flags
+    if flags & IN_ALIAS != 0 {
+        own = own | IN_CONT
+        below = below | IN_UNDER_ALIAS
+    } else if below & IN_ALIAS != 0 && flags & IN_CONT != 0 {
+        own = own | IN_ALIAS
+    }
+    let old = std.mem.replace(mut p.buf, move text)
+    p.levels.truncate(p.top)
+    p.levels.push(Level { left: old.len() - p.pos, buf: old, pos: p.pos, flags: below, back: p.back, alias })
+    p.top += 1
+    p.pos = 0
+    p.flags = own
+    p.back = .None
+}
+
+/// Drops the current text and goes back to the one below (`inpoptop`).
+priv fn Parser.pop_level(mut p: Parser) {
+    if !p.m.stop && p.m.raw > 0 && p.flags & (IN_ALIAS | IN_KEEP_RAW) == IN_ALIAS {
+        // `$(...)` keeps the alias's name, which will be replaced again when it runs.
+        let keep = p.raw.len() - std.num.min(p.raw.len(), p.pos)
+        p.raw.truncate(keep)
+    }
+    p.top -= 1
+    let i = p.top
+    p.buf = std.mem.take(mut p.levels[i].buf)
+    p.pos = p.levels[i].pos
+    p.flags = p.levels[i].flags
+    p.back = .Some(p.pos)
+    if p.flags & IN_UNDER_ALIAS != 0 {
+        if p.levels[i].alias is .Some(a) { if a.ends_in_space { p.more_aliases = true } }
+    }
+}
+
+/// Drops the text that was pushed last without `IN_CONT`, and all that is on top of it (`inpop`).
+fn Parser.pop_input(mut p: Parser) {
+    while p.flags & IN_CONT != 0 { p.pop_level() }
+    p.pop_level()
+}
+
+fn Parser.is_in_use(p: Parser, name: [u8], suffix: bool) -> bool {
+    for i in 0..p.top {
+        if p.levels[i].alias is .Some(a) { if a.suffix == suffix && a.name == name { return true } }
+    }
+    false
+}
+
+/// The alias being read, innermost first (`input_hasalias`).
+fn Parser.current_alias(p: Parser) -> Option<Vec<u8>> {
+    let i = p.top
+    let flags = p.flags
+    while i > 0 && flags & IN_CONT != 0 {
+        i -= 1
+        if p.levels[i].alias is .Some(a) { return .Some(a.name.clone()) }
+        flags = p.levels[i].flags
+    }
+    .None
+}

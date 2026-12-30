@@ -1,0 +1,7 @@
+/// From text to tree and back: the lexer, the parser and the printer.
+Package {
+    name: "syntax"
+    src: "."
+    caps: []
+    deps: [Dep { name: "base" }]
+}

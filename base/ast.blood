@@ -35,9 +35,10 @@ pub struct Pipeline {
     pub commands: Vec<Command>,
 }
 
-/// `|&` appears as a plain `|` with `2>&1` as the first redirection of the command before it.
+/// `|&` appears as a plain `|`, with `2>&1` as the last redirection of the command before it.
 pub struct Command {
-    /// Counted from the start of the function or script, first line 1.
+    /// What `$LINENO` becomes. A script starts at line 1, a function at line 0. The one command of
+    /// `name() command` has 0 wherever it is, because zsh leaves `$LINENO` alone there.
     pub line: u32,
     pub redirects: Vec<Redirect>,
     pub kind: Kind,
@@ -138,7 +139,8 @@ pub struct Redirect {
     pub into: Option<Vec<u8>>,
     /// A file name, a descriptor, or the text of a here-document.
     pub target: Vec<u8>,
-    /// The end marker as typed, for a here-document; needed to print the command again.
+    /// The end marker as typed, for a here-document. The target is then the exact text, with no
+    /// newline to add.
     pub marker: Option<Vec<u8>>,
 }
 
@@ -166,12 +168,10 @@ pub enum Op {
     Read,
     /// `<<<`, and here-documents once their text is read
     HereString,
-    /// `<&`
+    /// `<&`. A target that expands to `-` closes the descriptor.
     MergeIn,
-    /// `>&`
+    /// `>&`, with the same rule.
     MergeOut,
-    /// `<&-` and `>&-`
-    Close,
     /// `< <(...)`
     InPipe,
     /// `> >(...)`
