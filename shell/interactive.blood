@@ -19,6 +19,8 @@ priv struct Desk {
     /// The names of the parameters with the prompts.
     left: str,
     right: [str; 2],
+    /// The lines of the same command that were entered before this one, with their newlines.
+    before: Vec<u8>,
     /// The terminal is gone.
     gone: bool,
 }
@@ -70,7 +72,7 @@ priv fn open_desk(mut sh: Shell) -> bool needs { bzsys.Posix, bzsys.Files, bzsys
         .Some(Desk {
             tty, keys: term.Keys.new(tty, utf8), signals: bzsys.signal_fd()?, screen: screen.Screen.new(),
             size: bzsys.TtySize { rows: 24, cols: 80 }, in_use: false, expands_tabs: false,
-            edits: Map.new(), left: "PS1", right: ["RPROMPT", "RPS1"], gone: false,
+            edits: Map.new(), left: "PS1", right: ["RPROMPT", "RPS1"], before: [], gone: false,
         })
     } catch { std.os.Errno { .. } => .None }
     sh.desk = move desk
@@ -155,11 +157,13 @@ priv fn send(d: Desk, text: [u8]) needs { bzsys.Posix } {
 
 // ---- one line ----
 
-/// Lets the user type a line. `first` if no line of the command has been read yet.
-fn Shell.edit_line(mut sh: Shell, first: bool) -> Entry needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+/// Lets the user type a line. `before` is what has been read of the command.
+fn Shell.edit_line(mut sh: Shell, before: [u8]) -> Entry needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let first = before.len() == 0
     if !sh.options.is_on(.Zle) { return unedited_line(mut sh, first) }
     let .Some(e) = std.mem.replace(mut sh.editor, .None) else { return .End }
     let .Some(d) = std.mem.replace(mut sh.desk, .None) else { return .End }
+    d.before = before.to_vec()
     sh.editing = true
     let entry = type_line(mut sh, mut e, mut d, first)
     sh.editing = false
@@ -380,8 +384,9 @@ priv fn answer_editor(mut sh: Shell, mut d: Desk, mut e: zle.Editor, q: zle.Ask)
         },
         // Widgets that are functions need `zle` to work inside them.
         .Function { .. } => .Missing,
-        .Complete { .. } => .Status(1),
-        .ForgetList | .Hold { .. } | .List { .. } => .Done,
+        .Complete { like, function, args } => .Status(complete_typed(mut sh, mut d, mut e, like, .Some(function.clone()), args)),
+        .ForgetList => { sh.forget_completion(); .Done },
+        .Hold { .. } | .List { .. } => .Done,
     }
 }
 
@@ -434,13 +439,100 @@ priv fn run_editor_command(mut sh: Shell, mut d: Desk, mut e: zle.Editor, c: zle
             if c == .ResetPrompt { show_prompts(mut sh, mut d) }
             0
         },
-        .ExpandOrComplete | .ExpandOrCompletePrefix | .CompleteWord | .MenuComplete | .MenuExpandOrComplete => {
-            if e.input.keys != b"\t" || !only_blanks_before(e) { return 1 }
-            if e.type_text([9], { x, q => answer_editor(mut sh, mut d, mut x, q) }) { 0 } else { 1 }
+        .ExpandHistory | .MagicSpace => {
+            let t = e.text()
+            let changed = sh.expand_typed(t.text, t.cursor)
+            if changed is .Some((text, cursor)) { e.set_text(text, cursor) }
+            if c == .ExpandHistory { return if changed is .Some(_) { 0 } else { 1 } }
+            if e.type_text([' '], { x, q => answer_editor(mut sh, mut d, mut x, q) }) { 0 } else { 1 }
         },
+        .ExpandOrComplete | .ExpandOrCompletePrefix | .CompleteWord | .MenuComplete | .MenuExpandOrComplete | .ReverseMenuComplete
+            | .AcceptAndMenuComplete | .ListChoices | .DeleteCharOrList | .ExpandWord | .ListExpand => complete_typed(mut sh, mut d, mut e, c, .None, []),
         // The rest isn't ported yet.
         _ => 1,
     }
+}
+
+priv fn tab_of(c: zle.Command) -> Tab {
+    match c {
+        .MenuComplete => .Menu,
+        .ReverseMenuComplete => .ReverseMenu,
+        .AcceptAndMenuComplete => .AcceptAndMenu,
+        .ListChoices | .DeleteCharOrList => .List,
+        .ExpandWord => .Expand,
+        .ListExpand => .ListExpand,
+        .ExpandOrComplete | .ExpandOrCompletePrefix => .ExpandOrComplete,
+        .MenuExpandOrComplete => .MenuExpandOrComplete,
+        _ => .Complete,
+    }
+}
+
+/// Runs a command that completes or expands the word at the cursor. `function` is that of a `zle -C`
+/// widget which works like `c`.
+priv fn complete_typed(mut sh: Shell, mut d: Desk, mut e: zle.Editor, c: zle.Command, function: Option<Vec<u8>>, args: [Vec<u8>]) -> i32
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if c == .DeleteCharOrList && e.cursor < e.line.len().to_i64() {
+        return e.run_widget(b".delete-char", [], .{}) { x, q => answer_editor(mut sh, mut d, mut x, q) }
+    }
+    let t = e.text()
+    let request = Completing {
+        tab: tab_of(c), text: t.text.clone(), cursor: t.cursor, before: d.before.clone(), function: function.clone(), args: args.to_vec(),
+        count: e.modifier.count, is_plain_tab: e.input.keys == b"\t" && only_blanks_before(e), prefix_only: c == .ExpandOrCompletePrefix,
+        shown: if function is .Some(f) { shown_values(e, d, t, f, c.name()) } else { [] },
+    }
+    let (remove, space) = (text_if_set(sh, "ZLE_REMOVE_SUFFIX_CHARS"), text_if_set(sh, "ZLE_SPACE_SUFFIX_CHARS"))
+    let done = sh.complete_line(request) { a => answer_suffix(mut e, a, remove, space) }
+    if done.text != t.text || done.cursor != t.cursor { e.set_text(done.text, done.cursor) }
+    if done.insert_key {
+        let key = zle.decode(base.tok.metafy(e.input.keys), sh.utf8())
+        if !(e.type_text(key) { x, q => answer_editor(mut sh, mut d, mut x, q) }) { return 1 }
+    }
+    done.status
+}
+
+priv fn text_if_set(sh: Shell, name: str) -> Option<Vec<u8>> {
+    if sh.params.get(name) is .Some(p) { .Some(p.text()) } else { .None }
+}
+
+/// Keeps what completion says about the text that the next key may remove. `remove` and `space` are
+/// the characters that the user has chosen for that.
+priv fn answer_suffix(mut e: zle.Editor, a: complete.Ask, remove: Option<Vec<u8>>, space: Option<Vec<u8>>) -> complete.Answer {
+    match a {
+        .KeepSuffix => e.fix_suffix(),
+        .MakeSuffix { func, chars, len } => {
+            let n = len.to_i64()
+            if func is .Some(f) { e.make_suffix_function(f, n) } else if chars is .Some(s) { e.make_suffix_for(s, n) } else { e.make_suffix(n, remove, space) }
+        },
+        .MakeParameterSuffix { braces, len } => e.make_param_suffix(braces, len.to_i64()),
+        .AddSuffix { chars, len } => {
+            let n = match len { .Some(x) => x.to_i64(), .None => e.suffix.len }
+            e.add_suffix(chars, n)
+        },
+        .RemoveSuffix { before, line } => {
+            e.set_text(line.text, line.cursor)
+            e.remove_suffix(.Some(before.to_u32()), true) { _x, _q => .Missing }
+            let t = e.text()
+            return .Line(complete.Line { text: t.text.clone(), cursor: t.cursor })
+        },
+        _ => {},
+    }
+    .None
+}
+
+/// The parameters about the editor that a completion function can read.
+priv fn shown_values(e: zle.Editor, d: Desk, t: zle.Text, function: [u8], style: str) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let widget = if e.running is .Some(w) { e.widgets.name(w).to_vec() } else { [] }
+    let last = if e.previous is .Some(w) { e.widgets.name(w).to_vec() } else { [] }
+    let all: Vec<(Vec<u8>, Vec<u8>)> = [
+        (b"BUFFER".to_vec(), t.text.clone()), (b"LBUFFER".to_vec(), t.text.view_of()[..t.cursor].to_vec()),
+        (b"RBUFFER".to_vec(), t.text.view_of()[t.cursor..].to_vec()), (b"PREBUFFER".to_vec(), d.before.clone()),
+        (b"CURSOR".to_vec(), int_text(e.cursor, 10, .{})), (b"CONTEXT".to_vec(), if d.before.len() > 0 { b"cont".to_vec() } else { b"start".to_vec() }),
+        (b"KEYMAP".to_vec(), e.keymaps.selected.clone()), (b"KEYS".to_vec(), base.tok.metafy(e.input.keys)),
+        (b"WIDGET".to_vec(), move widget), (b"LASTWIDGET".to_vec(), move last), (b"WIDGETFUNC".to_vec(), function.to_vec()),
+        (b"WIDGETSTYLE".to_vec(), std.bytes.of_str(style)),
+    ]
+    if e.modifier.counted { all.push((b"NUMERIC".to_vec(), int_text(e.modifier.count, 10, .{}))) }
+    all
 }
 
 /// Whether there is nothing but blanks between the start of the line and the cursor. (C: `usetab`)

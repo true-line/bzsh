@@ -15,6 +15,10 @@ C, D, L, Z = b"\x03", b"\x04", b"\x0c", b"\x1a"
 WAIT = [b""] * 4
 LONG = b"echo " + b"abcdefghi " * 9
 
+FPATH = ""
+FILES = "touch 'one file' two1 two2; mkdir dir; touch dir/a dir/b\n"
+COMPINIT = "autoload -Uz compinit; compinit -u -D\n"
+
 # Name: (steps, .zshrc, more settings)
 CASES = {
     "one command": ([b"echo hi\r", b"\r", b"false\r", b"echo $?\r", D], ""),
@@ -72,6 +76,17 @@ CASES = {
     "aliases": ([b"alias foo='echo bar'\r", b"foo x\r"], ""),
     "single line": ([LONG, b"\x01", b"\x05", b"\r"], "setopt singlelinezle"),
     "dumb terminal": ([b"echo a\r", UP, b"\r"], "", {"TERM": "dumb"}),
+    "complete a file": ([b"echo on\t", b"\r", b"echo d\t", b"\t", b"x\r", b"echo tw\t", b"\x7f\r"], FILES),
+    "complete a command": ([b"whenc\t", b"-w cd\r", b"nosuchcom\t", C, b"ec\t"], FILES),
+    "cycle through files": ([b"echo tw\t", b"\t", b"\t", b"\t", b"\r"], FILES + "setopt menucomplete noautolist"),
+    "complete with functions": ([b"echo on\t", b"\r", b"cd di\t", b"/\t", b"\r", b"echo $HOM\t", b"\r"], FILES + COMPINIT),
+    "complete options": ([b"unseto\t", b"extendedgl\t", b"\r", b"kill -TER\t", C, b"ls /et\t", b"\r"], FILES + COMPINIT),
+    "cycle with functions": ([b"echo tw\t", b"\t", b"\t", b" x\r", b"echo dir/\t", b"\t", b"\r"], FILES + COMPINIT + "setopt menucomplete noautolist"),
+    "complete in the middle": ([b"echo onend", LEFT * 3, b"\t", b"\r", b"echo on;", LEFT, b"\t", b"\r"], FILES + COMPINIT),
+    "complete a later line": ([b"echo 'a\r", b"b'; echo on\t", b"\r"], FILES + COMPINIT),
+    "expand with a key": ([b"echo tw*\t", b"\r", b"echo $((1+2))\t", b"\r", b"x=val; echo a\r", b"echo $x\t", b"\r", b"echo !!\t"], FILES),
+    "trap taken away": ([b"trap 'echo no' INT QUIT\r", b"trap - INT QUIT\r", b"abc", C, b"echo $?\r", b"sleep 9\r", C], ""),
+    "trap in a function": ([b"f\r", b"abc", C, b"echo $?\r"], "f() { setopt localoptions localtraps; TRAPINT() { return 1 } }"),
     "history file": ([b"echo new\r", UP, UP, UP, C, b"exit\r"], "HISTFILE=~/h; HISTSIZE=100; SAVEHIST=100; echo 'echo old' >~/h"),
     "login shell": ([b"logout\r"], ""),
     "stop and fg": ([b"sleep 2\r", Z, b"jobs\r", b"fg\r", *WAIT, b"", b"echo $?\r"], ""),
@@ -99,7 +114,7 @@ def run(shell, case, quiet):
     steps, rc, *more = case
     home = tempfile.mkdtemp()
     with open(home + "/.zshrc", "w") as f: f.write(rc + "\n")
-    env = {"TERM": "xterm-256color", "LC_ALL": "C.UTF-8", "PATH": os.environ["PATH"], "HOME": home, "PS1": "%# ", **(more[0] if more else {})}
+    env = {"TERM": "xterm-256color", "LC_ALL": "C.UTF-8", "PATH": os.environ["PATH"], "HOME": home, "PS1": "%# ", **({"FPATH": FPATH} if FPATH else {}), **(more[0] if more else {})}
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(home)
@@ -120,7 +135,7 @@ def run(shell, case, quiet):
     shown = []
     # Process numbers differ.
     def look(): shown.append(([re.sub(r"(\[\d+\]) \d+", r"\1 PID", l.rstrip().replace(home, "HOME")) for l in screen.display], (screen.cursor.y, screen.cursor.x)))
-    alive = read(quiet * 3)
+    alive = read(quiet * (8 if COMPINIT in rc else 3))
     look()
     for step in steps:
         if not alive: break
@@ -161,7 +176,11 @@ def check(name, shells, quiet=0.4):
     return out
 
 def main():
+    global FPATH
     shells = [os.path.abspath(p) for p in sys.argv[1:3]]
+    # A zsh in its build directory doesn't know where its functions are.
+    source = os.path.dirname(os.path.dirname(shells[1]))
+    FPATH = ":".join(d for part in ("Completion", "Functions") for d, _, _ in os.walk(source + "/" + part))
     names = sys.argv[3:] or list(CASES)
     bad = 0
     with ThreadPoolExecutor(6) as pool:
