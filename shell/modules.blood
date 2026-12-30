@@ -3,7 +3,7 @@
 namespace shell
 
 /// The modules there are, with their features in zsh's order. `zsh/main` has none that can change.
-priv const MODULES: [(str, str); 15] = [
+priv const MODULES: [(str, str); 16] = [
     ("zsh/main", ""),
     ("zsh/datetime", "b:strftime p:EPOCHSECONDS p:EPOCHREALTIME p:epochtime"),
     ("zsh/files", "b:chgrp b:chmod b:chown b:ln b:mkdir b:mv b:rm b:rmdir b:sync b:zf_chgrp b:zf_chmod b:zf_chown b:zf_ln b:zf_mkdir b:zf_mv b:zf_rm b:zf_rmdir b:zf_sync"),
@@ -17,12 +17,13 @@ priv const MODULES: [(str, str); 15] = [
     ("zsh/system", "b:syserror b:sysread b:syswrite b:sysopen b:sysseek b:zsystem f:systell p:errnos p:sysparams"),
     ("zsh/termcap", "b:echotc p:termcap"),
     ("zsh/terminfo", "b:echoti p:terminfo"),
+    ("zsh/watch", "b:log p:WATCH p:watch"),
     ("zsh/zselect", "b:zselect"),
     ("zsh/zutil", "b:zformat b:zparseopts b:zregexparse b:zstyle"),
 ]
 
 /// Modules whose features load them on first use.
-priv const LOADS_ITSELF: [str; 6] = ["zsh/parameter", "zsh/rlimits", "zsh/sched", "zsh/termcap", "zsh/terminfo", "zsh/zutil"]
+priv const LOADS_ITSELF: [str; 7] = ["zsh/parameter", "zsh/rlimits", "zsh/sched", "zsh/termcap", "zsh/terminfo", "zsh/watch", "zsh/zutil"]
 
 priv const PARAMETER_FEATURES: str = "p:aliases p:builtins p:commands p:dirstack p:dis_aliases p:dis_builtins p:dis_functions p:dis_functions_source p:dis_galiases p:dis_patchars p:dis_reswords p:dis_saliases p:funcfiletrace p:funcsourcetrace p:funcstack p:functions p:functions_source p:functrace p:galiases p:history p:historywords p:jobdirs p:jobstates p:jobtexts p:modules p:nameddirs p:options p:parameters p:patchars p:reswords p:saliases p:userdirs p:usergroups"
 
@@ -60,10 +61,11 @@ pub struct Modules {
     priv events: Vec<Event>,
     /// `ttyctl -f`: programs can't change the terminal's settings for the shell.
     tty_frozen: bool,
+    priv watching: Watching,
 }
 
 pub fn Modules.new() -> Modules {
-    let m = Modules { table: Map.new(), on: Map.new(), stubs: Map.new(), opt_at: 0, locks: [], hashed_path: [], seed: [], styles: Map.new(), events: [], tty_frozen: false }
+    let m = Modules { table: Map.new(), on: Map.new(), stubs: Map.new(), opt_at: 0, locks: [], hashed_path: [], seed: [], styles: Map.new(), events: [], tty_frozen: false, watching: Watching {} }
     m.table.insert(b"zsh/main".to_vec(), Module { loaded: true })
     for (name, features) in MODULES {
         let loads = false
@@ -214,7 +216,7 @@ priv fn load(mut sh: Shell, name: [u8], wishes: Option<Vec<Wish>>, silent: bool)
     if r == 1 {
         clear_features(mut sh, real)
         if known { sh.modules.change(real) { m => { m.loaded = false } } } else { let _ = sh.modules.table.remove(real) }
-    }
+    } else if real == b"zsh/watch" { start_watching(mut sh) }
     r
 }
 
@@ -273,7 +275,7 @@ priv fn turn(mut sh: Shell, module: [u8], feature: [u8], on: bool) -> bool needs
             sh.warn_from(module, about("error when adding parameter `", feature[2..], "'", [], ""))
             return false
         }
-        add_live(mut sh, feature[2..])
+        if module == b"zsh/watch" { add_watch(mut sh, feature[2..]) } else { add_live(mut sh, feature[2..]) }
     }
     let _ = sh.modules.stubs.remove(feature.to_vec())
     sh.modules.on.insert(feature.to_vec(), true)
@@ -419,7 +421,10 @@ priv fn autoload_now(mut sh: Shell, kind: u8, name: [u8], what: str) -> bool nee
     let .Some(i) = sh.modules.stubs.index_of_slice_opt(feature) else { return false }
     let stub = sh.modules.stubs.values_view()[i].clone()
     if kind == 'p' || kind == 'f' { let _ = sh.modules.stubs.remove(feature.clone()) }
-    let _ = require(mut sh, stub.module, if stub.all { .None } else { .Some([wish(feature)]) }, false)
+    let wishes: Vec<Wish> = [wish(feature)]
+    // Its two parameters are one, so they come together.
+    if kind == 'p' && stub.module == b"zsh/watch" { wishes = [wish(b"p:WATCH"), wish(b"p:watch")] }
+    let _ = require(mut sh, stub.module, if stub.all { .None } else { .Some(move wishes) }, false)
     if sh.modules.is_on(feature) { return true }
     sh.fail_with(about("autoloading module ", stub.module, " failed to define $what: ", name, ""))
     sh.status = 1

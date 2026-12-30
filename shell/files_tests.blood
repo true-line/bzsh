@@ -21,3 +21,10 @@ test "zsh/files says what is wrong" {
             "zsh:mkdir:1: cannot make directory `/tmp': file exists\nzsh:mkdir:1: invalid mode `8'\nzsh:ln:1: /nonexist/a: no such file or directory\nzsh:ln:1: /tmp: is a directory\nzsh:mv:1: last of many arguments must be a directory\nzsh:chmod:1: invalid mode `9'\nzsh:chown:1: nobody-here: no such user\nzsh:chgrp:1: 12x: no such group\n1\n=0"
     }
 }
+
+test "zsh/watch loads by itself" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("disable log; print $$?; enable log; watch=(a b); print $$WATCH $$LOGCHECK $$WATCHFMT; WATCH=c:d; print -l $$watch; log x; f() { local watch; watch=(q r); print $$WATCH; }; f; print $$WATCH")? ==
+            "0\na:b 60 %n has %a %l from %m.\nc\nd\nzsh:log:1: too many arguments\nq:r\nc:d\n=0"
+    }
+}

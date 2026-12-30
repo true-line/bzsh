@@ -59,6 +59,9 @@ pub extern service Files {
     fn limit_get(which: i32, wanted: i32, mut out: [u64]) -> i32 fails { std.os.Errno } = "bzsys_limit_get";
     fn limit_want(which: i32, soft: u64, hard: u64) = "bzsys_limit_want";
     fn limit_set(which: i32, soft: u64, hard: u64) -> i32 fails { std.os.Errno } = "bzsys_limit_set";
+    fn logins_changed() -> i64 fails { std.os.Errno } = "bzsys_logins_changed";
+    fn logins(mut out: [u8]) -> i64 = "bzsys_logins";
+    fn logout_time(@ptr name: [u8], @ptr line: [u8], at: i64, since: i64) -> i64 = "bzsys_logout_time";
     // See fileops.blood.
     fn enter_real(at: i32, @ptr path: [u8], strict: i32) -> i32 fails { std.os.Errno } = "bzsys_enter_real";
     fn remove_at(at: i32, @ptr path: [u8], dir: i32) -> i32 fails { std.os.Errno } = "bzsys_remove_at";

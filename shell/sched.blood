@@ -9,9 +9,10 @@ priv struct Event {
     prints: bool,
 }
 
-/// Runs what is due. The shell calls this before each prompt; the line editor should too, once
+/// Runs what is due, and tells who came or left if `$watch` asks for it. The shell calls this before each prompt; the line editor should too, once
 /// `Shell.next_event` has come. (C: `checksched`)
 fn Shell.run_events(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    check_logins(mut sh)
     if sh.modules.events.len() == 0 { return }
     let now = bzsys.now()
     while next_due(mut sh, now) is .Some(e) { run_action(mut sh, e.code, "sched") }

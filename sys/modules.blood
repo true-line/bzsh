@@ -238,6 +238,41 @@ pub fn want_limit(which: i32, l: Limit) needs { Files } { Files.limit_want(which
 
 pub fn set_limit(which: i32, l: Limit) needs { Files } fails { std.os.Errno } { let _ = Files.limit_set(which, l.soft, l.hard)? }
 
+// ---- who is logged in ----
+
+@derive(Eq)
+pub struct Login { pub at: i64, pub name: Vec<u8>, pub line: Vec<u8>, pub host: Vec<u8> }
+
+/// By time and then by line. (C: `ucmp`)
+pub fn Login.order(a: Login, b: Login) -> std.Ordering { if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { std.bytes.cmp(a.line, b.line) } }
+
+/// When the system's list of users last changed. Fails if it has none.
+pub fn logins_changed() -> i64 needs { Files } fails { std.os.Errno } { Files.logins_changed()? }
+
+/// Everyone who is logged in, by time and then by line.
+pub fn logins() -> Vec<Login> needs { Files } {
+    let buf: Vec<u8> = Vec.filled(8192, 0)
+    let n = Files.logins(mut buf).to_u64()
+    while n > buf.len() { buf = Vec.filled(n * 2, 0); n = Files.logins(mut buf).to_u64() }
+    let parts: Vec<Vec<u8>> = [[]]
+    for c in buf[..n] { if c == 0 { parts.push([]) } else { let last = parts.len() - 1; parts[last].push(c) } }
+    let out: Vec<Login> = []
+    let i: u64 = 0
+    while i + 4 < parts.len() {
+        let at: i64 = 0
+        for c in parts[i] { at = at.wrapping_mul(10).wrapping_add((c.wrapping_sub('0')).to_i64()) }
+        out.push(Login { at, name: parts[i + 1].clone(), line: parts[i + 2].clone(), host: parts[i + 3].clone() })
+        i += 4
+    }
+    out.sort_by { a, b => a.order(b) }
+    out
+}
+
+/// When this user logged out, or now if there is no telling. Only looks as far back as `since`.
+pub fn logout_time(l: Login, since: i64) -> i64 needs { Files } fails { std.os.Errno } {
+    Files.logout_time(c_bytes(l.name)?, c_bytes(l.line)?, l.at, since)
+}
+
 // ---- errors ----
 
 /// The names of the error numbers from 1 on, such as `EPERM`; `E41` where there is none.

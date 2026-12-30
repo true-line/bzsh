@@ -15,6 +15,7 @@
 #include <poll.h>
 #include <pwd.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
@@ -24,6 +25,7 @@
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
+#include <utmpx.h>
 
 #ifdef __APPLE__
 #define NSEC(sb, which) ((sb).st_##which##timespec.tv_nsec)
@@ -563,4 +565,63 @@ int bzsys_limit_set(int which, uint64_t soft, uint64_t hard) {
     struct rlimit l = {.rlim_cur = limit_in(soft), .rlim_max = limit_in(hard)};
     if (which >= 0 && which < LIMIT_COUNT) limit_waits[which] = 0;
     return setrlimit(which, &l);
+}
+
+/* ---- who is logged in ---- */
+
+#ifndef _PATH_UTMPX
+#define _PATH_UTMPX "/var/run/utmpx"
+#endif
+
+int64_t bzsys_logins_changed(void) {
+    struct stat st;
+    return stat(_PATH_UTMPX, &st) != 0 ? -1 : (int64_t)st.st_mtime;
+}
+
+/* Time, name, line and host of everyone, each with a NUL. Gives the size of it all, even if `out` is
+ * too small and has only some. */
+int64_t bzsys_logins(char *out, size_t n) {
+    const struct utmpx *u;
+    size_t used = 0;
+    setutxent();
+    while ((u = getutxent()) != NULL) {
+        if (u->ut_type != USER_PROCESS) continue;
+        char one[sizeof *u + 32];
+        int len = snprintf(one, sizeof one, "%lld%c%.*s%c%.*s%c%.*s", (long long)u->ut_tv.tv_sec, 0,
+                           (int)sizeof u->ut_user, u->ut_user, 0, (int)sizeof u->ut_line, u->ut_line, 0,
+                           (int)sizeof u->ut_host, u->ut_host);
+        if (len < 0 || (size_t)len >= sizeof one) continue;
+        size_t size = (size_t)len + 1;
+        if (used <= n && size <= n - used) memcpy(out + used, one, size);
+        used += size;
+    }
+    endutxent();
+    return (int64_t)used;
+}
+
+/* When the login at `at` ended, from the system's log if it keeps one, or else now. */
+int64_t bzsys_logout_time(const char *name, const char *line, int64_t at, int64_t since) {
+    int64_t found = (int64_t)time(NULL);
+#ifdef _PATH_WTMPX
+    struct utmpx u;
+    const off_t size = (off_t)sizeof u;
+    int fd = open(_PATH_WTMPX, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return found;
+    off_t where = lseek(fd, 0, SEEK_END) / size * size;
+    int seen = 0;
+    for (int tries = 0; !seen && tries < 50 && where >= size; ++tries) {
+        where -= size;
+        if (pread(fd, &u, sizeof u, where) != (ssize_t)size || u.ut_tv.tv_sec < since) break;
+        seen = u.ut_tv.tv_sec == at && !strncmp(u.ut_user, name, sizeof u.ut_user) && !strncmp(u.ut_line, line, sizeof u.ut_line);
+    }
+    while (seen && pread(fd, &u, sizeof u, where += size) == (ssize_t)size) {
+        if (strncmp(u.ut_line, line, sizeof u.ut_line)) continue;
+        found = (int64_t)u.ut_tv.tv_sec;
+        break;
+    }
+    close(fd);
+#else
+    (void)name, (void)line, (void)at, (void)since;
+#endif
+    return found;
 }

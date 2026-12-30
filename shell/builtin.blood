@@ -6,7 +6,7 @@ priv enum Builtin {
     True, False, Echo, Print, Pushln, Printf, Exit, Return, Break, Continue, Exec, Eval, Dot, Let, Test,
     Set, Shift, Typeset, Setopt, Unsetopt, Emulate, Unset, Cd, Pushd, Popd, Dirs, Pwd, Read, Umask,
     Fc, Again, Alias, Unalias, Unfunction, Functions, Whence, Getopts, Zmodload, Strftime, Stat, Sysread, Syswrite,
-    Sysopen, Sysseek, Syserror, Zsystem, Zselect, Zstyle, Zformat, Zparseopts, Zregexparse, Limit, Unlimit, Ulimit, Ttyctl, Sched, Chgrp, Chmod, Chown, Ln, Mkdir, Mv, Rm, Rmdir, Sync, Enable, Disable, Hash, Rehash, Unhash, Trap, Times,
+    Sysopen, Sysseek, Syserror, Zsystem, Zselect, Zstyle, Zformat, Zparseopts, Zregexparse, Limit, Unlimit, Ulimit, Ttyctl, Sched, Log, Chgrp, Chmod, Chown, Ln, Mkdir, Mv, Rm, Rmdir, Sync, Enable, Disable, Hash, Rehash, Unhash, Trap, Times,
     Echotc, Echoti,
     Jobs, Fg, Bg, Disown, Wait, Kill, Suspend,
 }
@@ -34,7 +34,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 109] = [
+priv const TABLE: [(str, Builtin, Style); 110] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -118,6 +118,7 @@ priv const TABLE: [(str, Builtin, Style); 109] = [
     ("unlimit", .Unlimit, Style { letters: "hs", in_module: true }),
     ("ulimit", .Ulimit, Style { own: true, in_module: true }),
     ("sched", .Sched, Style { own: true, in_module: true }),
+    ("log", .Log, Style { most: 0, in_module: true }),
     ("chgrp", .Chgrp, Style { letters: "hRs", least: 2, in_module: true }),
     ("chmod", .Chmod, Style { letters: "Rs", least: 2, in_module: true }),
     ("chown", .Chown, Style { letters: "hRs", least: 2, in_module: true }),
@@ -342,6 +343,7 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Limit | .Unlimit => { run_limit(mut sh, name, flags, args, b == .Unlimit) },
         .Ulimit => { run_ulimit(mut sh, name, args) },
         .Sched => { run_sched(mut sh, name, args) },
+        .Log => { run_log(mut sh, name) },
         .Chgrp | .Chown => { run_chown(mut sh, name, flags, args, b == .Chgrp) },
         .Chmod => { run_chmod(mut sh, name, flags, args) },
         .Ln | .Mv => { run_ln(mut sh, name, flags, args, b == .Mv) },
