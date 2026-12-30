@@ -47,39 +47,6 @@ fail:
     return -1;
 }
 
-/* Fills in size, mtime, uid, gid and mode. */
-static int report(int rc, const struct stat *sb, int64_t *out, size_t n) {
-    if (rc < 0) return -1;
-    if (n < 5) {
-        errno = EINVAL;
-        return -1;
-    }
-    out[0] = (int64_t)sb->st_size;
-    out[1] = (int64_t)sb->st_mtime;
-    out[2] = (int64_t)sb->st_uid;
-    out[3] = (int64_t)sb->st_gid;
-    out[4] = (int64_t)sb->st_mode;
-    return 0;
-}
-
-int bzsys_stat(const char *path, int follow, int64_t *out, size_t n) {
-    struct stat sb;
-    int rc = follow ? stat(path, &sb) : lstat(path, &sb);
-    return report(rc, &sb, out, n);
-}
-
-int bzsys_fstat(int fd, int64_t *out, size_t n) {
-    struct stat sb;
-    int rc = fstat(fd, &sb);
-    return report(rc, &sb, out, n);
-}
-
-int bzsys_give_owner(int fd, int64_t uid, int64_t gid, int64_t mode) {
-    int a = fchown(fd, (uid_t)uid, (gid_t)gid);
-    int b = fchmod(fd, (mode_t)mode & 07777);
-    return a < 0 || b < 0 ? -1 : 0;
-}
-
 /* Locks the whole file for writing without waiting. */
 int bzsys_try_lock(int fd) {
     struct flock l;
@@ -87,32 +54,6 @@ int bzsys_try_lock(int fd) {
     l.l_type = F_WRLCK;
     l.l_whence = SEEK_SET;
     return fcntl(fd, F_SETLK, &l) < 0 ? -1 : 0;
-}
-
-/* Reads what comes next in a regular file without moving in it. Fails with ESPIPE on anything else. */
-int64_t bzsys_look_ahead(int fd, uint8_t *out, size_t n) {
-    struct stat sb;
-    if (fstat(fd, &sb) != 0) return -1;
-    off_t at = S_ISREG(sb.st_mode) ? lseek(fd, 0, SEEK_CUR) : -1;
-    if (at < 0) {
-        errno = ESPIPE;
-        return -1;
-    }
-    ssize_t got;
-    do {
-        got = pread(fd, out, n, at);
-    } while (got < 0 && errno == EINTR);
-    return got;
-}
-
-/* Sleeps for a random part of `ms`, so that two shells don't keep colliding. */
-void bzsys_nap(int64_t ms) {
-    struct timespec t;
-    clock_gettime(CLOCK_REALTIME, &t);
-    int64_t us = ms * 500 + (t.tv_nsec / 1000 + (int64_t)getpid() * 7919) % (ms * 500 + 1);
-    t.tv_sec = (time_t)(us / 1000000);
-    t.tv_nsec = (long)(us % 1000000) * 1000;
-    nanosleep(&t, NULL);
 }
 
 static int64_t give(const char *s, char *out, size_t n) {

@@ -21,7 +21,8 @@ pub extern service Posix {
     priv fn kill(pid: i32, signo: i32) -> i32 fails { std.os.Errno } = "kill";
     priv fn access(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "access";
     priv fn regex(@ptr re: [u8], @ptr text: [u8], any_case: i32, mut out: [i64], mut msg: [u8]) -> i64 = "bzsys_regex";
-    priv fn look_at(@ptr path: [u8], follow: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_look_at";
+    priv fn stat(@ptr path: [u8], mut out: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat";
+    priv fn lstat(@ptr path: [u8], mut out: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat";
     priv fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir";
     priv fn ready(fd: i32, ms: i64) -> i32 = "bzsys_ready";
     priv fn umask(mask: u32) -> u32 = "umask";
@@ -57,7 +58,7 @@ pub extern service Posix {
     priv fn pipe(mut r: i32, mut w: i32) -> i32 fails { std.os.Errno } = "bzsys_pipe";
     priv fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "bzsys_dup2";
     priv fn dup_high(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_dup_high";
-    priv fn is_private(fd: i32) -> i32 = "bzsys_is_private";
+    priv fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
     priv fn open(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "bzsys_open";
     priv fn temp(data: [u8]) -> i32 fails { std.os.Errno } = "bzsys_temp";
     priv fn strerror(code: i32, mut buf: [u8]) -> i64 = "bzsys_strerror";
@@ -74,8 +75,6 @@ pub extern service Posix {
     priv fn tty_restore(tty: i32, buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_restore";
     priv fn tty_edit(tty: i32, saved: [u8], flow: i32, mut out: [i32]) -> i32 fails { std.os.Errno } = "bzsys_tty_edit";
     priv fn wait_any(fds: [i32], mut found: [i32], ms: i64) -> i32 fails { std.os.Errno } = "bzsys_wait_any";
-    priv fn share(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_share";
-    priv fn make_blocking(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_make_blocking";
     priv fn tty_keys(tty: i32, by_key: i32, quiet: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_keys";
     priv fn tty_open() -> i32 fails { std.os.Errno } = "bzsys_tty_open";
     priv fn tty_raw(tty: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_raw";
@@ -273,7 +272,15 @@ pub fn may_access(path: [u8], mode: i32) -> bool needs { Posix } {
 /// Fills in mode, size, device, inode, user, group, and the times of the last change and the last use
 /// in nanoseconds.
 pub fn look_at(path: [u8], follow: bool, mut out: [i64]) -> bool needs { Posix } {
-    try { let _ = Posix.look_at(c_bytes(path)?, if follow { 1 } else { 0 }, mut out)?; true } catch { std.os.Errno { .. } => false }
+    let st = std.sys.zero_stat()
+    try {
+        let p = c_bytes(path)?
+        let _ = if follow { Posix.stat(p, mut st)? } else { Posix.lstat(p, mut st)? }
+    } catch { std.os.Errno { .. } => return false }
+    let s = status_of(st)
+    let all = [s.mode, s.size, s.dev, s.ino, s.uid, s.gid, s.mtime * 1000000000 + s.mtime_ns, s.atime * 1000000000 + s.atime_ns]
+    for i in 0..8 { out[i] = all[i] }
+    true
 }
 
 pub fn chdir(path: [u8]) needs { Posix } fails { std.os.Errno } { let _ = Posix.chdir(c_bytes(path)?)? }
@@ -458,11 +465,16 @@ pub fn dup2(from: i32, to: i32) needs { Posix } fails { std.os.Errno } {
 /// Copies `fd` to a close-on-exec descriptor numbered 10 or higher, to restore it later.
 pub fn dup_high(fd: i32) -> i32 needs { Posix } fails { std.os.Errno } { Posix.dup_high(fd)? }
 
+/// `std.os` lacks this one. It is the same on macOS and Linux.
+priv const F_GETFD: i32 = 1
+
 /// Whether the shell opened this descriptor for itself. Scripts must not close or copy those.
-pub fn is_private(fd: i32) -> bool needs { Posix } { Posix.is_private(fd) == 1 }
+pub fn is_private(fd: i32) -> bool needs { Posix } {
+    fd >= 10 && (try { Posix.fcntl(fd, F_GETFD, 0)? } catch { std.os.Errno { .. } => 0 }) & std.os.FD_CLOEXEC != 0
+}
 
 /// Lets the programs we start see a descriptor that would close.
-pub fn share(fd: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.share(fd)? }
+pub fn share(fd: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.fcntl(fd, std.os.F_SETFD, 0)? }
 
 pub fn close(fd: i32) needs { Posix } fails { std.os.Errno } {
     let _ = Posix.close(fd)?
@@ -586,7 +598,10 @@ pub fn wait_any(fds: [i32], mut found: [i32], ms: i64) -> i32 needs { Posix } fa
 pub fn pause(ms: u64) needs { Posix } { let _ = Posix.ready(-1, std.num.min(ms, 1000000).to_i64()) }
 
 /// Undoes non-blocking mode, which other programs may leave on a shared terminal.
-pub fn make_blocking(fd: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.make_blocking(fd)? }
+pub fn make_blocking(fd: i32) needs { Posix } fails { std.os.Errno } {
+    let flags = Posix.fcntl(fd, std.os.F_GETFL, 0)?
+    let _ = Posix.fcntl(fd, std.os.F_SETFL, flags & ~std.os.O_NONBLOCK)?
+}
 
 @derive(Copy, Eq, Show)
 pub struct TtySize {
