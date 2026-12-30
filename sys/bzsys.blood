@@ -22,13 +22,13 @@ pub extern service Posix {
     priv fn access(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "access";
     priv fn regex(@ptr re: [u8], @ptr text: [u8], any_case: i32, mut out: [i64], mut msg: [u8]) -> i64 = "bzsys_regex";
     priv fn look_at(@ptr path: [u8], follow: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_look_at";
-    priv fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_chdir";
+    priv fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir";
     priv fn ready(fd: i32, ms: i64) -> i32 = "bzsys_ready";
-    priv fn umask(mask: i32) -> i32 = "bzsys_umask";
+    priv fn umask(mask: u32) -> u32 = "umask";
     priv fn stack_left() -> i64 = "bzsys_stack_left";
     priv fn waiting_bytes(tty: i32) -> i32 = "bzsys_waiting_bytes";
-    priv fn euid() -> u32 = "bzsys_euid";
-    priv fn egid() -> u32 = "bzsys_egid";
+    priv fn euid() -> u32 = "geteuid";
+    priv fn egid() -> u32 = "getegid";
     priv fn is_elevated() -> i32 = "bzsys_is_elevated";
     priv fn drop_privileges() -> i32 fails { std.os.Errno } = "bzsys_drop_privileges";
     priv fn in_installer() -> i32 = "bzsys_in_installer";
@@ -62,8 +62,8 @@ pub extern service Posix {
     priv fn temp(data: [u8]) -> i32 fails { std.os.Errno } = "bzsys_temp";
     priv fn strerror(code: i32, mut buf: [u8]) -> i64 = "bzsys_strerror";
     priv fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
-    priv fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "bzsys_read";
-    priv fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "bzsys_write";
+    priv fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    priv fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
 
     priv fn isatty(fd: i32) -> i32 = "isatty";
     priv fn tcgetpgrp(tty: i32) -> i32 fails { std.os.Errno } = "tcgetpgrp";
@@ -286,7 +286,10 @@ pub fn ready(fd: i32, ms: i64) -> bool needs { Posix } { Posix.ready(fd, ms) > 0
 pub fn waiting_bytes(tty: i32) -> i64 needs { Posix } { Posix.waiting_bytes(tty).to_i64() }
 
 /// Sets the mask for new files and returns the old one.
-pub fn umask(mask: i32) -> i32 needs { Posix } { Posix.umask(mask) }
+pub fn umask(mask: i32) -> i32 needs { Posix } {
+    // macOS returns 16 bits, and leaves the rest of the register alone.
+    (Posix.umask((mask & 0xffff).to_u32()) & 0xffff).to_i32()
+}
 
 /// Whether this thread is about to run out of stack.
 pub fn stack_is_low() -> bool needs { Posix } {

@@ -312,14 +312,6 @@ int bzsys_dup2(int from, int to) {
     return rc;
 }
 
-int64_t bzsys_read(int fd, uint8_t *buf, size_t len) {
-    return read(fd, buf, len);
-}
-
-int64_t bzsys_write(int fd, const uint8_t *buf, size_t len) {
-    return write(fd, buf, len);
-}
-
 int bzsys_set_foreground(int tty, int pgid);
 
 /* ---- processes ---- */
@@ -850,12 +842,6 @@ int64_t bzsys_stack_left(void) {
     uintptr_t here = (uintptr_t)__builtin_frame_address(0);
     return here > lowest ? (int64_t)(here - lowest) : 0;
 }
-
-uint32_t bzsys_euid(void) { return (uint32_t)geteuid(); }
-uint32_t bzsys_egid(void) { return (uint32_t)getegid(); }
-
-int bzsys_chdir(const char *path) { return chdir(path); }
-int bzsys_umask(int mask) { return (int)umask((mode_t)mask); }
 
 int bzsys_ready(int fd, int64_t ms) {
     struct pollfd p = {.fd = fd, .events = POLLIN};

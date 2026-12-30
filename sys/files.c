@@ -105,12 +105,6 @@ int64_t bzsys_look_ahead(int fd, uint8_t *out, size_t n) {
     return got;
 }
 
-int bzsys_skip(int fd, int64_t n) { return lseek(fd, (off_t)n, SEEK_CUR) < 0 ? -1 : 0; }
-
-int bzsys_seek(int fd, int64_t to) { return lseek(fd, (off_t)to, SEEK_SET) < 0 ? -1 : 0; }
-
-int64_t bzsys_now(void) { return (int64_t)time(NULL); }
-
 /* Sleeps for a random part of `ms`, so that two shells don't keep colliding. */
 void bzsys_nap(int64_t ms) {
     struct timespec t;

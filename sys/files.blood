@@ -7,10 +7,10 @@ pub extern service Files {
     priv fn fstat(fd: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_fstat";
     priv fn give_owner(fd: i32, uid: i64, gid: i64, mode: i64) -> i32 fails { std.os.Errno } = "bzsys_give_owner";
     priv fn try_lock(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_try_lock";
-    priv fn seek(fd: i32, to: i64) -> i32 fails { std.os.Errno } = "bzsys_seek";
+    /// `whence` is 0 for the start, 1 for the current place and 2 for the end, on every system.
+    priv fn lseek(fd: i32, to: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
     priv fn look_ahead(fd: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_look_ahead";
-    priv fn skip(fd: i32, n: i64) -> i32 fails { std.os.Errno } = "bzsys_skip";
-    priv fn now() -> i64 = "bzsys_now";
+    priv fn time(out: u64) -> i64 = "time";
     priv fn nap(ms: i64) = "bzsys_nap";
     priv fn cwd(mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_cwd";
     priv fn real_path(@ptr path: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_real_path";
@@ -28,19 +28,24 @@ pub extern service Files {
     priv fn time_now(steady: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_time_now";
     priv fn sleep_us(us: i64) -> i32 fails { std.os.Errno } = "bzsys_sleep_us";
     priv fn stat_full(@ptr path: [u8], fd: i32, follow: i32, mut out: [u64]) -> i32 fails { std.os.Errno } = "bzsys_stat_full";
-    priv fn read_link(@ptr path: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_read_link";
+    priv fn read_link(@ptr path: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "readlink";
     priv fn id_name(id: u32, group: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_id_name";
     priv fn groups(mut out: [u32]) -> i64 fails { std.os.Errno } = "bzsys_groups";
     priv fn users_start() = "bzsys_users_start";
     priv fn users_next(mut out: [u8]) -> i64 = "bzsys_users_next";
     priv fn users_end() = "bzsys_users_end";
     priv fn login_name(mut out: [u8]) -> i64 = "bzsys_login_name";
-    priv fn ppid() -> i32 = "bzsys_ppid";
-    priv fn id(which: i32) -> i64 = "bzsys_id";
-    priv fn set_id(which: i32, id: i64) -> i32 fails { std.os.Errno } = "bzsys_set_id";
+    priv fn ppid() -> i32 = "getppid";
+    priv fn getuid() -> u32 = "getuid";
+    priv fn getgid() -> u32 = "getgid";
+    priv fn getegid() -> u32 = "getegid";
+    priv fn setuid(id: u32) -> i32 fails { std.os.Errno } = "setuid";
+    priv fn seteuid(id: u32) -> i32 fails { std.os.Errno } = "seteuid";
+    priv fn setgid(id: u32) -> i32 fails { std.os.Errno } = "setgid";
+    priv fn setegid(id: u32) -> i32 fails { std.os.Errno } = "setegid";
     priv fn become_user(@ptr name: [u8]) -> i32 = "bzsys_become_user";
     priv fn seed_random(seed: i64, fresh: i32) = "bzsys_seed_random";
-    priv fn next_random() -> i64 = "bzsys_next_random";
+    priv fn rand() -> i32 = "rand";
     priv fn fact(which: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_fact";
     priv fn tty_idle() -> i64 = "bzsys_tty_idle";
     priv fn sys_open(@ptr path: [u8], bits: i32, mode: i32) -> i32 fails { std.os.Errno } = "bzsys_sys_open";
@@ -49,10 +54,51 @@ pub extern service Files {
     priv fn lock_file(fd: i32, shared: i32, wait: i32) -> i32 fails { std.os.Errno } = "bzsys_lock_file";
     priv fn error_name(code: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_error_name";
     priv fn error_count() -> i32 = "bzsys_error_count";
-    priv fn math(which: i32, a: f64, b: f64, n: i64) -> f64 = "bzsys_math";
-    priv fn ilogb(a: f64) -> i64 = "bzsys_ilogb";
+    priv fn acos(a: f64) -> f64 = "acos";
+    priv fn acosh(a: f64) -> f64 = "acosh";
+    priv fn asin(a: f64) -> f64 = "asin";
+    priv fn asinh(a: f64) -> f64 = "asinh";
+    priv fn atan(a: f64) -> f64 = "atan";
+    priv fn atanh(a: f64) -> f64 = "atanh";
+    priv fn cbrt(a: f64) -> f64 = "cbrt";
+    priv fn ceil(a: f64) -> f64 = "ceil";
+    priv fn cos(a: f64) -> f64 = "cos";
+    priv fn cosh(a: f64) -> f64 = "cosh";
+    priv fn erf(a: f64) -> f64 = "erf";
+    priv fn erfc(a: f64) -> f64 = "erfc";
+    priv fn exp(a: f64) -> f64 = "exp";
+    priv fn expm1(a: f64) -> f64 = "expm1";
+    priv fn fabs(a: f64) -> f64 = "fabs";
+    priv fn floor(a: f64) -> f64 = "floor";
+    priv fn tgamma(a: f64) -> f64 = "tgamma";
+    priv fn j0(a: f64) -> f64 = "j0";
+    priv fn j1(a: f64) -> f64 = "j1";
+    priv fn lgamma(a: f64) -> f64 = "lgamma";
+    priv fn log(a: f64) -> f64 = "log";
+    priv fn log10(a: f64) -> f64 = "log10";
+    priv fn log1p(a: f64) -> f64 = "log1p";
+    priv fn log2(a: f64) -> f64 = "log2";
+    priv fn logb(a: f64) -> f64 = "logb";
+    priv fn rint(a: f64) -> f64 = "rint";
+    priv fn sin(a: f64) -> f64 = "sin";
+    priv fn sinh(a: f64) -> f64 = "sinh";
+    priv fn sqrt(a: f64) -> f64 = "sqrt";
+    priv fn tan(a: f64) -> f64 = "tan";
+    priv fn tanh(a: f64) -> f64 = "tanh";
+    priv fn y0(a: f64) -> f64 = "y0";
+    priv fn y1(a: f64) -> f64 = "y1";
+    priv fn copysign(a: f64, b: f64) -> f64 = "copysign";
+    priv fn fmod(a: f64, b: f64) -> f64 = "fmod";
+    priv fn hypot(a: f64, b: f64) -> f64 = "hypot";
+    priv fn nextafter(a: f64, b: f64) -> f64 = "nextafter";
+    priv fn atan2(a: f64, b: f64) -> f64 = "atan2";
+    priv fn jn(n: i32, x: f64) -> f64 = "jn";
+    priv fn yn(n: i32, x: f64) -> f64 = "yn";
+    priv fn ldexp(a: f64, n: i32) -> f64 = "ldexp";
+    priv fn scalbn(a: f64, n: i32) -> f64 = "scalbn";
+    priv fn ilogb(a: f64) -> i32 = "ilogb";
     priv fn signgam() -> i64 = "bzsys_signgam";
-    priv fn rand48(mut seed: [i64]) -> f64 = "bzsys_rand48";
+    priv fn erand48(@ptr mut seed: [u16]) -> f64 = "erand48";
     priv fn has_noatime() -> i32 = "bzsys_has_noatime";
     priv fn fresh_seed(mut seed: [i64]) = "bzsys_fresh_seed";
     priv fn limit_count() -> i32 = "bzsys_limit_count";
@@ -113,10 +159,10 @@ pub extern service Files {
     priv fn may_write_at(at: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_may_write_at";
     priv fn make_dir(@ptr path: [u8], mode: i64) -> i32 fails { std.os.Errno } = "bzsys_make_dir";
     priv fn link_or_move(what: i32, @ptr old: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "bzsys_link_or_move";
-    priv fn sync() = "bzsys_sync";
+    priv fn sync() = "sync";
     priv fn main_group(uid: i64) -> i64 = "bzsys_main_group";
     priv fn open_regular(@ptr path: [u8], write: i32, mut size: [i64]) -> i32 fails { std.os.Errno } = "bzsys_open_regular";
-    priv fn cut_file(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "bzsys_cut_file";
+    priv fn cut_file(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate";
     priv fn language_fact(which: i32, @ptr names: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_language_fact";
     priv fn wait_many(mut items: [i64], ms: i64) -> i32 fails { std.os.Errno } = "bzsys_wait_many";
 }
@@ -182,7 +228,7 @@ pub fn give_owner(fd: i32, like: FileInfo) needs { Files } fails { std.os.Errno 
 /// Locks a whole file for writing, or fails with `EAGAIN` or `EACCES` if another process has it.
 pub fn try_lock(fd: i32) needs { Files } fails { std.os.Errno } { let _ = Files.try_lock(fd)? }
 
-pub fn seek(fd: i32, to: i64) needs { Files } fails { std.os.Errno } { let _ = Files.seek(fd, to)? }
+pub fn seek(fd: i32, to: i64) needs { Files } fails { std.os.Errno } { let _ = Files.lseek(fd, to, 0)? }
 
 /// Reads what comes next in a regular file and stays where it is, so that another reader of the same
 /// open file misses nothing. Fails with `ESPIPE` on a pipe or terminal.
@@ -191,10 +237,10 @@ pub fn look_ahead(fd: i32, mut out: Vec<u8>) -> u64 needs { Files } fails { std.
 }
 
 /// Moves on by `n` bytes.
-pub fn skip(fd: i32, n: u64) needs { Files } fails { std.os.Errno } { let _ = Files.skip(fd, n.to_i64())? }
+pub fn skip(fd: i32, n: u64) needs { Files } fails { std.os.Errno } { let _ = Files.lseek(fd, n.to_i64(), 1)? }
 
 /// Seconds since 1970.
-pub fn now() -> i64 needs { Files } { Files.now() }
+pub fn now() -> i64 needs { Files } { Files.time(0) }
 
 /// Sleeps for between half of `ms` and all of it.
 pub fn nap(ms: i64) needs { Files } { Files.nap(ms) }
