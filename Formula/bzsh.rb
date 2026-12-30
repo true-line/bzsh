@@ -4,7 +4,7 @@ class Bzsh < Formula
   desc "Port of zsh to the Blood language"
   homepage "https://github.com/true-line/bzsh"
   license "MIT-Modern-Variant"
-  head "https://github.com/true-line/bzsh.git", revision: "541039a0b507a022c19d43451655155d110faa77"
+  head "https://github.com/true-line/bzsh.git", revision: "cc709c2112f75b4d3beeb56ceacf2dc90842496e"
 
   depends_on arch: :arm64
   depends_on macos: :sequoia
