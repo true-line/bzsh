@@ -105,10 +105,11 @@ priv fn answer_prompt(mut sh: Shell, ask: prompt.Ask) -> prompt.Answer needs { b
             let s = sh.screen.caps.color(index, foreground)
             if s.len() > 0 { .Text(base.tok.metafy(s)) } else { .None }
         },
+        .Constructs => .Open(sh.around.clone()),
         .History => .Number(sh.history.current()),
-        // These wait for jobs, spelling correction and `%_`.
+        // These wait for jobs and spelling correction.
         .Jobs => .Number(0),
-        .Suggestion | .Typed | .Constructs | .NearColor { .. } => .None,
+        .Suggestion | .Typed | .NearColor { .. } => .None,
     }
 }
 
