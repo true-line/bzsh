@@ -283,7 +283,7 @@ a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=
     "fg a function": ([b"f() { sleep 1; echo end }\r", b"f\r", Z, b"jobs -l | wc -l\r", b"fg\r", *WAIT, b"echo $?\r", b"jobs\r"], ""),
     "bg a loop": ([b"for i in 1 2; do sleep 1; echo $i; done\r", Z, b"bg\r", *WAIT * 2, b"jobs\r"], ""),
     "fg a group": ([b"{ sleep 2; sleep 1; echo end }; echo rest\r", Z, b"fg\r", Z, b"echo $?\r", b"fg\r", *WAIT * 2, b"jobs\r"], ""),
-    "kill a group": ([b"{ sleep 9; echo end }\r", Z, b"kill %1\r", b"", b"jobs\r"], ""),
+    "kill a group": ([b"{ sleep 9; echo end }\r", Z, b"kill %1; sleep .2\r", b"", b"jobs\r"], ""),
     "stop a loop in a pipeline": ([b"print -l a b | while read x; do sleep 1; echo $x; done\r", Z, b"jobs\r", b"fg\r", *WAIT * 2, b"jobs\r"], ""),
     "stop a condition": ([b"if sleep 1; then echo yes; fi\r", Z, b"fg\r", *WAIT, b"echo $?\r"], ""),
     "jobs of a subshell": ([b"sleep 9 &\r", b"(sleep 8 & jobs; print ${#jobstates})\r", b"(jobs)\r"], ""),
