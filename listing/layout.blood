@@ -15,9 +15,9 @@ pub struct Page {
 /// Spaces between columns. `CM_SPACE` in C.
 priv const GAP: i64 = 2
 
-/// One match in the columns. `at` is its place in the group, and `mark` the type of its file or 0.
+/// One match in the columns. `at` is its place in the group.
 @derive(Copy)
-pub struct Cell { pub at: u64, pub width: u64, pub mark: u8 }
+pub struct Cell { pub at: u64, pub width: u64, pub modes: Modes }
 
 pub struct Shape {
     /// Matches with a line of their own, by place. They come first.
@@ -49,8 +49,8 @@ priv fn is_shown(x: complete.Explanation, only: u8) -> bool {
 priv fn number_in(x: complete.Explanation) -> i64 { if x.always { -1 } else { x.count } }
 
 /// Lays out `list`, which is one of `c`. With `all`, it has matches that `compadd -n` hides, too.
-/// `kind` gives the letter for the type of a file, or 0.
-pub fn Layout.new(c: complete.Completion, list: complete.Matches, only: u8, all: bool, page: Page, kind: Vec<u8> -> u8) -> Layout {
+/// `kind` gives the modes of a file.
+pub fn Layout.new(c: complete.Completion, list: complete.Matches, only: u8, all: bool, page: Page, kind: Vec<u8> -> Modes) -> Layout {
     let columns = std.num.max(page.columns, 1).to_i64()
     let out = Layout {}
     // The widest line, without the last space.
@@ -79,9 +79,9 @@ pub fn Layout.new(c: complete.Completion, list: complete.Matches, only: u8, all:
                     s.own.push(at)
                     continue
                 }
-                let mark: u8 = if file_of(list, m) is .Some(f) { kind(f) } else { 0 }
-                let w = nice_width(shown_text(m), page.utf8) + if mark != 0 { 1 } else { 0 }
-                s.cells.push(Cell { at, width: w, mark })
+                let modes = if file_of(list, m) is .Some(f) { kind(f) } else { Modes {} }
+                let w = nice_width(shown_text(m), page.utf8) + if mark_of(modes.own) != 0 { 1 } else { 0 }
+                s.cells.push(Cell { at, width: w, modes })
                 long = std.num.max(long, w.to_i64())
                 short = std.num.min(short, w.to_i64())
             }

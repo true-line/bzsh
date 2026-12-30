@@ -133,8 +133,9 @@ pub fn Shell.show_matches(mut sh: Shell, columns: u64, rows: u64, answer: Option
     let c = take_system(mut sh)
     let list_max: i64 = match c.get(.ListMax, view_setting(s)) { .Number(n) => n, _ => 0 }
     sh.find_terminal()
+    let extras = list_extras(mut sh)
     let look = prompt_terminal(sh, columns)
-    let shown = listing.show(mut c, list_max, answer, page_of(sh, columns, rows), listing.Style { caps: sh.screen.caps, look }) { f => file_mark(f) }
+    let shown = listing.show(mut c, list_max, answer, page_of(sh, columns, rows), listing.Style { caps: sh.screen.caps, look }, extras) { f => file_modes(f) }
     put_system(mut sh, move c)
     shown
 }
@@ -143,21 +144,35 @@ priv fn page_of(sh: Shell, columns: u64, rows: u64) -> listing.Page {
     listing.Page { columns, rows, utf8: sh.utf8(), types: sh.options.is_on(.ListTypes) }
 }
 
-/// The letter that a list shows after a file of this type, or 0. (C: `file_type`)
-priv fn file_mark(path: Vec<u8>) -> u8 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let found = stat_with(path, false)
-    if found is .None { found = stat_with(without_backslashes(path), false) }
-    let .Some(f) = found else { return 0 }
-    match f.mode & KIND {
-        0x1000 => '|',
-        0x2000 => '%',
-        0x4000 => '/',
-        0x6000 => '#',
-        0x8000 => if f.mode & 0o111 != 0 { '*' } else { 0 },
-        0xa000 => '@',
-        0xc000 => '=',
-        _ => '?',
+/// What a file is, and what it leads to.
+priv fn file_modes(path: Vec<u8>) -> listing.Modes needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let name = path.clone()
+    let found = stat_with(name, false)
+    if found is .None {
+        name = without_backslashes(path)
+        found = stat_with(name, false)
     }
+    let .Some(f) = found else { return .{} }
+    if f.mode & KIND != 0xa000 { return listing.Modes { own: f.mode, target: f.mode } }
+    listing.Modes { own: f.mode, target: match stat_with(name, true) { .Some(t) => t.mode, .None => 0 } }
+}
+
+/// What `zsh/complist` needs to know, if it is loaded.
+priv fn list_extras(mut sh: Shell) -> Option<listing.Extras> {
+    if !sh.modules.is_loaded(b"zsh/complist") { return .None }
+    let set = sh.options.clone()
+    set.set(.ExtendedGlob, true)
+    let value = sh.params.get(b"ZLS_COLORS")
+    if value is .None { value = sh.params.get(b"ZLS_COLOURS") }
+    let colors = if value is .Some(p) { listing.Colors.read(p.text(), pattern.Rules.new(set, sh.off_patterns, sh.utf8())) } else { listing.Colors.none(sh.screen.caps) }
+    sh.names.suffixes.for_each { k, a => { if !a.off { colors.suffixes.push(k.clone()) } } }
+    let prompt: Option<Vec<u8>> = if sh.params.get(b"LISTPROMPT") is .Some(p) { .Some(p.text()) } else { .None }
+    .Some(listing.Extras { colors: move colors, env: sh.env.clone(), prompt })
+}
+
+/// More of a list that `$LISTPROMPT` divides into pages. See `listing.Paged.next`.
+pub fn Shell.next_page(sh: Shell, mut list: listing.Paged, lines: u64, above: u64, columns: u64, rows: u64) -> listing.Piece {
+    list.next(lines, above, page_of(sh, columns, rows), listing.Style { caps: sh.screen.caps, look: prompt_terminal(sh, columns) })
 }
 
 priv fn without_backslashes(path: [u8]) -> Vec<u8> {
@@ -352,7 +367,7 @@ priv fn state_text(mut sh: Shell, mut c: complete.Completion, key: complete.Key)
         let page = page_of(sh, columns, 24)
         let only = c.only_explain
         let list = c.new_list(view_setting(s))
-        return .Some(int_text(listing.Layout.new(c, list, only, false, page) { f => file_mark(f) }.lines.to_i64(), 0, .{}))
+        return .Some(int_text(listing.Layout.new(c, list, only, false, page) { f => file_modes(f) }.lines.to_i64(), 0, .{}))
     }
     match c.get(key, view_setting(s)) {
         .Unset => .None,

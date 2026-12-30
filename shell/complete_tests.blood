@@ -93,6 +93,15 @@ priv fn list_of(script: str, columns: u64, rows: u64, answer: Option<bool>) -> s
             .Ask { question, lines } => { out.push_str("${lines}?"); out.push_bytes(question) },
             .Refused => { out.push_str("refused") },
             .Nothing => { out.push_str("nothing") },
+            .Pages(pages) => {
+                // One page, one line, and then the rest.
+                for lines in [rows - 1, 1, 1000] {
+                    match sh.next_page(mut pages, lines, 1, columns, rows) {
+                        .More { text, prompt } => { out.push_bytes(text); out.push('<'); out.push_bytes(prompt); out.push('>') },
+                        .Last { text, below } => { out.push_bytes(text); out.push_str(if below { "below" } else { "above" }); break },
+                    }
+                }
+            },
         }
     }
     if sh.params.get("seen") is .Some(seen) { out.push('|'); out.push_bytes(seen.text()) }
@@ -126,5 +135,14 @@ test "asking before a long list" {
         assert list_of(script, 30, 10, .None)? == "2?zsh: do you wish to see all 260 possibilities (38 lines)? "
         assert list_of(script, 30, 10, .Some(false))? == "refused"
         assert list_of("fn() { compstate[list_max]=2; compadd -- a b }", 80, 24, .None)? == "1?zsh: do you wish to see all 2 possibilities (1 lines)? "
+    }
+}
+
+test "a list in color" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let fn_with = "zmodload zsh/complist; fn() { compadd -J one -X 'all %n' -- ab bb; compadd -J two -- cc }"
+        assert list_of("${fn_with}; ZLS_COLORS='(one)=(#b)a(b)*=31=4:(two)no=1'", 40, 24, .None)? == "3:^[Jall 2\n^[31ma^[1m^[4mb^[1m^[0m  ^[1m^[0mbb^[1m\n^[1mcc"
+        assert list_of("${fn_with}; LISTPROMPT=''", 10, 3, .None)? == "^[Jall 2\nab^[27m  ^[27mbb^[27m\n<^[7mAt Top:^[27m>cc^[27m\nbelow"
+        assert list_of("${fn_with}; LISTPROMPT='%l %m %p'", 10, 3, .None)? == "^[Jall 2\nab^[27m  ^[27mbb^[27m\n<2/3 2/3>cc^[27m\nbelow"
     }
 }
