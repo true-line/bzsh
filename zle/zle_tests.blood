@@ -270,6 +270,17 @@ test "widgets that are functions" {
     assert !e.widgets.define(fixed, .Function(b"twice".to_vec()))
 }
 
+test "a borrowed keymap goes back" {
+    let k = Keymaps.new(.{}, false)
+    let old = k.find(b"main")
+    assert k.borrow(b"main", b"viins") && k.find(b"main") == k.find(b"viins")
+    // zsh complains when the map is the one that is there.
+    assert k.borrow(b"main", b"main")
+    k.give_back(b"main")
+    k.give_back(b"main")
+    assert k.find(b"main") == old && !k.borrow(b"main", b"nosuch")
+}
+
 test "execute-named-cmd" {
     let e = editor(false)
     let _ = typing(mut e, b"ab\x1bxbackward-ch\t\r")

@@ -36,6 +36,9 @@ priv struct Desk {
     inserted_from: i64,
     /// The lines before this one went back to be edited, so they were never entered.
     took_back: bool,
+    /// The parameter that `vared` edits, and the prompts it was given.
+    vared: Option<Vec<u8>>,
+    own_prompts: Option<(Vec<u8>, Vec<u8>)>,
     /// The terminal is gone.
     gone: bool,
 }
@@ -45,8 +48,19 @@ fn Desk.new(tty: i32, signals: i32, utf8: bool) -> Desk {
     Desk {
         tty, keys: term.Keys.new(tty, utf8), signals, screen: screen.Screen.new(), size: bzsys.TtySize { rows: 24, cols: 80 },
         in_use: false, lost_mode: false, looks: [], expands_tabs: false, edits: Map.new(), left: "PS1", right: ["RPROMPT", "RPS1"], before: [],
-        near: .None, next_event: .None, next_cursor: .None, inserted: [], inserted_at: 0, inserted_from: 0, took_back: false, gone: false,
+        near: .None, next_event: .None, next_cursor: .None, inserted: [], inserted_at: 0, inserted_from: 0, took_back: false, vared: .None, own_prompts: .None, gone: false,
     }
+}
+
+/// How `type_line` reads.
+priv struct Typing {
+    /// Nothing of the command has been read yet.
+    first: bool,
+    /// The hooks at the start and at the end.
+    init: Vec<u8>,
+    finish: Vec<u8>,
+    has_history: bool,
+    ignore_eof: bool,
 }
 
 /// How reading a line ended.
@@ -88,15 +102,19 @@ priv fn editor_rules(sh: Shell) -> zle.Rules {
 /// Opens the terminal for reading lines. False if there is none.
 priv fn open_desk(mut sh: Shell) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.need_editor()
+    let tty = sh.jobs.tty ?? -1
+    if tty < 0 || sh.tty_mode is .None { return false }
+    sh.desk = desk_on(sh, tty)
+    sh.desk is .Some(_)
+}
+
+/// Gets ready to read keys from `tty`.
+priv fn desk_on(sh: Shell, tty: i32) -> Option<Desk> needs { bzsys.Posix } {
     let utf8 = sh.utf8()
-    let desk: Option<Desk> = try {
-        let tty = sh.jobs.tty ?? -1
-        if tty < 0 || sh.tty_mode is .None { return false }
+    try {
         for s in [bzsys.Signal.Int, .Winch] { bzsys.on_signal(s, .Catch)? }
         .Some(Desk.new(tty, bzsys.signal_fd()?, utf8))
     } catch { std.os.Errno { .. } => .None }
-    sh.desk = move desk
-    sh.desk is .Some(_)
 }
 
 /// Takes the size of the window, and shows it in `$COLUMNS` and `$LINES`.
@@ -189,7 +207,10 @@ fn Shell.edit_line(mut sh: Shell, before: [u8]) -> Entry needs { bzsys.Posix, bz
     d.took_back = false
     d.looks = []
     sh.editing = true
-    let entry = type_line(mut sh, mut e, mut d, first)
+    let how = Typing {
+        first, init: b"zle-line-init".to_vec(), finish: b"zle-line-finish".to_vec(), has_history: true, ignore_eof: sh.options.is_on(.IgnoreEof),
+    }
+    let entry = type_line(mut sh, mut e, mut d, how)
     sh.editing = false
     sh.editor = .Some(move e)
     sh.desk = .Some(move d)
@@ -310,7 +331,7 @@ priv fn watched_ready(mut sh: Shell, mut d: Desk, mut e: zle.Editor, fd: i32, st
 }
 
 /// C: `zleread`
-priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, first: bool) -> Entry needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, how: Typing) -> Entry needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !d.in_use {
         let .Some(mode) = use_editor_mode(mut sh, mut d) else { d.gone = true; return .End }
         d.in_use = true
@@ -321,11 +342,12 @@ priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, first: bool) ->
     if sh.hung_up { return .End }
     let _ = bzsys.take_signals()
     e.rules = editor_rules(sh)
-    e.first_line = first
-    e.ignore_eof = sh.options.is_on(.IgnoreEof)
+    e.first_line = how.first
+    e.has_history = how.has_history
+    e.ignore_eof = how.ignore_eof
     e.login = sh.options.is_on(.Login)
-    d.left = if first { "PS1" } else { "PS2" }
-    d.right = if first { ["RPROMPT", "RPS1"] } else { ["RPROMPT2", "RPS2"] }
+    d.left = if how.first { "PS1" } else { "PS2" }
+    d.right = if how.first { ["RPROMPT", "RPS1"] } else { ["RPROMPT2", "RPS2"] }
     let event = sh.history.current()
     let text = sh.buffer.try_pop()
     let cursor: Option<i64> = .None
@@ -342,7 +364,7 @@ priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, first: bool) ->
     e.clear_list = false
     show_prompts(mut sh, mut d)
     draw(mut sh, mut d, e, false)
-    e.init_hook("zle-line-init") { x, q => answer_editor(mut sh, mut d, mut x, q) }
+    e.init_hook(how.init) { x, q => answer_editor(mut sh, mut d, mut x, q) }
     let paste = paste_codes(sh)
     send(d, paste.0)
     if e.line.len() > 0 { draw(mut sh, mut d, mut e, false) }
@@ -357,7 +379,7 @@ priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, first: bool) ->
         if turn == .Go && !e.input.has_pushed() { draw(mut sh, mut d, mut e, false) }
     }
     send(d, paste.1)
-    if turn == .Done { e.run_hook("zle-line-finish") { x, q => answer_editor(mut sh, mut d, mut x, q) } }
+    if turn == .Done { e.run_hook(how.finish) { x, q => answer_editor(mut sh, mut d, mut x, q) } }
     draw(mut sh, mut d, e, true)
     match turn {
         .Done => {
@@ -385,9 +407,11 @@ priv fn paste_codes(sh: Shell) -> (Vec<u8>, Vec<u8>) {
 
 priv fn show_prompts(mut sh: Shell, mut d: Desk) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let look = prompt.Look {}
-    let (left, left_end) = sh.expand_marked(text_of(sh, d.left), mut look)
+    let first = text_of(sh, d.left)
     let typed = text_of(sh, d.right[0])
     if typed.len() == 0 { typed = text_of(sh, d.right[1]) }
+    if d.own_prompts is .Some((a, b)) { first = a.clone(); typed = b.clone() }
+    let (left, left_end) = sh.expand_marked(first, mut look)
     let (right, right_end) = sh.expand_marked(typed, mut look)
     d.screen.set_prompts(move left, left_end, move right, right_end)
 }
@@ -648,7 +672,7 @@ priv fn complete_typed(mut sh: Shell, mut d: Desk, mut e: zle.Editor, c: zle.Com
     }
     let t = e.text()
     let request = Completing {
-        tab: tab_of(c), text: t.text.clone(), cursor: t.cursor, before: d.before.clone(), function: function.clone(), args: args.to_vec(),
+        tab: tab_of(c), text: t.text.clone(), cursor: t.cursor, before: d.before.clone(), vared: d.vared.clone(), function: function.clone(), args: args.to_vec(),
         count: e.modifier.count, is_plain_tab: e.input.keys == b"\t" && only_blanks_before(e), prefix_only: c == .ExpandOrCompletePrefix,
         list_on_screen: d.screen.list_place != .None,
         shown: if function is .Some(f) { shown_values(e, d, t, f, c.name()) } else { [] },

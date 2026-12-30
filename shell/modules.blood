@@ -29,7 +29,7 @@ priv const MODULES: [(str, str); 30] = [
     ("zsh/termcap", "b:echotc p:termcap"),
     ("zsh/terminfo", "b:echoti p:terminfo"),
     ("zsh/watch", "b:log p:WATCH p:watch"),
-    ("zsh/zle", "b:bindkey b:zle"),
+    ("zsh/zle", "b:bindkey b:vared b:zle"),
     ("zsh/zleparameter", "p:keymaps p:widgets"),
     ("zsh/zprof", "b:zprof"),
     ("zsh/zpty", "b:zpty"),

@@ -159,7 +159,7 @@ priv fn widget_data(mut sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Pos
         "PREBUFFER" => d.before.clone(),
         "PREDISPLAY" => zle.encode(e.before),
         "POSTDISPLAY" => zle.encode(e.after),
-        "CONTEXT" => if d.before.len() > 0 { b"cont".to_vec() } else { b"start".to_vec() },
+        "CONTEXT" => if d.vared is .Some(_) { b"vared".to_vec() } else if d.before.len() > 0 { b"cont".to_vec() } else { b"start".to_vec() },
         "CUTBUFFER" => e.cut_buffer(),
         "KEYMAP" => e.keymaps.selected.clone(),
         "KEYS" => base.tok.metafy(e.input.keys),

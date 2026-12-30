@@ -48,6 +48,8 @@ pub struct Completing {
     pub cursor: u64,
     /// Lines of the same command that were entered before this one, with their newlines.
     pub before: Vec<u8> = [],
+    /// The parameter that `vared` edits.
+    pub vared: Option<Vec<u8>> = .None,
     /// The function of a `zle -C` widget, and its arguments.
     pub function: Option<Vec<u8>> = .None,
     pub args: Vec<Vec<u8>> = [],
@@ -599,6 +601,7 @@ priv fn complete_once(mut sh: Shell, ask: Completing, takes_tab: bool, move same
     let .Some(found) = complete.find_word(line, ask.before, ask.prefix_only, sh.names, e) else {
         return completed(mut sh, move c, move out, move line, 1)
     }
+    found.word.vared = ask.vared.clone()
     let expand = expands || (task == .Expand && c.should_expand(found, e, { a => answer_either(mut sh, a, mut later, suffix) }))
     if expand {
         c.ambiguous = 0
