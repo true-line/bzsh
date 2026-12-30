@@ -21,6 +21,8 @@ priv struct Mode {
     assign: bool = false,
     /// Words that become empty stay, as in a list with `[key]=value` in it.
     keep_empty: bool = false,
+    /// These follow `rm`, so ask about `*`.
+    guards: bool = false,
 }
 
 /// What expansion tells its caller besides the words. (`MULTSUB_*` and `LF_ARRAY`)
@@ -184,6 +186,7 @@ priv fn expand_as(mut sh: Shell, words: Vec<Vec<u8>>, mode: Mode) -> Option<Vec<
         for x in move list {
             if !base.tok.has_token(x) { out.push(move x); continue }
             if only_dashes(x) { out.push(base.tok.untokenize(x)); continue }
+            if how.guards && !may_remove(mut sh, x) { sh.failed = true; return .None }
             let .Some(files) = glob_word(mut sh, x, mut tally) else { return .None }
             out.append_move(move files)
         }

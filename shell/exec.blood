@@ -938,6 +938,7 @@ priv fn run_simple(mut sh: Shell, assigns: Vec<base.ast.Assign>, typed: Vec<Vec<
     let plain = true
     for w in argv { if base.tok.has_token(w) { plain = false } }
     if !plain {
+        if guards_rm(sh, argv) { for w in argv { if !may_remove(mut sh, w) { drop_ends(ends); sh.failed = true; sh.status = 1; return false } } }
         if how.no_glob { sh.options.set(.Glob, false) }
         let globbed = glob_words(mut sh, move argv)
         if how.no_glob { sh.options.set(.Glob, glob) }
@@ -949,7 +950,7 @@ priv fn run_simple(mut sh: Shell, assigns: Vec<base.ast.Assign>, typed: Vec<Vec<
         let assigning = sh.options.is_on(.MagicEqualSubst)
         if argv.len() > 0 && !how.command && sh.find_builtin(argv[0]) is .Some(at) && (TABLE[at].1 == .Typeset || TABLE[at].1 == .Alias || TABLE[at].1 == .Hash) { assigning = true }
         if how.no_glob { sh.options.set(.Glob, false) }
-        let got = expand_words(mut sh, typed[pulled.next..].to_vec(), assigning)
+        let got = expand_as(mut sh, typed[pulled.next..].to_vec(), Mode { magic: assigning, guards: guards_rm(sh, argv) })
         if how.no_glob { sh.options.set(.Glob, glob) }
         let .Some(more) = move got else { drop_ends(ends); sh.status = 1; return false }
         argv.append_move(move more)
