@@ -1,0 +1,8 @@
+/// A very small interactive shell on the `jobs` package. `tests/compare_jobs.py` types the same lines
+/// into it and into zsh, and compares what they print.
+Package {
+    name: "jobcheck"
+    version: "0.1.0"
+    entry: "jobcheck.main"
+    deps: [Dep { name: "base" }, Dep { name: "bzsys", allow_ffi: true }, Dep { name: "jobs", allow_ffi: true }]
+}

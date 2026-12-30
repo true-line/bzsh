@@ -1,0 +1,346 @@
+// Ported from zsh 5.9 `Src/jobs.c`, and from `killjb` and `killrunjobs` in `Src/signals.c` and
+// `attachtty` in `Src/utils.c`. See LICENSE-zsh.
+namespace jobs
+
+/// Sends a signal and returns the error number, or 0. A group that isn't known is never signalled:
+/// 0 would mean the shell's own.
+priv fn send(target: i32, signo: i32) -> i32 needs { bzsys.Posix } {
+    if target == 0 || target == -1 { return std.os.ESRCH }
+    try { bzsys.kill_number(target, signo)?; 0 } catch { std.os.Errno { code } => code }
+}
+
+priv fn is_gone(group: i32) -> bool needs { bzsys.Posix } { send(-group, 0) == std.os.ESRCH }
+
+/// This platform's number, which every platform has.
+priv fn number(s: bzsys.Signal) -> i32 needs { bzsys.Posix } {
+    s.number() catch { std.os.Errno { .. } => 0 }
+}
+
+/// Gives the terminal to a group, if this is an interactive shell with job control. (`attachtty`)
+fn Table.attach(mut t: Table, group: i32, o: base.Options, mut out: Outcome) needs { bzsys.Posix } {
+    if !o.is_on(.Monitor) || !o.is_on(.Interactive) { return }
+    if t.tty is .Some(tty) && !t.tty_failed {
+        let code: i32 = try { bzsys.set_foreground(tty, group)?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 {
+            if group != t.group && send(-group, 0) != 0 {
+                t.attach(t.group, o, mut out)
+                return
+            }
+            if code != std.os.ENOTTY {
+                let m = b"can't set tty pgrp: ".to_vec()
+                let text = bzsys.error_text(code)
+                if text.len() > 0 && text[0] >= 'A' && text[0] <= 'Z' && code != std.os.EIO { text[0] = text[0] + 32 }
+                m.push_bytes(text)
+                out.warnings.push(move m)
+            }
+            out.lost_tty = true
+            t.tty_failed = true
+            return
+        }
+    }
+    t.attached = group
+}
+
+/// Takes the terminal back for the shell.
+pub fn Table.take_tty(mut t: Table, o: base.Options, mut out: Outcome) needs { bzsys.Posix } {
+    t.attach(t.group, o, mut out)
+    out.got_tty = true
+}
+
+/// Marks a stopped job, and its sub-job, as running.
+pub fn Table.make_running(mut t: Table, n: u64) {
+    if n >= t.jobs.len() { return }
+    t.jobs[n].stopped = false
+    for i in 0..t.jobs[n].procs.len() {
+        if t.jobs[n].procs[i].state.is_stopped() { t.jobs[n].procs[i].state = .Running }
+    }
+    let sub = t.jobs[n].other.to_u64()
+    if t.jobs[n].has_sub && sub != n { t.make_running(sub) }
+}
+
+/// Signals a job: its process group with `monitor`, else each process. Returns the error number, or 0.
+/// (`killjb`)
+pub fn Table.signal(mut t: Table, n: u64, signo: i32, o: base.Options) -> i32 needs { bzsys.Posix } {
+    if n >= t.jobs.len() || !t.jobs[n].used { return std.os.ESRCH }
+    let leader = t.jobs[n].leader
+    let go_on = signo == number(.Cont)
+    if !o.is_on(.Monitor) {
+        let last: i32 = 0
+        for p in t.jobs[n].procs {
+            // The pid of a dead process may be somebody else's by now.
+            if p.state != .Running && !p.state.is_stopped() { continue }
+            last = send(p.pid, signo)
+            if last != 0 && last != std.os.ESRCH && signo != 0 { return last }
+        }
+        return last
+    }
+    if !t.jobs[n].has_sub {
+        let code = send(-leader, signo)
+        if go_on && code == 0 { t.make_running(n) }
+        return code
+    }
+    let sub = t.jobs[n].other.to_u64()
+    let failed: i32 = 0
+    if !go_on {
+        for g in [t.jobs[sub].leader, leader] {
+            let code = send(-g, signo)
+            if code != 0 && code != std.os.ESRCH { failed = code }
+        }
+        return failed
+    }
+    for p in t.jobs[sub].procs {
+        if send(-p.pid, signo) != 0 {
+            let code = send(p.pid, signo)
+            if code != 0 && code != std.os.ESRCH { failed = code }
+        }
+    }
+    // The last process is the shell that waits for the sub-job. It goes on once that has ended.
+    let count = t.jobs[n].procs.len()
+    for i in 0..count {
+        if i + 1 == count && t.jobs[sub].procs.len() > 0 { break }
+        let code = send(t.jobs[n].procs[i].pid, signo)
+        if code != 0 && code != std.os.ESRCH { failed = code }
+    }
+    if failed == 0 { t.make_running(n) }
+    failed
+}
+
+/// Passes a signal that the shell got, or acts as if it got, to processes that feed a command in this
+/// shell. (`check_cursh_sig`)
+pub fn Table.signal_feeders(t: Table, signo: i32) needs { bzsys.Posix } {
+    for job in t.jobs {
+        if !job.in_shell || job.done { continue }
+        for p in job.procs { if p.state == .Running { let _ = send(p.pid, signo) } }
+        for p in job.helpers { if p.state == .Running { let _ = send(p.pid, signo) } }
+    }
+}
+
+// ---- jobs with a sub-job ----
+
+/// The right-hand side of a pipeline that ran in this shell was stopped, and `shell`, forked from this
+/// one, will go on with it. `first` is the job of the pipeline and `inner` the job that was stopped.
+pub fn Table.split(mut t: Table, first: u64, inner: u64, shell: i32) {
+    if t.jobs[inner].done || first == inner { return }
+    t.jobs[first].other = inner.to_i32()
+    t.jobs[first].has_sub = true
+    t.jobs[inner].is_sub = true
+    t.jobs[inner].hidden = true
+    t.jobs[inner].other = shell
+    if t.has_processes(first) { t.jobs[inner].leader = t.jobs[first].leader }
+}
+
+/// After `split`: makes `n` the job that the user sees, with the forked shell as its last process.
+/// `alone` means that the rest of the pipeline had already ended.
+pub fn Table.adopt(mut t: Table, n: u64, shell: i32, move text: Vec<u8>, began: i64, alone: bool, o: base.Options, dir: [u8], mut out: Outcome)
+    needs { bzsys.Posix, bzsys.Files } {
+    t.current = .Some(n)
+    t.add(n, shell, move text, began, .None)
+    if t.jobs[n].procs.len() == 1 || alone {
+        t.jobs[n].leader = shell
+        t.jobs[n].shell_leads = true
+        for i in 1..t.jobs.len() {
+            if !t.jobs[i].orphan { continue }
+            t.jobs[n].other = i.to_i32()
+            t.jobs[n].has_sub = true
+            t.jobs[i].orphan = false
+            t.jobs[i].other = shell
+        }
+    }
+    let sub = t.jobs[n].other.to_u64()
+    for i in 0..t.jobs[sub].procs.len() {
+        let state = t.jobs[sub].procs[i].state
+        if state.is_stopped() {
+            let last = t.jobs[n].procs.len() - 1
+            t.jobs[n].procs[last].state = state
+            break
+        }
+    }
+    t.jobs[n].done = false
+    t.jobs[n].hidden = false
+    t.jobs[n].stopped = true
+    t.jobs[n].changed = true
+    t.jobs[n].complete = true
+    let _ = t.print(n, How { when: .Now, format: Format.usual(o) }, o, dir, mut out)
+}
+
+/// Moves on a job whose sub-job changed. True if it is stopped. (`handle_sub`)
+pub fn Table.follow_sub(mut t: Table, n: u64, front: bool, o: base.Options, dir: [u8], mut out: Outcome) -> bool needs { bzsys.Posix, bzsys.Files } {
+    if n >= t.jobs.len() || !t.jobs[n].has_sub || t.jobs[n].procs.len() == 0 { return false }
+    let sub = t.jobs[n].other.to_u64()
+    let shell = t.jobs[sub].other
+    let leader = t.jobs[n].leader
+    if t.jobs[sub].done || !t.has_processes(sub) {
+        for p in t.jobs[sub].procs {
+            if p.state is .Killed { signo, .. } {
+                if leader != t.group && t.jobs[n].procs.len() > 1 {
+                    let _ = send(-leader, signo)
+                } else {
+                    let _ = send(t.jobs[n].procs[0].pid, signo)
+                }
+                let _ = send(shell, number(.Cont))
+                let _ = send(shell, signo)
+                t.current = .Some(n)
+                return false
+            }
+        }
+        t.jobs[n].has_sub = false
+        t.jobs[n].had_sub = true
+        let first = t.jobs[n].procs[0].state
+        let ended = (first is .Exited { .. } | .Killed { .. }) && is_gone(leader)
+        if ended { t.jobs[n].leader = t.jobs[n].procs[t.jobs[n].procs.len() - 1].pid }
+        // A job of nothing but the forked shell gets the terminal only now.
+        if (front || t.this == .Some(n)) && (t.jobs[n].procs.len() == 1 || ended || t.jobs[n].procs[0].pid != leader) {
+            t.attach(t.jobs[n].leader, o, mut out)
+        }
+        let _ = send(shell, number(.Cont))
+        t.current = .Some(n)
+        if t.jobs[n].disowned { let _ = t.delete(n, true, o, mut out) }
+        return false
+    }
+    if !t.jobs[sub].stopped { return false }
+    t.jobs[n].stopped = true
+    let state: State = if t.jobs[sub].procs.len() > 0 { t.jobs[sub].procs[0].state } else { .Running }
+    for i in 0..t.jobs[n].procs.len() {
+        if !(t.jobs[n].procs[i].state is .Exited { .. } | .Killed { .. }) { t.jobs[n].procs[i].state = state }
+    }
+    t.current = .Some(n)
+    let _ = t.print(n, How { when: .Now, format: Format.usual(o) }, o, dir, mut out)
+    true
+}
+
+// ---- fg, bg, disown ----
+
+/// `bg` on a job that isn't stopped.
+@derive(Copy)
+pub struct AlreadyRunning {}
+
+/// Moves a job to the front or lets it go on in the background, and prints it. Returns the pid for `$!`
+/// where `bg` sets it. After `fg`, wait for the job, which is now `this`.
+pub fn Table.resume(mut t: Table, n: u64, front: bool, o: base.Options, dir: [u8], mut out: Outcome) -> Option<i32>
+    needs { bzsys.Posix, bzsys.Files } fails { AlreadyRunning } {
+    let stopped = t.jobs[n].stopped
+    let background: Option<i32> = .None
+    if !front {
+        t.forget_saved()
+        t.jobs[n].no_tty = true
+        t.jobs[n].in_shell = false
+        if !stopped { fail AlreadyRunning {} }
+        let count = t.jobs[n].procs.len()
+        if count > 0 { background = .Some(t.jobs[n].procs[count - 1].pid) }
+    }
+    if stopped { t.make_running(n) }
+    t.reorder(n, !front)
+    let _ = t.print(n, How { when: .Moved, format: Format.usual(o), continued: stopped }, o, dir, mut out)
+    if front {
+        t.show_dir(n, dir, mut out)
+        t.this = .Some(n)
+        let group = t.jobs[n].leader
+        if t.jobs[n].has_sub {
+            let sub = t.jobs[t.jobs[n].other.to_u64()].leader
+            if sub != 0 && (t.jobs[n].procs.len() < 2 || t.jobs[n].shell_leads || is_gone(group)) { group = sub }
+        }
+        t.attach(group, o, mut out)
+        if stopped && t.jobs[n].mode is .Some(m) && t.tty is .Some(tty) {
+            let _ = try { bzsys.restore_mode(tty, m)?; true } catch { std.os.Errno { .. } => false }
+        }
+    }
+    if stopped { let _ = t.signal(n, number(.Cont), o) }
+    background
+}
+
+fn Table.show_dir(t: Table, n: u64, dir: [u8], mut out: Outcome) {
+    if t.jobs[n].dir is .Some(d) && d.view_of() != dir {
+        out.out.push(.Text { text: b"(pwd : ".to_vec() })
+        out.out.push(.Dir { path: d.clone() })
+        out.out.push(.Text { text: b")\n".to_vec() })
+    }
+}
+
+/// `wait %N`: a stopped job goes on where it is. Then wait for it.
+pub fn Table.wake(mut t: Table, n: u64, o: base.Options, dir: [u8], mut out: Outcome) needs { bzsys.Posix } {
+    let stopped = t.jobs[n].stopped
+    if stopped { t.make_running(n) }
+    t.reorder(n, false)
+    t.show_dir(n, dir, mut out)
+    if stopped { let _ = t.signal(n, number(.Cont), o) }
+}
+
+/// Job `n` is about to run: `%+` and `%-` move on to others. `wait` does this too.
+pub fn Table.reorder(mut t: Table, n: u64, background: bool) {
+    if t.current == .Some(n) {
+        t.current = t.previous
+        t.previous = if background { .None } else { .Some(n) }
+    }
+    if t.previous == .Some(n) || t.previous is .None { t.choose_previous() }
+    if t.current is .None {
+        t.current = t.previous
+        t.choose_previous()
+    }
+}
+
+/// Forgets a job without ending it. A stopped one gives a warning. With `AUTO_CONTINUE`, use `resume`
+/// first.
+pub fn Table.disown(mut t: Table, n: u64, o: base.Options, mut out: Outcome) needs { bzsys.Posix, bzsys.Files } {
+    if t.jobs[n].has_sub {
+        t.jobs[n].disowned = true
+        return
+    }
+    if t.jobs[n].stopped {
+        out.warnings.push(std.bytes.of_str("warning: job is suspended, use `kill -CONT -${t.jobs[n].leader}' to resume"))
+    }
+    let _ = t.delete(n, true, o, mut out)
+}
+
+// ---- waiting ----
+
+/// Call before waiting for a job: it is complete, and it is reported if it changed already.
+pub fn Table.start_wait(mut t: Table, n: u64, o: base.Options, dir: [u8], mut out: Outcome) needs { bzsys.Posix, bzsys.Files } {
+    if n >= t.jobs.len() || !t.jobs[n].used { return }
+    if !t.has_processes(n) {
+        let _ = t.delete(n, false, o, mut out)
+        return
+    }
+    t.jobs[n].complete = true
+    if t.jobs[n].changed { let _ = t.print(n, How { when: .Now, format: Format.usual(o) }, o, dir, mut out) }
+    if n < t.jobs.len() && t.jobs[n].used { t.close_fds(n) }
+}
+
+/// Whether there is still something to wait for: a job that stops counts as ended in an interactive
+/// shell.
+pub fn Table.is_busy(t: Table, n: u64, o: base.Options) -> bool {
+    n < t.jobs.len() && t.jobs[n].used && !t.jobs[n].done && !(o.is_on(.Interactive) && t.jobs[n].stopped)
+}
+
+/// Call after each change while waiting for job `n`. True if the wait is over.
+pub fn Table.waited(mut t: Table, n: u64, o: base.Options, dir: [u8], mut out: Outcome) -> bool needs { bzsys.Posix, bzsys.Files } {
+    if n >= t.jobs.len() || !t.jobs[n].used { return true }
+    // Nobody could wake a job that stops inside a subshell.
+    if t.in_subshell && t.jobs[n].stopped { let _ = t.signal(n, number(.Cont), o) }
+    if t.jobs[n].has_sub && t.follow_sub(n, true, o, dir, mut out) { return true }
+    !t.is_busy(n, o)
+}
+
+// ---- leaving the shell ----
+
+/// Why the shell should not exit yet, for `CHECK_JOBS`. (`checkjobs`)
+pub fn Table.objection(t: Table, o: base.Options) -> Option<str> {
+    for i in 1..t.jobs.len() {
+        let j = t.jobs.get_view(i)
+        if j is .Some(job) && t.this != .Some(i) && job.complete && !job.hidden && (o.is_on(.CheckRunningJobs) || job.stopped) {
+            return .Some(if job.stopped { "you have suspended jobs." } else { "you have running jobs." })
+        }
+    }
+    .None
+}
+
+/// Sends HUP to the jobs that still run, if the `HUP` option is on, and warns. (`killrunjobs`)
+pub fn Table.hang_up(t: Table, by_signal: bool, o: base.Options, mut out: Outcome) needs { bzsys.Posix } {
+    if !o.is_on(.Hup) { return }
+    let count: u64 = 0
+    for i in 1..t.jobs.len() {
+        let j = t.jobs.get_view(i)
+        if j is .Some(job) && (by_signal || t.this != .Some(i)) && job.complete && !job.hidden && !job.stopped
+            && job.leader != bzsys.pid() && send(-job.leader, number(.Hup)) == 0 { count += 1 }
+    }
+    if count > 0 { out.warnings.push(std.bytes.of_str("warning: $count jobs SIGHUPed")) }
+}

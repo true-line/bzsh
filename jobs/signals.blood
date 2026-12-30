@@ -1,0 +1,49 @@
+// Ported from zsh 5.9 `Src/signames2.awk`. See LICENSE-zsh.
+namespace jobs
+
+/// What zsh says about a process that this signal ended or stopped. (`sigmsg`)
+pub fn signal_message(signo: i32) -> Vec<u8> needs { bzsys.Posix } {
+    let name = bzsys.signal_name(signo)
+    if name.len() == 0 { return b"unknown signal".to_vec() }
+    for (known, text) in MESSAGES { if std.bytes.of_str(known) == name { return std.bytes.of_str(text) } }
+    let out = b"SIG".to_vec()
+    out.push_bytes(name)
+    out
+}
+
+priv const MESSAGES: [(str, str); 34] = [
+    ("ABRT", "abort"),
+    ("ALRM", "alarm"),
+    ("BUS", "bus error"),
+    ("CHLD", "death of child"),
+    ("CONT", "continued"),
+    ("EMT", "EMT instruction"),
+    ("FPE", "floating point exception"),
+    ("HUP", "hangup"),
+    ("ILL", "illegal hardware instruction"),
+    ("INFO", "status request from keyboard"),
+    ("INT", "interrupt"),
+    ("IO", "i/o ready"),
+    ("IOT", "IOT instruction"),
+    ("KILL", "killed"),
+    ("PIPE", "broken pipe"),
+    ("POLL", "pollable event occurred"),
+    ("PROF", "profile signal"),
+    ("PWR", "power fail"),
+    ("QUIT", "quit"),
+    ("SEGV", "segmentation fault"),
+    ("STOP", "suspended (signal)"),
+    ("SYS", "invalid system call"),
+    ("TERM", "terminated"),
+    ("TRAP", "trace trap"),
+    ("TSTP", "suspended"),
+    ("TTIN", "suspended (tty input)"),
+    ("TTOU", "suspended (tty output)"),
+    ("URG", "urgent condition"),
+    ("USR1", "user-defined signal 1"),
+    ("USR2", "user-defined signal 2"),
+    ("VTALRM", "virtual time alarm"),
+    ("WINCH", "window size changed"),
+    ("XCPU", "cpu limit exceeded"),
+    ("XFSZ", "file size limit exceeded"),
+]

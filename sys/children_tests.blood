@@ -35,7 +35,7 @@ test "reaping tells status, time and usage" {
 
 test "reaping without blocking" {
     provide { Posix } {
-        let a = spawn(sh("read x"))?
+        let a = spawn(sh("exec sleep 30"))?
         assert kill_number(a, 0)? == ()
         kill_number(a, 9)?
         let .Some(r) = reap(a, true)? else { assert false; return }
