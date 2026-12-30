@@ -3,8 +3,9 @@
 namespace shell
 
 /// The modules there are, with their features in zsh's order. `zsh/main` has none that can change.
-priv const MODULES: [(str, str); 16] = [
+priv const MODULES: [(str, str); 11] = [
     ("zsh/main", ""),
+    ("zsh/complete", "b:compadd b:compset c:after c:between c:prefix c:suffix"),
     ("zsh/datetime", "b:strftime p:EPOCHSECONDS p:EPOCHREALTIME p:epochtime"),
     ("zsh/files", "b:chgrp b:chmod b:chown b:ln b:mkdir b:mv b:rm b:rmdir b:sync b:zf_chgrp b:zf_chmod b:zf_chown b:zf_ln b:zf_mkdir b:zf_mv b:zf_rm b:zf_rmdir b:zf_sync"),
     ("zsh/langinfo", "p:langinfo"),
@@ -68,9 +69,7 @@ pub fn Modules.new() -> Modules {
     let m = Modules { table: Map.new(), on: Map.new(), stubs: Map.new(), opt_at: 0, locks: [], hashed_path: [], seed: [], styles: Map.new(), events: [], tty_frozen: false, watching: Watching {} }
     m.table.insert(b"zsh/main".to_vec(), Module { loaded: true })
     for (name, features) in MODULES {
-        let loads = false
-        for m in LOADS_ITSELF { if m == name { loads = true } }
-        if !loads { continue }
+        if name != "zsh/parameter" && name != "zsh/complete" && name != "zsh/termcap" && name != "zsh/terminfo" && name != "zsh/zutil" { continue }
         let auto = split_plain(features)
         for f in auto { m.stubs.insert(f.clone(), Stub { module: std.bytes.of_str(name), all: false }) }
         m.table.insert(std.bytes.of_str(name), Module { autoloads: move auto })
