@@ -34,7 +34,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 80] = [
+priv const TABLE: [(str, Builtin, Style); 81] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -76,6 +76,7 @@ priv const TABLE: [(str, Builtin, Style); 80] = [
     ("echoti", .Echoti, Style { least: 1, in_module: true }),
     ("pwd", .Pwd, Style { letters: "rLP", most: 0 }),
     ("read", .Read, Style { letters: "cd:ek:%lnpqrst:%zu:AE" }),
+    ("getln", .Read, Style { letters: "ecnAlE", always: "zr" }),
     ("umask", .Umask, Style { letters: "S", most: 1 }),
     ("fc", .Fc, Style { letters: "aAdDe:EfiIlLmnpPrRst:W" }),
     ("history", .Fc, Style { letters: "adDEfiLmnpPrt:", always: "l" }),
@@ -414,7 +415,15 @@ priv fn run_print(mut sh: Shell, name: [u8], b: format.Builtin, move flags: form
             }
             c.w
         },
-        .Buffer => { sh.unported("print -z"); return },
+        .Buffer => {
+            match r.output {
+                .Words(words) => { sh.buffer.push(text.join(words, b" ")) },
+                .Text(text) => { sh.buffer.push(base.tok.metafy(text)) },
+                _ => {},
+            }
+            sh.status = if sh.failed { 1 } else { r.status }
+            return
+        },
         .History | .HistoryLine => {
             match r.output {
                 .Words(words) => { remember_words(mut sh, words, r.target == .HistoryLine) },

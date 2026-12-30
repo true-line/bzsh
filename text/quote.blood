@@ -18,6 +18,8 @@ pub enum Quote {
     Minimal,
     /// `(b)`: a backslash before what is special in a pattern.
     Pattern,
+    /// `Backslash` for text inside `{...,...}`: commas are special, too.
+    InBraces,
 }
 
 /// Quotes a string that may still hold tokens. Substitutions in it are left as they are.
@@ -32,7 +34,7 @@ pub fn quote(s: [u8], how: Quote, e: Env, o: base.Options) -> Vec<u8> {
             }
             out
         },
-        .Backslash | .BackslashShown | .Single | .Double | .Minimal => quote_word(s, how, e, o),
+        .Backslash | .BackslashShown | .Single | .Double | .Minimal | .InBraces => quote_word(s, how, e, o),
     }
 }
 
@@ -42,7 +44,7 @@ pub fn quote_whole(s: [u8], how: Quote, e: Env, o: base.Options) -> Vec<u8> {
         .Single => b"'",
         .Double => b"\"",
         .Dollars => b"$'",
-        .Backslash | .BackslashShown | .Minimal | .Pattern => return quote(s, how, e, o),
+        .Backslash | .BackslashShown | .Minimal | .Pattern | .InBraces => return quote(s, how, e, o),
     }
     let out = mark.to_vec()
     out.push_bytes(quote(s, how, e, o))
@@ -72,13 +74,14 @@ priv fn quote_dollars(s: [u8], e: Env, o: base.Options) -> Vec<u8> {
 /// Whether the character at `i` must be quoted in this style.
 priv fn needs_quote(s: [u8], i: u64, how: Quote, e: Env, o: base.Options) -> bool {
     let c = s[i]
+    if c == ',' && how is .InBraces { return true }
     if !e.classes.is(c, .Special) { return false }
     // These two only matter where they could start an expansion.
     if (c == '=' || c == '~') && i > 0 {
         let assigned = o.is_on(.MagicEqualSubst) && (s[i - 1] == '=' || s[i - 1] == ':')
         if !assigned && !(c == '~' && o.is_on(.ExtendedGlob)) { return false }
     }
-    if how is .Backslash | .BackslashShown | .Minimal { return true }
+    if how is .Backslash | .BackslashShown | .Minimal | .InBraces { return true }
     if how is .Single { return c == '\'' }
     if o.is_on(.BangHist) && c == e.bang { return true }
     how is .Double && (c == '$' || c == '`' || c == '"' || c == '\\')

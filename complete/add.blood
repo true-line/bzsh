@@ -43,26 +43,26 @@ priv struct Add {
 
 /// Quotes a string for each level of quoting around the word, or for all but the innermost.
 /// `multiquote` in C.
-priv fn quote_levels(s: [u8], stack: [Quoting], outer_only: bool, t: text.Env, o: base.Options) -> Vec<u8> {
+priv fn quote_levels(s: [u8], stack: [Quoting], outer_only: bool, e: Env) -> Vec<u8> {
     let out = s.to_vec()
     for i in (if outer_only { 1u64 } else { 0u64 })..stack.len() {
         let how: text.Quote = match stack[i] {
-            .Backslash => .Backslash,
+            .Backslash => if e.commas { .InBraces } else { .Backslash },
             .Single => .Single,
             .Double => .Double,
             .Dollars => .Dollars,
         }
-        out = text.quote(out, how, t, o)
+        out = text.quote(out, how, e.text, e.options)
     }
     out
 }
 
 /// The same, but a `~` at the start stays as it is. `tildequote` in C.
 priv fn quote_path(s: [u8], stack: [Quoting], outer_only: bool, e: Env) -> Vec<u8> {
-    if byte_at(s, 0) != '~' { return quote_levels(s, stack, outer_only, e.text, e.options) }
+    if byte_at(s, 0) != '~' { return quote_levels(s, stack, outer_only, e) }
     let own = s.to_vec()
     own[0] = 'x'
-    own = quote_levels(own, stack, outer_only, e.text, e.options)
+    own = quote_levels(own, stack, outer_only, e)
     own[0] = '~'
     own
 }
@@ -173,8 +173,8 @@ priv fn match_candidate(mut c: Completion, s: [u8], a: Adding, e: Env, ask: Ask 
 priv fn quote_as(s: [u8], stack: [Quoting], raw: Raw, e: Env) -> Vec<u8> {
     match raw {
         .Path => quote_path(s, stack, false, e),
-        .Plain => quote_levels(s, stack, false, e.text, e.options),
-        .Quoted => quote_levels(s, stack, true, e.text, e.options),
+        .Plain => quote_levels(s, stack, false, e),
+        .Quoted => quote_levels(s, stack, true, e),
     }
 }
 
@@ -564,9 +564,9 @@ priv fn match_path(mut c: Completion, d: Add, mut a: Adding, common: Common, e: 
         }
     }
     let tilde = !d.quoted && d.path is .None && d.traits.file
-    let own = if tilde { quote_path(prefix, c.vars.stack, true, e) } else { quote_levels(prefix, c.vars.stack, true, e.text, e.options) }
+    let own = if tilde { quote_path(prefix, c.vars.stack, true, e) } else { quote_levels(prefix, c.vars.stack, true, e) }
     a.prefix = add_text(mut c.work.parts, own)
-    a.suffix = add_text(mut c.work.parts, quote_levels(suffix, c.vars.stack, true, e.text, e.options))
+    a.suffix = add_text(mut c.work.parts, quote_levels(suffix, c.vars.stack, true, e))
     fits
 }
 
@@ -590,7 +590,7 @@ priv fn add_all(mut c: Completion, move d: Add, move words: Vec<Vec<u8>>, e: Env
     if c.vars.quote.len() > 0 {
         let q: [u8] = c.vars.quote
         auto_quote = .Some(if q[0] == '`' { [] } else {
-            quote_levels(if q[0] == '$' { q[1..] } else { q }, c.vars.stack, true, e.text, e.options)
+            quote_levels(if q[0] == '$' { q[1..] } else { q }, c.vars.stack, true, e)
         })
     }
     c.use_exact = key_text(c, .Exact) == b"accept"
@@ -630,9 +630,9 @@ priv fn add_all(mut c: Completion, move d: Add, move words: Vec<Vec<u8>>, e: Env
     if d.isuffix is .Some(s) { isuffix.push_bytes(s) }
     if d.path is .Some(s) {
         common.path = if d.traits.file { quote_path(s, c.vars.stack, d.quoted, e) }
-            else { quote_levels(s, c.vars.stack, d.quoted, e.text, e.options) }
+            else { quote_levels(s, c.vars.stack, d.quoted, e) }
     }
-    if d.path_end is .Some(s) { common.path_end = quote_levels(s, c.vars.stack, d.quoted, e.text, e.options) }
+    if d.path_end is .Some(s) { common.path_end = quote_levels(s, c.vars.stack, d.quoted, e) }
     let a = Adding {
         prefix: NO_PIECE, suffix: NO_PIECE, pattern: .None,
         raw: if d.quoted { .Quoted } else if d.path is .Some(_) || !d.traits.file { .Plain } else { .Path },
@@ -701,7 +701,7 @@ priv fn add_all(mut c: Completion, move d: Add, move words: Vec<Vec<u8>>, e: Env
             }
             move f
         } else {
-            let text = if d.quoted { s.to_vec() } else { quote_levels(s, c.vars.stack, false, e.text, e.options) }
+            let text = if d.quoted { s.to_vec() } else { quote_levels(s, c.vars.stack, false, e) }
             let w = add_text(mut c.work.parts, text)
             let b = build(mut c.work.parts, c.matchers, c.work.joining, e, w, -1)
             Candidate { text: move text, list: b.first, exact: false }
