@@ -68,7 +68,7 @@ priv fn quote_path(s: [u8], stack: [Quoting], outer_only: bool, e: Env) -> Vec<u
 }
 
 /// The words of an array, or of a list such as `(a b)`. `get_user_var` in C.
-priv fn words_of(name: [u8], ask: Ask -> Answer) -> Option<Vec<Vec<u8>>> {
+pub fn words_of(name: [u8], ask: Ask -> Answer) -> Option<Vec<Vec<u8>>> {
     if byte_at(name, 0) != '(' {
         return if ask(.Array { name: name.to_vec(), only: false }) is .Words(w) { .Some(move w) } else { .None }
     }

@@ -205,6 +205,9 @@ pub fn Completion.begin(mut c: Completion, w: Word, task: Task, line: Line, orig
     c.explain = .None
     c.explain_at = .None
     c.shared = Shared {}
+    c.spare = Shared {}
+    c.on_spare = false
+    c.forces_menu = false
     c.common_at = .None
     c.matchers = []
     c.specs = Map.new()
@@ -402,6 +405,7 @@ priv fn read_state(mut c: Completion, o: base.Options) {
         if c.insert == .Common && colon < insert.len() { c.chosen = to_number(insert[colon + 1..]) }
     }
     c.start_auto = c.start_auto || insert == b"automenu-unambiguous" || (c.list_first && o.is_on(.AutoMenu) && insert.len() == 0)
+    if c.forces_menu { c.use_menu = if c.use_menu == .Auto || c.use_menu == .One { .One } else { .Yes } }
     c.use_exact = key_text(c, .Exact) == b"accept"
     let end = key_text(c, .ToEnd).to_vec()
     c.to_end = if end.len() == 0 { .Never } else if end == b"single" { .Single } else if end == b"always" { .Always } else { .Match }
