@@ -1,4 +1,4 @@
 Workspace {
-    members: ["base", "math", "pattern", "glob", "syntax", "format", "text", "prompt", "history", "term", "jobs", "shell", "bzsh", "sys", "tools/parsecheck", "tools/jobcheck", "demo"]
+    members: ["base", "math", "pattern", "glob", "syntax", "format", "text", "prompt", "history", "term", "zle", "shell", "bzsh", "sys", "tools/parsecheck", "tools/keycheck", "demo"]
     toolchain: "0.0.27"
 }
