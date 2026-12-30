@@ -1,0 +1,70 @@
+// A list of plain names in columns. Ported from `listlist` in zsh 5.9 `Src/Zle/zle_tricky.c`. See LICENSE-zsh.
+namespace listing
+
+/// How names are put in columns.
+pub struct NamesLayout {
+    /// How wide each name is on the screen.
+    priv widths: Vec<u64>,
+    /// How wide each column is, with the space after it. Empty if a name doesn't fit in a line.
+    priv columns: Vec<u64>,
+    priv across: bool,
+    pub lines: u64,
+}
+
+pub fn NamesLayout.new(names: [Vec<u8>], columns: u64, utf8: bool, options: base.Options) -> NamesLayout {
+    let widths: Vec<u64> = [nice_width(n, utf8) for n in names]
+    let across = options.is_on(.ListRowsFirst)
+    let (longest, shortest): (u64, u64) = (2, columns)
+    for w in widths { longest = std.num.max(longest, w + 2); shortest = std.num.min(shortest, w + 2) }
+    let n = (columns + 2) / longest
+    if n == 0 {
+        let lines: u64 = 0
+        for s in names { lines += 1 + s.len() / std.num.max(columns, 1) }
+        return NamesLayout { widths, columns: [], across, lines }
+    }
+    let lines = (names.len() + n - 1) / n
+    if options.is_on(.ListPacked) && names.len() > 0 {
+        // Columns of their own widths, if that saves lines.
+        for fewer in 1..lines {
+            let most = if across { (names.len() + fewer - 1) / fewer } else { fewer }
+            if across && most > columns / std.num.max(shortest, 1) { continue }
+            if pack(widths, most, across, columns) is .Some(p) { return NamesLayout { widths, columns: p.clone(), across, lines: fewer } }
+        }
+    }
+    NamesLayout { widths, columns: Vec.filled(n, longest), across, lines }
+}
+
+/// The widths of the columns, if they fit: `size` columns filled line by line, or columns of `size` lines.
+priv fn pack(widths: [u64], size: u64, across: bool, columns: u64) -> Option<Vec<u64>> {
+    let packed: Vec<u64> = []
+    for i in 0..widths.len() {
+        let at = if across { i % size } else { i / size }
+        if at == packed.len() { packed.push(0) }
+        packed[at] = std.num.max(packed[at], widths[i] + 2)
+    }
+    let all: u64 = 0
+    for w in packed { all += w }
+    if all < columns { .Some(move packed) } else { .None }
+}
+
+/// Real bytes to print from the first column. The cursor ends up in the last of `lines` lines.
+pub fn NamesLayout.draw(l: NamesLayout, names: [Vec<u8>], utf8: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if l.columns.len() == 0 {
+        for i in 0..names.len() {
+            if i > 0 { out.push('\n') }
+            push_nice(mut out, names[i], utf8)
+        }
+        return out
+    }
+    for line in 0..l.lines {
+        if line > 0 { out.push('\n') }
+        for column in 0..l.columns.len() {
+            let i = if l.across { line * l.columns.len() + column } else { line + column * l.lines }
+            if i >= names.len() { break }
+            push_nice(mut out, names[i], utf8)
+            if column + 1 < l.columns.len() { for _ in l.widths[i]..l.columns[column] { out.push(' ') } }
+        }
+    }
+    out
+}
