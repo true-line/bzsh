@@ -503,6 +503,7 @@ priv fn run_unset(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<
             bad = true
             continue
         }
+        if var == b"argv" && !has_index { sh.args = []; continue }
         // Not worth loading a module for.
         if !has_index && sh.modules.has_stub('p', var) { sh.modules.drop_stub('p', var); continue }
         if sh.params.find(var) is .None { let _ = sh.load_param(var) }

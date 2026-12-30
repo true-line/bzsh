@@ -57,11 +57,13 @@ fn Shell.store(mut sh: Shell, target: [u8], move new: New, adds: bool) needs { b
     if name == b"dirstack" && sh.is_live(name) { if sh.params.get(name) is .Some(p) && p.data is .Array { items } { sh.dirs = items.clone() } }
     // What was found along the old path may not be what the new one has.
     if name == b"PATH" || name == b"path" { forget_commands(mut sh) }
-    if !sh.failed && !has_index { sh.check_scope(name, kind, is_new) }
-    if sh.options.is_on(.AllExport) && !sh.failed && sh.params.find(name) is .Some(p) && !p.attrs.exported && !(has_index && p.data is .Hash { .. }) {
-        let attrs = p.attrs
-        attrs.exported = true
-        sh.params.set_attrs(name, attrs)
+    if !sh.failed && (is_new || !has_index) { sh.check_scope(name, kind, is_new) }
+    if !sh.failed {
+        export_new(mut sh, name, has_index)
+        if sh.options.is_on(.Interactive) && sh.params.get(name) is .Some(p) && p.data is .Scalar { text } && !p.attrs.special {
+            let dir = text.clone()
+            sh.add_named_dir(name, dir, false)
+        }
     }
     if name == b"HISTSIZE" || name == b"SAVEHIST" { take_history_sizes(mut sh) }
     if names_locale(name) { sh.find_locale() }
