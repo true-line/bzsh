@@ -12,11 +12,11 @@ priv enum LiveKind { Int, Float, List, Hash }
 /// What a live parameter is, and whether a script may not change it.
 priv fn live_kind(name: [u8]) -> (LiveKind, bool) {
     match word_str(name) {
-        "EPOCHSECONDS" => (.Int, true),
+        "EPOCHSECONDS" | "ZCURSES_COLORS" | "ZCURSES_COLOR_PAIRS" => (.Int, true),
         "EPOCHREALTIME" => (.Float, true),
         "dirstack" => (.List, false),
         "epochtime" | "errnos" | "dis_patchars" | "dis_reswords" | "funcfiletrace" | "funcsourcetrace" | "funcstack" | "functrace"
-        | "historywords" | "keymaps" | "patchars" | "reswords" | "zsh_scheduled_events" => (.List, true),
+        | "historywords" | "keymaps" | "patchars" | "reswords" | "zcurses_attrs" | "zcurses_colors" | "zcurses_keycodes" | "zcurses_windows" | "zsh_scheduled_events" => (.List, true),
         "aliases" | "commands" | "dis_aliases" | "dis_functions" | "dis_galiases" | "dis_saliases" | "functions" | "galiases"
         | "langinfo" | "mapfile" | "nameddirs" | "options" | "saliases" => (.Hash, false),
         _ => (.Hash, true),
@@ -49,6 +49,7 @@ fn Shell.freshen(mut sh: Shell, name: [u8]) needs { bzsys.Posix, bzsys.Files, bz
 priv fn live_data(mut sh: Shell, name: [u8]) -> Data needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if special_value(sh, name) is .Some(d) { return d }
     if widget_data(mut sh, name) is .Some(d) { return d }
+    if curses_data(sh, name) is .Some(d) { return d }
     if is_terminal_table(name) { return terminal_table(sh, name == b"termcap") }
     let (seconds, nanos) = bzsys.time_now() catch { std.os.Errno { .. } => (0i64, 0i64) }
     match live_kind(name).0 {

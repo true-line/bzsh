@@ -3,12 +3,13 @@
 namespace shell
 
 /// The modules there are, with their features in zsh's order. `zsh/main` has none that can change.
-priv const MODULES: [(str, str); 33] = [
+priv const MODULES: [(str, str); 34] = [
     ("zsh/main", ""),
     ("zsh/attr", "b:zdelattr b:zgetattr b:zlistattr b:zsetattr"),
     // For a kind of capabilities that macOS never had. There zsh has them only in name, too.
     ("zsh/cap", "b:cap b:getcap b:setcap"),
     ("zsh/clone", "b:clone"),
+    ("zsh/curses", "b:zcurses p:ZCURSES_COLORS p:ZCURSES_COLOR_PAIRS p:zcurses_attrs p:zcurses_colors p:zcurses_keycodes p:zcurses_windows"),
     ("zsh/complete", "b:compadd b:compset c:after c:between c:prefix c:suffix"),
     ("zsh/complist", ""),
     ("zsh/computil", "b:comparguments b:compdescribe b:compfiles b:compgroups b:compquote b:comptags b:comptry b:compvalues"),
@@ -86,6 +87,7 @@ pub struct Modules {
     /// The sockets of `ztcp`, oldest first.
     priv sessions: Vec<Session>,
     priv ftp: Ftp,
+    priv curses: Curses,
     priv profile: Profile,
     /// When `periodic` ran and when mail was looked for, in seconds since 1970.
     last_periodic: i64 = 0,
@@ -94,7 +96,7 @@ pub struct Modules {
 }
 
 pub fn Modules.new() -> Modules {
-    let m = Modules { table: Map.new(), on: Map.new(), stubs: Map.new(), opt_at: 0, locks: [], hashed_path: [], seed: [], styles: Map.new(), events: [], tty_frozen: false, watching: Watching {}, ptys: [], sessions: [], ftp: Ftp {}, profile: Profile {} }
+    let m = Modules { table: Map.new(), on: Map.new(), stubs: Map.new(), opt_at: 0, locks: [], hashed_path: [], seed: [], styles: Map.new(), events: [], tty_frozen: false, watching: Watching {}, ptys: [], sessions: [], ftp: Ftp {}, curses: Curses {}, profile: Profile {} }
     m.table.insert(b"zsh/main".to_vec(), Module { loaded: true })
     for (name, features) in MODULES {
         let loads = false
@@ -236,7 +238,7 @@ priv fn load(mut sh: Shell, name: [u8], wishes: Option<Vec<Wish>>, silent: bool)
         sh.modules.change(real) { m => { m.busy = false } }
         if !ok { return 1 }
     }
-    if features_of(real) is .None || (real == b"zsh/pcre" && !bzsys.has_pcre()) {
+    if features_of(real) is .None || (real == b"zsh/pcre" && !bzsys.has_pcre()) || (real == b"zsh/curses" && !bzsys.has_curses()) {
         if !silent { sh.warn(joined("failed to load module: ", real)) }
         return 1
     }
@@ -342,7 +344,7 @@ priv fn unload(mut sh: Shell, cname: [u8], name: [u8], silent: bool) -> bool nee
     }
     let old = sh.modules.get(real)
     if old.loaded { clear_features(mut sh, real) }
-    if real == b"zsh/zpty" { sh.end_ptys() } else if real == b"zsh/zftp" { sh.end_ftp() } else if real == b"zsh/net/tcp" { sh.close_sessions() } else if real == b"zsh/param/private" { sh.names.has_private = false } else if real == b"zsh/zprof" { clear_profile(mut sh.modules.profile, false) }
+    if real == b"zsh/zpty" { sh.end_ptys() } else if real == b"zsh/zftp" { sh.end_ftp() } else if real == b"zsh/curses" { sh.end_curses() } else if real == b"zsh/net/tcp" { sh.close_sessions() } else if real == b"zsh/param/private" { sh.names.has_private = false } else if real == b"zsh/zprof" { clear_profile(mut sh.modules.profile, false) }
     sh.modules.change(real) { m => { m.loaded = false } }
     if old.autoloads.len() > 0 { let _ = autoload(mut sh, "zsh", .Some(real), old.autoloads, 0, Auto { ignore: true }) }
     else if old.deps.len() == 0 { let _ = sh.modules.table.remove(real) }
