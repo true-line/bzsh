@@ -3,5 +3,5 @@ Package {
     name: "compcheck"
     version: "0.1.0"
     entry: "compcheck.main"
-    deps: [Dep { name: "base" }, Dep { name: "text" }, Dep { name: "pattern" }, Dep { name: "complete" }]
+    deps: [Dep { name: "base" }, Dep { name: "syntax" }, Dep { name: "text" }, Dep { name: "pattern" }, Dep { name: "complete" }]
 }
