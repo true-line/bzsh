@@ -1,54 +1,25 @@
 // Ported from `bin_read` in zsh 5.9 `Src/builtin.c`. See LICENSE-zsh.
 namespace shell
 
-/// Where `read` gets its characters. The next command may read the same file, so nothing past the end
-/// of the line may be used up: a regular file is looked at ahead of time and `settle` then moves to
-/// the right place, and anything else is read one byte at a time.
-struct Source { fd: i32, utf8: bool, ahead: Vec<u8>, at: u64, held: u64, regular: bool }
-
-priv const AHEAD: u64 = 1024
-
-fn Source.new(fd: i32, utf8: bool) -> Source { Source { fd, utf8, ahead: [], at: 0, held: 0, regular: true } }
-
-/// The next byte, or `.None` at the end of the file.
-priv fn Source.byte(mut s: Source) -> Option<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    if s.at == s.held {
-        s.settle()
-        if s.ahead.len() == 0 { s.ahead = Vec.filled(if s.regular { AHEAD } else { 1 }, 0) }
-        if s.regular {
-            s.held = try { bzsys.look_ahead(s.fd, mut s.ahead)? } catch { std.os.Errno { .. } => { s.regular = false; 0 } }
-            if !s.regular { s.ahead = [0] }
-        }
-        if !s.regular { s.held = try { bzsys.read(s.fd, mut s.ahead)? } catch { std.os.Errno { .. } => 0 } }
-        if s.held == 0 { return .None }
-    }
-    s.at += 1
-    .Some(s.ahead[s.at - 1])
-}
-
-/// Leaves the file just behind the last byte used.
-fn Source.settle(mut s: Source) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    if s.regular && s.at > 0 { let _ = try { bzsys.skip(s.fd, s.at)?; true } catch { std.os.Errno { .. } => false } }
-    s.at = 0
-    s.held = 0
-}
-
-/// One character, as real bytes; none at the end of the file.
-fn Source.character(mut s: Source) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+/// One character from a descriptor, as real bytes; none at the end of the file. Nothing is read
+/// ahead, because the next command may read the same file.
+priv fn read_char(fd: i32, utf8: bool) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out: Vec<u8> = []
+    let one: Vec<u8> = [0]
     let want: u64 = 1
     while out.len() < want {
-        let .Some(c) = s.byte() else { break }
-        if out.len() == 0 && s.utf8 { want = if c < 0xc2 || c > 0xf4 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 } }
-        // The character was cut short, and this byte belongs to the next one.
-        if out.len() > 0 && c & 0xc0 != 0x80 { s.at -= 1; break }
+        let n: u64 = try { bzsys.read(fd, mut one)? } catch { std.os.Errno { .. } => 0 }
+        if n == 0 { break }
+        let c = one[0]
+        if out.len() == 0 && utf8 { want = if c < 0xc2 || c > 0xf4 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 } }
         out.push(c)
+        if out.len() > 1 && c & 0xc0 != 0x80 { break }
     }
     out
 }
 
 /// Words come off the input one after the other.
-priv struct Reader { from: Source, delim: Vec<u8>, raw: bool, done: bool, at_end: bool, escaped: bool, first: bool }
+priv struct Reader { fd: i32, utf8: bool, delim: Vec<u8>, raw: bool, done: bool, at_end: bool, escaped: bool, first: bool }
 
 /// Whether a separator is at the start of `c`, a character in real bytes.
 priv fn is_sep(c: [u8], space: bool, env: pattern.Env) -> bool { sep_len(base.tok.metafy(c), 0, env, space) > 0 }
@@ -58,8 +29,7 @@ priv fn Reader.word(mut r: Reader, last: bool, env: pattern.Env) -> Vec<u8> need
     let out: Vec<u8> = []
     r.escaped = false
     while !r.done {
-        r.plain_run(last, env, mut out)
-        let c = r.from.character()
+        let c = read_char(r.fd, r.utf8)
         if c.len() == 0 { r.done = true; r.at_end = true; break }
         let ends = c == r.delim
         if r.escaped && ends { r.escaped = false; continue }
@@ -82,23 +52,6 @@ priv fn Reader.word(mut r: Reader, last: bool, env: pattern.Env) -> Vec<u8> need
         out.push_bytes(c)
     }
     out
-}
-
-/// Takes the characters that are nothing special and have been looked at already.
-priv fn Reader.plain_run(mut r: Reader, last: bool, env: pattern.Env, mut out: Vec<u8>) {
-    if r.escaped { return }
-    let from = r.from.at
-    let to = from
-    while to < r.from.held {
-        let c = r.from.ahead[to]
-        if c >= 128 || c == r.delim[0] || (c == '\\' && !r.raw) { break }
-        if env.classes.is(c, .Sep) && (!last || (out.len() == 0 && to == from)) { break }
-        to += 1
-    }
-    if to == from { return }
-    out.push_bytes(r.from.ahead[from..to])
-    r.from.at = to
-    if !last { r.first = false }
 }
 
 priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
@@ -144,16 +97,12 @@ priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<
     if flags.has('k') {
         let got: Vec<u8> = []
         let ended = false
-        let from = Source.new(fd, utf8)
         while count > 0 && !ended {
-            let c = from.character()
+            let c = read_char(fd, utf8)
             if c.len() == 0 { ended = true }
             got.push_bytes(c)
             count -= 1
         }
-        // A pipe can't take back the byte that showed the last character was cut short.
-        if !from.regular && from.at < from.held { got.push(from.ahead[from.at]) }
-        from.settle()
         if keep { sh.assign(target, base.tok.metafy(got)) }
         if show { say(mut sh, name, 1, got) }
         sh.status = if ended || sh.failed { 1 } else { 0 }
@@ -163,7 +112,7 @@ priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<
     if flags.value('d') is .Some(v) {
         delim = if v.len() == 0 { [0u8] } else { base.tok.unmetafy(v[..char_len(v, 0, utf8)]) }
     }
-    let r = Reader { from: Source.new(fd, utf8), delim: move delim, raw: flags.has('r'), done: false, at_end: false, escaped: false, first: true }
+    let r = Reader { fd, utf8, delim: move delim, raw: flags.has('r'), done: false, at_end: false, escaped: false, first: true }
     if into_array {
         let items: Vec<Vec<u8>> = []
         while !r.done {
@@ -171,7 +120,6 @@ priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<
             if show { shown.push_bytes(w); shown.push('\n') }
             if w.len() > 0 || r.first || r.done { items.push(base.tok.metafy(w)) }
         }
-        r.from.settle()
         if keep { sh.store(target, .Items { items: move items }, false) }
     } else {
         for next in move args {
@@ -181,12 +129,17 @@ priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<
             target = move next
         }
         let w = r.word(true, sh.env)
-        r.from.settle()
         // White space at the end goes, and so does one other separator if it was the only one.
         let all = base.tok.metafy(w)
         let end = all.len()
-        while end > 0 && sh.env.classes.is(all[end - 1], .SepSpace) && !(end > 1 && all[end - 2] == base.tok.META) { end -= 1 }
-        all.truncate(end)
+        let from: u64 = 0
+        let last_kept: u64 = 0
+        while from < end {
+            let n = char_len(all, from, utf8)
+            if sep_len(all, from, sh.env, true) == 0 { last_kept = from + n }
+            from += n
+        }
+        all.truncate(last_kept)
         if show { shown.push_bytes(base.tok.unmetafy(all)); shown.push('\n') }
         if keep { sh.assign(target, move all) }
     }
