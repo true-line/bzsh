@@ -5,6 +5,7 @@ Package {
     name: "bzsys"
     src: "."
     caps: []
+    test_caps: [.Env, .Fs]
     deps: []
     ffi: Ffi {
         symbols: [
@@ -12,23 +13,20 @@ Package {
             "_exit",
             "access",
             "close",
-            "geteuid",
             "getpgrp",
             "getpid",
             "isatty",
             "kill",
-            "rename",
             "setpgid",
-            "symlink",
             "tcgetpgrp",
-            "unlink",
         ]
         macos: Link {
-            c_sources: ["bzsys.c", "files.c"]
+            c_sources: ["bzsys.c", "dirs.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["iconv"]
         }
         linux: Link {
-            c_sources: ["bzsys.c", "files.c"]
+            c_sources: ["bzsys.c", "dirs.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
         }
     }
