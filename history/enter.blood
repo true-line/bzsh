@@ -128,6 +128,11 @@ pub fn History.enter(mut h: History, move t: Typed, keep: Keep, spaced: bool, op
     result
 }
 
+/// Where the words of a whole command are, for `print -S`.
+pub fn command_words(text: [u8], opts: base.Options) -> Vec<Span> {
+    scan(text, Syntax { comments: true, rc_quotes: false, clobber: false, ..syntax_of(opts) }, .None).words.clone()
+}
+
 /// Drops the newest event of this shell if it was only kept briefly.
 priv fn drop_brief(mut l: List) {
     let i = l.newest

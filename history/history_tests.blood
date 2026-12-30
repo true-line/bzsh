@@ -175,6 +175,8 @@ test "words of a command" {
         let _ = say(mut h, c.0, o)
         assert words(h) == c.1
     }
+    // For `print -S`.
+    assert command_words(b"a b;c >d # e", o).len() == 6
 }
 
 test "what is remembered" {
