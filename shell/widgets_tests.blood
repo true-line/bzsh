@@ -32,3 +32,11 @@ test "readonly -p leaves out what a module made read-only" {
             "typeset -r foo=bar\ntypeset -A aliases\n=0"
     }
 }
+
+test "a script can't close or copy a descriptor of the shell's own" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        // The number of the closed one is where the shell then keeps its input for the braces.
+        assert output("exec {fd}</dev/null; { true <&$$fd } && print open; old=$$fd; exec {fd}<&-; { { true <&$$old; print $$?; exec {old}<&-; print $$? } 2>/dev/null } </dev/null")? ==
+            "open\n1\n1\n=0"
+    }
+}

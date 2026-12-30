@@ -209,6 +209,12 @@ int bzsys_dup_high(int fd) {
     return fcntl(fd, F_DUPFD_CLOEXEC, 10);
 }
 
+/* Whether a descriptor is one that the shell keeps for itself. Only those are closed on exec. */
+int bzsys_is_private(int fd) {
+    int flags = fd < 10 ? -1 : fcntl(fd, F_GETFD, 0);
+    return flags >= 0 && (flags & FD_CLOEXEC) != 0;
+}
+
 /* Moves a new descriptor out of the range scripts use. */
 static int lift(int fd) {
     if (fd < 0 || fd >= 10) return fd;
