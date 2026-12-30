@@ -40,6 +40,8 @@ pub extern service Posix {
     fn signo(tag: i32) -> i32 fails { std.os.Errno } = "bzsys_signo";
     fn signal(tag: i32, action: i32) -> i32 fails { std.os.Errno } = "bzsys_signal";
     fn signals_take() -> u32 = "bzsys_signals_take";
+    fn trap_signal(signo: i32, action: i32) -> i32 fails { std.os.Errno } = "bzsys_trap_signal";
+    fn traps_take() -> u64 = "bzsys_traps_take";
     fn signal_fd() -> i32 fails { std.os.Errno } = "bzsys_signal_fd";
 
     fn pipe(mut r: i32, mut w: i32) -> i32 fails { std.os.Errno } = "bzsys_pipe";
@@ -62,6 +64,7 @@ pub extern service Posix {
     fn time_text(seconds: i64, @ptr format: [u8], mut buf: [u8]) -> i64 = "bzsys_time_text";
     fn host_name(mut buf: [u8]) -> i64 = "bzsys_host_name";
     fn user_name(mut buf: [u8]) -> i64 = "bzsys_user_name";
+    fn user_home(@ptr name: [u8], mut buf: [u8]) -> i64 = "bzsys_user_home";
     fn tty_name(mut buf: [u8]) -> i64 = "bzsys_tty_name";
     fn tty_size(tty: i32, mut rows: i32, mut cols: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_size";
 }
@@ -329,6 +332,15 @@ pub fn SignalSet.has(set: SignalSet, s: Signal) -> bool {
 
 pub fn take_signals() -> SignalSet needs { Posix } { SignalSet { bits: Posix.signals_take() } }
 
+/// Sets what a signal with any number does, for `trap`. What a handler recorded that is taken away
+/// again happens after all. Nothing can be done about `KILL` and `STOP`.
+pub fn trap_signal(signo: i32, a: Action) needs { Posix } {
+    let _ = try { Posix.trap_signal(signo, std.arena.Ordinal.index(a).to_i32())? } catch { std.os.Errno { .. } => 0 }
+}
+
+/// The signals caught since the last call, as a bit for each number.
+pub fn take_traps() -> u64 needs { Posix } { Posix.traps_take() }
+
 /// A descriptor that turns readable when a caught signal arrives, for `poll`.
 pub fn signal_fd() -> i32 needs { Posix } fails { std.os.Errno } { Posix.signal_fd()? }
 
@@ -496,6 +508,18 @@ pub fn user_name() -> Vec<u8> needs { Posix } {
     let n = Posix.user_name(mut buf)
     buf.truncate(n.to_u64())
     buf
+}
+
+/// The home directory of the user `name`, if there is one.
+pub fn home_of_user(name: [u8]) -> Option<Vec<u8>> needs { Posix } {
+    if name.len() == 0 || std.bytes.find_byte(name, 0, name.len(), 0) < name.len() { return .None }
+    let z = name.to_vec()
+    z.push(0)
+    let buf: Vec<u8> = Vec.filled(1024, 0)
+    let n = Posix.user_home(z, mut buf)
+    if n <= 0 { return .None }
+    buf.truncate(n.to_u64())
+    .Some(buf)
 }
 
 /// The path of the terminal on standard input, output or error, or nothing.

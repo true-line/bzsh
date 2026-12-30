@@ -41,17 +41,6 @@ priv fn home_of(sh: Shell) -> Option<Vec<u8>> {
     match sh.params.get("HOME") { .Some(p) => .Some(p.text()), .None => .None }
 }
 
-/// A directory as `dirs` prints it, with `~` for home.
-priv fn short_dir(sh: Shell, d: [u8]) -> Vec<u8> {
-    if home_of(sh) is .Some(home) && home.len() > 1 && d.len() >= home.len() && d[..home.len()] == home
-        && (d.len() == home.len() || d[home.len()] == '/') {
-        let out = b"~".to_vec()
-        out.push_bytes(d[home.len()..])
-        return out
-    }
-    d.to_vec()
-}
-
 /// Removes `.`, `..` and repeated slashes. The second result asks for links to be followed after all,
 /// because a `..` comes after something that is no directory.
 priv fn fix_dir(sh: Shell, path: [u8]) -> (Vec<u8>, bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
@@ -264,7 +253,7 @@ priv fn run_cd(mut sh: Shell, b: Builtin, name: [u8], flags: format.Flags, args:
     sh.status = 0
     if b != .Cd && interactive { if !sh.options.is_on(.PushdSilent) && !flags.has('q') { say_dirs(mut sh, name, false) } }
     else if (interactive || sh.options.is_on(.PosixCd)) && !sh.options.is_on(.CdSilent) && tell > 0 {
-        let line = short_dir(sh, sh.pwd)
+        let line = sh.short_dir(sh.pwd.clone())
         line.push('\n')
         say(mut sh, name, 1, base.tok.unmetafy(line))
     }
@@ -285,20 +274,17 @@ fn Shell.call_hook(mut sh: Shell, name: str, args: Vec<Vec<u8>>) needs { bzsys.P
         for f in items { all.push(f.clone()) }
     }
     for f in all {
-        if sh.functions.index_of_slice_opt(f) is .Some(i) {
-            let body = sh.bodies[sh.functions.values_view()[i]].share()
-            call(mut sh, f, args.clone(), body)
-            body.release()
-        }
+        if sh.find_function(f) is .Some(i) { call_function(mut sh, i, f, args.clone()) }
     }
     sh.status = status
 }
 
 priv fn say_dirs(mut sh: Shell, name: [u8], long: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let out = if long { sh.pwd.clone() } else { short_dir(sh, sh.pwd) }
-    for d in sh.dirs {
+    let here = sh.pwd.clone()
+    let out = if long { move here } else { sh.short_dir(here) }
+    for d in sh.dirs.clone() {
         out.push(' ')
-        out.push_bytes(if long { d.clone() } else { short_dir(sh, d) })
+        out.push_bytes(if long { d.clone() } else { sh.short_dir(d) })
     }
     out.push('\n')
     say(mut sh, name, 1, base.tok.unmetafy(out))
@@ -313,7 +299,7 @@ priv fn run_dirs(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<
         all.append_move(sh.dirs.clone())
         for i in 0..all.len() {
             if flags.has('v') { out.push_bytes("$i\t") }
-            out.push_bytes(if long { all[i].clone() } else { short_dir(sh, all[i]) })
+            out.push_bytes(if long { all[i].clone() } else { sh.short_dir(all[i]) })
             out.push('\n')
         }
         say(mut sh, name, 1, base.tok.unmetafy(out))

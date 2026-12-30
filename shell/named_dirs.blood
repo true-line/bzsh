@@ -1,0 +1,97 @@
+// `~name` and what `dirs` abbreviates. Ported from zsh 5.9 `Src/utils.c` (`getnameddir`,
+// `finddir`, `subst_string_by_hook`) and `Src/subst.c` (`dstackent`). See LICENSE-zsh.
+namespace shell
+
+/// Remembers a directory for `~name`, or forgets it if `dir` isn't a full path. Scripts only
+/// remember the ones they ask for. (C: `adduserdir`)
+fn Shell.add_named_dir(mut sh: Shell, name: [u8], dir: [u8], always: bool) {
+    if !sh.options.is_on(.Interactive) { return }
+    if !always && !sh.options.is_on(.AutoNameDirs) && sh.named_dirs.index_of_slice_opt(name) is .None { return }
+    if at_or_0(dir, 0) != '/' { let _ = sh.named_dirs.remove(name.to_vec()); return }
+    let end = dir.len()
+    while end > 1 && dir[end - 1] == '/' { end -= 1 }
+    sh.named_dirs.insert(name.to_vec(), dir[..end].to_vec())
+}
+
+/// What `~name` stands for. (C: `getnameddir`)
+fn Shell.named_dir(mut sh: Shell, name: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.named_dirs.get_cloned(name.to_vec()) is .Some(d) { return .Some(d) }
+    let value: Vec<u8> = if sh.params.get(name) is .Some(p) && p.data is .Scalar { .. } { p.text() } else { Vec.new<u8>() }
+    if at_or_0(value, 0) == '/' {
+        sh.add_named_dir(name, value, true)
+        return .Some(value)
+    }
+    let .Some(home) = bzsys.home_of_user(base.tok.unmetafy(name)) else { return .None }
+    let dir = base.tok.metafy(home)
+    if sh.options.is_on(.ChaseLinks) { dir = tidy(dir) }
+    sh.add_named_dir(name, dir, true)
+    .Some(dir)
+}
+
+/// Asks the function `name` and those in the array `name_functions` about `text`, until one leaves
+/// an answer in `$reply`. (C: `subst_string_by_hook`)
+fn Shell.ask_hook(mut sh: Shell, name: str, what: [u8], text: [u8]) -> Option<Vec<Vec<u8>>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let status = sh.status
+    let all: Vec<Vec<u8>> = [std.bytes.of_str(name)]
+    if sh.params.get(joined(std.bytes.of_str(name), "_functions")) is .Some(p) && p.data is .Array { items } {
+        for f in items { all.push(f.clone()) }
+    }
+    for f in all {
+        let .Some(i) = sh.find_function(f) else { continue }
+        call_function(mut sh, i, f, [what.to_vec(), text.to_vec()])
+        let good = sh.status == 0
+        sh.status = status
+        if good && sh.params.get("reply") is .Some(p) && p.data is .Array { items } { return .Some(items.clone()) }
+    }
+    .None
+}
+
+/// `~3`, `~+3` and `~-3`: an entry of the directory stack. `.None` after an error message, or
+/// without one if `nomatch` is off. (C: `dstackent`)
+fn Shell.stack_entry(mut sh: Shell, sign: u8, n: u64) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let backwards = sign == (if sh.options.is_on(.PushdMinus) { '+' } else { '-' })
+    let count = sh.dirs.len()
+    if n <= count {
+        let at = if backwards { count - n } else { n }
+        return .Some(if at == 0 { sh.pwd.clone() } else { sh.dirs[at - 1].clone() })
+    }
+    if sh.options.is_on(.Nomatch) { sh.fail_with("not enough directory stack entries.") }
+    .None
+}
+
+/// The `~name` that saves the most of a directory, empty for home, and how much of the directory it
+/// stands for. (C: `finddir`)
+fn Shell.best_name(mut sh: Shell, d: [u8]) -> Option<(Vec<u8>, u64)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let best: i64 = 0
+    let used: u64 = 0
+    let name: Vec<u8> = []
+    if home_of(sh) is .Some(home) && home.len() > 1 && under(d, home) { best = home.len().to_i64(); used = home.len() }
+    for k in sorted_names(sh.named_dirs) {
+        if k == b"PWD" || k == b"OLDPWD" { continue }
+        let .Some(dir) = sh.named_dirs.get_cloned(k) else { continue }
+        let saves = dir.len().to_i64() - k.len().to_i64()
+        if saves > best && under(d, dir) { best = saves; used = dir.len(); name = k.clone() }
+    }
+    if sh.ask_hook("zsh_directory_name", b"d", d) is .Some(answer) && answer.len() >= 2 {
+        let n = plain_int(answer[1]) ?? 0
+        if n > best && n.to_u64() <= d.len() {
+            used = n.to_u64()
+            name = joined("[", answer[0])
+            name.push(']')
+        }
+    }
+    if used == 0 { .None } else { .Some((move name, used)) }
+}
+
+/// A directory as `dirs` prints it. (C: `fprintdir`)
+fn Shell.short_dir(mut sh: Shell, d: [u8]) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some((name, used)) = sh.best_name(d) else { return d.to_vec() }
+    let out = b"~".to_vec()
+    out.push_bytes(name)
+    out.push_bytes(d[used..])
+    out
+}
+
+priv fn under(d: [u8], dir: [u8]) -> bool {
+    d.len() >= dir.len() && d[..dir.len()] == dir && (d.len() == dir.len() || d[dir.len()] == '/')
+}

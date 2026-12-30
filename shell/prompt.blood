@@ -58,9 +58,7 @@ priv fn answer_prompt(mut sh: Shell, ask: prompt.Ask) -> prompt.Answer needs { b
     match ask {
         .Dir => .Text(sh.pwd.clone()),
         .NamedDir => {
-            // Only home so far; named directories come with `hash -d`.
-            if short_dir(sh, sh.pwd) == sh.pwd { return .None }
-            .Named { name: [], covers: (home_of(sh) ?? []).len() }
+            match sh.best_name(sh.pwd.clone()) { .Some((name, covers)) => .Named { name, covers }, .None => .None }
         },
         .Host => param_text(sh, "HOST"),
         .User => param_text(sh, "USERNAME"),

@@ -47,6 +47,9 @@ static _Atomic uint32_t pending;
 static int wake_fds[2] = {-1, -1};
 /* Bit per tag: ignored when the process started, so children must keep ignoring it (POSIX 2.11). */
 static uint32_t ignored_on_entry;
+/* What `trap` asked for. Bit per signal number, not per tag. */
+static _Atomic uint64_t trap_pending;
+static uint64_t trap_caught, trap_ignored;
 
 /* Runs before the Blood runtime touches any disposition. */
 __attribute__((constructor)) static void record_entry_signals(void) {
@@ -60,6 +63,7 @@ __attribute__((constructor)) static void record_entry_signals(void) {
 
 static void on_signal(int signo) {
     int saved = errno;
+    atomic_fetch_or(&trap_pending, UINT64_C(1) << signo);
     for (int i = 0; i < NSIGNALS; ++i) {
         if (SIGNALS[i] == signo) atomic_fetch_or(&pending, 1u << i);
     }
@@ -97,6 +101,30 @@ uint32_t bzsys_signals_take(void) {
     }
     return atomic_exchange(&pending, 0);
 }
+
+/* Any signal by number, for `trap`; the actions are those of bzsys_signal. A signal that came and
+ * whose handler goes away again gets its default action after all. */
+int bzsys_trap_signal(int signo, int action) {
+    if (signo <= 0 || signo > 63) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint64_t bit = UINT64_C(1) << signo;
+    for (int i = 0; i < NSIGNALS; ++i) {
+        if (SIGNALS[i] == signo) ignored_on_entry &= ~(1u << i);
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = action == 0 ? SIG_DFL : action == 1 ? SIG_IGN : on_signal;
+    if (sigaction(signo, &sa, NULL) != 0) return -1;
+    trap_caught = action == 2 ? trap_caught | bit : trap_caught & ~bit;
+    trap_ignored = action == 1 ? trap_ignored | bit : trap_ignored & ~bit;
+    if (action == 0 && (atomic_fetch_and(&trap_pending, ~bit) & bit)) kill(getpid(), signo);
+    return 0;
+}
+
+uint64_t bzsys_traps_take(void) { return atomic_exchange(&trap_pending, 0); }
 
 /* ---- descriptors ---- */
 
@@ -254,13 +282,20 @@ static char **split_nul(const uint8_t *buf, size_t len) {
     return vec;
 }
 
-static void reset_child_signals(void) {
+static void reset_child_signals(int keep_traps) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sigemptyset(&sa.sa_mask);
     for (int i = 0; i < NSIGNALS; ++i) {
         sa.sa_handler = (ignored_on_entry >> i) & 1u ? SIG_IGN : SIG_DFL;
+        uint64_t bit = UINT64_C(1) << SIGNALS[i];
+        if ((trap_ignored & bit) || (keep_traps && (trap_caught & bit))) continue;
         sigaction(SIGNALS[i], &sa, NULL); /* fails for KILL and STOP, which is fine */
+    }
+    if (keep_traps) return;
+    sa.sa_handler = SIG_DFL;
+    for (int signo = 1; signo < 64; ++signo) {
+        if ((trap_caught >> signo) & 1) sigaction(signo, &sa, NULL);
     }
 }
 
@@ -281,7 +316,8 @@ int bzsys_fork(int pgid, int tty) {
     int pid = fork();
     int saved = errno;
     if (pid == 0) {
-        reset_child_signals();
+        reset_child_signals(1);
+        atomic_store(&trap_pending, 0);
         atomic_store(&pending, 0);
         if (wake_fds[0] >= 0) {
             /* Shared with the parent: draining it here would steal the parent's wakeups. */
@@ -344,7 +380,7 @@ int bzsys_spawn(const char *path, const uint8_t *argv, size_t argv_len, const ui
         /* Lift everything above the targets first, so no dup2 clobbers a later source. */
         int ew2 = fcntl(ew, F_DUPFD_CLOEXEC, floor);
         if (ew2 < 0) _exit(126);
-        reset_child_signals();
+        reset_child_signals(0);
         if (enter_job(pgid, tty) != 0) err = errno;
         for (size_t i = 0; err == 0 && i < pairs; ++i) {
             high[i] = fcntl(fds[2 * i], F_DUPFD_CLOEXEC, floor);
@@ -599,6 +635,11 @@ int64_t bzsys_host_name(char *buf, size_t len) {
 int64_t bzsys_user_name(char *buf, size_t len) {
     struct passwd *p = getpwuid(getuid());
     return bz_copy(buf, len, p ? p->pw_name : NULL);
+}
+
+int64_t bzsys_user_home(const char *name, char *buf, size_t len) {
+    struct passwd *p = getpwnam(name);
+    return bz_copy(buf, len, p ? p->pw_dir : NULL);
 }
 
 int64_t bzsys_tty_name(char *buf, size_t len) {

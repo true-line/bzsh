@@ -1,0 +1,418 @@
+// Aliases, `whence` and the tables of names. Ported from zsh 5.9 `Src/builtin.c` and
+// `Src/hashtable.c`. See LICENSE-zsh.
+namespace shell
+
+pub struct AliasEntry {
+    pub text: Vec<u8>,
+    /// `alias -g`
+    pub global: bool,
+    /// Turned off with `disable -a` or `disable -s`.
+    pub off: bool = false,
+}
+
+/// What the parser asks about words.
+pub struct NameTable {
+    pub aliases: Map<Vec<u8>, AliasEntry>,
+    /// `alias -s`
+    pub suffixes: Map<Vec<u8>, AliasEntry>,
+    /// Reserved words turned off with `disable -r`.
+    pub off_words: Vec<Vec<u8>>,
+    pub off_builtins: Vec<Vec<u8>>,
+    /// A function file is read that was marked with `autoload -U`.
+    pub no_aliases: bool = false,
+}
+
+fn NameTable.new() -> NameTable {
+    let run_help = AliasEntry { text: b"man".to_vec(), global: false }
+    let which_command = AliasEntry { text: b"whence".to_vec(), global: false }
+    let t = NameTable { aliases: Map.new(), suffixes: Map.new(), off_words: [], off_builtins: [] }
+    t.aliases.insert(b"run-help".to_vec(), move run_help)
+    t.aliases.insert(b"which-command".to_vec(), move which_command)
+    t
+}
+
+impl syntax.Names for NameTable {
+    fn alias(n: NameTable, name: [u8]) -> Option<syntax.Alias> {
+        if n.no_aliases { return .None }
+        let .Some(i) = n.aliases.index_of_slice_opt(name) else { return .None }
+        let all: [AliasEntry] = n.aliases.values_view()
+        if all[i].off { return .None }
+        .Some(syntax.Alias { text: all[i].text.clone(), global: all[i].global })
+    }
+    fn suffix_alias(n: NameTable, suffix: [u8]) -> Option<Vec<u8>> {
+        if n.no_aliases { return .None }
+        let .Some(i) = n.suffixes.index_of_slice_opt(suffix) else { return .None }
+        let all: [AliasEntry] = n.suffixes.values_view()
+        if all[i].off { .None } else { .Some(all[i].text.clone()) }
+    }
+    fn is_disabled(n: NameTable, word: [u8]) -> bool {
+        for w in n.off_words { if w == word { return true } }
+        false
+    }
+}
+
+priv fn sorted_names<T>(m: Map<Vec<u8>, T>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [k.clone() for k in m.keys_view()]
+    out.sort_by { a, b => std.bytes.cmp(a, b) }
+    out
+}
+
+/// A name as `whence -v` shows it, with control characters visible. The result is real text.
+fn Shell.shown(sh: Shell, s: [u8]) -> Vec<u8> {
+    base.tok.unmetafy(text.visible(s, sh.text_env(), sh.options))
+}
+
+/// Compiles an argument of a builtin's `-m`. A bad one has its message out.
+fn Shell.name_pattern(mut sh: Shell, command: [u8], arg: [u8]) -> Option<pattern.Prog> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let text = arg.to_vec()
+    sh.make_pattern(mut text)
+    let prog = quiet_compile(mut sh, text)
+    if prog is .None { sh.warn_from(command, joined("bad pattern : ", arg)) }
+    prog
+}
+
+/// How a name's meaning is printed. (C: the `PRINT_` flags)
+@derive(Copy, Eq)
+priv enum Look {
+    /// As `alias`, `functions` and so on list it.
+    Usual,
+    NameOnly,
+    /// `alias -L`
+    Command,
+    /// `whence`
+    Simple,
+    /// `whence -w`
+    Word,
+    /// `whence -c`
+    Csh,
+    /// `whence -v`
+    Verbose,
+}
+
+// ---- aliases ----
+
+priv fn alias_line(mut sh: Shell, name: [u8], a: AliasEntry, suffix: bool, look: Look) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<u8> = []
+    let kind = if suffix { "suffix " } else if a.global { "global " } else { "" }
+    match look {
+        .NameOnly => { out.push_bytes(base.tok.unmetafy(name)) },
+        .Word => { out.push_bytes(base.tok.unmetafy(name)); out.push_bytes(": "); out.push_bytes(kind); out.push_bytes("alias") },
+        .Simple => { out.push_bytes(base.tok.unmetafy(a.text)) },
+        .Csh => {
+            out.push_bytes(sh.shown(name))
+            out.push_bytes(": ")
+            out.push_bytes(if suffix { "suffix " } else if a.global { "globally " } else { "" })
+            out.push_bytes("aliased to ")
+            out.push_bytes(sh.shown(a.text))
+        },
+        .Verbose => {
+            out.push_bytes(sh.shown(name))
+            out.push_bytes(if suffix { " is a suffix" } else if a.global { " is a global" } else { " is an" })
+            out.push_bytes(" alias for ")
+            out.push_bytes(sh.shown(a.text))
+        },
+        .Usual | .Command => {
+            if look == .Command {
+                if std.bytes.find_byte(name, 0, name.len(), '=') < name.len() {
+                    let m = joined("invalid alias '", name)
+                    m.push_bytes("' encountered while printing aliases")
+                    sh.warn(m)
+                    return []
+                }
+                out.push_bytes("alias ")
+                out.push_bytes(if suffix { "-s " } else if a.global { "-g " } else { "" })
+                if at_or_0(name, 0) == '-' || at_or_0(name, 0) == '+' { out.push_bytes("-- ") }
+            }
+            out.push_bytes(sh.quoted(name))
+            out.push('=')
+            out.push_bytes(sh.quoted(a.text))
+        },
+    }
+    out.push('\n')
+    out
+}
+
+priv fn run_alias(mut sh: Shell, name: [u8], given: Given, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let regular = given.minus.has('r') || given.plus.has('r')
+    let global = given.minus.has('g') || given.plus.has('g')
+    let suffix = given.minus.has('s') || given.plus.has('s')
+    if (regular && global) || (regular && suffix) || (global && suffix) {
+        sh.warn_from(name, "illegal combination of options")
+        sh.status = 1
+        return
+    }
+    let list = given.minus.has('L') || given.plus.has('L')
+    let look: Look = if list { .Command }
+        else if given.plus.has('g') || given.plus.has('r') || given.plus.has('s') || given.plus.has('m') || given.plus.has('+') { .NameOnly }
+        else { .Usual }
+    let bad = false
+    let out: Vec<u8> = []
+    let table = if suffix { sh.names.suffixes.clone() } else { sh.names.aliases.clone() }
+    let matching = given.minus.has('m') || given.plus.has('m')
+    if args.len() == 0 || matching {
+        let progs: Vec<Option<pattern.Prog>> = if args.len() == 0 { [.None] } else { [sh.name_pattern(name, a) for a in args] }
+        for p in progs {
+            if p is .None && args.len() > 0 { bad = true; continue }
+            for k in sorted_names(table) {
+                let .Some(a) = table.get_cloned(k) else { continue }
+                if a.off || (global && !a.global) || (regular && a.global) { continue }
+                if p is .Some(prog) && !prog.matches(k, sh.env) { continue }
+                out.push_bytes(alias_line(mut sh, k, a, suffix, look))
+            }
+        }
+        say(mut sh, name, 1, out)
+        if bad { sh.status = 1 }
+        return
+    }
+    for a in args {
+        let eq = std.bytes.find_byte(a, 0, a.len(), '=')
+        if eq == 0 { sh.fail_with("bad assignment"); sh.status = 1; return }
+        let key = a[..eq].to_vec()
+        if eq < a.len() && !list {
+            let entry = AliasEntry { text: a[eq + 1..].to_vec(), global }
+            if suffix { sh.names.suffixes.insert(move key, move entry) } else { sh.names.aliases.insert(move key, move entry) }
+            continue
+        }
+        let found = if suffix { sh.names.suffixes.get_cloned(key) } else { sh.names.aliases.get_cloned(key) }
+        if found is .Some(entry) && !entry.off {
+            if (!regular && !global && !suffix) || suffix || (regular && !entry.global) || (global && entry.global) {
+                let line = alias_line(mut sh, key, entry, suffix, look)
+                out.push_bytes(line)
+            }
+        } else { bad = true }
+    }
+    say(mut sh, name, 1, out)
+    if bad { sh.status = 1 }
+}
+
+/// `unalias`, and `unfunction` with `is_function`.
+priv fn run_remove(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>, is_function: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let suffix = flags.has('s')
+    if !is_function {
+        if flags.has('a') {
+            if args.len() > 0 { sh.warn_from(name, "-a: too many arguments"); sh.status = 1; return }
+            if suffix { sh.names.suffixes.clear() } else { sh.names.aliases.clear() }
+            sh.status = 0
+            return
+        }
+        if args.len() == 0 { sh.warn_from(name, "not enough arguments"); sh.status = 1; return }
+    }
+    let bad = false
+    let any = false
+    for a in args {
+        let doomed: Vec<Vec<u8>> = [a.clone()]
+        if flags.has('m') {
+            let .Some(prog) = sh.name_pattern(name, a) else { bad = true; continue }
+            let all = if is_function { sorted_names(sh.functions) } else if suffix { sorted_names(sh.names.suffixes) } else { sorted_names(sh.names.aliases) }
+            doomed = [k.clone() for k in all if prog.matches(k, sh.env)]
+        }
+        for k in doomed {
+            let gone = if is_function { drop_function(mut sh, k) }
+                else if suffix { sh.names.suffixes.remove(k.clone()) is .Some(_) }
+                else { sh.names.aliases.remove(k.clone()) is .Some(_) }
+            if gone { any = true } else { sh.warn_from(name, joined("no such hash table element: ", k)); bad = true }
+        }
+    }
+    sh.status = if bad || (flags.has('m') && !any) { 1 } else { 0 }
+}
+
+// ---- whence ----
+
+/// Something of the kind `kind`, such as a reserved word.
+priv fn plain_line(mut out: Vec<u8>, name: [u8], look: Look, word: str, csh: str, verbose: str) {
+    out.push_bytes(base.tok.unmetafy(name))
+    out.push_bytes(match look { .Word => word, .Csh => csh, .Verbose => verbose, _ => "" })
+    out.push('\n')
+}
+
+priv fn reserved_line(mut out: Vec<u8>, name: [u8], look: Look) {
+    plain_line(mut out, name, look, ": reserved", ": shell reserved word", " is a reserved word")
+}
+
+priv fn builtin_line(mut out: Vec<u8>, name: [u8], look: Look) {
+    plain_line(mut out, name, look, ": builtin", ": shell built-in command", " is a shell builtin")
+}
+
+/// `path` as the meaning of the command `name`.
+priv fn file_line(mut sh: Shell, mut out: Vec<u8>, name: [u8], path: [u8], look: Look, flags: format.Flags) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if look == .Word {
+        out.push_bytes(base.tok.unmetafy(name))
+        out.push_bytes(": command\n")
+        return
+    }
+    if look == .Verbose {
+        out.push_bytes(base.tok.unmetafy(name))
+        out.push_bytes(" is ")
+        out.push_bytes(sh.quoted(path))
+    } else { out.push_bytes(base.tok.unmetafy(path)) }
+    if (flags.has('s') || flags.has('S')) && at_or_0(path, 0) == '/' {
+        let real = try { bzsys.real_path(base.tok.unmetafy(path))? } catch { std.os.Errno { .. } => base.tok.unmetafy(path) }
+        if real != base.tok.unmetafy(path) { out.push_bytes(" -> "); out.push_bytes(real) }
+    }
+    out.push('\n')
+}
+
+/// A file that can be run.
+priv fn is_command(path: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let raw = base.tok.unmetafy(path)
+    raw.push(0)
+    let .Some(s) = stat(path) else { return false }
+    s.mode & KIND == 0x8000 && bzsys.may_access(raw, 1)
+}
+
+/// The names of all commands in `$path`.
+priv fn commands_in_path(sh: Shell) -> Vec<(Vec<u8>, Vec<u8>)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let found: Map<Vec<u8>, Vec<u8>> = Map.new()
+    let buf: Vec<u8> = Vec.filled(32768, 0)
+    for place in candidates(sh, b"", false) {
+        let dir = base.tok.unmetafy(place)
+        if dir.len() == 0 { continue }
+        dir.push(0)
+        let _ = try {
+            let d = bzsys.Dir.open(bzsys.At.here(), dir)?
+            defer d.close()
+            while true {
+                let used = d.read(mut buf)?
+                if used == 0 { break }
+                let entries = bzsys.Entries.new()
+                while entries.next(buf, used) is .Some(e) {
+                    let name = base.tok.metafy(buf[e.from..e.to])
+                    if found.index_of_opt(name) is .Some(_) { continue }
+                    let path = joined(place, name)
+                    if is_command(path) { found.insert(move name, move path) }
+                }
+            }
+            true
+        } catch { std.os.Errno { .. } => false }
+    }
+    [(k.clone(), found.get_cloned(k) ?? []) for k in sorted_names(found)]
+}
+
+/// `whence` and its relatives. With `as_command` this is `command -v` or `-V`.
+priv fn run_whence(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<Vec<u8>>, as_command: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let look: Look = if as_command { if flags.has('V') { .Verbose } else { .Simple } }
+        else if flags.has('w') { .Word } else if flags.has('c') { .Csh } else if flags.has('v') { .Verbose } else { .Simple }
+    let alias_look: Look = if as_command && look == .Simple { .Command } else { look }
+    let all = flags.has('a')
+    let expand: i64 = 0
+    if flags.has('x') && !as_command {
+        let .Some(n) = tab_width(mut sh, name, flags) else { return }
+        expand = n
+    }
+    let out: Vec<u8> = []
+    let informed = false
+    let bad = false
+    let only_path = flags.has('p')
+    if flags.has('m') {
+        let found: Vec<Vec<u8>> = []
+        let files = commands_in_path(sh)
+        for a in args {
+            let .Some(prog) = sh.name_pattern(name, a) else { bad = true; continue }
+            if !only_path {
+                for k in sorted_names(sh.names.aliases) {
+                    if !prog.matches(k, sh.env) { continue }
+                    let .Some(e) = sh.names.aliases.get_cloned(k) else { continue }
+                    if !e.off { out.push_bytes(alias_line(mut sh, k, e, false, look)); informed = true }
+                }
+                let words: Vec<Vec<u8>> = [std.bytes.of_str(w.0) for w in syntax.RESERVED]
+                words.sort_by { x, y => std.bytes.cmp(x, y) }
+                for w in words {
+                    if prog.matches(w, sh.env) && !syntax.Names.is_disabled(sh.names, w) { reserved_line(mut out, w, look); informed = true }
+                }
+                for k in sorted_names(sh.functions) {
+                    if !prog.matches(k, sh.env) || sh.find_function(k) is .None { continue }
+                    out.push_bytes(function_text(sh, k, look, flags.has('f'), expand))
+                    informed = true
+                }
+                let builtins: Vec<Vec<u8>> = [std.bytes.of_str(b.0) for b in TABLE]
+                builtins.sort_by { x, y => std.bytes.cmp(x, y) }
+                for b in builtins {
+                    if prog.matches(b, sh.env) && sh.find_builtin(b) is .Some(_) { builtin_line(mut out, b, look); informed = true }
+                }
+            }
+            for (k, path) in files {
+                if !prog.matches(k, sh.env) { continue }
+                informed = true
+                if all { found.push(k.clone()) } else { file_line(mut sh, mut out, k, path, look, flags) }
+            }
+        }
+        if !all {
+            say(mut sh, name, 1, out)
+            if bad || !informed { sh.status = 1 }
+            return
+        }
+        args = move found
+        only_path = true
+    }
+    for a in args {
+        if !only_path {
+            if sh.names.aliases.get_cloned(a) is .Some(e) && !e.off {
+                out.push_bytes(alias_line(mut sh, a, e, false, alias_look))
+                informed = true
+                if !all { continue }
+            }
+            let dot = a.len()
+            while dot > 0 && a[dot - 1] != '.' { dot -= 1 }
+            if dot > 1 && dot < a.len() && sh.names.suffixes.get_cloned(a[dot..].to_vec()) is .Some(e) && !e.off {
+                out.push_bytes(alias_line(mut sh, a[dot..], e, true, look))
+                informed = true
+                if !all { continue }
+            }
+            if syntax.reserved(a) is .Some(_) && !syntax.Names.is_disabled(sh.names, a) {
+                reserved_line(mut out, a, look)
+                informed = true
+                if !all { continue }
+            }
+            if sh.find_function(a) is .Some(_) {
+                out.push_bytes(function_text(sh, a, look, flags.has('f'), expand))
+                informed = true
+                if !all { continue }
+            }
+            if sh.find_builtin(a) is .Some(_) {
+                builtin_line(mut out, a, look)
+                informed = true
+                if !all { continue }
+            }
+            if sh.commands.get_cloned(a) is .Some(path) {
+                match look {
+                    .Word => { plain_line(mut out, a, look, ": hashed", "", "") },
+                    .Verbose => { out.push_bytes(sh.shown(a)); out.push_bytes(" is hashed to "); out.push_bytes(sh.shown(path)); out.push('\n') },
+                    _ => { out.push_bytes(base.tok.unmetafy(path)); out.push('\n') },
+                }
+                informed = true
+                if !all { continue }
+            }
+        }
+        let missing = true
+        if all && at_or_0(a, 0) != '/' {
+            for path in candidates(sh, a, false) {
+                if is_command(path) { file_line(mut sh, mut out, a, path, look, flags); informed = true }
+            }
+            missing = !informed
+        } else if as_command && only_path && sh.find_builtin(a) is .Some(_) {
+            builtin_line(mut out, a, look)
+            missing = false
+            informed = true
+        } else {
+            for path in candidates(sh, a, as_command && only_path) {
+                if missing && is_command(path) { file_line(mut sh, mut out, a, path, look, flags); missing = false; informed = true }
+            }
+        }
+        if missing {
+            bad = true
+            if look != .Simple { plain_line(mut out, a, look, ": none", " not found", " not found") }
+        }
+    }
+    say(mut sh, name, 1, out)
+    if bad || !informed { sh.status = 1 }
+}
+
+/// The argument of `-x`: spaces for one level of indentation, less than 0 for none. `.None` after a mistake.
+priv fn tab_width(mut sh: Shell, name: [u8], flags: format.Flags) -> Option<i64> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(text) = flags.value('x') else { return .Some(0) }
+    for c in text {
+        if !is_digit(c) { sh.warn_from(name, "number expected after -x"); sh.status = 1; return .None }
+    }
+    let n = plain_int(text) ?? 0
+    .Some(if n == 0 { -1 } else { n })
+}
