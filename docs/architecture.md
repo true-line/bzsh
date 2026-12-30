@@ -13,10 +13,11 @@ at a time, and zsh's own test suite decides when a subsystem is done.
 | `pattern` | `pattern.c` | `base` |
 | `math` | `math.c` | `base` |
 | `syntax` | `lex.c`, `parse.c`, `input.c`, and `text.c` to print a tree again | `base` |
+| `prompt` | `prompt.c`, `wcwidth9.h`, `ztrftime` from `utils.c` | `base` |
 | `shell` | parameters, expansion, globbing, execution, builtins, jobs | all of the above |
 | `zle` | the line editor and completion | `shell` |
 
-`pattern`, `math` and `syntax` never touch the OS or each other, so they can be ported at the same
+`pattern`, `math`, `syntax` and `prompt` never touch the OS or each other, so they can be ported at the same
 time and tested without a shell.
 
 ## Shared rules
