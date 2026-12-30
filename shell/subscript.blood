@@ -175,7 +175,7 @@ priv fn is_array(sh: Shell, v: Lookup) -> bool {
 /// Works out the subscript whose `[` is at `at`, and moves past it. False after an error.
 priv fn get_index(mut sh: Shell, s: [u8], mut at: u64, mut v: Lookup, quoted: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let inside = s[at + 1..]
-    let .Some(sub) = syntax.subscript(inside, quoted, ']', syntax.NoNames {}, sh.options) else {
+    let .Some(sub) = syntax.subscript(inside, quoted, ']', sh.names, sh.options) else {
         sh.fail_with("invalid subscript")
         return false
     }
@@ -402,7 +402,7 @@ priv fn get_arg(mut sh: Shell, w: [u8], mut pos: u64, mut v: Lookup, second: boo
     if !sh.options.is_on(.Exec) { return Arg { at: 0, inverse } }
     if hash && (as_pattern || !reverse) { drop_nulls(mut part) }
     if special {
-        part = syntax.mark_quoted(part, syntax.NoNames {}, sh.options, sh.line.to_u64()) catch {
+        part = syntax.mark_quoted(part, sh.names, sh.options, sh.line.to_u64()) catch {
             syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return Arg { at: 0, inverse } },
         }
         let .Some(done) = sh.expand_single(part) else { return Arg { at: 0, inverse } }

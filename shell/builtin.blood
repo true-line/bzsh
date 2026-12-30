@@ -5,7 +5,7 @@ namespace shell
 priv enum Builtin {
     True, False, Echo, Print, Pushln, Printf, Exit, Return, Break, Continue, Exec, Eval, Dot, Let, Test,
     Set, Shift, Typeset, Setopt, Unsetopt, Emulate, Unset, Cd, Pushd, Popd, Dirs, Pwd, Read, Umask,
-    Fc, Again,
+    Fc, Again, Alias, Unalias, Unfunction, Functions, Whence,
 }
 
 /// How a builtin takes its options.
@@ -29,7 +29,7 @@ priv struct Style {
     most: u64 = 1000000000,
 }
 
-priv const TABLE: [(str, Builtin, Style); 44] = [
+priv const TABLE: [(str, Builtin, Style); 53] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -74,9 +74,18 @@ priv const TABLE: [(str, Builtin, Style); 44] = [
     ("history", .Fc, Style { letters: "adDEfiLmnpPrt:", always: "l" }),
     ("r", .Again, Style { letters: "IlLnr" }),
     ("logout", .Exit, Style { most: 1 }),
+    ("alias", .Alias, Style { letters: "Lgmrs", plus: true }),
+    ("unalias", .Unalias, Style { letters: "ams" }),
+    ("functions", .Functions, Style { letters: "ckmMstTuUWx:z", plus: true }),
+    ("autoload", .Functions, Style { letters: "dkmrRtTUwWXz", plus: true, always: "u" }),
+    ("unfunction", .Unfunction, Style { letters: "m", least: 1 }),
+    ("whence", .Whence, Style { letters: "acmpvfsSwx:" }),
+    ("where", .Whence, Style { letters: "pmsSwx:", always: "ca" }),
+    ("which", .Whence, Style { letters: "ampsSwx:", always: "c" }),
+    ("type", .Whence, Style { letters: "ampfsSw", always: "v" }),
 ]
 
-priv fn find_builtin(name: [u8]) -> Option<u64> {
+fn Shell.find_builtin(_sh: Shell, name: [u8]) -> Option<u64> {
     for i in 0..TABLE.len() { if std.bytes.of_str(TABLE[i].0) == name { return .Some(i) } }
     .None
 }
@@ -170,6 +179,11 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         run_typeset(mut sh, name, given, args, [])
         return false
     }
+    if b == .Alias || b == .Functions {
+        let .Some(given) = take_options(mut sh, name, style, mut args) else { sh.status = 1; return false }
+        if b == .Alias { run_alias(mut sh, name, given, args) } else { run_functions(mut sh, name, given, args) }
+        return false
+    }
     if !style.own {
         let .Some(given) = take_options(mut sh, name, style, mut args) else { sh.status = 1; return false }
         flags = given.minus.clone()
@@ -201,7 +215,10 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
             sh.failed = false
             sh.status = if n.to_float() == 0.0 { 1 } else { 0 }
         },
-        .Typeset => {},
+        .Typeset | .Alias | .Functions => {},
+        .Unalias => { run_remove(mut sh, name, flags, args, false) },
+        .Unfunction => { run_remove(mut sh, name, flags, args, true) },
+        .Whence => { run_whence(mut sh, name, flags, move args, false) },
         .Cd | .Pushd | .Popd => { run_cd(mut sh, b, name, flags, args) },
         .Dirs => { run_dirs(mut sh, name, flags, move args) },
         .Pwd => {
@@ -286,7 +303,7 @@ priv fn answer_print(mut sh: Shell, ask: format.Ask) -> format.Answer needs { bz
             match quiet_compile(mut sh, text) { .Some(p) => .Keep(which_match(p, words, sh.env)), .None => .Failed }
         },
         .Prompt { text } => .Text(sh.expand_prompt(text)),
-        .Directory { text } => .Text(short_dir(sh, text)),
+        .Directory { text } => .Text(sh.short_dir(text)),
     }
 }
 

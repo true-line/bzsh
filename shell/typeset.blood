@@ -263,7 +263,7 @@ priv fn run_typeset(mut sh: Shell, cname: [u8], given: Given, args: Vec<Vec<u8>>
     let is_readonly = cname == b"readonly"
     let is_export = cname == b"export"
     let count = args.len() + items.len()
-    if g.minus.has('f') { sh.unported("typeset -f"); return }
+    if g.minus.has('f') { run_functions(mut sh, cname, given, args); return }
     let show = g.minus.has('p') && !((is_readonly || is_export) && posix && count > 0)
     if is_readonly && posix && !g.plus.has('g') { g.minus.set('g') }
     let on: u32 = 0
@@ -547,14 +547,14 @@ priv fn typeset_word(mut sh: Shell, words: Vec<Vec<u8>>, args: Vec<base.ast.Assi
             },
             .Array { words: list } => {
                 let .Some(name) = sh.expand_single(a.name) else { sh.status = 1; return }
-                let .Some(more) = expand_words(mut sh, list, true) else { sh.status = 1; return }
+                let .Some(more) = expand_elements(mut sh, list) else { sh.status = 1; return }
                 items.push(Item { name: base.tok.untokenize(name), value: .Some(.Items { items: move more }) })
             },
         }
     }
     if argv.len() == 0 { sh.status = 0; return }
     let name = argv.remove(0) ?? []
-    let .Some(which) = find_builtin(name) else { sh.warn(joined("command not found: ", name)); sh.status = 127; return }
+    let .Some(which) = sh.find_builtin(name) else { sh.warn(joined("command not found: ", name)); sh.status = 127; return }
     let (_, b, style) = TABLE[which]
     if b != .Typeset { sh.unported("this word in front of assignments"); return }
     let .Some(given) = take_options(mut sh, name, style, mut argv) else { sh.status = 1; return }

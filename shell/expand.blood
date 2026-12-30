@@ -5,6 +5,8 @@ namespace shell
 /// How words are expanded. (`PREFORK_*`)
 @derive(Copy)
 priv struct Mode {
+    /// `~` counts after the first `=` too, and after each `:` behind it.
+    magic: bool = false,
     /// The result is one word, whatever happens.
     single: bool = false,
     /// Split the text itself on `$IFS`, as for `${=x:-a b}`.
@@ -123,13 +125,22 @@ fn Shell.store_int(mut sh: Shell, name: [u8], n: i64) needs { bzsys.Posix, bzsys
 }
 
 /// Expands the words of a command. `.None` after an error, whose message is out.
-priv fn expand_words(mut sh: Shell, words: Vec<Vec<u8>>, assign: bool) -> Option<Vec<Vec<u8>>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn expand_words(mut sh: Shell, words: Vec<Vec<u8>>, magic: bool) -> Option<Vec<Vec<u8>>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    expand_as(mut sh, words, Mode { magic })
+}
+
+/// The same for what is between the parentheses of `name=( ... )`.
+priv fn expand_elements(mut sh: Shell, words: Vec<Vec<u8>>) -> Option<Vec<Vec<u8>>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    expand_as(mut sh, words, Mode { assign: true })
+}
+
+priv fn expand_as(mut sh: Shell, words: Vec<Vec<u8>>, mode: Mode) -> Option<Vec<Vec<u8>>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out = Vec.with_capacity<Vec<u8>>(words.len())
     let tally = glob.Tally {}
     for w in words {
         if !base.tok.has_token(w) { out.push(w.clone()); continue }
         let found = Found {}
-        let .Some(list) = expand_list(mut sh, [w.clone()], Mode { assign }, mut found) else { return .None }
+        let .Some(list) = expand_list(mut sh, [w.clone()], mode, mut found) else { return .None }
         for x in move list {
             if !base.tok.has_token(x) { out.push(move x); continue }
             let .Some(files) = glob_word(mut sh, x, mut tally) else { return .None }
@@ -174,7 +185,7 @@ priv fn expand_list(mut sh: Shell, move words: Vec<Vec<u8>>, mode: Mode, mut fou
             sh.unported("[key]=value elements")
             return .None
         }
-        if early && !expand_tilde(mut sh, mut w, mode.assign) { return .None }
+        if early && !expand_tilde(mut sh, mut w, mode) { return .None }
         let .Some(got) = expand_node(mut sh, move w, 0, Mode { assign: false, ..mode }, mut found) else { return .None }
         nodes.append_move(move got)
     }
@@ -192,7 +203,7 @@ priv fn expand_list(mut sh: Shell, move words: Vec<Vec<u8>>, mode: Mode, mut fou
             for m in warnings { sh.warn(m) }
         } else { pieces.push(move w) }
         for piece in move pieces {
-            if !early && !expand_tilde(mut sh, mut piece, mode.assign) { return .None }
+            if !early && !expand_tilde(mut sh, mut piece, mode) { return .None }
             out.push(move piece)
         }
     }
@@ -348,7 +359,7 @@ priv fn closing(s: [u8], at: u64, open: u8, close: u8) -> Option<u64> {
 
 /// Runs `cmd` and returns what it printed, without the newlines at the end. (`getoutput`)
 priv fn output_of(mut sh: Shell, cmd: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let p = syntax.parse(cmd, syntax.NoNames {}, sh.options, std.num.max(sh.line, 1).to_u64()) catch {
+    let p = syntax.parse(cmd, sh.names, sh.options, std.num.max(sh.line, 1).to_u64()) catch {
         syntax.SyntaxError { messages } => {
             sh.bad_syntax(messages)
             sh.warn("parse error in command substitution")
@@ -482,10 +493,16 @@ priv fn expand_inner(mut sh: Shell, move text: Vec<u8>, mode: Mode, wants_list: 
 // ---- ~ and = ----
 
 /// `filesub`: `~`, `~+`, `~user` and `=command` at the start, and after `:` in an assignment.
-priv fn expand_tilde(mut sh: Shell, mut w: Vec<u8>, assign: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    if !tilde_at(mut sh, mut w, 0, assign) { return false }
-    if !assign { return true }
+priv fn expand_tilde(mut sh: Shell, mut w: Vec<u8>, mode: Mode) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !tilde_at(mut sh, mut w, 0, mode.assign || mode.magic) { return false }
+    if !mode.assign && !mode.magic { return true }
     let i: u64 = 0
+    if mode.magic {
+        i = 1
+        while i < w.len() && w[i] != base.tok.EQUALS { i += 1 }
+        if i >= w.len() { return true }
+        if !tilde_at(mut sh, mut w, i + 1, true) { return false }
+    }
     while i + 1 < w.len() {
         if w[i] == ':' && (w[i + 1] == base.tok.TILDE || w[i + 1] == base.tok.EQUALS) {
             if !tilde_at(mut sh, mut w, i + 1, true) { return false }
@@ -510,16 +527,41 @@ priv fn tilde_at(mut sh: Shell, mut w: Vec<u8>, at: u64, assign: bool) -> bool n
     }
     if w[at] != base.tok.TILDE { return true }
     if end < w.len() && (w[end] == '=' || w[end] == base.tok.EQUALS) { return true }
+    if end < w.len() && w[end] == base.tok.INBRACK && std.bytes.find_byte(w, end, w.len(), base.tok.OUTBRACK) < w.len() {
+        let close = std.bytes.find_byte(w, end, w.len(), base.tok.OUTBRACK)
+        let name = base.tok.untokenize(w[end + 1..close])
+        if sh.ask_hook("zsh_directory_name", b"n", name) is .Some(answer) && answer.len() > 0 {
+            put(mut w, at, close + 1, answer[0])
+            return true
+        }
+        if !sh.options.is_on(.Nomatch) { return true }
+        let m = joined("no directory expansion: ~[", name)
+        m.push(']')
+        sh.fail_with(m)
+        return false
+    }
     while end < w.len() && w[end] != '/' && w[end] != base.tok.INPAR && !(assign && w[end] == ':') { end += 1 }
-    let name = base.tok.untokenize(w[at + 1..end])
+    let raw = w[at + 1..end].to_vec()
+    let name = base.tok.untokenize(raw)
     let var: [u8] = if name.len() == 0 { b"HOME" } else if name == b"+" { b"PWD" } else if name == b"-" { b"OLDPWD" } else { b"" }
     if var.len() > 0 {
         let dir = match sh.params.get(var) { .Some(p) => p.text(), .None => [] }
         put(mut w, at, end, dir)
         return true
     }
-    if !is_name(name[0]) && name[0] != '[' && !(name.len() > 1 && (name[0] == '+' || name[0] == '-')) { return true }
-    sh.unported("~name")
+    let digits: u64 = if name[0] == '+' || name[0] == '-' { 1 } else { 0 }
+    let number = true
+    for c in name[digits..] { if !is_digit(c) { number = false } }
+    if number && (digits > 0 || name.len() < 4) {
+        let n = plain_int(name[digits..]) ?? 0
+        let .Some(dir) = sh.stack_entry(if digits > 0 { name[0] } else { '+' }, n.to_u64()) else { return !sh.failed }
+        put(mut w, at, end, dir)
+        return true
+    }
+    for c in raw { if !(is_name(c) || c == '-' || c == base.tok.DASH || c == '.' || c == base.tok.META || c >= 0xa0) { return true } }
+    if sh.named_dir(name) is .Some(dir) { put(mut w, at, end, dir); return true }
+    if !sh.options.is_on(.Nomatch) { return true }
+    sh.fail_with(joined("no such user or named directory: ", name))
     false
 }
 

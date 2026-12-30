@@ -712,7 +712,7 @@ priv fn read_flags(mut sh: Shell, s: [u8], mut i: u64, mut f: Flags, at: u64) ->
 /// A number between delimiters. (`get_intarg`)
 priv fn int_arg(mut sh: Shell, s: [u8], at: u64) -> Option<(i64, u64)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let .Some((a, b, next)) = delimited(s, at, sh.utf8()) else { return .None }
-    let marked = syntax.mark_quoted(s[a..b], syntax.NoNames {}, sh.options, sh.line.to_u64()) catch { syntax.SyntaxError { .. } => return .None }
+    let marked = syntax.mark_quoted(s[a..b], sh.names, sh.options, sh.line.to_u64()) catch { syntax.SyntaxError { .. } => return .None }
     let .Some(text) = sh.expand_text(marked) else { return .None }
     let .Some(n) = sh.arith_int(text) else { return .None }
     .Some((if n < 0 { -n } else { n }, next))
@@ -807,7 +807,7 @@ priv fn match_value(mut sh: Shell, body: [u8], colon: bool, f: Flags, mut w: Wor
         new = .Some(if i + 1 < body.len() { body[i + 1..].to_vec() } else { [] })
     } else { exp = body[i..].to_vec() }
     // `parse_subst_string`: in double quotes the pattern is still a pattern.
-    exp = syntax.mark_word(exp, syntax.NoNames {}, sh.options, sh.line.to_u64()) catch { syntax.SyntaxError { .. } => {
+    exp = syntax.mark_word(exp, sh.names, sh.options, sh.line.to_u64()) catch { syntax.SyntaxError { .. } => {
         if f.report {
             sh.fail_with(std.bytes.of_str("parse error in $${...%${std.text.from_utf8_lossy([op])}...} substitution"))
             return false
@@ -1016,9 +1016,9 @@ priv fn offset_text(mut sh: Shell, body: [u8], from: u64, mut end: u64) -> Optio
     if c == ':' { end = from; return .Some(b"0".to_vec()) }
     let text = body[from..]
     let used = text.len()
-    if syntax.subscript(text, false, ':', syntax.NoNames {}, sh.options) is .Some(sub) { used = sub.used }
+    if syntax.subscript(text, false, ':', sh.names, sh.options) is .Some(sub) { used = sub.used }
     end = from + used
-    let marked = syntax.mark_quoted(text[..used], syntax.NoNames {}, sh.options, sh.line.to_u64()) catch { syntax.SyntaxError { .. } => return .None }
+    let marked = syntax.mark_quoted(text[..used], sh.names, sh.options, sh.line.to_u64()) catch { syntax.SyntaxError { .. } => return .None }
     match sh.expand_single(marked) { .Some(t) => .Some(as_number(t)), .None => .None }
 }
 
@@ -1057,7 +1057,7 @@ priv fn length(mut sh: Shell, w: Work, count: u32, f: Flags) -> i64 {
 
 /// `${(Q)x}`
 priv fn unquote(mut sh: Shell, mut text: Vec<u8>, report: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let marked = syntax.mark_word(text, syntax.NoNames {}, sh.options, sh.line.to_u64()) catch { syntax.SyntaxError { .. } => {
+    let marked = syntax.mark_word(text, sh.names, sh.options, sh.line.to_u64()) catch { syntax.SyntaxError { .. } => {
         if report { sh.fail_with("parse error in parameter value"); return false }
         return true
     } }
@@ -1068,7 +1068,7 @@ priv fn unquote(mut sh: Shell, mut text: Vec<u8>, report: bool) -> bool needs { 
 
 /// Prepares a value for `${(e)x}`. (`subst_parse_str`)
 priv fn marked_again(mut sh: Shell, move text: Vec<u8>, single: bool, report: bool) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let out = syntax.mark_quoted(text, syntax.NoNames {}, sh.options, sh.line.to_u64()) catch { syntax.SyntaxError { messages } => {
+    let out = syntax.mark_quoted(text, sh.names, sh.options, sh.line.to_u64()) catch { syntax.SyntaxError { messages } => {
         if report { sh.bad_syntax(messages) } else { sh.failed = true; sh.status = 1 }
         return .None
     } }

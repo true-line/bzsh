@@ -134,10 +134,8 @@ priv fn run_hook(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) -> i32 needs { b
     let result: i32 = 0
     let status = sh.status
     for f in names {
-        if sh.functions.index_of_slice_opt(f) is .Some(i) {
-            let body = sh.bodies[sh.functions.values_view()[i]].share()
-            call(mut sh, f, args.clone(), body)
-            body.release()
+        if sh.find_function(f) is .Some(i) {
+            call_function(mut sh, i, f, args.clone())
             if result == 0 { result = sh.status }
         }
     }
@@ -178,7 +176,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
     let programs: Vec<base.ast.Program> = []
     let wrong = false
     loop {
-        let e = parser.event(syntax.NoNames {}, sh.options) catch {
+        let e = parser.event(sh.names, sh.options) catch {
             syntax.SyntaxError { messages } => { sh.bad_syntax(messages); wrong = true; break },
         }
         match e {
@@ -226,7 +224,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
         sh.failed = failed
     }
     if programs.len() > 0 && (opts.is_on(.HistNoStore) || opts.is_on(.HistNoFunctions)) {
-        let functions: Vec<Vec<u8>> = [std.bytes.of_str(n) for n in ["history", "r", "fc"] if sh.functions.index_of_slice_opt(std.bytes.of_str(n)) is .Some(_)]
+        let functions: Vec<Vec<u8>> = [std.bytes.of_str(n) for n in ["history", "r", "fc"] if sh.find_function(std.bytes.of_str(n)) is .Some(_)]
         if history.is_unwanted(programs[0], syntax.job_text(programs[0].body), opts, { name => functions.contains(name.to_vec()) }) { keep = .Briefly }
     }
     // The hook may have changed the options, the file or the list.
