@@ -9,6 +9,8 @@ fn Shell.change_option(mut sh: Shell, s: base.Setting, on: bool) -> bool needs {
     let value = s.on == on
     match s.opt {
         .Restricted => { if sh.options.is_on(.Restricted) { return value } },
+        // Turning it off gives up the rights that it guards. (C: `dosetopt`)
+        .Privileged => { if !value && !(try { bzsys.drop_privileges()?; true } catch { std.os.Errno { .. } => false }) { return false } },
         .Interactive | .ShinStdin | .SingleCommand => { return sh.options.is_on(s.opt) == value },
         .Monitor => { if value && !sh.options.is_on(s.opt) && (sh.subshell > 0 || !sh.take_terminal()) { return false } },
         .Zle => { if value && !sh.options.is_on(.Interactive) { return sh.options.is_on(s.opt) } },

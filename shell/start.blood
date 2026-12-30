@@ -25,6 +25,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     let sh = Shell.new(b"zsh", base.Options.new(e))
     // Messages about the command line have no line number and always start with "zsh: ".
     sh.options.set(.ShinStdin, true)
+    if bzsys.is_elevated() { sh.options.set(.Privileged, true) }
     add_defaults(mut sh, env)
     for e in env { import(mut sh, e) }
     sh.find_encoding()
@@ -43,6 +44,10 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     let on_terminal = bzsys.is_tty(0)
     for o in [base.Opt.Zle, .Monitor] { sh.options.set(o, on_terminal) }
     if read_command_line(mut sh, typed) is .Some(start) {
+        // The startup files may still change everything.
+        let restricted = sh.options.is_on(.Restricted)
+        sh.options.set(.Restricted, false)
+        if bzsys.in_installer() != .No { sh.options.set(.Privileged, true) }
         if on_terminal && start.command is .None && start.script is .None { sh.options.set(.Interactive, true) }
         if !sh.options.is_on(.Interactive) || !on_terminal { for o in [base.Opt.Zle, .Monitor] { sh.options.set(o, false) } }
         if sh.options.is_on(.Interactive) && on_terminal { sh.open_terminal() }
@@ -54,6 +59,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
         default_prompts(mut sh, start.command is .None && start.script is .None && sh.options.is_on(.Interactive))
         sh.specials.origin = .None
         run_startup_files(mut sh, sh.options.is_on(.Login))
+        if restricted { let _ = sh.change_option(base.Setting { opt: .Restricted, on: true }, true) }
         sh.specials.origin = .Some(if start.command is .Some(_) { "cmdarg" } else { "toplevel" })
         if !sh.exiting { run_start(mut sh, start) }
         // The command of `-c` counts as running until the shell is gone.
@@ -100,7 +106,7 @@ priv fn import(mut sh: Shell, entry: [u8]) needs { bzsys.Posix, bzsys.Files, bzs
     let text = base.tok.metafy(entry[eq + 1..])
     let name = entry[..eq].to_vec()
     // Not taken from outside, for safety.
-    if is_private(name) { return }
+    if is_private(name) || (name == b"PS4" && sh.options.is_on(.Privileged)) { return }
     try {
         if sh.params.find(name) is .Some(p) && p.data is .Int { .. } {
             sh.params.set_int(name, plain_number(text))?
@@ -205,11 +211,13 @@ priv fn read_command_line(mut sh: Shell, args: Vec<Vec<u8>>) -> Option<Start> ne
 }
 
 /// Sets one option from the command line. False if there is no such option.
-priv fn start_option(mut sh: Shell, setting: Option<base.Setting>, on: bool, mut stdin: bool) -> bool {
+priv fn start_option(mut sh: Shell, setting: Option<base.Setting>, on: bool, mut stdin: bool) -> bool needs { bzsys.Posix } {
     let .Some(s) = setting else { return false }
     let value = s.on == on
     // Kept apart until it is known what will run: messages look at the option.
-    if s.opt == .ShinStdin { stdin = value } else { sh.options.set(s.opt, value) }
+    if s.opt == .ShinStdin { stdin = value; return true }
+    if s.opt == .Privileged && !value { return sh.change_option(s, on) }
+    sh.options.set(s.opt, value)
     true
 }
 
@@ -506,7 +514,8 @@ priv fn source_system(mut sh: Shell, path: str) needs { bzsys.Posix, bzsys.Files
 
 /// Runs a file if it is there.
 priv fn source_if_there(mut sh: Shell, path: Vec<u8>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    if sh.exiting { return }
+    // An installer that macOS vouches for runs no startup file at all. (C: `PARANOID`)
+    if sh.exiting || bzsys.in_installer() == .Known { return }
     let text = read_source(mut sh, path) catch { std.os.Errno { .. } => { return } }
     if !source_text(mut sh, path, move text) { sh.status = 0 }
     // An error in one file does not keep the shell from starting.

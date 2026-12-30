@@ -196,6 +196,15 @@ test "edges that go to the history" {
     assert joined(typing(mut e, b"a\x10").0) == "up-history"
 }
 
+test "undo when the text of an event changed" {
+    // An event can come back with less text than the changes were made in.
+    let e = editor(false)
+    let _ = typing(mut e, b"abc")
+    assert e.show_event(e.event, { _, q => if q is .Event { .. } { .Text([]) } else { .Done } })
+    let _ = typing(mut e, b"\x18uz")
+    assert line(e) == "z"
+}
+
 test "widgets that are functions" {
     let e = editor(false)
     for (key, name) in [("^Oa", "twice"), ("^Ob", "missing"), ("^Oc", "broken"), ("^Od", "nothing")] {
