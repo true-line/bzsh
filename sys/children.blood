@@ -127,5 +127,12 @@ pub fn suspend(tty: Option<i32>, outer: i32) needs { Posix } fails { std.os.Errn
     if tty is .Some(fd) { let _ = take_terminal(fd)? }
 }
 
+/// Gives the terminal back to the group `outer`, which this shell came from, and joins it.
+pub fn leave_group(tty: i32, outer: i32) needs { Posix } fails { std.os.Errno } {
+    if outer == Posix.getpgrp() { return }
+    set_foreground(tty, outer)?
+    let _ = Posix.setpgid(0, outer)?
+}
+
 /// Changes what `ps` shows for this process, as far as there is room.
 pub fn set_title(title: [u8]) needs { Posix } { Posix.set_title(title) }

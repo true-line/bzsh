@@ -133,11 +133,11 @@ priv fn trace_test(mut sh: Shell, left: [u8], op: str, right: [u8]) {
 // ---- select ----
 
 /// One line from standard input, without reading past it. `.None` at the end.
-priv fn read_reply() -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn read_reply(mut sh: Shell) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out: Vec<u8> = []
     let from = Source.new(0, false)
     while true {
-        let c = from.character()
+        let c = from.character(mut sh)
         if c.len() == 0 { break }
         if c == b"\n" { from.settle(); return .Some(out) }
         out.push_bytes(c)
@@ -212,7 +212,7 @@ priv fn run_select(mut sh: Shell, name: [u8], over: base.ast.Over, body: base.as
             let asks = match sh.params.get("PROMPT3") { .Some(p) => p.text(), .None => [] }
             let line = sh.expand_prompt(asks)
             let _ = try { bzsys.write_all(2, line)?; true } catch { std.os.Errno { .. } => false }
-            let .Some(got) = read_reply() else { ended = true; break }
+            let .Some(got) = read_reply(mut sh) else { ended = true; break }
             reply = move got
             if reply.len() == 0 { more = show_menu(mut sh, items, more) }
         }

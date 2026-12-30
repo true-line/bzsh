@@ -58,6 +58,9 @@ pub fn History.begin(mut h: History, now: i64) -> Typed {
     Typed { default: h.offset(h.current(), -1, true) }
 }
 
+/// For expanding text that is still being edited. Nothing of it gets into the history.
+pub fn History.edited(h: History) -> Typed { Typed { default: h.offset(h.current(), -1, true) } }
+
 /// The command so far, for the parser.
 pub fn Typed.text(t: Typed) -> [u8] { t.text }
 

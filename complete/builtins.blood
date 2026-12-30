@@ -220,17 +220,18 @@ pub fn Completion.change(mut c: Completion, argv: [Vec<u8>], given: Env, ask: As
         },
         .Between => {},
     }
-    Ran { status: if c.test(kind, n, a, m, b, true, e, ask) { 0 } else { 1 } }
+    Ran { status: if c.test(kind, n, marked(a), m, if b is .Some(t) { .Some(marked(t)) } else { .None }, true, e, ask) { 0 } else { 1 } }
 }
 
-priv fn to_pattern(s: [u8], e: Env) -> Option<pattern.Prog> {
+/// Makes plain text a pattern.
+priv fn marked(s: [u8]) -> Vec<u8> {
     let w = s.to_vec()
     pattern.tokenize(mut w, pattern.Tokenize {})
     base.tok.remove_nulls(mut w)
-    compiled(w, e)
+    w
 }
 
-/// `do_comp_vars` in C. `a` and `b` are patterns that have no tokens yet, `n` and `m` the numbers.
+/// `do_comp_vars` in C. `a` and `b` are patterns with their tokens, `n` and `m` the numbers.
 /// The conditions use this without `change`: `-prefix` and `-suffix` with 1 or -1 as the number if
 /// there is none, `-after` and `-between`.
 pub fn Completion.test(
@@ -251,14 +252,14 @@ pub fn Completion.test(
             let from: i64 = -1
             let to = len - 1
             let i = now - 1
-            if to_pattern(a, e) is .Some(p) {
+            if compiled(a, e) is .Some(p) {
                 while i >= 0 && !p.matches(c.vars.words[i.to_u64()], e.pattern) { i -= 1 }
                 if i >= 0 { from = i + 1 }
             }
             if from < 0 { return false }
             if b is .Some(s) {
                 i += 1
-                if to_pattern(s, e) is .Some(p) {
+                if compiled(s, e) is .Some(p) {
                     while i < len && !p.matches(c.vars.words[i.to_u64()], e.pattern) { i += 1 }
                     if i < len {
                         to = i - 1
@@ -287,7 +288,7 @@ pub fn Completion.test(
         },
         .Prefix | .Suffix => {
             if n == 0 { return false }
-            let .Some(p) = to_pattern(a, e) else { return false }
+            let .Some(p) = compiled(a, e) else { return false }
             let prefix = kind == .Prefix
             let s = if prefix { c.vars.prefix.clone() } else { c.vars.suffix.clone() }
             if s.len() == 0 { return (n == 1 || n == -1) && p.matches(s, e.pattern) }
