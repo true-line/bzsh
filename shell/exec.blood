@@ -97,6 +97,8 @@ pub linear struct Shell {
     priv child_due: bool,
     /// How many pipelines are running inside each other.
     priv depth: u64,
+    /// The next command is a subshell that was just forked for `&`.
+    priv behind: bool,
     priv front: Front,
     priv history: history.History,
     /// Text for the line editor to start with, newest last. (C: `bufstack`)
@@ -183,7 +185,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         status: 0, output_status: 0, pipe_status: [], last_background: 0, line: 0, subshell: 0, fork_level: 0,
         breaks: 0, continuing: false, loops: 0, returning: false, sourcing: 0, evals: 0, file: name.to_vec(), specials: Specials.new(), look: .{}, screen: Screen.new(), exiting: false, hung_up: false, no_exit_hook: false, failed: false,
         quiet: false, quiet_until_command: false, item_quiet: false, around: [],
-        started_us: bzsys.clock_us(), timing: false, front_text: .None, child_due: false, front: Front {},
+        started_us: bzsys.clock_us(), timing: false, front_text: .None, child_due: false, front: Front {}, behind: false,
         depth: 0,
         jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, broken: false, trace: [], own_output: false, capture: .None, given_fds: [], functions: Map.new(), moving: .None, bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, contents: [], commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
@@ -420,6 +422,7 @@ fn Shell.fork_into(mut sh: Shell, group: bzsys.Group, tty: Option<i32>, keep_tra
     let side = bzsys.fork(group, tty)?
     if side == .Child {
         sh.inherit_traps(keep_traps)
+        if !keep_traps { bzsys.forget_ignored() }
         sh.subshell = sh.subshell + 1
         sh.fork_level = sh.params.level()
         sh.jobs.enter_subshell(sh.options, false)
@@ -645,7 +648,8 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, ends: Ends, last: bool) 
 priv fn run_subshell(mut sh: Shell, body: base.ast.List, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let in_tail = last && sh.subshell == sh.specials.tail
     // A subshell that ends right after this one needs no process of its own.
-    if last && sh.subshell > 0 && sh.traps.count == 0 {
+    let behind = std.mem.replace(mut sh.behind, false)
+    if last && sh.subshell > 0 && (sh.traps.count == 0 || behind) {
         sh.subshell = sh.subshell + 1
         if in_tail { sh.specials.tail = sh.subshell }
         sh.jobs.enter_subshell(sh.options, true)

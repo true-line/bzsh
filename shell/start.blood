@@ -51,6 +51,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
         if on_terminal && start.command is .None && start.script is .None { sh.options.set(.Interactive, true) }
         if sh.options.is_on(.Interactive) && !names_option(typed, .HashDirs) { sh.options.set(.HashDirs, true) }
         if !sh.options.is_on(.Interactive) || !on_terminal { for o in [base.Opt.Zle, .Monitor] { sh.options.set(o, false) } }
+        sh.take_entry_signals()
         if sh.options.is_on(.Interactive) && on_terminal { sh.open_terminal() }
         if start.stdin && arg0.len() > 0 { sh.name = arg0.clone() }
         if sh.arg0.len() == 0 { sh.arg0 = if start.script is .Some(path) { path.clone() } else { move arg0 } }

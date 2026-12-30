@@ -370,8 +370,11 @@ priv fn process_text(mut sh: Shell, s: [u8], at: u64) -> Option<(base.ast.Progra
 priv fn start_process(mut sh: Shell, p: base.ast.Program, reads: bool) -> (i32, i32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
     let pipe = bzsys.pipe()?
     let (ours, theirs, place) = if reads { (pipe.r, pipe.w, 1i32) } else { (pipe.w, pipe.r, 0i32) }
+    let monitor = sh.options.is_on(.Monitor)
     match sh.fork(false)? {
         .Child => {
+            // It runs in the background.
+            if !monitor { leave_keyboard(mut sh) }
             // Those that are open stay so: this one may name them, as in `f() { cat <(cat $1); }; f <(x)`.
             sh.substs = []
             close_quietly(ours)
