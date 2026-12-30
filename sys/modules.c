@@ -20,6 +20,7 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -403,5 +404,77 @@ int bzsys_has_noatime(void) {
     return 1;
 #else
     return 0;
+#endif
+}
+
+/* ---- who runs the shell ---- */
+
+int64_t bzsys_id(int which) {
+    switch (which) {
+    case 0: return getuid();
+    case 1: return geteuid();
+    case 2: return getgid();
+    default: return getegid();
+    }
+}
+
+int bzsys_set_id(int which, int64_t id) {
+    if (id < 0 || id >= UINT32_MAX) return invalid();
+    switch (which) {
+    case 0: return setuid((uid_t)id);
+    case 1: return seteuid((uid_t)id);
+    case 2: return setgid((gid_t)id);
+    default: return setegid((gid_t)id);
+    }
+}
+
+/* 0, the errno of the group that couldn't be set, or that of the user, negative. */
+int bzsys_become_user(const char *name) {
+    struct passwd *p = getpwnam(name);
+    if (!p || p->pw_uid == getuid()) return 0;
+    uid_t uid = p->pw_uid;
+    gid_t gid = p->pw_gid;
+    initgroups(name, gid);
+    if (setgid(gid)) return errno;
+    if (setuid(uid)) return -errno;
+    return 0;
+}
+
+/* ---- $RANDOM and $TTYIDLE ---- */
+
+void bzsys_seed_random(int64_t seed, int fresh) {
+    unsigned int s = (unsigned int)seed;
+    if (fresh && getentropy(&s, sizeof s)) {
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        s = (unsigned int)(now.tv_sec + now.tv_nsec);
+    }
+    srand(s);
+}
+
+int64_t bzsys_next_random(void) { return rand() & 0x7fff; }
+
+int64_t bzsys_tty_idle(void) {
+    struct stat st;
+    int fd = isatty(0) ? 0 : open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int bad = fstat(fd, &st);
+    if (fd) close(fd);
+    return bad ? -1 : (int64_t)(time(NULL) - st.st_atime);
+}
+
+/* zsh has all but the first from when it was built. */
+int64_t bzsys_fact(int which, char *out, size_t n) {
+    struct utsname u;
+    if (uname(&u) < 0) return -1;
+#ifdef __APPLE__
+    if (which == 2) {
+        char os[sizeof u.release + 8] = "darwin";
+        strlcat(os, u.release, sizeof os);
+        return give(os, out, n);
+    }
+    return give(which == 3 ? "apple" : u.machine, out, n);
+#else
+    return give(which == 2 ? "linux-gnu" : which == 3 ? "pc" : u.machine, out, n);
 #endif
 }

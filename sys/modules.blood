@@ -121,6 +121,51 @@ pub fn users() -> Vec<Vec<u8>> needs { Files } {
 
 pub fn ppid() -> i32 needs { Files } { Files.ppid() }
 
+/// In the order `modules.c` numbers them.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Id { User, EffectiveUser, Group, EffectiveGroup }
+
+pub fn id(which: Id) -> i64 needs { Files } { Files.id(std.arena.Ordinal.index(which).to_i32()) }
+
+/// Fails with `EINVAL` for a number no id can have, where C would cut it down, perhaps to root's.
+pub fn set_id(which: Id, id: i64) needs { Files } fails { std.os.Errno } {
+    let _ = Files.set_id(std.arena.Ordinal.index(which).to_i32(), id)?
+}
+
+/// Where `become_user` stopped.
+@derive(Copy, Eq, Show)
+pub enum UserStep { Done, Group, User }
+
+/// Changes to a user with their groups. Gives the step that failed and its error. An unknown user, or the
+/// one that runs already, changes nothing.
+pub fn become_user(name: [u8]) -> (UserStep, i32) needs { Files } fails { std.os.Errno } {
+    // The group's error is positive, the user's negative.
+    let r = Files.become_user(c_bytes(name)?)
+    if r == 0 { (.Done, 0) } else if r > 0 { (.Group, r) } else { (.User, -r) }
+}
+
+/// Starts `next_random` from a seed, or from one nobody can guess.
+pub fn seed_random(seed: Option<i64>) needs { Files } {
+    match seed { .Some(n) => { Files.seed_random(n, 0) }, .None => { Files.seed_random(0, 1) } }
+}
+
+/// The C library's own sequence, 0 to 32767, so that scripts get what zsh gives them for a seed.
+pub fn next_random() -> i64 needs { Files } { Files.next_random() }
+
+/// What `$CPUTYPE`, `$MACHTYPE`, `$OSTYPE` and `$VENDOR` say, in the order `modules.c` numbers them.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Fact { Cpu, Machine, System, Vendor }
+
+pub fn fact(which: Fact) -> Vec<u8> needs { Files } {
+    let out: Vec<u8> = Vec.filled(256, 0)
+    let n = Files.fact(std.arena.Ordinal.index(which).to_i32(), mut out) catch { std.os.Errno { .. } => return b"unknown".to_vec() }
+    out.truncate(n.to_u64())
+    out
+}
+
+/// Seconds since anything was typed at the terminal; -1 without one.
+pub fn tty_idle() -> i64 needs { Files } { Files.tty_idle() }
+
 // ---- descriptors ----
 
 /// In the order of the bits that `bzsys_sys_open` in `modules.c` takes.

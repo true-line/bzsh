@@ -33,6 +33,13 @@ pub extern service Files {
     fn users_next(mut out: [u8]) -> i64 = "bzsys_users_next";
     fn users_end() = "bzsys_users_end";
     fn ppid() -> i32 = "bzsys_ppid";
+    fn id(which: i32) -> i64 = "bzsys_id";
+    fn set_id(which: i32, id: i64) -> i32 fails { std.os.Errno } = "bzsys_set_id";
+    fn become_user(@ptr name: [u8]) -> i32 = "bzsys_become_user";
+    fn seed_random(seed: i64, fresh: i32) = "bzsys_seed_random";
+    fn next_random() -> i64 = "bzsys_next_random";
+    fn fact(which: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_fact";
+    fn tty_idle() -> i64 = "bzsys_tty_idle";
     fn sys_open(@ptr path: [u8], bits: i32, mode: i32) -> i32 fails { std.os.Errno } = "bzsys_sys_open";
     fn seek_to(fd: i32, to: i64, whence: i32) -> i64 fails { std.os.Errno } = "bzsys_seek_to";
     fn close_on_exec(fd: i32, on: i32) -> i32 fails { std.os.Errno } = "bzsys_close_on_exec";
