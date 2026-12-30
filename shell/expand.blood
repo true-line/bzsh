@@ -280,8 +280,11 @@ priv fn expand_node(mut sh: Shell, move s: Vec<u8>, at: u64, mode: Mode, mut fou
                 // `$((` and `))` are two characters each, with only one of them marked.
                 let inner = if next == base.tok.INBRACK { s[i + 2..end].to_vec() } else { s[i + 3..end - 1].to_vec() }
                 let .Some(text) = sh.expand_text(inner) else { return .None }
-                let .Some(n) = sh.arith(text) else { return .None }
-                let shown = number_text(n, sh.math.radix, sh.int_style(sh.math.group))
+                let shown: Vec<u8> = []
+                if sh.options.is_on(.Exec) {
+                    let .Some(n) = sh.arith(text) else { return .None }
+                    shown = number_text(n, sh.math.radix, sh.int_style(sh.math.group))
+                }
                 let rest = s[end + 1..].to_vec()
                 s.truncate(i)
                 s.push_bytes(shown)
