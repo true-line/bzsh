@@ -11,15 +11,14 @@ at a time, and zsh's own test suite decides when a subsystem is done.
 | `base` | `options.c`, `ztype.h`, token bytes and metafying from `zsh.h` and `utils.c`, the syntax tree | nothing |
 | `bzsys` | the OS layer | nothing |
 | `pattern` | `pattern.c` | `base` |
-| `glob` | file name generation from `glob.c` | `base`, `pattern`, `bzsys` |
 | `math` | `math.c` | `base` |
 | `syntax` | `lex.c`, `parse.c`, `input.c`, and `text.c` to print a tree again | `base` |
-| `shell` | parameters, expansion, execution, builtins, jobs | all of the above |
+| `prompt` | `prompt.c`, `wcwidth9.h`, `ztrftime` from `utils.c` | `base` |
+| `shell` | parameters, expansion, globbing, execution, builtins, jobs | all of the above |
 | `zle` | the line editor and completion | `shell` |
 
-`pattern`, `math` and `syntax` never touch the OS or each other, so they can be ported at the same
-time and tested without a shell. `glob` reads directories through `bzsys`, and runs shell code in
-qualifiers through a closure from its caller.
+`pattern`, `math`, `syntax` and `prompt` never touch the OS or each other, so they can be ported at the same
+time and tested without a shell.
 
 ## Shared rules
 

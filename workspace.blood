@@ -1,4 +1,4 @@
 Workspace {
-    members: ["base", "pattern", "glob", "sys", "demo"]
+    members: ["base", "prompt", "sys", "demo"]
     toolchain: "0.0.27"
 }
