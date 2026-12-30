@@ -53,11 +53,14 @@ static uint32_t ignored_on_entry;
 static _Atomic uint64_t trap_pending;
 static uint64_t trap_caught, trap_ignored;
 
+/* These are for the shell itself: whatever it starts gets them at their default. */
+static int is_stop_key(int signo) { return signo == SIGTSTP || signo == SIGTTIN || signo == SIGTTOU; }
+
 /* Runs before the Blood runtime touches any disposition. */
 __attribute__((constructor)) static void record_entry_signals(void) {
     for (int i = 0; i < NSIGNALS; ++i) {
         struct sigaction sa;
-        if (sigaction(SIGNALS[i], NULL, &sa) == 0 && sa.sa_handler == SIG_IGN) {
+        if (sigaction(SIGNALS[i], NULL, &sa) == 0 && sa.sa_handler == SIG_IGN && !is_stop_key(SIGNALS[i])) {
             ignored_on_entry |= 1u << i;
         }
     }
@@ -86,6 +89,29 @@ int bzsys_signo(int tag) {
 
 /* Whether a signal was ignored when this process started, as by nohup. */
 int bzsys_signal_ignored(int tag) { return tag >= 0 && tag < NSIGNALS && ((ignored_on_entry >> tag) & 1u) != 0; }
+
+/* The same for any signal by number. */
+int bzsys_number_ignored(int signo) {
+    for (int i = 0; i < NSIGNALS; ++i) {
+        if (SIGNALS[i] == signo) return bzsys_signal_ignored(i);
+    }
+    return 0;
+}
+
+/* Signals that were ignored when the process started get their default action, here and in children. */
+void bzsys_forget_ignored(void) {
+    if (ignored_on_entry == 0) return; /* every fork comes here */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = SIG_DFL;
+    for (int i = 0; i < NSIGNALS; ++i) {
+        if (((ignored_on_entry >> i) & 1u) == 0) continue;
+        if (((trap_ignored | trap_caught) >> SIGNALS[i]) & 1) continue;
+        sigaction(SIGNALS[i], &sa, NULL);
+    }
+    ignored_on_entry = 0;
+}
 
 /* action: 0 default, 1 ignore, 2 catch. No SA_RESTART: a caught signal interrupts reads. */
 int bzsys_signal(int tag, int action) {
@@ -308,7 +334,7 @@ static void reset_child_signals(int keep_traps) {
     for (int i = 0; i < NSIGNALS; ++i) {
         sa.sa_handler = (ignored_on_entry >> i) & 1u ? SIG_IGN : SIG_DFL;
         uint64_t bit = UINT64_C(1) << SIGNALS[i];
-        if ((trap_ignored & bit) || (keep_traps && (trap_caught & bit))) continue;
+        if (((trap_ignored & bit) && !is_stop_key(SIGNALS[i])) || (keep_traps && (trap_caught & bit))) continue;
         sigaction(SIGNALS[i], &sa, NULL); /* fails for KILL and STOP, which is fine */
     }
     if (keep_traps) return;
@@ -365,8 +391,15 @@ int bzsys_exec(const char *path, const uint8_t *argv, size_t argv_len, const uin
     if (av == NULL) return -1;
     char **ev = inherit_env ? BZ_ENVIRON : split_nul(env, env_len);
     if (ev != NULL) {
+        /* The program must not inherit what this shell ignores for itself. */
+        struct sigaction before[sizeof SIGNALS / sizeof SIGNALS[0]];
+        for (int i = 0; i < NSIGNALS; ++i) sigaction(SIGNALS[i], NULL, &before[i]);
         bzsys_apply_limits();
+        reset_child_signals(1);
         execve(path, av, ev);
+        int failed = errno;
+        for (int i = 0; i < NSIGNALS; ++i) sigaction(SIGNALS[i], &before[i], NULL);
+        errno = failed;
     }
     int saved = errno;
     free(av);
@@ -381,7 +414,7 @@ static int spawn_defaults(sigset_t *set) {
     sigemptyset(set);
     for (int i = 0; i < NSIGNALS; ++i) {
         if (SIGNALS[i] == SIGKILL || SIGNALS[i] == SIGSTOP) continue;
-        if (trap_ignored & (UINT64_C(1) << SIGNALS[i])) continue;
+        if ((trap_ignored & (UINT64_C(1) << SIGNALS[i])) && !is_stop_key(SIGNALS[i])) continue;
         if ((ignored_on_entry >> i) & 1u) {
             struct sigaction now;
             if (sigaction(SIGNALS[i], NULL, &now) != 0 || now.sa_handler != SIG_IGN) return 0;
