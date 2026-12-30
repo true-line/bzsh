@@ -25,3 +25,10 @@ test "a positional parameter can name a descriptor to close" {
             "0\nf: parameter 2 does not contain a file descriptor\n1\n=0"
     }
 }
+
+test "readonly -p leaves out what a module made read-only" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("zmodload zsh/parameter; readonly foo=bar; readonly -p; typeset -p builtins aliases")? ==
+            "typeset -r foo=bar\ntypeset -A aliases\n=0"
+    }
+}
