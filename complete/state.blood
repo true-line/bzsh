@@ -405,6 +405,8 @@ pub struct Completion {
     priv common_cursor: u64 = 0
     priv common_places: Vec<u8> = []
     priv insert_places: Vec<u8> = []
+    /// For the builtins in `help.blood`.
+    priv help: Helpers = Helpers {}
 }
 
 pub fn Completion.new() -> Completion {
@@ -429,6 +431,8 @@ pub enum Ask {
     /// `Yes` if it is a directory, `No` if it is something else, and `None` if there is nothing. A
     /// backslash may quote the next character, if there is nothing without that.
     IsDir { path: Vec<u8> },
+    /// `File`: a file. A path without one is the directory that the shell is in.
+    File { path: Vec<u8>, follow: bool },
     /// `Yes` if it is an array or hash, or a number.
     IsNotScalar { name: Vec<u8> },
     /// The suffix that is there stays. `fixsuffix`
@@ -456,7 +460,12 @@ pub enum Answer {
     Text(Vec<u8>),
     Words(Vec<Vec<u8>>),
     Line(Line),
+    File(File),
 }
+
+/// Which file it is, and whether it is a directory.
+@derive(Copy, Eq, Show)
+pub struct File { pub device: u64, pub inode: u64, pub is_dir: bool }
 
 /// How `compadd` or `compset` went. The shell prints each message after the name of the builtin.
 @derive(Eq, Show)

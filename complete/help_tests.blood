@@ -1,0 +1,31 @@
+namespace complete
+
+// Expected values come from Apple's zsh 5.9. `tests/compare_computil.py` compares many more.
+
+priv fn help_said(which: Helper, args: str) -> str {
+    let c = Completion.new()
+    c.vars.words = words("foo x")
+    c.vars.current = 2
+    let s = settings()
+    let e = Env { text: s.text, no_history: s.text, pattern: s.pattern, options: s.options, rules: s.rules }
+    let h = c.help(which, words(args), 1, 80, e) { _ => .None }
+    let m: Vec<u8> = std.bytes.of_str("${h.status}")
+    for x in h.messages { m.push(' '); m.push_bytes(x) }
+    std.text.from_utf8_lossy(m)
+}
+
+test "comparguments refuses bad specs" {
+    assert help_said(.Arguments, "-i '' (-b-a") == "1 invalid argument: (-b-a"
+    assert help_said(.Arguments, "-i '' -a[x") == "1 invalid option definition: -a[x"
+    assert help_said(.Arguments, "-i '' 1:a:b 1:c:d") == "1 doubled argument definition: 1:c:d"
+    assert help_said(.Arguments, "-i '' *a") == "1 invalid rest argument definition: *a"
+    assert help_said(.Arguments, "-D a b c") == "1 no parsed state"
+}
+
+test "the helpers check how they are called" {
+    assert help_said(.Values, "-d x") == "1 no parsed state"
+    assert help_said(.Tags, "-x") == "1 no tags registered"
+    assert help_said(.Tags, "files") == "1 invalid argument: files"
+    assert help_said(.Describe, "-g a b c d") == "1 no parsed state"
+    assert help_said(.Files, "-r a") == "1 too few arguments"
+}
