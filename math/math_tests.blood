@@ -15,6 +15,8 @@ priv struct Fake {
     /// The bodies of functions that evaluate, by name.
     bodies: Map<str, str>,
     warned: str,
+    /// Answers `number`, as a shell that wants to be fast does.
+    quick: bool = false,
 }
 
 /// A parameter, and an element of it if it is an array.
@@ -27,6 +29,14 @@ impl Shell for Fake {
     fn pid(sh: Self) -> i64 { 4711 }
     fn status(sh: Self) -> i64 { 3 }
     fn arg_count(sh: Self) -> i64 { 6 }
+    fn number(sh: Self, name: [u8]) -> Option<Number> {
+        if !sh.quick { return .None }
+        match sh.vars.get_view(text_of(name)) {
+            .Some(.Int(i)) => .Some(.Int(i)),
+            .Some(.Float(x)) => .Some(.Float(x)),
+            _ => .None,
+        }
+    }
 }
 
 priv fn fake() -> Fake {
@@ -519,4 +529,44 @@ test "float formats" {
     assert text_of(float_text(0.0001, .Plain)) == "0.0001"
     assert text_of(float_text(5e-324, .Plain)) == "4.9406564584124654e-324"
     assert text_of(float_text(1.7976931348623157e308, .Plain)) == "1.7976931348623157e+308"
+}
+
+test "the short way to read a number changes nothing" {
+    let exprs = [
+        "i += 1.5", "i = 1.5", "(i += 1.5) * 2", "i++ + ++i", "x += 1", "x = 7 / 2", "i *= x", "j = i + x",
+        "i && (x = 2)", "0 && i++", "i ||= 4", "x ? i : j", "s + i", "s += i", "a[i] += x", "a[2]++ + i",
+        "i = x = i + 1.25", "missing + i", "i <<= 2, i", "-i ** 2", "1.5 && x--",
+    ]
+    for force in [false, true] {
+        for e in exprs {
+            let shown: Vec<str> = []
+            for quick in [false, true] {
+                let f = fake()
+                f.quick = quick
+                f.options.set(.ForceFloat, force)
+                f.vars.insert("i", .Int(5))
+                f.vars.insert("x", .Float(2.5))
+                f.vars.insert("s", .Scalar(b"i * 2".to_vec()))
+                f.vars.insert("a", .Array([10, 20, 30, 40, 50]))
+                let r = number_text(calc(mut f, std.bytes.of_str(e))?)
+                for v in ["i", "x", "j", "s", "a[1]", "a[2]", "a[5]"] {
+                    let n = number_text(calc(mut f, std.bytes.of_str(v))?)
+                    r = "$r $v=$n"
+                }
+                shown.push(r)
+            }
+            assert shown[0] == shown[1]
+        }
+    }
+}
+
+test "decimal constants, short and long" {
+    let f = fake()
+    let cases: [(str, i64); 10] = [
+        ("0", 0), ("007", 7), ("1_000", 1000), ("12_", 12), ("123456789012345678", 123456789012345678),
+        ("1234567890123456789", 1234567890123456789), ("0_9", 9), ("10#12", 12), ("16#1f", 31), ("9223372036854775807", 9223372036854775807),
+    ]
+    for (text, want) in cases {
+        assert calc(mut f, std.bytes.of_str(text))?.to_int() == want
+    }
 }
