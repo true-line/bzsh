@@ -137,3 +137,12 @@ test "asking before a long list" {
         assert list_of("fn() { compstate[list_max]=2; compadd -- a b }", 80, 24, .None)? == "1?zsh: do you wish to see all 2 possibilities (1 lines)? "
     }
 }
+
+test "a list in color" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let fn_with = "zmodload zsh/complist; fn() { compadd -J one -X 'all %n' -- ab bb; compadd -J two -- cc }"
+        assert list_of("${fn_with}; ZLS_COLORS='(one)=(#b)a(b)*=31=4:(two)no=1'", 40, 24, .None)? == "3:^[Jall 2\n^[31ma^[1m^[4mb^[1m^[0m  ^[1m^[0mbb^[1m\n^[1mcc"
+        assert list_of("${fn_with}; LISTPROMPT=''", 10, 3, .None)? == "^[Jall 2\nab^[27m  ^[27mbb^[27m\n<^[7mAt Top:^[27m>cc^[27m\nbelow"
+        assert list_of("${fn_with}; LISTPROMPT='%l %m %p'", 10, 3, .None)? == "^[Jall 2\nab^[27m  ^[27mbb^[27m\n<2/3 2/3>cc^[27m\nbelow"
+    }
+}
