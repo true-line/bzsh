@@ -30,3 +30,28 @@ test "substitutions find programs as commands do" {
             "zsh:1: d/t: bad interpreter: /no/such: no such file or directory\n127\n=0"
     }
 }
+
+// None of these may change the shell around them, whether they get a subshell or not.
+test "nothing leaks out of a substitution" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {
+        assert in_empty_dir("a=1; x=$$(print $$((a++)) $$((b=5))); print $$x $$a $${b-no}; x=$$(read a </dev/null); x=$$(cd /; pwd); print $$x; [[ $$PWD != / ]] && print stayed; x=$$(setopt extendedglob); print $$options[extendedglob]; x=$$(exit 3); print $$?; x=$$(return 4); print $$?")? ==
+            "1 5 1 no\n/\nstayed\noff\n3\n4\n=0"
+        assert in_empty_dir("f() { x=$$(return 5); print $$?; x=$$(exit 6); print $$?; x=$$(print in $$1); print $$? $$x; return 7 }; f A; print $$?")? ==
+            "5\n6\n0 in A\n7\n=0"
+        assert in_empty_dir("RANDOM=5; p=$$RANDOM; RANDOM=5; x=$$(print a); y=$$(/bin/echo a); print $$(( RANDOM == p )); RANDOM=5; x=$$(print $$RANDOM); print $$(( x == p ))")? ==
+            "1\n1\n=0"
+        assert in_empty_dir("n=$$ZSH_SUBSHELL; /usr/bin/true & p=$$!; wait; x=$$(/usr/bin/true & print a); x=$$(/bin/echo a); print $$(( $$! == p )); : one two; print $$(print a b) $$(/bin/echo c) $$_ $$(( ZSH_SUBSHELL == n ))")? ==
+            "1\na b c two 1\n=0"
+        assert in_empty_dir("trap \"print usr\" USR1; x=$$(trap \"print bye\" EXIT; print in); print $$x; trap; trap - USR1; x=$$(trap \"print bye\" EXIT); print $$x; trap")? ==
+            "in\nbye\ntrap -- 'print usr' USR1\nbye\n=0"
+        assert in_empty_dir("x=$$(print $${nope?gone}; print no); print $$? $$x; x=$$(printf %y 1); print $$?; x=$$(print *.none); print $$? on")? ==
+            "zsh:1: nope: gone\n1\nzsh:printf:1: %y: invalid directive\n1\nzsh:1: no matches found: *.none\n1 on\n=0"
+        assert in_empty_dir("{ x=$$(print inner); y=$$(/bin/echo outside); print outer } >o; print $$x $$y $$(<o); x=$$(print to file >p); print \"<$$x>\" $$(<p); exec 3>q; x=$$(/bin/sh -c \"echo three >&3; echo one\"); print $$x $$(<q)")? ==
+            "inner outside outer\n<> to file\none three\n=0"
+        // Descriptors would run out if any stayed open.
+        assert in_empty_dir("(ulimit -n 64; for i in {1..100}; do x=$$(print $$i); y=$$(/bin/echo $$i); z=$$(nosuch) 2>/dev/null; done; print $$x $$y)")? ==
+            "100 100\n=0"
+        assert in_empty_dir("zmodload zsh/system; p=$$sysparams[pid]; x=$$(print $$sysparams[pid]); print $$(( x == p )) $$(( sysparams[pid] == p )); x=$$(/bin/sh -c \"echo a; kill -INT \\$$\\$$; echo b\"); print $$? $$x")? ==
+            "0 1\n130 a\n=0"
+    }
+}
