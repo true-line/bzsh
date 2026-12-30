@@ -11,6 +11,7 @@ zsh itself runs out of memory or crashes on about one comparguments call in 3,00
 set has several arguments; what follows is then "not reached". Another SEED goes on.
 """
 import os, pty, random, select, subprocess, sys, tempfile, time
+from pathlib import Path
 
 ZSH, TABCHECK = sys.argv[1:3]
 SEED = int(sys.argv[3]) if len(sys.argv) > 3 else 1
@@ -176,15 +177,15 @@ def split(s):
 
 def ours():
     d = tempfile.mkdtemp()
-    open(d + '/s', 'w').write(f'PATH={q(os.environ["PATH"])}; LANG=C.UTF-8; COLUMNS=80; HOME={d}; OUT={d}/out\ncd {d}\n{FILES}{SCRIPT}')
-    open(d + '/c', 'w').write(f'c{"cmd "}|\n')
+    Path(d + '/s').write_text(f'PATH={q(os.environ["PATH"])}; LANG=C.UTF-8; COLUMNS=80; HOME={d}; OUT={d}/out\ncd {d}\n{FILES}{SCRIPT}')
+    Path(d + '/c').write_text(f'c{"cmd "}|\n')
     p = subprocess.run([TABCHECK, d + '/s', d + '/c'], capture_output=True, text=True, timeout=300, errors='replace')
     if p.returncode or p.stderr: print('ours:', p.returncode, p.stderr[-2000:])
-    return split(open(d + '/out', errors='replace').read().replace(d, 'D')) if os.path.exists(d + '/out') else {}
+    return split(Path(d + '/out').read_text(errors='replace').replace(d, 'D')) if os.path.exists(d + '/out') else {}
 
 def theirs():
     d = tempfile.mkdtemp()
-    open(d + '/s', 'w').write(f'OUT={d}/out; cd {d}\n{FILES}{SCRIPT}zle -C w complete-word fn\ngo() {{ BUFFER="cmd "; CURSOR=4; zle w; BUFFER=; : > {d}/done }}\nzle -N go; bindkey "^X" go; : > {d}/ready\n')
+    Path(d + '/s').write_text(f'OUT={d}/out; cd {d}\n{FILES}{SCRIPT}zle -C w complete-word fn\ngo() {{ BUFFER="cmd "; CURSOR=4; zle w; BUFFER=; : > {d}/done }}\nzle -N go; bindkey "^X" go; : > {d}/ready\n')
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(d)
@@ -204,7 +205,7 @@ def theirs():
     if not os.path.exists(d + '/done'): print('zsh did not finish')
     os.kill(pid, 9)
     os.waitpid(pid, 0)
-    return split(open(d + '/out', errors='replace').read().replace(d, 'D')) if os.path.exists(d + '/out') else {}
+    return split(Path(d + '/out').read_text(errors='replace').replace(d, 'D')) if os.path.exists(d + '/out') else {}
 
 a, b = ours(), theirs()
 bad = missing = 0

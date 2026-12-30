@@ -336,13 +336,15 @@ def run(shell, case, quiet):
     if alive:
         os.close(fd)
         try: os.kill(pid, 9)
-        except ProcessLookupError: pass
+        except ProcessLookupError: pass  # it has already ended
         os.waitpid(pid, 0)
         status = "running"
     else:
         os.close(fd)
         status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
-    saved = open(home + "/h").read() if os.path.exists(home + "/h") else None
+    saved = None
+    if os.path.exists(home + "/h"):
+        with open(home + "/h") as f: saved = f.read()
     shutil.rmtree(home, ignore_errors=True)
     return shown, status, saved
 
