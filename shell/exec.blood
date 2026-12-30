@@ -97,7 +97,7 @@ pub linear struct Shell {
     priv child_due: bool,
     /// How many pipelines are running inside each other.
     priv depth: u64,
-    /// The next command is a subshell that was just forked for `&`.
+    /// The next command has a process that was just forked for it and `&`.
     priv behind: bool,
     priv front: Front,
     priv history: history.History,
@@ -584,6 +584,7 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, ends: Ends, last: bool) 
         _ => false,
     }
     let ok = if named { redirect(mut sh, ends, [], mut io) } else if c.kind is .Simple { .. } { true } else { redirect(mut sh, ends, c.redirects, mut io) }
+    let behind = std.mem.replace(mut sh.behind, false)
     if !ok {
         sh.status = 1
         restore_fds(move io)
@@ -600,8 +601,12 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, ends: Ends, last: bool) 
     let keep = false
     let depth = sh.around.len()
     match c.kind {
-        .Simple { assigns, words } => { keep = run_simple(mut sh, assigns, words, c.redirects, last, ends, mut io) },
-        .Subshell { body } => { run_subshell(mut sh, body, last) },
+        .Simple { assigns, words } => {
+            keep = if means_job(mut sh, words, c.redirects, ends, behind) {
+                run_simple(mut sh, assigns, with_first(if behind { "bg" } else { "fg" }, words), c.redirects, last, ends, mut io)
+            } else { run_simple(mut sh, assigns, words, c.redirects, last, ends, mut io) }
+        },
+        .Subshell { body } => { run_subshell(mut sh, body, last, behind) },
         .Group { body, always } => {
             match always {
                 .Some(after) => { run_always(mut sh, body, after) },
@@ -655,10 +660,9 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, ends: Ends, last: bool) 
     }
 }
 
-priv fn run_subshell(mut sh: Shell, body: base.ast.List, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn run_subshell(mut sh: Shell, body: base.ast.List, last: bool, behind: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let in_tail = last && sh.subshell == sh.specials.tail
     // A subshell that ends right after this one needs no process of its own.
-    let behind = std.mem.replace(mut sh.behind, false)
     if last && sh.subshell > 0 && (sh.traps.count == 0 || behind) {
         sh.subshell = sh.subshell + 1
         if in_tail { sh.specials.tail = sh.subshell }
