@@ -61,9 +61,11 @@ pub enum Ask {
     Prompt { text: Vec<u8> },
     /// `-D`: shorten to `~name`, as `Text`, or `Done` if it isn't in a named directory.
     Directory { text: Vec<u8> },
+    /// `-o`, `-O` and `-i`: the words in the order of the locale, as `Words`.
+    Sort { words: Vec<Vec<u8>>, backwards: bool, ignore_case: bool },
 }
 
-pub enum Answer { Failed, Done, Int(i64), Float(f64), Text(Vec<u8>), Keep(Vec<bool>) }
+pub enum Answer { Failed, Done, Int(i64), Float(f64), Text(Vec<u8>), Keep(Vec<bool>), Words(Vec<Vec<u8>>) }
 
 /// Where the text goes.
 @derive(Copy, Eq, Show)
@@ -149,7 +151,7 @@ pub fn run(builtin: Builtin, move flags: Flags, move args: Vec<Vec<u8>>, setting
         if r.flags.has('m') { r.select(setting, ask)? }
         if !(r.format.is_some() && r.args.len() == 0 && r.flags.has('m')) {
             r.interpret(setting, ask)
-            if r.flags.has('o') || r.flags.has('O') { r.sort(setting) }
+            if r.flags.has('o') || r.flags.has('O') { r.sort(ask) }
             if !(r.format.is_some() && r.args.len() == 0 && (r.flags.has('o') || r.flags.has('O'))) {
                 target = r.target(setting)?
                 output = r.produce(setting, target, ask)?
@@ -246,32 +248,11 @@ priv fn Run.interpret(mut r: Run, setting: Setting, ask: Ask -> Answer) {
     }
 }
 
-/// By byte value, which is how macOS collates text in its UTF-8 locales.
-priv fn Run.sort(mut r: Run, setting: Setting) {
-    let down = r.flags.has('O')
-    let fold = r.flags.has('i')
-    let wide = setting.utf8 && setting.options.is_on(.Multibyte)
-    let keyed: Vec<(Vec<u8>, Vec<u8>)> = []
-    for a in move std.mem.take(mut r.args) {
-        let key: Vec<u8> = if fold { lower(a, wide) } else { [] }
-        keyed.push((move key, move a))
+priv fn Run.sort(mut r: Run, ask: Ask -> Answer) {
+    let words: Vec<Vec<u8>> = [base.tok.metafy(a) for a in r.args]
+    if ask(.Sort { words, backwards: r.flags.has('O'), ignore_case: r.flags.has('i') }) is .Words(sorted) {
+        r.args = [base.tok.unmetafy(w) for w in sorted]
     }
-    keyed.sort_by { x, y => {
-        let order = if fold { std.bytes.cmp(x.0, y.0) } else { std.bytes.cmp(x.1, y.1) }
-        if down { order.reverse() } else { order }
-    } }
-    for k in move keyed { r.args.push(move k.1) }
-}
-
-priv fn lower(s: [u8], wide: bool) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(s.len())
-    let i: u64 = 0
-    while i < s.len() {
-        let ch = char_at(s, i, wide)
-        if ch.code is .Some(c) { push_utf8(mut out, std.text.lower_char(c)) } else { out.push(s[i]) }
-        i += ch.len
-    }
-    out
 }
 
 priv fn Run.target(r: Run, setting: Setting) -> Target fails { Refused } {

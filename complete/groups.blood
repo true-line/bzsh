@@ -78,7 +78,8 @@ priv fn looks_same(a: Match, b: Match) -> bool { a.shown is .None && b.shown is 
 
 /// Sorts places in the group: those with a line of their own first, then those with something else
 /// to show, then the rest. `matchcmp` in C.
-priv fn sorted_places(mut g: Group, e: Env) -> Vec<u64> {
+priv fn sorted_places(mut g: Group, e: Env) -> Vec<u64> needs { bzsys.Dirs } {
+    let plain = bzsys.collates_bytes()
     let numeric = g.order.numeric || e.options.is_on(.NumericGlobSort)
     let how = text.Order {
         backwards: g.order.reverse, ignore_backslashes: true, numeric: if numeric { .Unsigned } else { .No },
@@ -98,14 +99,14 @@ priv fn sorted_places(mut g: Group, e: Env) -> Vec<u64> {
                 words.push(g.matches[i].shown.clone() ?? [])
             }
         }
-        for i in text.sort_order(words, how, e.text, e.options, std.bytes.cmp) { out.push(places[i]) }
+        for i in text.sort_order(words, how, e.text, e.options, { a, b => if plain { std.bytes.cmp(a, b) } else { bzsys.collate_text(a, b) } }) { out.push(places[i]) }
         if bucket == 2 { for i in 0..places.len() { g.matches[places[i]].text = std.mem.take(mut words[i]) } }
     }
     out
 }
 
 /// Which matches stay, in order, and how many are listed. `makearray` in C.
-priv fn pick(mut g: Group, common: [Common], e: Env) {
+priv fn pick(mut g: Group, common: [Common], e: Env) needs { bzsys.Dirs } {
     let out: Vec<u64> = []
     let in_order = g.order.unsorted
     let places: Vec<u64> = if in_order { [i for i in 0..g.matches.len()] } else { sorted_places(mut g, e) }
@@ -143,7 +144,7 @@ priv fn pick(mut g: Group, common: [Common], e: Env) {
 }
 
 /// Brings the counts of the new list up to date. `permmatches` in C.
-priv fn count_matches(mut c: Completion, e: Env) {
+priv fn count_matches(mut c: Completion, e: Env) needs { bzsys.Dirs } {
     if c.sorted && !c.changed { return }
     c.changed = false
     c.sorted = true
@@ -171,7 +172,7 @@ priv fn count_matches(mut c: Completion, e: Env) {
 }
 
 /// Makes the new list ready to use: only the matches that stay, with their numbers.
-priv fn take_new(mut c: Completion, e: Env) -> Matches {
+priv fn take_new(mut c: Completion, e: Env) -> Matches needs { bzsys.Dirs } {
     count_matches(mut c, e)
     let m = std.mem.replace(mut c.new, Matches {})
     let n: u64 = 0

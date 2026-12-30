@@ -111,7 +111,7 @@ priv fn Typing.run(mut t: Typing, s: str, e: Env) { call(mut t.c, mut t.shell, w
 
 /// `w` is `complete-word`, `m` `menu-complete`, `r` `reverse-menu-complete` and `a`
 /// `accept-and-menu-complete`. Gives the line after each, with `^` for the cursor.
-priv fn Typing.press(mut t: Typing, keys: str) -> str {
+priv fn Typing.press(mut t: Typing, keys: str) -> str needs { bzsys.Dirs } {
     let set = settings()
     let e = set.env()
     let out: Vec<u8> = []
@@ -125,7 +125,7 @@ priv fn Typing.press(mut t: Typing, keys: str) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-priv fn Typing.press_one(mut t: Typing, key: u8, e: Env) {
+priv fn Typing.press_one(mut t: Typing, key: u8, e: Env) needs { bzsys.Dirs } {
     if key == 'a' { accept_line(mut t.c, mut t.line, mut t.shell) }
     t.c.use_menu = if key == 'w' { .No } else { .Yes }
     t.c.count = if key == 'r' { -1 } else { 1 }
@@ -140,14 +140,14 @@ priv fn accept_line(mut c: Completion, mut l: Line, mut w: Shell) { c.accept(mut
 
 priv fn resume(mut c: Completion, mut l: Line, mut w: Shell, e: Env) -> bool { c.resume(.Complete, mut l, e) { a => w.reply(a) } }
 
-priv fn finish_line(mut c: Completion, mut l: Line, mut w: Shell, e: Env) { let _ = c.finish(mut l, false, e) { a => w.reply(a) } }
+priv fn finish_line(mut c: Completion, mut l: Line, mut w: Shell, e: Env) needs { bzsys.Dirs } { let _ = c.finish(mut l, false, e) { a => w.reply(a) } }
 
-priv fn completed(line: str, at: Option<u64>, calls: [str]) -> str {
+priv fn completed(line: str, at: Option<u64>, calls: [str]) -> str needs { bzsys.Dirs } {
     let t = typing(line, at, calls)
     t.press("w")
 }
 
-priv fn Typing.key(mut t: Typing, k: Key, e: Env) -> str {
+priv fn Typing.key(mut t: Typing, k: Key, e: Env) -> str needs { bzsys.Dirs } {
     match t.c.get(k, e) {
         .Unset => "unset",
         .Text(s) => std.text.from_utf8_lossy(s),
@@ -158,39 +158,47 @@ priv fn Typing.key(mut t: Typing, k: Key, e: Env) -> str {
 priv const WORDS: [str; 2] = ["compadd - alpha album alone", "compadd -S / -q -J b - almond"]
 
 test "completing one match, several and none" {
-    assert completed("ls alp", .None, WORDS) == "ls alpha ^"
-    assert completed("ls alm", .None, WORDS) == "ls almond/^"
-    assert completed("ls al", .None, WORDS) == "ls al^"
-    assert completed("ls q", .None, WORDS) == "ls q^"
-    assert completed("ls a", .None, WORDS) == "ls al^"
+    provide { bzsys.Dirs } {
+        assert completed("ls alp", .None, WORDS) == "ls alpha ^"
+        assert completed("ls alm", .None, WORDS) == "ls almond/^"
+        assert completed("ls al", .None, WORDS) == "ls al^"
+        assert completed("ls q", .None, WORDS) == "ls q^"
+        assert completed("ls a", .None, WORDS) == "ls al^"
+    }
 }
 
 test "menu completion goes round the groups, both ways" {
-    let t = typing("ls al", .None, WORDS)
-    assert t.press("wwwwwww") == "ls al^, ls album^, ls alone^, ls alpha^, ls almond/^, ls album^, ls alone^"
-    t = typing("ls al", .None, WORDS)
-    assert t.press("wwwrr") == "ls al^, ls album^, ls alone^, ls album^, ls almond/^"
-    t = typing("ls al", .None, WORDS)
-    assert t.press("rrr") == "ls almond/^, ls alpha^, ls alone^"
-    t = typing("ls al x", .Some(5), WORDS)
-    assert t.press("mmrm") == "ls album^ x, ls alone^ x, ls album^ x, ls alone^ x"
+    provide { bzsys.Dirs } {
+        let t = typing("ls al", .None, WORDS)
+        assert t.press("wwwwwww") == "ls al^, ls album^, ls alone^, ls alpha^, ls almond/^, ls album^, ls alone^"
+        t = typing("ls al", .None, WORDS)
+        assert t.press("wwwrr") == "ls al^, ls album^, ls alone^, ls album^, ls almond/^"
+        t = typing("ls al", .None, WORDS)
+        assert t.press("rrr") == "ls almond/^, ls alpha^, ls alone^"
+        t = typing("ls al x", .Some(5), WORDS)
+        assert t.press("mmrm") == "ls album^ x, ls alone^ x, ls album^ x, ls alone^ x"
+    }
 }
 
 test "accepting a match and going on" {
-    let t = typing("ls al", .None, WORDS)
-    assert t.press("maam") == "ls album^, ls album alone^, ls album alone alpha^, ls album alone almond/^"
-    t = typing("ls al", .None, WORDS)
-    assert t.press("wwwwaa") == "ls al^, ls album^, ls alone^, ls alpha^, ls alpha almond/^, ls alpha almond album^"
+    provide { bzsys.Dirs } {
+        let t = typing("ls al", .None, WORDS)
+        assert t.press("maam") == "ls album^, ls album alone^, ls album alone alpha^, ls album alone almond/^"
+        t = typing("ls al", .None, WORDS)
+        assert t.press("wwwwaa") == "ls al^, ls album^, ls alone^, ls alpha^, ls alpha almond/^, ls alpha almond album^"
+    }
 }
 
 test "what compstate insert does" {
-    for (insert, keys, want) in [
-        ("menu:3", "www", "ls alpha^, ls almond/^, ls album^"), ("2", "w", "ls alone^"), ("-1", "w", "ls al^"),
-        ("9", "w", "ls album^"), ("automenu", "www", "ls album^, ls alone^, ls alpha^"),
-        ("all", "w", "ls album alone alpha almond/^"), ("''", "w", "ls al^"),
-    ] {
-        let t = typing("ls al", .None, [WORDS[0], WORDS[1], "insert $insert"])
-        assert t.press(keys) == want
+    provide { bzsys.Dirs } {
+        for (insert, keys, want) in [
+            ("menu:3", "www", "ls alpha^, ls almond/^, ls album^"), ("2", "w", "ls alone^"), ("-1", "w", "ls al^"),
+            ("9", "w", "ls album^"), ("automenu", "www", "ls album^, ls alone^, ls alpha^"),
+            ("all", "w", "ls album alone alpha almond/^"), ("''", "w", "ls al^"),
+        ] {
+            let t = typing("ls al", .None, [WORDS[0], WORDS[1], "insert $insert"])
+            assert t.press(keys) == want
+        }
     }
 }
 
@@ -242,38 +250,44 @@ test "compset moves the edges of the word" {
 }
 
 test "matching specifications" {
-    let fold = "compadd -M m:{a-z}={A-Z}"
-    assert completed("ls re", .None, ["$fold - README"]) == "ls README ^"
-    assert completed("ls c.u", .None, ["compadd -M r:|.=* - comp.unix comp.sources"]) == "ls comp.unix ^"
-    assert completed("ls nof", .None, ["compadd -M B:[nN][oO]= - foo"]) == "ls nofoo ^"
-    assert completed("ls ffa", .Some(5), ["$fold - FFba fFAa"]) != "ls ffa^"
-    assert completed("ls x", .None, ["$fold - README"]) == "ls x^"
+    provide { bzsys.Dirs } {
+        let fold = "compadd -M m:{a-z}={A-Z}"
+        assert completed("ls re", .None, ["$fold - README"]) == "ls README ^"
+        assert completed("ls c.u", .None, ["compadd -M r:|.=* - comp.unix comp.sources"]) == "ls comp.unix ^"
+        assert completed("ls nof", .None, ["compadd -M B:[nN][oO]= - foo"]) == "ls nofoo ^"
+        assert completed("ls ffa", .Some(5), ["$fold - FFba fFAa"]) != "ls ffa^"
+        assert completed("ls x", .None, ["$fold - README"]) == "ls x^"
+    }
 }
 
 test "a cursor inside the word keeps what was typed after it" {
-    // zsh loses `a` or `f` here, because it reads past the ends of its strings.
-    let t = typing("ls a", .Some(3), ["compadd -M M:a= - fb fbf ffbb"])
-    let _ = t.press("w")
-    assert t.line.text == b"ls fa"
-    t = typing("ls aaf", .Some(4), ["compadd -M M:a= - bf"])
-    let _ = t.press("w")
-    assert t.line.text == b"ls abaf "
+    provide { bzsys.Dirs } {
+        // zsh loses `a` or `f` here, because it reads past the ends of its strings.
+        let t = typing("ls a", .Some(3), ["compadd -M M:a= - fb fbf ffbb"])
+        let _ = t.press("w")
+        assert t.line.text == b"ls fa"
+        t = typing("ls aaf", .Some(4), ["compadd -M M:a= - bf"])
+        let _ = t.press("w")
+        assert t.line.text == b"ls abaf "
+    }
 }
 
 test "arrays from compadd and values in compstate" {
-    let t = typing("ls f", .None, [])
-    let set = settings()
-    let e = set.env()
-    t.shell.arrays.insert(b"d".to_vec(), words("one two three"))
-    t.enter(e)
-    t.run("compadd -O hit -D d - foo bar fob", e)
-    assert t.shell.arrays.lookup(b"hit") == .Some(words("foo fob"))
-    assert t.shell.arrays.lookup(b"d") == .Some(words("one three"))
-    assert t.key(.Nmatches, e) == "0"
-    t.run("compadd - foo bar fob", e)
-    assert t.key(.Nmatches, e) == "2"
-    assert t.key(.Unambiguous, e) == "fo"
-    assert t.key(.UnambiguousCursor, e) == "3"
+    provide { bzsys.Dirs } {
+        let t = typing("ls f", .None, [])
+        let set = settings()
+        let e = set.env()
+        t.shell.arrays.insert(b"d".to_vec(), words("one two three"))
+        t.enter(e)
+        t.run("compadd -O hit -D d - foo bar fob", e)
+        assert t.shell.arrays.lookup(b"hit") == .Some(words("foo fob"))
+        assert t.shell.arrays.lookup(b"d") == .Some(words("one three"))
+        assert t.key(.Nmatches, e) == "0"
+        t.run("compadd - foo bar fob", e)
+        assert t.key(.Nmatches, e) == "2"
+        assert t.key(.Unambiguous, e) == "fo"
+        assert t.key(.UnambiguousCursor, e) == "3"
+    }
 }
 
 test "a function that changes the special parameters leaves them as they were" {
@@ -289,9 +303,11 @@ test "a function that changes the special parameters leaves them as they were" {
 }
 
 test "files get a slash or a space" {
-    assert completed("ls d", .None, ["compadd -f - dir"]) == "ls dir/^"
-    assert completed("ls f", .None, ["compadd -f - file"]) == "ls file ^"
-    assert completed("ls n", .None, ["compadd -f - none"]) == "ls none^"
+    provide { bzsys.Dirs } {
+        assert completed("ls d", .None, ["compadd -f - dir"]) == "ls dir/^"
+        assert completed("ls f", .None, ["compadd -f - file"]) == "ls file ^"
+        assert completed("ls n", .None, ["compadd -f - none"]) == "ls none^"
+    }
 }
 
 /// The word at the `|`: what is before and after the cursor, the words, and where it is.
@@ -360,8 +376,10 @@ test "quotes and braces around the word" {
 }
 
 test "commas in a brace are quoted" {
-    assert completed("ls {x,f", .None, ["compadd - foo,bar"]) == "ls {x,foo\\,bar,^"
-    assert completed("ls f", .None, ["compadd - foo,bar"]) == "ls foo,bar ^"
+    provide { bzsys.Dirs } {
+        assert completed("ls {x,f", .None, ["compadd - foo,bar"]) == "ls {x,foo\\,bar,^"
+        assert completed("ls f", .None, ["compadd - foo,bar"]) == "ls foo,bar ^"
+    }
 }
 
 /// The parameters after `compset -q`.

@@ -39,7 +39,7 @@ priv struct Helpers {
 
 /// Runs one of the builtins. `level` is how deep function calls are, and `columns` the width of the
 /// screen.
-pub fn Completion.help(mut c: Completion, which: Helper, argv: [Vec<u8>], level: u64, columns: u64, given: Env, ask: Ask -> Answer) -> Helped {
+pub fn Completion.help(mut c: Completion, which: Helper, argv: [Vec<u8>], level: u64, columns: u64, given: Env, ask: Ask -> Answer) -> Helped needs { bzsys.Dirs } {
     let e = given
     e.commas = c.in_braces
     let h = std.mem.replace(mut c.help, Helpers {})

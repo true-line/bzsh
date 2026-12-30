@@ -391,7 +391,7 @@ priv const SPECS: [(str, u8, Reset); 185] = [
 ]
 
 /// Other shells' names for the same options.
-priv const ALIASES: [(str, Setting); 12] = [
+pub const ALIASES: [(str, Setting); 12] = [
     ("braceexpand", off(.IgnoreBraces)),
     ("dotglob", on(.GlobDots)),
     ("hashall", on(.HashCmds)),

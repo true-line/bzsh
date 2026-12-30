@@ -59,10 +59,16 @@ priv fn apply_escapes(mut sh: Shell, how: format.Escapes, mut w: Work) -> bool n
     !bad
 }
 
-priv fn sort_items(sh: Shell, f: Flags, mut items: Vec<Vec<u8>>) {
+priv fn sort_items(sh: Shell, f: Flags, mut items: Vec<Vec<u8>>) needs { bzsys.Dirs } {
     let numeric: text.Numeric = if f.signed { .Signed } else if f.numeric { .Unsigned } else { .No }
     let how = text.Order { backwards: f.backwards, ignore_case: f.ignore_case, numeric }
-    text.sort(mut items, how, sh.text_env(), sh.options, std.bytes.cmp)
+    sort_words(sh, how, mut items)
+}
+
+/// Sorts in the order of the locale.
+priv fn sort_words(sh: Shell, how: text.Order, mut words: Vec<Vec<u8>>) needs { bzsys.Dirs } {
+    let plain = bzsys.collates_bytes()
+    text.sort(mut words, how, sh.text_env(), sh.options, { a, b => if plain { std.bytes.cmp(a, b) } else { bzsys.collate_text(a, b) } })
 }
 
 /// What `typeset -L`, `-R`, `-Z`, `-l` and `-u` do to a value that is substituted.

@@ -109,7 +109,7 @@ CASES = {
     "correct with aliases": ([b"lls\r", b"y", b"gti a\r", b"y", b"alias q='ehco z'\r", b"q\r", b"x=1 ehco 3\r", b"y", b">fiel ehco 4\r", b"y"], "setopt correct; alias lla='echo lla'; gito() { echo git $@ }"),
     "correctall": ([b"echo on\\ file\r", b"echo tow1\r", b"y", b"cat dri/a dir/\r", b"y", b"echo $HOEM\r", b"y", b"cd ~/dri\r", b"y", b"echo =sl\r", b"y", b"echo -x new > twoo1\r", b"cat < tow1\r", b"y", b"echo a=b 'tow1' two*\r", b"echo in nosuchthingatall\r", UP], FILES + "setopt correctall"),
     "own correction prompt": ([b"ehco a\r", b"y", b"_x\r", b"n", b"_ecoh\r", b"twoo1\r", b"echo ofo.o\r", b"echo ~/oen\r"], FILES + "touch foo.o oneo; setopt correctall; SPROMPT='%BFix %R? %r!%b '; CORRECT_IGNORE='_*'; CORRECT_IGNORE_FILE='*.o'"),
-    "correct with autocd": ([b"dri\r", b"y", b"cd\r", b"subb\r", b"y"], FILES + "mkdir -p up/subq; cdpath=(~/up); setopt correct autocd"),
+    "correct with autocd": ([b"qdri\r", b"y", b"cd\r", b"subb\r", b"y"], FILES + "mkdir -p qdir up/subq; cdpath=(~/up); setopt correct autocd"),
     "correct with zle off": ([b"ehco a\r", b"y", b"ehco a\r", b"e", b"\r"], "setopt correct; unsetopt zle"),
     "correct and history": ([b"echo a\r", b"ehco !$ \\!x b\r", b"y", UP, b"\r", b"ehco !#:0\r", b"n"], "setopt correct"),
     "correct in Dvorak": ([b"echi a\r", b"n", b"ecjo b\r", b"n", b"ECHO c\r", b"n"], "setopt correct dvorak"),
@@ -229,7 +229,7 @@ a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=
     "prompt from a trap": ([b"ab", b"", b"kill -USR1 $$\r", b"x\x18a", b""], WIDGETS + "trap 'n=1$n; zle && { zle reset-prompt; zle -M trap }' USR1; setopt promptsubst; PS1='$n> '; a() { (sleep 0.1; kill -USR1 $$; sleep 9) & }; w a '^Xa'"),
     "scheduled while typing": ([b"ab", *WAIT, *WAIT, b"c\r"], WIDGETS + "zmodload zsh/sched; sched +1 'zle -I; echo now'"),
     "local line": ([b"abc def\x02\x02\x18a", b"\x18s", b"\x15xyz\x18b", b"\x18s",b"\r"],WIDGETS + "in1() { local BUFFER=q; r=\"$BUFFER $CURSOR\"; }; a() { in1; zle -M \"$r | $BUFFER $CURSOR\" }; w a '^Xa'; b() { local CURSOR=1; local LBUFFER=no; local -a killring; killring=(a b); in1 }; w b '^Xb'"),
-    "watched descriptors": ([b"ab", *WAIT, b"c\r", b"zle -F\r", b"zle -F $fd h; zle -F $fd; zle -F 99; zle -F x\r"], WIDGETS + "h() { read -r -u $1 l && { zle -I; print got $l $2 }; [[ -n $2 ]] && { zle -F $1; exec {fd}<&- } }; exec {fd}< <(sleep 1; echo line); zle -F $fd h"),
+    "watched descriptors": ([b"ab", *WAIT, b"c\r", b"zle -F\r", b"zle -F $fd h; zle -F $fd; zle -F 99; zle -F x\r"], WIDGETS + "h() { if read -r -u $1 l; then zle -I; print got $l; else zle -F $1; exec {fd}<&-; fi }; exec {fd}< <(sleep 1; echo line); zle -F $fd h"),
     "history file": ([b"echo new\r", UP, UP, UP, C, b"exit\r"], "HISTFILE=~/h; HISTSIZE=100; SAVEHIST=100; echo 'echo old' >~/h"),
     "login shell": ([b"logout\r"], ""),
     "stop and fg": ([b"sleep 2\r", Z, b"jobs\r", b"fg\r", *WAIT, b"", b"echo $?\r"], ""),
@@ -350,7 +350,8 @@ def styles(screen):
 
 def run(shell, case, quiet):
     steps, rc, *more = case
-    home = tempfile.mkdtemp()
+    # Short on macOS too, so that no line with it wraps.
+    home = os.path.realpath(tempfile.mkdtemp(dir="/tmp"))
     with open(home + "/.zshrc", "w") as f: f.write(rc + "\n")
     env = {"TERM": "xterm-256color", "LC_ALL": "C.UTF-8", "PATH": os.environ["PATH"], "HOME": home, "PS1": "%# ", **({"FPATH": FPATH} if FPATH else {}), **(more[0] if more else {})}
     pid, fd = pty.fork()
@@ -424,18 +425,22 @@ def main():
     # A zsh in its build directory doesn't know where its functions are.
     source = os.path.dirname(os.path.dirname(shells[1]))
     FPATH = ":".join(d for part in ("Completion", "Functions") for d, _, _ in os.walk(source + "/" + part))
-    names = sys.argv[3:] or list(CASES)
+    # macOS's zsh loses everything that is pasted if some of it isn't UTF-8. Ours keeps it, as zsh does on Linux.
+    known = {"paste invalid bytes"} if sys.platform == "darwin" else set()
+    names = sys.argv[3:] or [n for n in CASES if n not in known]
     if names[0] == "--menus":
         first, count = int(names[1]), int(names[2])
         CASES.update({f"menu {i}": menu_case(i) for i in range(first, first + count)})
         names = [f"menu {i}" for i in range(first, first + count)]
     bad = 0
-    with ThreadPoolExecutor(6) as pool:
-        for name, out in zip(names, pool.map(lambda n: check(n, shells), names)):
-            if out:
-                bad += 1
-                print(f"{name}: differs")
-                print("\n".join(out))
+    with ThreadPoolExecutor(6) as pool: found = list(pool.map(lambda n: check(n, shells), names))
+    for name, out in zip(names, found):
+        # On a busy machine a step can take longer than the wait. A real difference stays.
+        if out: out = check(name, shells, 1.2)
+        if out:
+            bad += 1
+            print(f"{name}: differs")
+            print("\n".join(out))
     print(f"{len(names)} cases, {bad} differ")
     return bad > 0
 

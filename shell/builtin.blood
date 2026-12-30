@@ -514,6 +514,11 @@ priv fn answer_print(mut sh: Shell, ask: format.Ask) -> format.Answer needs { bz
         },
         .Prompt { text } => .Text(sh.expand_prompt(text)),
         .Directory { text } => .Text(sh.short_dir(text)),
+        .Sort { words, backwards, ignore_case } => {
+            let sorted = words.clone()
+            sort_words(sh, .{ backwards, ignore_case }, mut sorted)
+            .Words(move sorted)
+        },
     }
 }
 
