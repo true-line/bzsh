@@ -84,6 +84,9 @@ pub linear struct Shell {
     /// What `hash` knows: commands, and directories for `~name`.
     priv commands: Map<Vec<u8>, Vec<u8>>,
     priv named_dirs: Map<Vec<u8>, Vec<u8>>,
+    /// Pattern characters turned off with `disable -p`.
+    priv off_patterns: pattern.Disabled,
+    priv modules: Modules,
 }
 
 pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
@@ -104,7 +107,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         breaks: 0, continuing: false, loops: 0, returning: false, sourcing: 0, evals: 0, file: name.to_vec(), started: seconds_now(), look: .{}, exiting: false, failed: false,
         quiet: false, quiet_until_command: false, item_quiet: false,
         history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
-        calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(),
+        calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
     }
 }
 
@@ -128,6 +131,12 @@ priv fn add_specials(mut params: Params, o: base.Options) {
         } catch { Refused { .. } => false }
     }
     let _ = try { params.set_scalar("PATH", b"/bin:/usr/bin:/usr/ucb:/usr/local/bin".to_vec())?; true } catch { Refused { .. } => false }
+    let _ = try {
+        params.declare("OPTIND", .Int { value: 1 }, Attrs { special: true, base: 10 }, true)?
+        params.declare("OPTARG", .Scalar { text: [] }, Attrs { special: true }, true)?
+        params.declare("ERRNO", .Int { value: 0 }, Attrs { special: true, base: 10 }, true)?
+        true
+    } catch { Refused { .. } => false }
     for (name, value) in [("HISTSIZE", DEFAULT_HISTSIZE), ("SAVEHIST", 0i64), ("FUNCNEST", MAX_DEPTH)] {
         let attrs = Attrs { special: true, restricted: true }
         let _ = try { params.declare(std.bytes.of_str(name), .Int { value }, attrs, true)?; true } catch { Refused { .. } => false }
@@ -892,7 +901,7 @@ priv fn run_simple(mut sh: Shell, assigns: Vec<base.ast.Assign>, typed: Vec<Vec<
     if pulled.next < typed.len() {
         // `name=~/x` counts as an assignment for these.
         let assigning = sh.options.is_on(.MagicEqualSubst)
-        if argv.len() > 0 && !how.command && sh.find_builtin(argv[0]) is .Some(at) && (TABLE[at].1 == .Typeset || TABLE[at].1 == .Alias) { assigning = true }
+        if argv.len() > 0 && !how.command && sh.find_builtin(argv[0]) is .Some(at) && (TABLE[at].1 == .Typeset || TABLE[at].1 == .Alias || TABLE[at].1 == .Hash) { assigning = true }
         let glob = sh.options.is_on(.Glob)
         if how.no_glob { sh.options.set(.Glob, false) }
         let got = expand_words(mut sh, typed[pulled.next..].to_vec(), assigning)
@@ -940,7 +949,7 @@ priv fn run_simple(mut sh: Shell, assigns: Vec<base.ast.Assign>, typed: Vec<Vec<
         if how.exec { leave_shell(mut sh) }
         return false
     }
-    if (!how.command || sh.options.is_on(.PosixBuiltins)) && sh.find_builtin(argv[0]) is .Some(b) {
+    if (!how.command || sh.options.is_on(.PosixBuiltins)) && sh.load_builtin(argv[0]) is .Some(b) {
         let saved_params = assign_for_now(mut sh, assigns)
         let keep = false
         if sh.failed { sh.status = 1 } else { keep = run_builtin(mut sh, b, argv) }
@@ -1027,6 +1036,7 @@ priv fn push_env(mut out: Vec<u8>, name: [u8], text: [u8]) {
 priv fn run_program(mut sh: Shell, assigns: Vec<base.ast.Assign>, argv: Vec<Vec<u8>>, last: bool, how: How)
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let name = argv[0]
+    check_hash(mut sh)
     // What the last directory that has the file said, if none of them could run it.
     let problem: Option<i32> = .None
     try {
@@ -1045,7 +1055,14 @@ priv fn run_program(mut sh: Shell, assigns: Vec<base.ast.Assign>, argv: Vec<Vec<
                 if code != std.os.ENOENT && code != std.os.ENOTDIR { problem = .Some(code) }
                 false
             } }
-            if ran { return }
+            if ran {
+                if !last && !how.usual_path && at_or_0(path, 0) == '/' && at_or_0(name, 0) != '/' && sh.options.is_on(.HashCmds)
+                    && sh.commands.index_of_slice_opt(name) is .None {
+                    for c in name { if c == '/' { return } }
+                    sh.commands.insert(name.clone(), path.clone())
+                }
+                return
+            }
         }
     } catch { std.os.Errno { code } => { problem = .Some(code) } }
     let has_slash = false
@@ -1064,8 +1081,16 @@ priv fn run_program(mut sh: Shell, assigns: Vec<base.ast.Assign>, argv: Vec<Vec<
     if last { sh.exiting = true }
 }
 
-/// Where a command may live: itself if it has a slash, otherwise each directory of `$PATH`.
+/// Where a command may live: itself if it has a slash, otherwise what `hash` knows and each directory
+/// of `$PATH`.
 priv fn candidates(sh: Shell, name: [u8], usual: bool) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if !usual && sh.commands.get_cloned(name.to_vec()) is .Some(known) { out.push(move known) }
+    out.append_move(in_path(sh, name, usual))
+    out
+}
+
+priv fn in_path(sh: Shell, name: [u8], usual: bool) -> Vec<Vec<u8>> {
     for c in name { if c == '/' { return [name.to_vec()] } }
     let out: Vec<Vec<u8>> = []
     let path: Vec<u8> = match sh.params.get("PATH") {

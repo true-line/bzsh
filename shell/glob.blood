@@ -8,7 +8,7 @@ priv struct GlobStopped {}
 
 priv fn glob_setup(mut sh: Shell) -> glob.Setup {
     sh.refresh_env()
-    glob.Setup { options: sh.options.clone(), disabled: pattern.Disabled.new(), env: sh.env.clone(), utf8: sh.utf8_locale }
+    glob.Setup { options: sh.options.clone(), disabled: sh.off_patterns, env: sh.env.clone(), utf8: sh.utf8_locale }
 }
 
 /// The files a word stands for, or the word itself without its tokens. `.None` after an error.

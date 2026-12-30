@@ -127,6 +127,7 @@ priv fn fetch(mut sh: Shell, s: [u8], mut at: u64, brackets: i32, want: Want, qu
     at = i
     let v = whole(name)
     let is_list = false
+    if sh.modules.stubs.len() > 0 && sh.params.find(name) is .None { let _ = sh.load_param(name) }
     if name == b"*" || name == b"@" || name == b"argv" {
         v.args = true
         v.at = name == b"@"
@@ -137,6 +138,8 @@ priv fn fetch(mut sh: Shell, s: [u8], mut at: u64, brackets: i32, want: Want, qu
         v.level = p.level
         v.tied = p.tied is .Some(_)
         is_list = p.data is .Array { .. } | .Hash { .. }
+        // With a subscript only one key may be wanted; `get_index` sees to that.
+        if p.attrs.live && !(p.data is .Hash { .. } && brackets > 0 && at < s.len() && is_open(s[at])) { sh.freshen(name) }
     } else if sh.computed(name) is .Some(d) {
         is_list = d is .Array { .. }
         v.own = .Some(move d)
@@ -194,6 +197,7 @@ priv fn get_index(mut sh: Shell, s: [u8], mut at: u64, mut v: Lookup, quoted: bo
     }
     if w == b"*" || w == b"@" {
         if v.list && w[0] == '@' { v.at = true }
+        if v.attrs.live { sh.freshen(v.name) }
         v.start = 0
         v.end = -1
         return true
@@ -408,6 +412,7 @@ priv fn get_arg(mut sh: Shell, w: [u8], mut pos: u64, mut v: Lookup, second: boo
         let .Some(done) = sh.expand_single(part) else { return Arg { at: 0, inverse } }
         part = move done
     } else if reverse { drop_nulls(mut part) }
+    if reverse && v.attrs.live && hash { sh.freshen(v.name) }
     if reverse { return search(mut sh, move part, mut v, Search {
         second, by_word, index, down, as_pattern, literal, has_from, from, num, sep, hash, inverse, more: pos < w.len(),
     }) }
@@ -415,7 +420,7 @@ priv fn get_arg(mut sh: Shell, w: [u8], mut pos: u64, mut v: Lookup, second: boo
     if hash {
         let key = base.tok.untokenize(part)
         let found: Option<Vec<u8>> = .None
-        if v.own is .Some(d) { if d is .Hash { map } { found = map.get_cloned(key) } } else if sh.params.find(v.name) is .Some(p) {
+        if v.attrs.live { found = live_key(mut sh, v.name, key) } else if v.own is .Some(d) { if d is .Hash { map } { found = map.get_cloned(key) } } else if sh.params.find(v.name) is .Some(p) {
             if p.data is .Hash { map } { found = map.get_cloned(key) }
         }
         v.unset = found is .None

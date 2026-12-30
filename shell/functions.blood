@@ -172,6 +172,7 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
     }
     let old_traced = std.mem.replace(mut sh.traced_here, f.traced_local || (sh.traced_here && name == b"(anon)"))
     sh.options.set(.PrintExitValue, false)
+    let old_opts = sh.enter_options()
     sh.params.enter()
     let most: i64 = if sh.params.get("FUNCNEST") is .Some(p) && p.data is .Int { value } { value } else { MAX_DEPTH }
     // Where C would crash, running out of stack gives the same message.
@@ -191,6 +192,7 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
         body.with { b => run_list(mut sh, b.body, false) }
     }
     sh.params.leave()
+    sh.leave_options(old_opts)
     if sh.history.how_many_back(0, sh.params.level().to_i32()) > 0 { end_local_history(mut sh) }
     if sh.returning {
         sh.returning = false
@@ -292,6 +294,9 @@ priv fn load_function(mut sh: Shell, name: [u8], f: FuncEntry, style: Option<boo
     sh.name = move old_name
     let .Some(p) = move parsed else { return false }
     let as_ksh = style ?? (if f.ksh_stored { true } else if f.zsh_stored { false } else { sh.options.is_on(.KshAutoload) })
+    if at_or_0(found, 0) != '/' { found = tidy(slashed(real_cwd(), found)) }
+    let n = sh.calls.len()
+    if n > 0 && sh.calls[n - 1].kind == .Function && sh.calls[n - 1].file.len() == 0 { sh.calls[n - 1].file = slashed(found, name) }
     let done = FuncEntry { undefined: false, file: move found, in_dir: true, ..f.clone() }
     if !as_ksh && only_definition(p, name) is .Some(def) {
         put_function(mut sh, name, move done, move def)
@@ -325,6 +330,13 @@ fn Shell.warn_outside(mut sh: Shell, message: [u8]) needs { bzsys.Posix, bzsys.F
 }
 
 // ---- functions, autoload ----
+
+priv fn redirects_text(redirects: Vec<base.ast.Redirect>, expand: i64) -> Vec<u8> {
+    let bare = base.ast.Command { line: 0, redirects: redirects.clone(), kind: .Simple { assigns: [], words: [] } }
+    let pipe = base.ast.Pipeline { negate: false, coproc: false, commands: [move bare] }
+    let list = base.ast.List { items: [base.ast.Item { chain: base.ast.Chain { first: move pipe, rest: [] }, run: .Wait }] }
+    syntax.text_of(list, 0, expand)
+}
 
 /// A function as `functions` and `whence` print it. (C: `printshfuncnode`)
 priv fn function_text(sh: Shell, name: [u8], look: Look, with_body: bool, expand: i64) -> Vec<u8> {
@@ -366,10 +378,7 @@ priv fn function_text(sh: Shell, name: [u8], look: Look, with_body: bool, expand
     }
     out.push_bytes("\n}")
     if f.redirects.len() > 0 {
-        let bare = base.ast.Command { line: 0, redirects: f.redirects.clone(), kind: .Simple { assigns: [], words: [] } }
-        let pipe = base.ast.Pipeline { negate: false, coproc: false, commands: [move bare] }
-        let list = base.ast.List { items: [base.ast.Item { chain: base.ast.Chain { first: move pipe, rest: [] }, run: .Wait }] }
-        out.push_bytes(base.tok.unmetafy(syntax.text_of(list, 0, expand)))
+        out.push_bytes(base.tok.unmetafy(redirects_text(f.redirects, expand)))
     }
     out.push('\n')
     out

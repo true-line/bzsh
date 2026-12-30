@@ -14,10 +14,13 @@ fn Shell.store(mut sh: Shell, target: [u8], move new: New, append: bool) needs {
     try {
         if name == b"argv" || name == b"@" || name == b"*" || (is_digit(at_or_0(name, 0)) && name != b"0") {
             store_args(mut sh, target, name, has_index, move new, append)?
-        } else if sh.params.find(name) is .None && sh.computed(name) is .Some(_) {
+        } else if sh.params.find(name) is .None && !sh.load_param(name) && sh.computed(name) is .Some(_) {
             fail refuse("read-only variable: ", name, "")
         } else if has_index { store_part(mut sh, target, name, move new, append)? } else { store_whole(mut sh, name, move new, append)? }
     } catch { Refused { message } => { if message.len() > 0 { sh.fail_with(message) } } }
+    if name == b"dirstack" && sh.is_live(name) { if sh.params.get(name) is .Some(p) && p.data is .Array { items } { sh.dirs = items.clone() } }
+    // What was found along the old path may not be what the new one has.
+    if name == b"PATH" || name == b"path" { sh.commands = Map.new() }
     if name == b"HISTSIZE" || name == b"SAVEHIST" { take_history_sizes(mut sh) }
     if name.len() > 3 && (name[..3] == b"LC_" || name == b"LANG") { sh.find_locale() }
 }
@@ -30,6 +33,8 @@ priv fn store_whole(mut sh: Shell, name: [u8], move new: New, append: bool) need
     let list = false
     let hash = false
     let old: Vec<u8> = []
+    let live = false
+    if sh.params.find(name) is .Some(p) && p.attrs.live { live = true; sh.freshen(name) }
     if sh.params.get(name) is .Some(p) {
         match p.data {
             .Int { .. } | .Float { .. } => { number = true },
@@ -38,6 +43,11 @@ priv fn store_whole(mut sh: Shell, name: [u8], move new: New, append: bool) need
             .Scalar { .. } => {},
         }
         if append && !list && !hash { old = p.text() }
+    }
+    if live && hash && new is .Items { items } {
+        sh.params.may_change(name)?
+        live_set_all(mut sh, name, items, append)?
+        return
     }
     match move new {
         .Text { text } => {
@@ -54,6 +64,13 @@ priv fn store_whole(mut sh: Shell, name: [u8], move new: New, append: bool) need
                 let items = sh.params.take_items(name)?
                 if sh.options.is_on(.KshArrays) && items.len() > 0 { items[0].push_bytes(text) } else { items.push(move text) }
                 sh.params.set_array(name, move items)?
+            } else if hash || (sh.params.find(name) is .Some(p) && p.attrs.special && p.data is .Hash { .. }) {
+                // Special ones keep their type; others turn into a scalar.
+                sh.params.may_change(name)?
+                let special = sh.params.get(name) is .Some(p) && p.attrs.special
+                if special || sh.options.is_on(.KshArrays) { fail refuse("", name, ": attempt to set slice of associative array") }
+                let level = if sh.params.find(name) is .Some(p) { p.level } else { 0 }
+                sh.params.remake(name, .Scalar { text: move text }, Attrs {}, true, level)
             } else {
                 old.push_bytes(text)
                 sh.params.set_scalar(name, move old)?
@@ -91,6 +108,11 @@ priv fn store_part(mut sh: Shell, target: [u8], name: [u8], move new: New, appen
                 let value: Vec<u8> = []
                 if append && v.own is .Some(d) { value = data_text(d, 0) }
                 value.push_bytes(text)
+                if sh.is_live(name) {
+                    sh.params.may_change(name)?
+                    live_set(mut sh, name, v.name, move value)
+                    return
+                }
                 sh.params.set_element(name, .Key { key: v.name.clone() }, move value)?
             },
             .Items { .. } => { fail refuse("", name, ": attempt to set slice of associative array") },

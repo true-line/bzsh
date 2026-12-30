@@ -133,6 +133,7 @@ priv fn typeset_one(mut sh: Shell, job: Job, move item: Item) -> bool needs { bz
     let has_value = value.is_some()
     let level = sh.params.level()
     let old: Option<Param> = .None
+    if sh.params.find(name) is .None && on & LOCAL == 0 { let _ = sh.load_param(name) }
     if sh.params.find(name) is .Some(p) { old = .Some(p.to_owned()) }
     let use_old = false
     let bits: u32 = 0
@@ -231,7 +232,9 @@ priv fn typeset_one(mut sh: Shell, job: Job, move item: Item) -> bool needs { bz
     let start = Attrs {}
     if fresh_special {
         if old_attrs.restricted && sh.params.restricted { return typeset_error(mut sh, job, name, ": restricted") }
+        if has_value && bits & READONLY != 0 { sh.fail_with(joined("read-only variable: ", name)); return false }
         start.special = true
+        start.live = old_attrs.live
         start.restricted = old_attrs.restricted
         start.unique = old_attrs.unique
         on = on | (bits & (KINDS | READONLY | UNIQUE))
@@ -246,6 +249,7 @@ priv fn typeset_one(mut sh: Shell, job: Job, move item: Item) -> bool needs { bz
     } catch { Refused { message } => .Some(message.clone()) }
     if r is .Some(m) { sh.fail_with(m); return false }
     if fresh_special && old is .Some(p) && p.tied is .Some(other) { sh.params.tie_one(name, other, p.join) }
+    if fresh_special { sh.freshen(name) }
     if move value is .Some(v) { sh.store(name, move v, false) } else { sh.params.follow(name) }
     if sh.failed { return false }
     if on & READONLY != 0 && sh.params.find(name) is .Some(p) {
@@ -304,7 +308,7 @@ priv fn run_typeset(mut sh: Shell, cname: [u8], given: Given, args: Vec<Vec<u8>>
         }
         look.only = on | roff
         if look.posix != 0 { look.but = (ARRAY | HASHED) & ~(on | roff) }
-        show_params(mut sh, cname, sh.params.names(), look)
+        show_params(mut sh, cname, all_params(sh), look)
         return
     }
     if !(g.minus.has('g') || g.plus.has('g') || g.minus.has('x') || g.plus.has('x') || g.minus.has('m') || g.plus.has('m')) ||
@@ -336,13 +340,21 @@ priv fn run_typeset(mut sh: Shell, cname: [u8], given: Given, args: Vec<Vec<u8>>
                 ok = false
                 continue
             }
-            let hits = [n.clone() for n in sh.params.names() if prog.matches(n, sh.env)]
+            let hits = [n.clone() for n in all_params(sh) if prog.matches(n, sh.env)]
             if show || (job.given.plus.has('m') && item.value is .None) { show_params(mut sh, cname, hits, look); continue }
-            for n in hits { if !typeset_one(mut sh, job, Item { name: n.clone(), value: item.value.clone() }) { ok = false } }
+            for n in hits {
+                // One that would load a module is only shown.
+                if sh.modules.has_stub('p', n) {
+                    if on & ~LOCAL == 0 && roff == 0 { show_params(mut sh, cname, [n.clone()], Listing {}) }
+                    continue
+                }
+                if !typeset_one(mut sh, job, Item { name: n.clone(), value: item.value.clone() }) { ok = false }
+            }
         }
     } else {
         for item in move all {
             if show {
+                if sh.modules.has_stub('p', item.name) { continue }
                 if sh.params.find(item.name) is .Some(_) { show_params(mut sh, cname, [item.name.clone()], look) } else {
                     sh.warn_from(cname, joined("no such variable: ", item.name))
                     ok = false
@@ -464,9 +476,26 @@ priv const WORDS: [(u32, str, u8); 16] = [
     (TAGGED, "tagged", 't'), (EXPORTED, "exported", 'x'), (UNIQUE, "unique", 'U'), (TIED, "tied", 'T'),
 ]
 
+/// The names of all parameters, with those that would load a module.
+priv fn all_params(sh: Shell) -> Vec<Vec<u8>> {
+    let out = sh.params.names()
+    let stubs = sh.modules.stubs_of('p')
+    if stubs.len() == 0 { return out }
+    for (name, _) in stubs { out.push(name.clone()) }
+    out.sort()
+    out
+}
+
 priv fn show_params(mut sh: Shell, cname: [u8], names: Vec<Vec<u8>>, how: Listing) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out: Vec<u8> = []
-    for name in names { if sh.params.find(name) is .Some(p) { show_one(sh, mut out, name, p, how) } }
+    for name in names {
+        sh.freshen(name)
+        if sh.params.find(name) is .Some(p) { show_one(sh, mut out, name, p, how) } else if !how.command && how.posix == 0 && how.only == 0 && sh.modules.has_stub('p', name) {
+            if how.kind { out.push_bytes("undefined ") }
+            out.push_bytes(name)
+            out.push('\n')
+        }
+    }
     if out.len() > 0 { say(mut sh, cname, 1, out) }
 }
 

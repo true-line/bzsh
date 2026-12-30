@@ -42,6 +42,8 @@ pub struct Attrs {
     pub restricted: bool = false,
     /// The shell computes its value or acts when it changes.
     pub special: bool = false,
+    /// It shows a table of the shell, and `Shell.freshen` must run before its value is read.
+    pub live: bool = false,
     pub pad: Pad = .None,
     pub case: Case = .Asis,
     /// Field width for `pad`; 0 means the length of the first value.
@@ -203,6 +205,35 @@ pub fn Params.set_attrs(mut p: Params, name: [u8], attrs: Attrs) {
     q[i].attrs = attrs
 }
 
+/// A new value for a live parameter, whoever may change it.
+pub fn Params.refill(mut p: Params, name: [u8], move data: Data) {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return }
+    let q = p.table.values_view_mut()
+    q[i].data = move data
+    q[i].is_set = true
+}
+
+/// Takes away the global parameter `name`, which a module added, even while a local one hides it.
+pub fn Params.remove_global(mut p: Params, name: [u8]) {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return }
+    if p.table.values_view()[i].level == 0 { let _ = p.table.remove(name.to_vec()); return }
+    let q = p.table.values_view_mut()
+    drop_global(mut q[i])
+}
+
+priv fn drop_global(mut p: Param) {
+    match move std.mem.replace(mut p.hidden, .None) {
+        .Some(under) => {
+            let inner = under.take()
+            if inner.level > 0 {
+                drop_global(mut inner)
+                p.hidden = .Some(Box.new(move inner))
+            }
+        },
+        .None => {},
+    }
+}
+
 /// Takes a parameter away with whatever it hides, to put it back later.
 pub fn Params.save(mut p: Params, name: [u8]) -> Option<Param> { p.table.remove(name.to_vec()) }
 
@@ -238,6 +269,11 @@ pub fn Params.get(p: Params, name: [u8]) -> Option<view Param> {
 priv fn Params.check(p: Params, name: [u8], q: Param) fails { Refused } {
     if q.attrs.readonly { fail refuse("read-only variable: ", name, "") }
     if q.attrs.restricted && p.restricted { fail refuse("", name, ": restricted") }
+}
+
+/// Fails if the parameter is read-only.
+pub fn Params.may_change(p: Params, name: [u8]) fails { Refused } {
+    if p.table.index_of_slice_opt(name) is .Some(i) { p.check(name, p.table.values_view()[i])? }
 }
 
 /// Creates or replaces a parameter in the current function, or globally outside one. A parameter of
@@ -505,7 +541,7 @@ pub fn Params.unset(mut p: Params, name: [u8]) fails { Refused } {
     if level > 0 || p.table.values_view()[i].attrs.special {
         let q = p.table.values_view_mut()
         q[i].is_set = false
-        q[i].data = .Scalar { text: [] }
+        if !q[i].attrs.live { q[i].data = .Scalar { text: [] } }
         return
     }
     let _ = p.table.remove(name.to_vec())

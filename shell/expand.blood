@@ -87,7 +87,7 @@ pub fn Shell.make_pattern(sh: Shell, mut s: Vec<u8>) {
 
 /// `.None`, with a message, if `text` is no pattern.
 pub fn Shell.compile(mut sh: Shell, text: [u8]) -> Option<pattern.Prog> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let rules = pattern.Rules.new(sh.options, pattern.Disabled.new(), sh.utf8())
+    let rules = pattern.Rules.new(sh.options, sh.off_patterns, sh.utf8())
     sh.refresh_env()
     try { .Some(pattern.compile(text, rules, .{})?) } catch { pattern.BadPattern { .. } => {
         let plain = base.tok.untokenize(text)

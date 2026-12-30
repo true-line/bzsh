@@ -317,7 +317,16 @@ priv fn run_eval(mut sh: Shell, args: [Vec<u8>]) needs { bzsys.Posix, bzsys.File
         },
     }
     sh.evals = sh.evals + 1
-    sh.calls.push(Frame { name: b"(eval)".to_vec(), caller: name.clone(), line, file: name.clone(), file_line: line, kind: .Eval })
+    let file = name.clone()
+    let file_line = line
+    let depth = sh.calls.len()
+    if depth > 0 && sh.calls[depth - 1].kind != .Source {
+        // Its text counts as part of what holds the `eval`.
+        file = sh.calls[depth - 1].file.clone()
+        file_line = sh.calls[depth - 1].file_line + line
+        if sh.calls[depth - 1].kind == .Eval { file_line = std.num.max(file_line, 1) - 1 }
+    }
+    sh.calls.push(Frame { name: b"(eval)".to_vec(), caller: name.clone(), line, file: move file, file_line, kind: .Eval })
     if p.body.items.len() == 0 { sh.status = 0 } else { sh.run(p, false) }
     sh.evals = sh.evals - 1
     let _ = sh.calls.try_pop()
@@ -342,7 +351,7 @@ priv fn run_source(mut sh: Shell, command: [u8], args: [Vec<u8>]) needs { bzsys.
     let error: i32 = std.os.ENOENT
     let places: Vec<Vec<u8>> = []
     if has_slash || command == b"source" { places.push(path.clone()) }
-    if !has_slash { for c in move candidates(sh, path, false) { places.push(move c) } }
+    if !has_slash { for c in move in_path(sh, path, false) { places.push(move c) } }
     for place in places {
         if text is .None {
             text = try { .Some(read_file(place)?) } catch { std.os.Errno { code } => {
