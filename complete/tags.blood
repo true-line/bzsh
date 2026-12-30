@@ -1,0 +1,187 @@
+// `comptags` and `comptry`: which kinds of matches to offer, and in what order. Ported from zsh 5.9
+// `Src/Zle/computil.c`. See LICENSE-zsh.
+namespace complete
+
+/// `struct ctags` in C.
+priv struct Tags {
+    /// All that are offered.
+    all: Vec<Vec<u8>>,
+    context: Vec<u8>,
+    /// Not used yet.
+    fresh: bool,
+    /// The sets to try. The first one is tried now.
+    sets: Vec<TagSet>,
+}
+
+priv struct TagSet {
+    tags: Vec<Vec<u8>>,
+    /// The tag that `-A` last looked for, and where to go on.
+    tag: Option<Vec<u8>> = .None,
+    next: u64 = 0,
+}
+
+/// Function calls can't be deeper than this.
+priv const MOST_LEVELS: u64 = 256
+
+priv fn up_to_colon(s: [u8]) -> [u8] { s[..std.bytes.find_byte(s, 0, s.len(), ':')] }
+
+/// Whether the words have this one. With `colons`, only what is before a colon counts.
+priv fn has_word(words: [Vec<u8>], s: [u8], colons: bool) -> bool {
+    for w in words { if w == s || (colons && up_to_colon(w) == up_to_colon(s)) { return true } }
+    false
+}
+
+/// `comptags`
+priv fn run_tags(mut h: Helpers, argv: [Vec<u8>], depth: u64) -> Helped {
+    let word: [u8] = argv[0]
+    if byte_at(word, 0) != '-' || word.len() < 2 || (word.len() > 2 && (word[2] != '-' || word.len() > 3)) {
+        return failed_with(b"invalid argument: ", word)
+    }
+    let level = if word.len() > 2 && depth > 0 { depth - 1 } else { depth }
+    if level >= MOST_LEVELS { return failed_with(b"nesting level too deep", b"") }
+    let o = word[1]
+    if o != 'i' && o != 'I' && (level >= h.tags.len() || h.tags[level] is .None) { return failed_with(b"no tags registered", b"") }
+    let least: u64 = 0
+    let most: Option<u64> = .None
+    match o {
+        'i' => { least = 2 },
+        'C' | 'R' | 'S' => { least = 1; most = .Some(1) },
+        'T' | 'N' => { most = .Some(0) },
+        'A' => { least = 2; most = .Some(3) },
+        _ => { return failed_with(b"invalid option: ", word) },
+    }
+    if check_count(argv, least, most) is .Some(bad) { return bad }
+    if o == 'i' {
+        if h.tags.len() <= level {
+            h.tags.reserve(level + 1 - h.tags.len())
+            while h.tags.len() <= level { h.tags.push(.None) }
+        }
+        h.tags[level] = .Some(Tags { all: argv[2..].to_vec(), context: argv[1].clone(), fresh: true, sets: [] })
+        h.level = level
+        return Helped { status: 0 }
+    }
+    let .Some(t) = std.mem.replace(mut h.tags[level], .None) else { return failed_quietly() }
+    let out = ask_tags(mut t, o, argv)
+    h.tags[level] = .Some(move t)
+    out
+}
+
+priv fn yes_no(yes: bool) -> Helped { Helped { status: if yes { 0 } else { 1 } } }
+
+priv fn ask_tags(mut t: Tags, o: u8, argv: [Vec<u8>]) -> Helped {
+    match o {
+        'C' => gave_text(argv[1], t.context.clone()),
+        'T' => yes_no(t.sets.len() > 0),
+        'N' => {
+            if t.fresh { t.fresh = false } else if t.sets.len() > 0 { drop_first(mut t.sets) }
+            yes_no(t.sets.len() > 0)
+        },
+        'R' => yes_no(t.sets.len() > 0 && has_word(t.sets[0].tags, argv[1], true)),
+        'S' => if t.sets.len() > 0 { gave([(argv[1].clone(), .Words(t.sets[0].tags.clone()))]) } else { failed_quietly() },
+        _ => {
+            if t.sets.len() == 0 { return failed_quietly() }
+            next_label(mut t.sets[0], argv)
+        },
+    }
+}
+
+/// `comptags -A`: the next entry for a tag, which is `tag` or `tag:label`.
+priv fn next_label(mut s: TagSet, argv: [Vec<u8>]) -> Helped {
+    let want: [u8] = argv[1]
+    if !(s.tag is .Some(old) && old == want) {
+        s.tag = .Some(want.to_vec())
+        s.next = 0
+    }
+    for i in s.next..s.tags.len() {
+        let entry: [u8] = s.tags[i]
+        if !starts(entry, want) || (entry.len() > want.len() && entry[want.len()] != ':') { continue }
+        let from = if entry.len() > want.len() { want.len() + 1 } else { 0 }
+        let label = entry[from..]
+        let out: Vec<(Vec<u8>, New)> = [(argv[2].clone(), .Text(if byte_at(label, 0) == '-' { joined_bytes([want, label]) } else { label.to_vec() }))]
+        if argv.len() > 3 {
+            out.push((argv[3].clone(), .Text(entry[..std.bytes.find_byte(entry, from, entry.len(), ':')].to_vec())))
+        }
+        s.next = i + 1
+        return gave(move out)
+    }
+    s.tag = .None
+    failed_quietly()
+}
+
+/// `comptry`: adds sets of tags to try.
+priv fn run_try(mut h: Helpers, argv: [Vec<u8>], e: Env) -> Helped {
+    let level = h.level
+    if level == 0 || level >= h.tags.len() || h.tags[level] is .None { return failed_with(b"no tags registered", b"") }
+    let .Some(t) = std.mem.replace(mut h.tags[level], .None) else { return failed_quietly() }
+    if argv.len() > 0 {
+        if argv[0] == b"-m" { try_patterns(mut t, argv[1..], e) } else { try_tags(mut t, argv) }
+    }
+    h.tags[level] = .Some(move t)
+    Helped { status: 0 }
+}
+
+priv fn is_tried(t: Tags, tag: [u8]) -> bool {
+    for s in t.sets { if has_word(s.tags, tag, false) { return true } }
+    false
+}
+
+priv fn try_tags(mut t: Tags, argv: [Vec<u8>]) {
+    let each = argv[0] == b"-s"
+    let own: Vec<Vec<u8>> = []
+    for w in argv[if each { 1u64 } else { 0u64 }..] { if has_word(t.all, w, true) && !is_tried(t, w) { own.push(w.clone()) } }
+    if own.len() == 0 { return }
+    if each { for w in own { t.sets.push(TagSet { tags: [w.clone()] }) } } else { t.sets.push(TagSet { tags: move own }) }
+}
+
+/// `-m`: each argument has patterns with blanks between them, perhaps with `:label`.
+priv fn try_patterns(mut t: Tags, argv: [Vec<u8>], e: Env) {
+    // As in zsh, a set also has what the arguments before it have added.
+    let own: Vec<Vec<u8>> = []
+    for s in argv {
+        let i: u64 = 0
+        while i < s.len() {
+            while is_blank(byte_at(s, i)) { i += 1 }
+            let word: Vec<u8> = []
+            let colon: Option<u64> = .None
+            while i < s.len() && !is_any_blank(s[i]) {
+                if colon is .None && s[i] == ':' { colon = .Some(word.len()) }
+                if s[i] == '\\' && i + 1 < s.len() { i += 1 }
+                word.push(s[i])
+                i += 1
+            }
+            i += 1
+            if word.len() > 0 { try_pattern(t, mut own, word, colon, e) }
+        }
+        if own.len() > 0 { t.sets.push(TagSet { tags: own.clone() }) }
+    }
+}
+
+priv fn try_pattern(t: Tags, mut own: Vec<Vec<u8>>, word: [u8], colon: Option<u64>, e: Env) {
+    let name = word[..colon ?? word.len()]
+    let label = if colon is .Some(at) { word[at..] } else { word[..0] }
+    let marked = name.to_vec()
+    let i: u64 = 0
+    while i < marked.len() {
+        match marked[i] {
+            '\\' => { i += 1 },
+            '{' => { marked[i] = base.tok.INBRACE },
+            '}' => { marked[i] = base.tok.OUTBRACE },
+            ',' => { marked[i] = base.tok.COMMA },
+            _ => {},
+        }
+        i += 1
+    }
+    pattern.tokenize(mut marked, .{})
+    let warnings: Vec<Vec<u8>> = []
+    let all = text.expand_braces(marked, e.text, e.options, mut warnings)
+    if pattern.has_wilds(mut marked, e.rules) || all.len() != 1 || base.tok.untokenize(all[0]) != base.tok.untokenize(marked) {
+        for one in all {
+            let .Some(p) = compiled(one, e) else { continue }
+            for tag in t.all {
+                let known = false
+                for o in own { known = known || up_to_colon(o) == tag }
+                if !known && p.matches(tag, e.pattern) { own.push(joined_bytes([tag, label])) }
+            }
+        }
+    } else if has_word(t.all, name, false) && !is_tried(t, name) { own.push(word.to_vec()) }
+}
