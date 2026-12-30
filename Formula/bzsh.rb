@@ -29,8 +29,8 @@ class Bzsh < Formula
   def caveats
     <<~EOS
       To make bzsh your login shell:
-        echo #{opt_bin}/bzsh | sudo tee -a /etc/shells
-        chsh -s #{opt_bin}/bzsh
+        echo #{HOMEBREW_PREFIX}/bin/bzsh | sudo tee -a /etc/shells
+        chsh -s #{HOMEBREW_PREFIX}/bin/bzsh
       Use that path, not one with "Cellar" in it: an upgrade removes those, and
       then new terminals can't start.
 
