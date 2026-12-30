@@ -119,6 +119,14 @@ pub fn users() -> Vec<Vec<u8>> needs { Files } {
     all
 }
 
+/// Who logged in, which `su` and `sudo` don't change, or nothing.
+pub fn login_name() -> Vec<u8> needs { Files } {
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let n = Files.login_name(mut buf)
+    buf.truncate(n.to_u64())
+    buf
+}
+
 pub fn ppid() -> i32 needs { Files } { Files.ppid() }
 
 /// In the order `modules.c` numbers them.

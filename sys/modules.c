@@ -55,7 +55,10 @@ int bzsys_set_zone(const char *zone, int set) {
     return rc;
 }
 
+void bzsys_need_locale(void); /* in dirs.c */
+
 int bzsys_set_time_locale(const char *name) {
+    bzsys_need_locale();
     if (!setlocale(LC_TIME, name)) return invalid();
     return 0;
 }
@@ -85,6 +88,7 @@ int bzsys_time_fields(int64_t seconds, int gmt, int64_t *out, size_t n) {
 int64_t bzsys_time_text_in(int64_t seconds, int gmt, const char *format, char *buf, size_t len) {
     struct tm tm;
     if (len == 0 || !split(seconds, gmt, &tm)) return 0;
+    bzsys_need_locale();
     return (int64_t)strftime(buf, len, format, &tm);
 }
 
@@ -92,6 +96,7 @@ int64_t bzsys_time_text_in(int64_t seconds, int gmt, const char *format, char *b
 int bzsys_parse_time(const char *text, const char *format, int64_t *out, size_t n) {
     struct tm tm;
     if (n < 2) return invalid();
+    bzsys_need_locale();
     memset(&tm, 0, sizeof tm);
     tm.tm_isdst = -1;
     tm.tm_mday = 1;
@@ -194,6 +199,16 @@ int64_t bzsys_users_next(char *out, size_t n) {
     out[a] = ':';
     memcpy(out + a + 1, p->pw_dir, b);
     return (int64_t)(a + b + 1);
+}
+
+/* Who logged in on this terminal, or 0 for no answer. Unlike `getpwuid`, this doesn't ask a server on
+ * macOS, which takes over a millisecond. */
+int64_t bzsys_login_name(char *out, size_t n) {
+    const char *name = getlogin();
+    size_t len = name ? strlen(name) : 0;
+    if (len > n) return 0;
+    if (len) memcpy(out, name, len);
+    return (int64_t)len;
 }
 
 int bzsys_ppid(void) { return (int)getppid(); }

@@ -238,7 +238,10 @@ int bzsys_temp(const uint8_t *data, size_t len) {
     return lift(fd);
 }
 
+void bzsys_need_locale(void); /* in dirs.c */
+
 int64_t bzsys_strerror(int code, uint8_t *buf, size_t len) {
+    bzsys_need_locale();
     const char *msg = strerror(code);
     size_t n = strlen(msg);
     if (n > len) n = len;
@@ -769,6 +772,7 @@ int64_t bzsys_time_text(int64_t seconds, const char *format, char *buf, size_t l
     time_t t = (time_t)seconds;
     struct tm tm;
     if (len == 0 || !localtime_r(&t, &tm)) return 0;
+    bzsys_need_locale();
     return (int64_t)strftime(buf, len, format, &tm);
 }
 
