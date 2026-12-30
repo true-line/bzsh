@@ -5,17 +5,18 @@ namespace history
 /// that the first `:` has been read already.
 priv fn modify(
     mut h: History,
-    text: [u8],
+    typed: [u8],
     mut r: Reader,
     mut line: Vec<u8>,
     braced: bool,
     colon: bool,
+    utf8: bool,
     opts: base.Options,
     ask: Ask -> Option<Vec<u8>>,
 ) fails { Refused } {
     let ahead = colon
     loop {
-        let c = if ahead { ':' } else { take(text, mut r) }
+        let c = if ahead { ':' } else { take(typed, mut r) }
         ahead = false
         if c != ':' {
             if c != '}' || !braced { untake(mut r) }
@@ -23,14 +24,14 @@ priv fn modify(
             return
         }
         let all = false
-        c = take(text, mut r)
+        c = take(typed, mut r)
         if c == 'g' {
             all = true
-            c = take(text, mut r)
+            c = take(typed, mut r)
             if c != 's' && c != '&' { fail refuse("'s' or '&' modifier expected after 'g'", b"") }
         }
         if c == 's' {
-            let args = read_replacement(mut h, text, mut r)
+            let args = read_replacement(mut h, typed, mut r)
             all = all || args.all
             ahead = args.colon
         }
@@ -43,7 +44,7 @@ priv fn modify(
                 let (.Some(from), .Some(to)) = (h.from.clone(), h.to.clone()) else {
                     fail refuse("no previous substitution", b"")
                 }
-                let .Some(done) = replace(line, from, to, all, opts, ask) else {
+                let .Some(done) = substitute(line, from, to, all, opts, ask) else {
                     fail refuse("substitution failed", b"")
                 }
                 line = move done
@@ -56,9 +57,9 @@ priv fn modify(
                 let path = from_root(line, ask)
                 line = absolute(ask(.Resolve { path: path.clone() }) ?? path)
             },
-            'h' => { let n = read_count(text, mut r); ok = keep_head(mut line, n) },
-            't' => { let n = read_count(text, mut r); ok = keep_tail(mut line, n) },
-            _ => { ok = simple(c, mut line, opts, ask) ?? {
+            'h' => { let n = read_count(typed, mut r); ok = has_head(line, n); line = text.head(line, n).to_vec() },
+            't' => { let n = read_count(typed, mut r); ok = has_tail(line, n); line = text.tail(line, n).to_vec() },
+            _ => { ok = simple(c, mut line, utf8, opts, ask) ?? {
                 r.keep_rest = true
                 fail refuse("illegal modifier: ", shown(c))
             } },
@@ -71,7 +72,7 @@ priv fn modify(
 }
 
 /// A modifier that takes no argument. `.None` if there is no such modifier, `false` if it fails.
-priv fn simple(c: u8, mut s: Vec<u8>, opts: base.Options, ask: Ask -> Option<Vec<u8>>) -> Option<bool> {
+priv fn simple(c: u8, mut s: Vec<u8>, utf8: bool, opts: base.Options, ask: Ask -> Option<Vec<u8>>) -> Option<bool> {
     match c {
         'a' => {
             if !s.is_empty() { s = absolute(from_root(s, ask)) }
@@ -84,13 +85,17 @@ priv fn simple(c: u8, mut s: Vec<u8>, opts: base.Options, ask: Ask -> Option<Vec
             }
             .Some(true)
         },
-        'e' => .Some(keep_extension(mut s)),
-        'r' => .Some(drop_extension(mut s)),
+        'e' | 'r' => {
+            // They only fail if there is no dot in the last part.
+            let ok = text.root(s).len() < s.len()
+            s = if c == 'r' { text.root(s).to_vec() } else { text.extension(s).to_vec() }
+            .Some(ok)
+        },
         'q' => { s = quote(s); .Some(true) },
         'x' => { s = quote_words(s); .Some(true) },
         'Q' => { s = unquote(s); .Some(true) },
-        'l' => { s = change_case(s, .Lower, opts.is_on(.Multibyte)); .Some(true) },
-        'u' => { s = change_case(s, .Upper, opts.is_on(.Multibyte)); .Some(true) },
+        'l' => { s = text.change_case(s, .Lower, utf8, opts); .Some(true) },
+        'u' => { s = text.change_case(s, .Upper, utf8, opts); .Some(true) },
         _ => .None,
     }
 }
@@ -145,7 +150,7 @@ priv fn read_until(text: [u8], mut r: Reader, mark: u8) -> Vec<u8> {
 }
 
 /// `:s` on `s`. `.None` if there was nothing to replace.
-pub fn replace(
+priv fn substitute(
     s: [u8],
     from: [u8],
     to: [u8],
@@ -153,44 +158,9 @@ pub fn replace(
     opts: base.Options,
     ask: Ask -> Option<Vec<u8>>,
 ) -> Option<Vec<u8>> {
+    if !opts.is_on(.HistSubstPattern) { return text.replace(s, from, to, all) }
     let what = if from.is_empty() { s } else { from }
-    let many = all && !from.is_empty()
-    if opts.is_on(.HistSubstPattern) {
-        return ask(.Replace { text: s.to_vec(), pattern: what.to_vec(), with: to.to_vec(), all: many })
-    }
-    if what.is_empty() { return .Some(filled(to, what)) }
-    let at = find_bytes(s, what, 0)?
-    let with = filled(to, what)
-    let out: Vec<u8> = []
-    let done: u64 = 0
-    loop {
-        add(mut out, s[done..at])
-        add(mut out, with)
-        done = at + what.len()
-        if !many { break }
-        let .Some(next) = find_bytes(s, what, done) else { break }
-        at = next
-    }
-    add(mut out, s[done..s.len()])
-    .Some(move out)
-}
-
-/// `to` with each `&` made `from`, and backslashes taken off.
-priv fn filled(to: [u8], from: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let i: u64 = 0
-    while i < to.len() {
-        if to[i] == '\\' && i + 1 < to.len() {
-            i += 1
-            out.push(to[i])
-        } else if to[i] == '&' {
-            add(mut out, from)
-        } else if to[i] != '\\' {
-            out.push(to[i])
-        }
-        i += 1
-    }
-    out
+    ask(.Replace { text: s.to_vec(), pattern: what.to_vec(), with: to.to_vec(), all: all && !from.is_empty() })
 }
 
 // ---- file names ----
@@ -204,7 +174,7 @@ priv fn from_root(s: [u8], ask: Ask -> Option<Vec<u8>>) -> Vec<u8> {
 }
 
 /// `:a`: a path from the root without `.`, `..` and spare slashes. It doesn't look at the disk.
-pub fn absolute(path: [u8]) -> Vec<u8> {
+priv fn absolute(path: [u8]) -> Vec<u8> {
     let out: Vec<u8> = ['/']
     let i: u64 = 0
     while i < path.len() {
@@ -224,77 +194,27 @@ pub fn absolute(path: [u8]) -> Vec<u8> {
     out
 }
 
-/// `:h`: the directory, or with `count` that many parts from the front.
-pub fn keep_head(mut s: Vec<u8>, count: u64) -> bool {
+/// Whether `:h` works: there must be a directory in front, or with a `count` anything but slashes.
+priv fn has_head(s: [u8], count: u64) -> bool {
     let end = s.len()
     while end > 0 && s[end - 1] == '/' { end -= 1 }
-    if count == 0 { while end > 0 && s[end - 1] != '/' { end -= 1 } }
-    if end == 0 {
-        let rooted = !s.is_empty() && s[0] == '/'
-        s = [if rooted { '/' } else { '.' }]
-        return false
-    }
-    if count > 0 {
-        let left = count
-        let i: u64 = 0
-        while i + 1 < end {
-            if s[i] == '/' {
-                left -= 1
-                if left == 0 { s.truncate(std.num.max(i, 1)); return true }
-                while i + 1 < s.len() && s[i + 1] == '/' { i += 1 }
-            }
-            i += 1
-        }
-        return true
-    }
-    // `end` is just past the last slash of the directory.
-    while end > 1 && s[end - 1] == '/' { end -= 1 }
-    if end == 1 && s[0] == '/' && s.len() > 1 && s[1] == '/' && (s.len() == 2 || s[2] != '/') { end = 2 }
-    s.truncate(end)
-    true
+    if count > 0 { return end > 0 }
+    std.bytes.find_byte(s, 0, end, '/') < end
 }
 
-/// `:t`: the last part, or the last `count` parts.
-pub fn keep_tail(mut s: Vec<u8>, count: u64) -> bool {
-    let end = s.len()
-    while end > 0 && s[end - 1] == '/' { end -= 1 }
-    s.truncate(end)
+/// Whether `:t` works: there must be something in front of the last `count` parts.
+priv fn has_tail(s: [u8], count: u64) -> bool {
+    let i = s.len()
+    while i > 0 && s[i - 1] == '/' { i -= 1 }
     let left = std.num.max(count, 1)
-    let i = end
     while i > 0 {
         i -= 1
         if s[i] != '/' { continue }
         left -= 1
-        if left == 0 { s = s.view_of()[i + 1..s.len()].to_vec(); return true }
-        if i == 0 { return true }
+        if left == 0 || i == 0 { return true }
         while i > 0 && s[i - 1] == '/' { i -= 1 }
-        if i == 0 { break }
     }
     false
-}
-
-/// Where the extension's dot is.
-priv fn dot_of(s: [u8]) -> Option<u64> {
-    let i = s.len()
-    while i > 0 && s[i - 1] != '/' {
-        i -= 1
-        if s[i] == '.' { return .Some(i) }
-    }
-    .None
-}
-
-/// `:r`
-pub fn drop_extension(mut s: Vec<u8>) -> bool {
-    let .Some(i) = dot_of(s) else { return false }
-    s.truncate(i)
-    true
-}
-
-/// `:e`
-pub fn keep_extension(mut s: Vec<u8>) -> bool {
-    let .Some(i) = dot_of(s) else { s.clear(); return false }
-    s = s.view_of()[i + 1..s.len()].to_vec()
-    true
 }
 
 // ---- quoting ----
@@ -325,29 +245,5 @@ priv fn quote_words(s: [u8]) -> Vec<u8> {
         if c == '\'' { add(mut out, b"'\\''") } else if is_blank(c) { add(mut out, ['\'', c, '\'']) } else { out.push(c) }
     }
     out.push('\'')
-    out
-}
-
-@derive(Copy, Eq)
-priv enum Case { Lower, Upper }
-
-/// `:l` and `:u`. Text that isn't UTF-8 only has its ASCII letters changed.
-priv fn change_case(s: [u8], to: Case, multibyte: bool) -> Vec<u8> {
-    if multibyte {
-        let decoded = try std.text.from_utf8(base.tok.unmetafy(s))
-        if decoded is .Ok(t) {
-            let changed: str = ""
-            for c in t.chars() {
-                std.text.push_char(mut changed, if to == .Lower { std.text.lower_char(c) } else { std.text.upper_char(c) })
-            }
-            return base.tok.metafy(std.bytes.of_str(changed))
-        }
-    }
-    let out = s.to_vec()
-    for i in 0..out.len() {
-        let c = out[i]
-        if to == .Lower && c >= 'A' && c <= 'Z' { out[i] = c + 32 }
-        if to == .Upper && c >= 'a' && c <= 'z' { out[i] = c - 32 }
-    }
     out
 }

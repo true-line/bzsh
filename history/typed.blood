@@ -181,9 +181,9 @@ priv fn give_up(mut t: Typed, s: Scan) {
     t.failed = .Some(Failed { words: history_words(t, words, s.clobbers), clobbers: s.clobbers.clone() })
 }
 
-/// `$histchars`, 0 for a character that is off.
+/// `$histchars`, 0 for a character that is off, and whether the locale is UTF-8.
 @derive(Copy)
-pub struct Bang { pub bang: u8 = '!', pub hat: u8 = '^' }
+pub struct Bang { pub bang: u8 = '!', pub hat: u8 = '^', pub utf8: bool = true }
 
 priv fn Typed.cut(mut t: Typed, from: u64, to: u64) {
     let rest = t.text.view_of()[to..t.text.len()].to_vec()
@@ -296,7 +296,7 @@ priv fn History.expand(
         let args = read_replacement(mut h, t.text, mut r)
         colon = args.colon
         let (.Some(from), .Some(to)) = (h.from.clone(), h.to.clone()) else { fail refuse("", b"") }
-        let .Some(done) = replace(all, from, to, args.all, opts, ask) else {
+        let .Some(done) = substitute(all, from, to, args.all, opts, ask) else {
             r.keep_rest = true
             fail refuse("substitution failed", b"")
         }
@@ -406,7 +406,7 @@ priv fn History.expand(
         }
         line = h.words_of(t, num, first, .Some(last ?? count), s, mut r)?
     }
-    modify(mut h, t.text, mut r, mut line, braced, colon, opts, ask)?
+    modify(mut h, t.text, mut r, mut line, braced, colon, bang.utf8, opts, ask)?
     .Text { text: move line }
 }
 
