@@ -59,6 +59,10 @@ pub extern service Posix {
     fn set_foreground(tty: i32, pgid: i32) -> i32 fails { std.os.Errno } = "bzsys_set_foreground";
     fn tty_save(tty: i32, mut buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_save";
     fn tty_restore(tty: i32, buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_restore";
+    fn tty_edit(tty: i32, saved: [u8], flow: i32, mut out: [i32]) -> i32 fails { std.os.Errno } = "bzsys_tty_edit";
+    fn wait_any(fds: [i32], mut found: [i32], ms: i64) -> i32 fails { std.os.Errno } = "bzsys_wait_any";
+    fn share(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_share";
+    fn make_blocking(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_make_blocking";
     fn tty_raw(tty: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_raw";
     fn local_now(mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_local_now";
     fn time_text(seconds: i64, @ptr format: [u8], mut buf: [u8]) -> i64 = "bzsys_time_text";
@@ -398,6 +402,9 @@ pub fn dup2(from: i32, to: i32) needs { Posix } fails { std.os.Errno } {
 /// Copies `fd` to a close-on-exec descriptor numbered 10 or higher, to restore it later.
 pub fn dup_high(fd: i32) -> i32 needs { Posix } fails { std.os.Errno } { Posix.dup_high(fd)? }
 
+/// Lets the programs we start see a descriptor that would close.
+pub fn share(fd: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.share(fd)? }
+
 pub fn close(fd: i32) needs { Posix } fails { std.os.Errno } {
     let _ = Posix.close(fd)?
 }
@@ -465,6 +472,44 @@ pub fn restore_mode(tty: i32, m: TtyMode) needs { Posix } fails { std.os.Errno }
 pub fn raw_mode(tty: i32) needs { Posix } fails { std.os.Errno } {
     let _ = Posix.tty_raw(tty)?
 }
+
+/// What the line editor has to know about the terminal's settings.
+@derive(Copy, Eq, Show)
+pub struct EditMode {
+    /// The end-of-file character, or 0 if there is none.
+    pub eof: u8,
+    /// The terminal driver turns tabs into spaces.
+    pub expands_tabs: bool,
+}
+
+/// zsh's line-editor mode, made from the settings that commands get. No echo, input byte by byte with
+/// carriage return and newline exchanged, and Ctrl-C as the only keyboard signal. Ctrl-S and Ctrl-Q
+/// stop and start output only if `flow`.
+pub fn edit_mode(tty: i32, saved: TtyMode, flow: bool) -> EditMode needs { Posix } fails { std.os.Errno } {
+    let out: Vec<i32> = [0, 0]
+    let _ = Posix.tty_edit(tty, saved.raw, if flow { 1 } else { 0 }, mut out)?
+    EditMode { eof: out[0].to_u8(), expands_tabs: out[1] != 0 }
+}
+
+/// What `wait_any` finds.
+pub const READY: i32 = 1
+pub const ERROR: i32 = 2
+pub const HANGUP: i32 = 4
+pub const NOT_OPEN: i32 = 8
+
+/// Waits until one of `fds` has something to read or is broken, for at most `ms` milliseconds; below 0
+/// waits for ever. Gives how many there are, and what each of them has. Fails with `EINTR` when a caught
+/// signal arrives.
+pub fn wait_any(fds: [i32], mut found: [i32], ms: i64) -> i32 needs { Posix } fails { std.os.Errno } {
+    if found.len() < fds.len() { fail std.os.Errno { code: std.os.EINVAL } }
+    Posix.wait_any(fds, mut found, ms)?
+}
+
+/// Sleeps, unless a caught signal arrives.
+pub fn pause(ms: u64) needs { Posix } { let _ = Posix.ready(-1, std.num.min(ms, 1000000).to_i64()) }
+
+/// Undoes non-blocking mode, which other programs may leave on a shared terminal.
+pub fn make_blocking(fd: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.make_blocking(fd)? }
 
 @derive(Copy, Eq, Show)
 pub struct TtySize {

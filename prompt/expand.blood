@@ -625,13 +625,7 @@ priv fn Work.capability(
 
 priv fn Work.color(mut w: Work, term: Terminal, color: Option<Color>, foreground: bool, ask: Ask -> Answer) {
     if color is .Some(.Index(index)) {
-        // `$zle_highlight` overrules the terminal's own sequence.
-        let own = if foreground {
-            term.sets_fg && term.fg == ColorCodes.foreground()
-        } else {
-            term.sets_bg && term.bg == ColorCodes.background()
-        }
-        if own && index < (term.colors ?? std.u32.MAX) {
+        if uses_own(term, foreground) && index < (term.colors ?? std.u32.MAX) {
             if ask(.SetColor { index, foreground }) is .Text(s) {
                 w.sequence(s, 0)
                 return

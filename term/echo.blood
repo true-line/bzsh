@@ -1,0 +1,71 @@
+// Ported from `bin_echotc` in zsh 5.9 `Src/Modules/termcap.c` and `bin_echoti` in
+// `Src/Modules/terminfo.c`. See LICENSE-zsh.
+namespace term
+
+pub enum Echo {
+    /// Raw bytes for standard output, with the waits the terminal needs.
+    Print(Vec<Piece>),
+    /// The message after the builtin's name. The status is 1.
+    Fail(Vec<u8>),
+}
+
+priv fn text_line(s: str) -> Echo {
+    let out = std.bytes.of_str(s)
+    out.push('\n')
+    .Print([Piece { bytes: move out, wait_ms: 0 }])
+}
+
+/// C's `atoi`.
+priv fn to_number(s: [u8]) -> i32 {
+    let i: u64 = 0
+    while i < s.len() && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+    let minus = i < s.len() && s[i] == '-'
+    if i < s.len() && (s[i] == '-' || s[i] == '+') { i += 1 }
+    let n: i64 = 0
+    while digit_at(s, i) { n = std.num.min(n * 10 + (s[i] - '0').to_i64(), 0x7fffffff); i += 1 }
+    (if minus { -n } else { n }).to_i32()
+}
+
+/// `echotc`. The arguments are not metafied, and there is at least one.
+pub fn Info.echotc(i: Info, args: [Vec<u8>]) -> Echo {
+    let name = args[0].clone()
+    let text = match i.termcap(name) {
+        .Some(.Number(n)) => return text_line("$n"),
+        .Some(.Flag(on)) => return text_line(if on { "yes" } else { "no" }),
+        .Some(.Text(t)) => t,
+        .None => return .Fail(joined("no such capability: ", name)),
+    }
+    // As zsh counts them, which is too many if the string has conditions.
+    let want: u64 = 0
+    let k: u64 = 0
+    while k + 1 < text.len() {
+        if text[k] == '%' {
+            k += 1
+            let c = text[k]
+            if c == 'd' || c == '2' || c == '3' || c == '.' || c == '+' { want += 1 }
+        }
+        k += 1
+    }
+    if args.len() - 1 != want { return .Fail(std.bytes.of_str(if args.len() - 1 < want { "not enough arguments" } else { "too many arguments" })) }
+    if want == 0 { return .Print(pieces(text)) }
+    let row = to_number(args[1])
+    .Print(pieces(fill(text, [.Number(row), .Number(if want > 1 { to_number(args[2]) } else { row })])))
+}
+
+/// `echoti`. The arguments are not metafied, and there is at least one.
+pub fn Info.echoti(i: Info, args: [Vec<u8>]) -> Echo {
+    let name = args[0].clone()
+    let text = match i.terminfo(name) {
+        .Some(.Number(n)) => return text_line("$n"),
+        .Some(.Flag(on)) => return text_line(if on { "yes" } else { "no" }),
+        .Some(.Text(t)) => t,
+        .None => return .Fail(joined("no such terminfo capability: ", name)),
+    }
+    if args.len() > 10 { return .Fail(b"too many arguments".to_vec()) }
+    if args.len() == 1 { return .Print(pieces(text)) }
+    // These take text after their first argument.
+    let texts = name == b"pfkey" || name == b"pfloc" || name == b"pfx" || name == b"pln" || name == b"pfxl"
+    let given: Vec<Arg> = []
+    for k in 1..args.len() { given.push(if texts && k > 1 { .Text(args[k].clone()) } else { .Number(to_number(args[k])) }) }
+    .Print(pieces(fill(text, given)))
+}

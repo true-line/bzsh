@@ -264,7 +264,7 @@ priv fn is_command(path: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.D
 priv fn commands_in_path(sh: Shell) -> Vec<(Vec<u8>, Vec<u8>)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let found: Map<Vec<u8>, Vec<u8>> = Map.new()
     let buf: Vec<u8> = Vec.filled(32768, 0)
-    for place in candidates(sh, b"", false) {
+    for place in candidates(sh, b"", false, .None) {
         let dir = base.tok.unmetafy(place)
         if dir.len() == 0 { continue }
         dir.push(0)
@@ -385,7 +385,7 @@ priv fn run_whence(mut sh: Shell, name: [u8], flags: format.Flags, move args: Ve
         }
         let missing = true
         if all && at_or_0(a, 0) != '/' {
-            for path in candidates(sh, a, false) {
+            for path in candidates(sh, a, false, .None) {
                 if is_command(path) { file_line(mut sh, mut out, a, path, look, flags); informed = true }
             }
             missing = !informed
@@ -394,7 +394,7 @@ priv fn run_whence(mut sh: Shell, name: [u8], flags: format.Flags, move args: Ve
             missing = false
             informed = true
         } else {
-            for path in candidates(sh, a, as_command && only_path) {
+            for path in candidates(sh, a, as_command && only_path, .None) {
                 if missing && is_command(path) { file_line(mut sh, mut out, a, path, look, flags); missing = false; informed = true }
             }
         }

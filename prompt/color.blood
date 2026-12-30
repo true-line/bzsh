@@ -198,6 +198,25 @@ priv fn describe_color(mut out: Vec<u8>, key: str, c: Color) {
     }
 }
 
+/// Whether colors use the terminal's own sequences. `$zle_highlight` overrules those.
+priv fn uses_own(t: Terminal, foreground: bool) -> bool {
+    if foreground { t.sets_fg && t.fg == ColorCodes.foreground() } else { t.sets_bg && t.bg == ColorCodes.background() }
+}
+
+/// The bytes that set a color, or the default color, exactly as prompts do it. Real bytes, not
+/// metafied. `own` gives the terminal's own sequence for a color number and whether it is for the
+/// text, or nothing if it has none; it is only asked if `Terminal` says that there is one.
+pub fn Terminal.color(t: Terminal, color: Option<Color>, foreground: bool, own: |u32, bool| -> Vec<u8>) -> Vec<u8> {
+    if color is .Some(.Index(n)) {
+        if uses_own(t, foreground) && n < (t.colors ?? std.u32.MAX) {
+            let s = own(n, foreground)
+            if s.len() > 0 { return s }
+        }
+        if n > 255 { return [] }
+    }
+    base.tok.unmetafy(color_text(t, color, foreground))
+}
+
 /// The standard sequence for a color, for when the terminal has none of its own. Metafied.
 priv fn color_text(t: Terminal, color: Option<Color>, foreground: bool) -> Vec<u8> {
     let standard = if foreground { ColorCodes.foreground() } else { ColorCodes.background() }
