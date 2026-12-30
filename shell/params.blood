@@ -141,7 +141,7 @@ priv fn join_tied(items: Vec<Vec<u8>>, join: u8) -> Vec<u8> {
 }
 
 /// C: `colonsplit`.
-priv fn split_tied(text: [u8], join: u8, given: bool) -> Vec<Vec<u8>> {
+priv fn split_tied(text: [u8], join: u8, given: bool = false) -> Vec<Vec<u8>> {
     if text.len() == 0 && !given { return [] }
     let out: Vec<Vec<u8>> = [[]]
     let real = base.tok.unmetafy(text)

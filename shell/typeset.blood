@@ -272,7 +272,10 @@ priv fn typeset_one(mut sh: Shell, job: Job, move item: Item) -> bool needs { bz
     if r is .Some(m) { sh.fail_with(m); return false }
     if fresh_special && old is .Some(p) && p.tied is .Some(other) { sh.params.tie_one(name, other, p.join) }
     if fresh_special { start_local(mut sh, name, hiding, has_value) }
-    if move value is .Some(v) { sh.store(name, move v, false) } else { sh.params.follow(name) }
+    if move value is .Some(v) { sh.store(name, move v, false) } else if fresh_special && old is .Some(p) && p.tied is .Some(other) {
+        // If its other half is local already, their value stays.
+        if sh.params.find(other) is .Some(q) && q.level == level { sh.params.follow(other) } else { sh.params.follow_value(name, true) }
+    } else { sh.params.follow(name) }
     if sh.failed { return false }
     if on & READONLY != 0 && sh.params.find(name) is .Some(p) {
         let ro = p.attrs
@@ -337,7 +340,7 @@ priv fn typeset_all(mut sh: Shell, cname: [u8], given: Given, args: Vec<Vec<u8>>
         }
         look.only = on | roff
         if look.posix != 0 { look.but = (ARRAY | HASHED) & ~(on | roff) }
-        show_params(mut sh, cname, all_params(sh), look)
+        show_params(mut sh, cname, all_params(sh, look.posix != 0), look)
         return
     }
     if !(g.minus.has('g') || g.plus.has('g') || g.minus.has('x') || g.plus.has('x') || g.minus.has('m') || g.plus.has('m')) ||
@@ -509,9 +512,9 @@ priv const WORDS: [(u32, str, u8); 16] = [
     (TAGGED, "tagged", 't'), (EXPORTED, "exported", 'x'), (UNIQUE, "unique", 'U'), (TIED, "tied", 'T'),
 ]
 
-/// The names of all parameters, with those that would load a module.
-priv fn all_params(sh: Shell) -> Vec<Vec<u8>> {
-    let out = sh.params.names()
+/// The names of all parameters, with those that would load a module. `unset` adds those without a value.
+priv fn all_params(sh: Shell, unset: bool = false) -> Vec<Vec<u8>> {
+    let out = if unset { sh.params.all_names() } else { sh.params.names() }
     for name in COMPUTED { if sh.params.find(name) is .None { out.push(std.bytes.of_str(name)) } }
     let stubs = sh.modules.stubs_of('p')
     for (name, _) in stubs { out.push(name.clone()) }
