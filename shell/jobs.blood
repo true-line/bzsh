@@ -16,7 +16,15 @@ fn Shell.apply_jobs(mut sh: Shell, move out: jobs.Outcome, from: [u8], fd: i32) 
         }
     }
     if text.len() > 0 {
-        let _ = try { bzsys.write_all(fd, text)?; true } catch { std.os.Errno { .. } => false }
+        if std.mem.replace(mut sh.held_news, .None) is .Some(held) {
+            sh.held_news = .Some(joined(held, text))
+        } else {
+            let _ = try { bzsys.write_all(fd, text)?; true } catch { std.os.Errno { .. } => false }
+        }
+    }
+    if out.adopt_mode && sh.jobs.tty is .Some(tty) {
+        let now: Option<bzsys.TtyMode> = try { .Some(bzsys.save_mode(tty)?) } catch { std.os.Errno { .. } => .None }
+        if now is .Some(_) { sh.tty_mode = move now }
     }
     for w in out.warnings { sh.warn_from(from, w) }
     if out.child_trap && sh.traps.count > 0 { sh.child_due = true }

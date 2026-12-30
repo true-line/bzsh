@@ -174,10 +174,14 @@ priv fn run_function_def(mut sh: Shell, def: base.ast.Function, redirects: Vec<b
         if sh.options.is_on(.PrintExitValue) && sh.options.is_on(.ShinStdin) && sh.status != 0 { say_status(mut sh) }
         return
     }
+    // Expanding the names may run other commands, so take this first.
+    let moved = std.mem.replace(mut sh.moving, .None)
     sh.last_word.clear()
     let .Some(names) = expand_words(mut sh, def.names, false) else { sh.status = 1; return }
-    for name in names {
-        define_function(mut sh, name, FuncEntry { body: 0, redirects: redirects.clone(), traced_local: def.traced, file: sh.file.clone(), sticky: sh.sticky.clone() }, def.clone())
+    for i in 0..names.len() {
+        let name = names[i]
+        let own = if i + 1 == names.len() { std.mem.replace(mut moved, .None) } else { moved.clone() }
+        define_function(mut sh, name, FuncEntry { body: 0, redirects: redirects.clone(), traced_local: def.traced, file: sh.file.clone(), sticky: sh.sticky.clone() }, own ?? def.clone())
     }
     sh.status = 0
 }
@@ -229,6 +233,7 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
     let old_opts = sh.enter_options()
     sh.start_trap_scope()
     if sh.traps.state == .Primed { sh.traps.result = sh.traps.result - 1 }
+    let completing = sh.start_completion_call()
     sh.params.enter()
     let quiet_return = std.mem.replace(mut sh.quiet_return, false)
     let keeps_line = std.mem.replace(mut sh.keeps_line, false)
@@ -261,6 +266,7 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
     }
     sh.around = move around
     if sh.params.leave() { sh.find_locale() }
+    sh.end_completion_call(move completing)
     sh.leave_options(old_opts)
     sh.quiet_return = quiet_return
     sh.keeps_line = keeps_line
