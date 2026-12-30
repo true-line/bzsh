@@ -1,0 +1,88 @@
+// What zsh/files, zsh/langinfo and zsh/mapfile need; `fileops.c` has the C side. Paths don't end in NUL.
+namespace bzsys
+
+/// Opens a directory to start paths from, unless it is a symbolic link. With `strict` no part of the
+/// path may be one. The caller must `leave` it.
+pub fn At.enter_real(at: At, path: [u8], strict: bool) -> At needs { Files } fails { std.os.Errno } {
+    At { fd: Files.enter_real(at.fd, c_bytes(path)?, if strict { 1 } else { 0 })? }
+}
+
+pub fn remove_at(at: At, path: [u8], is_dir: bool) needs { Files } fails { std.os.Errno } {
+    let _ = Files.remove_at(at.fd, c_bytes(path)?, if is_dir { 1 } else { 0 })?
+}
+
+pub fn chmod_at(at: At, path: [u8], mode: i64) needs { Files } fails { std.os.Errno } { let _ = Files.chmod_at(at.fd, c_bytes(path)?, mode)? }
+
+/// -1 for the user or the group leaves it.
+pub fn chown_at(at: At, path: [u8], uid: i64, gid: i64, follow: bool) needs { Files } fails { std.os.Errno } {
+    let _ = Files.chown_at(at.fd, c_bytes(path)?, uid, gid, if follow { 1 } else { 0 })?
+}
+
+pub fn may_write_at(at: At, path: [u8]) -> bool needs { Files } {
+    try { let _ = Files.may_write_at(at.fd, c_bytes(path)?)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Makes a directory with this mode, whatever the umask is.
+pub fn make_dir(path: [u8], mode: i64) needs { Files } fails { std.os.Errno } { let _ = Files.make_dir(c_bytes(path)?, mode)? }
+
+/// In the order `bzsys_link_or_move` in `fileops.c` numbers them.
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Transfer { Rename, Link, Symlink }
+
+pub fn transfer(how: Transfer, old: [u8], to: [u8]) needs { Files } fails { std.os.Errno } {
+    let _ = Files.link_or_move(std.arena.Ordinal.index(how).to_i32(), c_bytes(old)?, c_bytes(to)?)?
+}
+
+pub fn sync() needs { Files } { Files.sync() }
+
+pub fn main_group(uid: i64) -> Option<i64> needs { Files } {
+    let g = Files.main_group(uid)
+    if g < 0 { .None } else { .Some(g) }
+}
+
+priv fn shut(fd: i32) needs { Posix } { let _ = try { Posix.close(fd)? } catch { std.os.Errno { .. } => 0 } }
+
+/// All of a regular file. Anything else fails.
+pub fn read_regular(path: [u8]) -> Vec<u8> needs { Files, Posix } fails { std.os.Errno } {
+    let size: Vec<i64> = [0]
+    let fd = Files.open_regular(c_bytes(path)?, 0, mut size)?
+    let out: Vec<u8> = Vec.filled(size[0].to_u64(), 0)
+    let used: u64 = 0
+    let problem: i32 = 0
+    while used < out.len() {
+        let n: u64 = read(fd, mut out[used..]) catch { std.os.Errno { code } => { problem = code; 0 } }
+        if n == 0 { break }
+        used += n
+    }
+    shut(fd)
+    if problem != 0 { fail std.os.Errno { code: problem } }
+    out.truncate(used)
+    out
+}
+
+/// Gives a regular file new contents, in place.
+pub fn write_regular(path: [u8], bytes: [u8]) needs { Files, Posix } fails { std.os.Errno } {
+    let size: Vec<i64> = [0]
+    let fd = Files.open_regular(c_bytes(path)?, 1, mut size)?
+    let problem = try { write_all(fd, bytes)?; let _ = Files.cut_file(fd, bytes.len().to_i64())?; 0 } catch { std.os.Errno { code } => code }
+    shut(fd)
+    if problem != 0 { fail std.os.Errno { code: problem } }
+}
+
+/// What `nl_langinfo` has, by name. `locales` are those for characters, numbers, times, money and
+/// messages.
+pub fn language_facts(locales: [Vec<u8>]) -> Vec<(Vec<u8>, Vec<u8>)> needs { Files } {
+    let names: Vec<u8> = []
+    for l in locales { names.push_bytes(l); names.push(0) }
+    let all: Vec<(Vec<u8>, Vec<u8>)> = []
+    let i: i32 = 0
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    while true {
+        let n = Files.language_fact(i, names, mut buf) catch { std.os.Errno { .. } => return all }
+        let one = buf[..n.to_u64()]
+        let mark = std.bytes.find_byte(one, 0, one.len, '=')
+        all.push((one[..mark].to_vec(), one[mark + 1..].to_vec()))
+        i += 1
+    }
+    all
+}

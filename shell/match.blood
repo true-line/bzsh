@@ -1,30 +1,42 @@
-// Ported from zsh 5.9: `=~` from `Src/Modules/regex.c`, and `subst` in `Src/hist.c` for
+// Ported from zsh 5.9: `=~` from `Src/Modules/regex.c` and `Src/cond.c`, and `subst` in `Src/hist.c` for
 // `histsubstpattern`. See LICENSE-zsh.
 namespace shell
 
-/// `[[ left =~ right ]]`. Sets `$MATCH` and `$match`, or `$BASH_REMATCH`.
+/// `[[ left =~ right ]]`, which loads the module that does it.
 priv fn match_regex(mut sh: Shell, left: [u8], right: [u8]) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let perl = sh.options.is_on(.RematchPcre)
+    let kind = if perl { "pcre" } else { "regex" }
+    if !sh.modules.is_on(feature_name('C', "$kind-match")) {
+        let _ = require(mut sh, "zsh/$kind", .Some([wish("C:$kind-match")]), false)
+        if !sh.modules.is_on(feature_name('C', "$kind-match")) { sh.fail_with("-$kind-match not available for regex"); return 2 }
+    }
+    match_with(mut sh, left, right, perl)
+}
+
+/// `-regex-match` or `-pcre-match`. Sets `$MATCH` and `$match`, or `$BASH_REMATCH`.
+priv fn match_with(mut sh: Shell, left: [u8], right: [u8], perl: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if sh.trace.len() > 0 {
         // As written, not as expanded.
         sh.trace_text(b" ")
         sh.trace_text(base.tok.unmetafy(base.tok.untokenize(left)))
-        sh.trace_text(if sh.options.is_on(.RematchPcre) { b" -pcre-match ".to_vec() } else { b" -regex-match ".to_vec() })
+        sh.trace_text(if perl { b" -pcre-match ".to_vec() } else { b" -regex-match ".to_vec() })
         sh.trace_text(base.tok.unmetafy(base.tok.untokenize(right)))
     }
-    if sh.options.is_on(.RematchPcre) { sh.unported("rematchpcre"); return 2 }
     let .Some(a) = sh.expand_text(left) else { return 2 }
     let .Some(b) = sh.expand_text(right) else { return 2 }
     let text = base.tok.unmetafy(a)
+    if perl { return match_perl(mut sh, text, b) }
     match bzsys.find_regex(base.tok.unmetafy(b), text, !sh.options.is_on(.CaseMatch)) {
         .NotFound => 1,
         // Not an error for the command: the test is false.
         .BadRegex { text: why } => { sh.warn(joined("failed to compile regex: ", why)); 1 },
         .Failed { text: why } => { sh.warn(joined("regex matching error: ", why)); 1 },
-        .Found { places } => { set_regex_match(mut sh, text, places); 0 },
+        // A group that took no part is at -1.
+        .Found { places } => { set_regex_match(mut sh, text, places, (-1, -1)); 0 },
     }
 }
 
-priv fn set_regex_match(mut sh: Shell, text: [u8], places: [Option<bzsys.Place>]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn set_regex_match(mut sh: Shell, text: [u8], places: [Option<bzsys.Place>], none: (i64, i64)) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let words: Vec<Vec<u8>> = [match p { .Some(q) => base.tok.metafy(text[q.from..q.to]), .None => [] } for p in places]
     if sh.options.is_on(.BashRematch) {
         sh.store(b"BASH_REMATCH", .Items { items: words }, false)
@@ -35,7 +47,7 @@ priv fn set_regex_match(mut sh: Shell, text: [u8], places: [Option<bzsys.Place>]
     let begins: Vec<i64> = []
     let ends: Vec<i64> = []
     for p in places {
-        let .Some(q) = p else { begins.push(-1); ends.push(-1); continue }
+        let .Some(q) = p else { begins.push(none.0); ends.push(none.1); continue }
         let before = char_count(text[..q.from], utf8).to_i64() + first
         begins.push(before)
         ends.push(before + char_count(text[q.from..q.to], utf8).to_i64() - 1)

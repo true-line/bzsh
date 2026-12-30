@@ -11,6 +11,8 @@ pub struct Alias {
 /// What the lexer must ask the shell. Answer only with names that are enabled.
 pub trait Names {
     fn alias(n: Self, name: [u8]) -> Option<Alias>
+    /// False if no alias was made with `alias -g`. Words that aren't commands are then not looked up.
+    fn has_global_aliases(_n: Self) -> bool { true }
     /// `alias -s`: the command for files whose names end in `.suffix`.
     fn suffix_alias(n: Self, suffix: [u8]) -> Option<Vec<u8>>
     /// Whether `disable -r` turned a reserved word off.
@@ -23,6 +25,7 @@ pub struct NoNames {}
 
 impl Names for NoNames {
     fn alias(_n: NoNames, _name: [u8]) -> Option<Alias> { .None }
+    fn has_global_aliases(_n: NoNames) -> bool { false }
     fn suffix_alias(_n: NoNames, _suffix: [u8]) -> Option<Vec<u8>> { .None }
     fn is_disabled(_n: NoNames, _word: [u8]) -> bool { false }
 }

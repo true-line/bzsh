@@ -40,6 +40,7 @@ pub extern service Posix {
 
     fn signo(tag: i32) -> i32 fails { std.os.Errno } = "bzsys_signo";
     fn signal(tag: i32, action: i32) -> i32 fails { std.os.Errno } = "bzsys_signal";
+    fn signal_take(tag: i32) -> i32 = "bzsys_signal_take";
     fn signals_take() -> u32 = "bzsys_signals_take";
     fn trap_signal(signo: i32, action: i32) -> i32 fails { std.os.Errno } = "bzsys_trap_signal";
     fn traps_take() -> u64 = "bzsys_traps_take";
@@ -59,11 +60,14 @@ pub extern service Posix {
     fn tcgetpgrp(tty: i32) -> i32 fails { std.os.Errno } = "tcgetpgrp";
     fn set_foreground(tty: i32, pgid: i32) -> i32 fails { std.os.Errno } = "bzsys_set_foreground";
     fn tty_save(tty: i32, mut buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_save";
+    fn tty_make_usable(mut buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_make_usable";
     fn tty_restore(tty: i32, buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_restore";
     fn tty_edit(tty: i32, saved: [u8], flow: i32, mut out: [i32]) -> i32 fails { std.os.Errno } = "bzsys_tty_edit";
     fn wait_any(fds: [i32], mut found: [i32], ms: i64) -> i32 fails { std.os.Errno } = "bzsys_wait_any";
     fn share(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_share";
     fn make_blocking(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_make_blocking";
+    fn tty_keys(tty: i32, by_key: i32, quiet: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_keys";
+    fn tty_open() -> i32 fails { std.os.Errno } = "bzsys_tty_open";
     fn tty_raw(tty: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_raw";
     fn local_now(mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_local_now";
     fn time_text(seconds: i64, @ptr format: [u8], mut buf: [u8]) -> i64 = "bzsys_time_text";
@@ -335,6 +339,9 @@ pub fn SignalSet.has(set: SignalSet, s: Signal) -> bool {
     ((set.bits >> s.tag().to_u32()) & 1) == 1
 }
 
+/// Whether this caught signal arrived since the last call. The others stay for `take_signals`.
+pub fn take_signal(s: Signal) -> bool needs { Posix } { Posix.signal_take(s.tag()) != 0 }
+
 pub fn take_signals() -> SignalSet needs { Posix } { SignalSet { bits: Posix.signals_take() } }
 
 /// Sets what a signal with any number does, for `trap`. What a handler recorded that is taken away
@@ -440,7 +447,10 @@ pub fn set_foreground(tty: i32, pgid: i32) needs { Posix } fails { std.os.Errno 
 /// Makes this process a job-control shell on `tty`: waits until it is in the foreground, leads its
 /// own group and owns the terminal. Keyboard stop signals are ignored and Ctrl-C is caught.
 pub fn take_terminal(tty: i32) -> i32 needs { Posix } fails { std.os.Errno } {
-    while foreground(tty)? != Posix.getpgrp() {
+    // Stops this shell until it is in front. A group that nobody can continue isn't stopped, so give up
+    // after a while, as zsh does.
+    for round in 0..100 {
+        if foreground(tty)? == Posix.getpgrp() { break }
         kill(-Posix.getpgrp(), .Ttin)?
     }
     on_signal(.Int, .Catch)?
@@ -468,6 +478,21 @@ pub fn save_mode(tty: i32) -> TtyMode needs { Posix } fails { std.os.Errno } {
 pub fn restore_mode(tty: i32, m: TtyMode) needs { Posix } fails { std.os.Errno } {
     let _ = Posix.tty_restore(tty, m.raw)?
 }
+
+/// Turns line input and echo back on in saved settings, in case a program left them off.
+pub fn TtyMode.make_usable(mut m: TtyMode) needs { Posix } fails { std.os.Errno } {
+    let _ = Posix.tty_make_usable(mut m.raw)?
+}
+
+/// Opens the terminal for reading and writing: that of standard input or output, or else the one that
+/// controls the process. The descriptor closes on exec and is numbered 10 or higher.
+pub fn open_terminal() -> i32 needs { Posix } fails { std.os.Errno } { Posix.tty_open()? }
+
+/// Input comes byte by byte, not line by line.
+pub fn by_key_mode(tty: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.tty_keys(tty, 1, 0)? }
+
+/// What is typed doesn't show.
+pub fn quiet_mode(tty: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.tty_keys(tty, 0, 1)? }
 
 /// Line-editor mode: no echo, input byte by byte, Ctrl-C and Ctrl-Z as ordinary bytes.
 pub fn raw_mode(tty: i32) needs { Posix } fails { std.os.Errno } {

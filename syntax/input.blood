@@ -96,7 +96,16 @@ priv fn left_on_line(buf: [u8], pos: u64, whole: bool) -> bool {
 }
 
 /// Puts the last character back. As in zsh, `c` only matters at the start of an alias.
+@inline
 fn Parser.unget(mut p: Parser, c: u8) {
+    if p.pos > 0 && c != '\n' && p.flags & IN_UNDER_ALIAS == 0 && p.m.raw == 0 {
+        if !p.m.stop { p.pos -= 1 }
+    } else {
+        p.unget_slow(c)
+    }
+}
+
+priv fn Parser.unget_slow(mut p: Parser, c: u8) {
     if p.m.stop { return }
     if p.pos > 0 {
         p.pos -= 1

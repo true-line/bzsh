@@ -25,9 +25,9 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     let sh = Shell.new(b"zsh", base.Options.new(e))
     // Messages about the command line have no line number and always start with "zsh: ".
     sh.options.set(.ShinStdin, true)
-    add_defaults(mut sh)
+    add_defaults(mut sh, env)
     for e in env { import(mut sh, e) }
-    sh.find_locale()
+    sh.find_encoding()
     bzsys.use_locale()
     sh.options.set(.HashDirs, false)
     start_pwd(mut sh)
@@ -40,7 +40,12 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     sh.assign(b"ZSH_ARGZERO", arg0.clone())
     // How `login` and terminals ask for a login shell.
     if arg0.len() > 0 && arg0[0] == '-' { sh.options.set(.Login, true) }
+    let on_terminal = bzsys.is_tty(0)
+    for o in [base.Opt.Zle, .Monitor] { sh.options.set(o, on_terminal) }
     if read_command_line(mut sh, typed) is .Some(start) {
+        if on_terminal && start.command is .None && start.script is .None { sh.options.set(.Interactive, true) }
+        if !sh.options.is_on(.Interactive) || !on_terminal { for o in [base.Opt.Zle, .Monitor] { sh.options.set(o, false) } }
+        if sh.options.is_on(.Interactive) && on_terminal { sh.open_terminal() }
         if start.stdin && arg0.len() > 0 { sh.name = arg0.clone() }
         if sh.arg0.len() == 0 { sh.arg0 = if start.script is .Some(path) { path.clone() } else { move arg0 } }
         add_facts(mut sh, if base_name == b"bzsh" { b"zsh".to_vec() } else { move base_name })
@@ -53,9 +58,14 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
         if !sh.exiting { run_start(mut sh, start) }
         // The command of `-c` counts as running until the shell is gone.
         if start.command is .None { sh.specials.origin = .None }
+        let gone = sh.desk is .Some(d) && d.gone
+        sh.hang_up_jobs(gone)
         run_logout_files(mut sh)
         sh.run_exit_trap()
+        sh.release_terminal()
     }
+    // The system frees memory faster than we would.
+    bzsys.exit_now(sh.status & 255)
     sh.close()
 }
 
@@ -224,12 +234,8 @@ priv fn read_script(mut sh: Shell, mut path: Vec<u8>) -> Vec<u8> needs { bzsys.P
 }
 
 priv fn run_start(mut sh: Shell, start: Start) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    // Job control needs a terminal to hand over.
-    if sh.jobs.tty is .None { sh.options.set(.Monitor, false) }
-    let interactive = start.command is .None && start.script is .None && bzsys.is_tty(0) && bzsys.is_tty(2)
-    if interactive || (sh.options.is_on(.Interactive) && start.command is .None && start.script is .None && bzsys.is_tty(0)) {
-        sh.warn("interactive use on a terminal is not ported yet; give -c or a script")
-        sh.status = 1
+    if sh.options.is_on(.Interactive) && start.command is .None && start.script is .None && bzsys.is_tty(0) {
+        run_editing(mut sh)
         return
     }
     if start.command is .Some(text) {
@@ -294,7 +300,7 @@ priv fn run_text(mut sh: Shell, text: [u8], last: bool) needs { bzsys.Posix, bzs
     let p = syntax.parse(text, sh.names, sh.options, 1) catch {
         syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return },
     }
-    if sh.options.is_on(.Exec) { sh.run(p, last) }
+    if sh.options.is_on(.Exec) { sh.run_owned(move p, last) }
 }
 
 /// Runs a script. Each command runs before the next is parsed, so options it sets take effect.
@@ -307,7 +313,7 @@ priv fn run_file(mut sh: Shell, move text: Vec<u8>) -> Option<bool> needs { bzsy
             syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return .None },
         }
         match e {
-            .Program { program } => { ran = true; if sh.options.is_on(.Exec) { sh.run(program, false) } },
+            .Program { program } => { ran = true; if sh.options.is_on(.Exec) { sh.run_owned(move program, false) } },
             .Blank => {},
             .End | .More { .. } => { break },
         }
@@ -373,6 +379,8 @@ priv fn run_eval(mut sh: Shell, args: [Vec<u8>]) needs { bzsys.Posix, bzsys.File
             return
         },
     }
+    // What it starts comes after its own job.
+    if !sh.need_number() { sh.name = move name; return }
     sh.keeps_line = !renames
     sh.evals = sh.evals + 1
     let file = name.clone()
@@ -406,14 +414,14 @@ priv fn run_source(mut sh: Shell, command: [u8], args: [Vec<u8>]) needs { bzsys.
     let path = args[0].clone()
     let has_slash = std.bytes.find_byte(path, 0, path.len(), '/') < path.len()
     // `source` looks here first, `.` only in `$path` unless the name has a slash.
-    let text: Option<Vec<u8>> = .None
+    let text: Option<Sourced> = .None
     let error: i32 = std.os.ENOENT
     let places: Vec<Vec<u8>> = []
     if has_slash || command == b"source" { places.push(path.clone()) }
     if !has_slash { for c in move in_path(sh, path, false, .None) { places.push(move c) } }
     for place in places {
         if text is .None {
-            text = try { .Some(read_file(place)?) } catch { std.os.Errno { code } => {
+            text = try { .Some(read_source(mut sh, place)?) } catch { std.os.Errno { code } => {
                 if has_slash { error = code }
                 .None
             } }
@@ -427,6 +435,7 @@ priv fn run_source(mut sh: Shell, command: [u8], args: [Vec<u8>]) needs { bzsys.
         if sh.options.is_on(.PosixBuiltins) { sh.failed = true }
         return
     }
+    if !sh.need_number() { return }
     let own = args.len() > 1
     let old_args: Vec<Vec<u8>> = if own { std.mem.replace(mut sh.args, args[1..].to_vec()) } else { [] }
     let arg0 = sh.arg0.clone()
@@ -436,8 +445,8 @@ priv fn run_source(mut sh: Shell, command: [u8], args: [Vec<u8>]) needs { bzsys.
     sh.arg0 = move arg0
 }
 
-/// Runs the text of the file `path` in this shell. False if a syntax error ended it. (C: `source`)
-priv fn source_text(mut sh: Shell, path: Vec<u8>, move text: Vec<u8>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+/// Runs what is in the file `path` in this shell. False if a syntax error ended it. (C: `source`)
+priv fn source_text(mut sh: Shell, path: Vec<u8>, move from: Sourced) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let name = std.mem.replace(mut sh.name, path.clone())
     let file = std.mem.replace(mut sh.file, path.clone())
     let line = std.mem.replace(mut sh.line, 1)
@@ -450,7 +459,11 @@ priv fn source_text(mut sh: Shell, path: Vec<u8>, move text: Vec<u8>) -> bool ne
     sh.sourcing = sh.sourcing + 1
     sh.calls.push(Frame { name: sh.name.clone(), caller: name.clone(), line, file: sh.file.clone(), file_line: 0, kind: .Source })
     let keeps_line = std.mem.replace(mut sh.keeps_line, false)
-    let ran = run_file(mut sh, move text)
+    let ran: Option<bool> = .Some(true)
+    match move from {
+        .Text { text } => { ran = run_file(mut sh, move text) },
+        .Compiled { program } => { if sh.options.is_on(.Exec) { sh.run(program, false) } },
+    }
     let parsed = ran is .Some(_)
     // A file with nothing in it succeeds.
     if ran == .Some(false) { sh.status = 0 }
@@ -483,7 +496,7 @@ priv fn source_system(mut sh: Shell, path: str) needs { bzsys.Posix, bzsys.Files
 /// Runs a file if it is there.
 priv fn source_if_there(mut sh: Shell, path: Vec<u8>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if sh.exiting { return }
-    let text = read_file(path) catch { std.os.Errno { .. } => { return } }
+    let text = read_source(mut sh, path) catch { std.os.Errno { .. } => { return } }
     if !source_text(mut sh, path, move text) { sh.status = 0 }
     // An error in one file does not keep the shell from starting.
     sh.failed = false

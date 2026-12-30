@@ -1030,9 +1030,15 @@ priv fn Parser.skip_command<N: Names>(mut p: Parser, names: N) -> bool {
     !stop
 }
 
+/// Most tokens are not where a command starts, so they need no lookup.
+@inline
+priv fn Parser.may_be_alias<N: Names>(p: Parser, names: N) -> bool {
+    (p.m.cmd_pos && p.m.tok == .Word) || p.more_aliases || names.has_global_aliases()
+}
+
 /// If the current token is an alias, puts its text in front of the input (`checkalias`).
 priv fn Parser.push_alias<N: Names>(mut p: Parser, names: N, name: [u8]) -> bool {
-    if p.m.no_aliases || !p.opts.aliases { return false }
+    if p.m.no_aliases || !p.opts.aliases || !p.may_be_alias(names) { return false }
     if p.opts.posix_aliases && !(p.m.tok == .Word && !is_reserved(names, name)) { return false }
     if names.alias(name) is .Some(a) {
         if (a.global || (p.m.cmd_pos && p.m.tok == .Word) || p.more_aliases) && !p.is_in_use(name, false) {
@@ -1075,37 +1081,38 @@ priv fn Parser.expand_alias<N: Names>(mut p: Parser, names: N) -> bool {
     if !p.m.has_word {
         p.m.shown = .Symbol { tok }
         if tok == .Newline || tok == .Bad { return false }
+        if !p.may_be_alias(names) { return false }
         let text = tok.text()
         return p.push_alias(names, std.bytes.of_str(text))
     }
     p.m.shown = .Word
     if p.seek_word() { return false }
     if tok == .Word {
-        let plain = std.mem.take(mut p.scratch)
-        plain.clear()
         let has_tokens = base.tok.has_token(p.word)
+        // The word itself if that is how it was typed. It goes back below.
+        let plain = if has_tokens { std.mem.take(mut p.scratch) } else { std.mem.take(mut p.word) }
         if has_tokens {
+            plain.clear()
             for c in p.word { plain.push(base.tok.typed(c)) }
-        } else {
-            plain.push_bytes(p.word)
         }
         let replaced = (!has_tokens || !p.opts.posix_aliases) && p.push_alias(names, plain)
         if !replaced {
-            let close = !p.opts.ignore_braces && !p.opts.ignore_close && plain == b"}"
+            // Comparing a `Vec` with a byte string allocates, so look at the bytes.
+            let close = !p.opts.ignore_braces && !p.opts.ignore_close && plain.len() == 1 && plain[0] == '}'
             let word: Option<Tok> = if p.m.cmd_pos || close { reserved(plain) } else { .None }
             if word is .Some(_) { if names.is_disabled(plain) { word = .None } }
             if word is .Some(t) {
                 p.m.tok = t
                 p.m.repeat = if t == .Repeat { 1 } else { 0 }
                 if t == .DoubleInBrack { p.m.cond = 1 }
-            } else if p.m.cond > 0 && plain == b"]]" {
+            } else if p.m.cond > 0 && plain.len() == 2 && plain[0] == ']' && plain[1] == ']' {
                 p.m.tok = .DoubleOutBrack
                 p.m.cond = 0
-            } else if p.m.cond == 1 && plain == b"!" {
+            } else if p.m.cond == 1 && plain.len() == 1 && plain[0] == '!' {
                 p.m.tok = .Bang
             }
         }
-        p.scratch = move plain
+        if has_tokens { p.scratch = move plain } else { p.word = move plain }
         if replaced { return true }
     }
     p.more_aliases = false

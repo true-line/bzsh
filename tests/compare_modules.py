@@ -18,6 +18,16 @@ zmodload zsh/system; sysopen -o cloexec,nofollow,sync,noatime -r -u f /dev/null;
 zmodload zsh/mathfunc; print $(( gamma(5) )) $(( lgamma(10.5) )) $(( erf(.5) )) $(( j0(1) )) $(( yn(2, 3) )) $(( cbrt(27) )) $(( ilogb(1000) )) $(( rint(2.5) )) $(( nextafter(1, 2) )) $(( scalb(1, 4) ))
 RANDOM=42; print $RANDOM $RANDOM $RANDOM; print $OSTYPE $VENDOR $CPUTYPE; print $signals; print $UID $EUID $GID $EGID $USERNAME
 zmodload zsh/zselect; zselect -t 1; print $?
+ulimit -a; limit; limit -h; ulimit -v 99999999; print $?; limit stack 1m; sh -c 'ulimit -s'; ulimit -n 50; ulimit -n; ulimit -N 7
+disable log; print $?; enable log; TZ=UTC; watch=(all); log; print $?; WATCHFMT='%n|%a|%l|%m|%M|%T|%t|%W|%w|%D{%H}|%(l.%(m.<%m>.-).none)'; log; watch=(notme); log
+zmodload zsh/langinfo; for LC_ALL in C en_US.UTF-8 fr_FR.UTF-8; do print -r -- "${(qqqq@kv)langinfo}"; done
+[[ abc =~ 'b(c)(x)?' ]]; print $? $MATCH $match $mbegin $mend; zmodload | grep regex; [[ abc -regex-match '(' ]]; print $?
+"""
+
+# Only macOS's zsh is sure to have this one.
+if sys.platform == "darwin":
+    SCRIPTS += r"""
+zmodload zsh/pcre; print $?; pcre_compile '('; pcre_compile 'b(c)?(d)'; pcre_match -b abdx; print $? $MATCH "${(qq@)match}" $ZPCRE_OP; setopt rematchpcre; [[ xay =~ 'a(b)?(y)' ]]; print $? $MATCH $mbegin / $mend; [[ xay =~ '*' ]]; [[ a =~ $'a\0b' ]]; pcre_match -n 9 a; print $?
 """
 
 

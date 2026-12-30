@@ -176,6 +176,11 @@ priv fn is_array(sh: Shell, v: Lookup) -> bool {
 /// Works out the subscript whose `[` is at `at`, and moves past it. False after an error.
 priv fn get_index(mut sh: Shell, s: [u8], mut at: u64, mut v: Lookup, quoted: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let inside = s[at + 1..]
+    if v.own is .None && !v.attrs.live && is_hash(sh, v) && plain_key(sh, inside) is .Some((key, used)) {
+        at = at + 1 + used + 1
+        take_key(mut sh, mut v, key.clone(), v.want.keys && !v.want.values)
+        return true
+    }
     let plain: u64 = 0
     while plain < inside.len() && is_name(inside[plain]) { plain += 1 }
     let sub = syntax.Subscript { text: [], used: plain }
@@ -311,6 +316,40 @@ priv fn as_number(s: [u8]) -> Vec<u8> {
     base.tok.untokenize(w)
 }
 
+/// The key at the start of `inside`, which begins behind the `[`, and where the `]` is. `.None` unless
+/// it is made of letters, digits and simple parameters such as `$x`.
+priv fn plain_key(sh: Shell, inside: [u8]) -> Option<(Vec<u8>, u64)> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < inside.len() {
+        let c = inside[i]
+        if is_name(c) { out.push(c); i += 1; continue }
+        if c == ']' || c == base.tok.OUTBRACK { return if i > 0 && sh.options.is_on(.Exec) { .Some((move out, i)) } else { .None } }
+        if c != '$' && c != base.tok.STRING && c != base.tok.QSTRING { return .None }
+        let .Some((text, end)) = plain_param(sh, inside, i) else { return .None }
+        out.push_bytes(text)
+        i = end
+    }
+    .None
+}
+
+/// Makes `v`, an associative array, its element `key`.
+priv fn take_key(mut sh: Shell, mut v: Lookup, move key: Vec<u8>, index_only: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let found: Option<Vec<u8>> = .None
+    if v.attrs.live { found = live_key(mut sh, v.name, key) } else if v.own is .Some(d) { if d is .Hash { map } { found = map.get_cloned(key) } } else if sh.params.find(v.name) is .Some(p) {
+        if p.data is .Hash { map } { found = map.get_cloned(key) }
+    }
+    v.unset = found is .None
+    v.own = .Some(.Scalar { text: move found ?? [] })
+    v.name = move key
+    v.element = true
+    v.args = false
+    v.list = false
+    v.index_only = index_only
+    v.start = 0
+    v.end = -1
+}
+
 /// Port of `getarg`. `second` is the part after a comma.
 priv fn get_arg(mut sh: Shell, w: [u8], mut pos: u64, mut v: Lookup, second: bool) -> Arg needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let utf8 = sh.utf8()
@@ -422,20 +461,7 @@ priv fn get_arg(mut sh: Shell, w: [u8], mut pos: u64, mut v: Lookup, second: boo
     }) }
 
     if hash {
-        let key = base.tok.untokenize(part)
-        let found: Option<Vec<u8>> = .None
-        if v.attrs.live { found = live_key(mut sh, v.name, key) } else if v.own is .Some(d) { if d is .Hash { map } { found = map.get_cloned(key) } } else if sh.params.find(v.name) is .Some(p) {
-            if p.data is .Hash { map } { found = map.get_cloned(key) }
-        }
-        v.unset = found is .None
-        v.own = .Some(.Scalar { text: move found ?? [] })
-        v.name = move key
-        v.element = true
-        v.args = false
-        v.list = false
-        v.index_only = inverse
-        v.start = 0
-        v.end = -1
+        take_key(mut sh, mut v, base.tok.untokenize(part), inverse)
         return Arg { at: 0, done: true }
     }
     let r = sh.arith_int(as_number(part)) ?? 0

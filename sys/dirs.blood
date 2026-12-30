@@ -16,6 +16,7 @@ pub extern service Dirs {
     fn collate(@ptr a: [u8], @ptr b: [u8]) -> i32 = "bzsys_collate";
     fn collates_bytes() -> i32 = "bzsys_collates_bytes";
     fn use_locale() -> i32 = "bzsys_use_locale";
+    fn set_locale(@ptr sorting: [u8], @ptr letters: [u8]) -> i32 = "bzsys_set_locale";
 }
 
 /// Changes the current directory, unless a part of `path` is a symbolic link. The path ends in NUL.
@@ -160,3 +161,6 @@ pub fn collates_bytes() -> bool needs { Dirs } { Dirs.collates_bytes() == 1 }
 
 /// Takes the locale from the environment. Until then the order is that of the bytes.
 pub fn use_locale() needs { Dirs } { let _ = Dirs.use_locale() }
+
+/// Changes the order of strings and what counts as a letter. Both names end in NUL.
+pub fn set_locale(sorting: [u8], letters: [u8]) needs { Dirs } { let _ = Dirs.set_locale(sorting, letters) }

@@ -1,0 +1,366 @@
+// Ported from zsh 5.9 `Src/Modules/files.c`, `langinfo.c` and `mapfile.c`. See LICENSE-zsh.
+//
+// Going through a tree never changes the current directory: each directory is opened from the one
+// above it, and never through a symbolic link, so nothing can be swapped in while it runs.
+namespace shell
+
+/// The first letter of a typed answer, after a question on standard error.
+priv fn confirm(mut sh: Shell, name: [u8], what: str, path: [u8], rest: str) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<u8> = []
+    let nice = format.Visible { utf8: sh.utf8_locale, eight_bit: sh.options.is_on(.PrintEightBit) }
+    format.push_nice(mut out, base.tok.unmetafy(name), nice)
+    out.push_bytes(": $what `")
+    format.push_nice(mut out, base.tok.unmetafy(path), nice)
+    out.push_bytes(rest)
+    let _ = try { bzsys.write_all(2, out)?; true } catch { std.os.Errno { .. } => false }
+    let line = read_line(0)
+    at_or_0(line, 0) | 32 == 'y'
+}
+
+priv fn octal(n: i64) -> str {
+    let a = n / 512 % 8
+    let b = n / 64 % 8
+    let c = n / 8 % 8
+    let d = n % 8
+    "$a$b$c$d"
+}
+
+/// A mode in base 8, or `.None` with its message out.
+priv fn file_mode(mut sh: Shell, name: [u8], word: [u8]) -> Option<i64> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let n: i64 = 0
+    let good = word.len() > 0
+    for c in word { if c < '0' || c > '7' || n > 0o777777 { good = false } else { n = n * 8 + (c - '0').to_i64() } }
+    if good { return .Some(n) }
+    sh.warn_from(name, about("invalid mode `", word, "'", [], ""))
+    .None
+}
+
+priv fn failed_on(mut sh: Shell, name: [u8], path: [u8], code: i32) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.warn_from(name, joined(joined(path, ": "), error_text(code)))
+    false
+}
+
+/// The status of a path, or an error number.
+priv fn look_at(at: bzsys.At, path: [u8], follow: bool) -> Result<bzsys.Status, i32> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    try { .Ok(bzsys.status(at, c_string(path)?, follow)?) } catch { std.os.Errno { code } => .Err(code) }
+}
+
+priv fn is_dir(path: [u8], follow: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    look_at(bzsys.At.here(), path, follow) is .Ok(st) && st.kind() == .Dir
+}
+
+// ---- mkdir and rmdir ----
+
+priv fn current_umask() -> i64 needs { bzsys.Posix } {
+    let old = bzsys.umask(0)
+    let _ = bzsys.umask(old)
+    old.to_i64()
+}
+
+priv fn run_mkdir(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let mode: i64 = 0o777 & (0o777 ^ current_umask())
+    if flags.value('m') is .Some(v) {
+        let .Some(m) = file_mode(mut sh, name, v) else { return }
+        mode = m
+    }
+    let good = true
+    for a in args {
+        let end = a.len()
+        while end > 1 && a[end - 1] == '/' { end -= 1 }
+        let path = a[..end]
+        if flags.has('p') {
+            let i: u64 = 0
+            while true {
+                while i < end && path[i] == '/' { i += 1 }
+                while i < end && path[i] != '/' { i += 1 }
+                // Directories on the way must let us in.
+                if !one_dir(mut sh, name, path[..i], if i < end { mode | 0o300 } else { mode }, true) { good = false; break }
+                if i == end { break }
+            }
+        } else if !one_dir(mut sh, name, path, mode, false) { good = false }
+    }
+    sh.status = if good { 0 } else { 1 }
+}
+
+priv fn one_dir(mut sh: Shell, name: [u8], path: [u8], mode: i64, may_exist: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let real = base.tok.unmetafy(path)
+    let code: i32 = 0
+    for _ in 0..8 {
+        code = try { bzsys.make_dir(real, mode)?; 0 } catch { std.os.Errno { code } => code }
+        if code == 0 { return true }
+        if !may_exist || code != std.os.EEXIST { break }
+        match look_at(bzsys.At.here(), real, true) {
+            .Ok(st) => { if st.kind() == .Dir { return true }; break },
+            // It went away meanwhile.
+            .Err(e) => { if e != std.os.ENOENT { code = e; break } },
+        }
+    }
+    sh.warn_from(name, joined(about("cannot make directory `", path, "': ", [], ""), error_text(code)))
+    false
+}
+
+priv fn run_rmdir(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 0
+    for a in args {
+        let _ = try { bzsys.remove_at(bzsys.At.here(), base.tok.unmetafy(a), true)?; true } catch { std.os.Errno { code } => {
+            sh.warn_from(name, joined(about("cannot remove directory `", a, "': ", [], ""), error_text(code)))
+            sh.status = 1
+            false
+        } }
+    }
+}
+
+// ---- ln and mv ----
+
+@derive(Copy)
+priv struct MoveHow { how: bzsys.Transfer, no_dirs: bool = false, force: bool = false, ask: bool = false, ask_readonly: bool = false }
+
+priv fn run_ln(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>, moves: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let force = flags.has('f')
+    let how = MoveHow { how: .Rename, ask: flags.has('i') && !force }
+    if moves { how.ask_readonly = !force } else {
+        how.force = force
+        how.how = if flags.has('s') { .Symlink } else { .Link }
+        how.no_dirs = !flags.has('s') && !flags.has('d')
+    }
+    let n = args.len()
+    let target = args[n - 1]
+    let real = base.tok.unmetafy(target)
+    if n > 1 && is_dir(real, true) {
+        // `-h`: a link to a directory is the target itself.
+        let is_link = !moves && (flags.has('h') || flags.has('n')) && look_at(bzsys.At.here(), real, false) is .Ok(st) && st.kind() == .Link
+        if is_link {
+            if n > 2 || !force { let _ = failed_on(mut sh, name, target, if n > 2 { std.os.ENOTDIR } else { std.os.EEXIST }); return }
+            let _ = try { bzsys.remove_at(bzsys.At.here(), real, false)?; true } catch { std.os.Errno { .. } => false }
+        } else {
+            let good = true
+            for a in args[..n - 1] { if !move_one(mut sh, name, a, joined(joined(target, "/"), last_part(a)), how) { good = false } }
+            sh.status = if good { 0 } else { 1 }
+            return
+        }
+    }
+    if n > 2 { sh.warn_from(name, "last of many arguments must be a directory"); return }
+    let to = if n == 2 { target.clone() } else { last_part(args[0]).to_vec() }
+    if move_one(mut sh, name, args[0], to, how) { sh.status = 0 }
+}
+
+/// (C: `domove`)
+priv fn move_one(mut sh: Shell, name: [u8], old: [u8], to: [u8], how: MoveHow) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let here = bzsys.At.here()
+    let p = base.tok.unmetafy(old)
+    let q = base.tok.unmetafy(to)
+    if how.no_dirs {
+        match look_at(here, p, false) {
+            .Ok(st) => { if st.kind() == .Dir { return failed_on(mut sh, name, old, std.os.EISDIR) } },
+            .Err(code) => { return failed_on(mut sh, name, old, code) },
+        }
+    }
+    if look_at(here, q, false) is .Ok(st) {
+        let replace = how.force
+        if st.kind() == .Dir { sh.warn_from(name, joined(to, ": cannot overwrite directory")); return false }
+        if how.ask {
+            if !confirm(mut sh, name, "replace", to, "'? ") { return true }
+            replace = true
+        } else if how.ask_readonly && st.kind() != .Link && !bzsys.may_write_at(here, q) {
+            if !confirm(mut sh, name, "replace", to, "', overriding mode ${octal(st.perms())}? ") { return true }
+        }
+        // `rename` replaces it in one step.
+        if replace && how.how != .Rename { let _ = try { bzsys.remove_at(here, q, false)?; true } catch { std.os.Errno { .. } => false } }
+    }
+    try { bzsys.transfer(how.how, p, q)?; true } catch { std.os.Errno { code } => {
+        // If the old one is there, it is the new one that can't be.
+        let at_fault = if code == std.os.ENOENT && look_at(here, p, false) is .Ok(_) { to } else { old }
+        sh.warn_from(name, joined(about("`", at_fault, "': ", [], ""), error_text(code)))
+        false
+    } }
+}
+
+// ---- trees ----
+
+/// What to do with each file, or with a directory before or after what is in it.
+@derive(Copy)
+priv enum TreeWork {
+    Remove { force: bool, ask: bool, unlink_dirs: bool },
+    Mode { mode: i64 },
+    Owner { uid: i64, gid: i64, follow: bool },
+}
+
+@derive(Copy)
+priv struct TreeHow { deep: bool, safe: bool, quiet: bool }
+
+/// (C: `recursivecmd`)
+priv fn run_tree(mut sh: Shell, name: [u8], paths: [Vec<u8>], how: TreeHow, work: TreeWork) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let good = true
+    for path in paths {
+        if sh.failed { break }
+        let real = base.tok.unmetafy(path)
+        if !how.safe { if !tree_part(mut sh, name, bzsys.At.here(), path, real, how, work) { good = false }; continue }
+        // Safe mode takes the way to the last part apart, and lets no link lead elsewhere.
+        while real.len() > 1 && real[real.len() - 1] == '/' { real.truncate(real.len() - 1) }
+        let last = last_part(real)
+        let front = real[..real.len() - last.len()]
+        if front.len() == 0 || last.len() == 0 { if !tree_part(mut sh, name, bzsys.At.here(), path, real, how, work) { good = false }; continue }
+        let at = bzsys.At.here().enter_real(front, true) catch { std.os.Errno { code } => {
+            if !how.quiet { let _ = failed_on(mut sh, name, path, code) }
+            good = false
+            continue
+        } }
+        if !tree_part(mut sh, name, at, path, last, how, work) { good = false }
+        at.leave()
+    }
+    good
+}
+
+/// One file or tree. `shown` is its path in messages, metafied, and `real` its path from `at`.
+priv fn tree_part(mut sh: Shell, name: [u8], at: bzsys.At, shown: [u8], real: [u8], how: TreeHow, work: TreeWork) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let is_tree = how.deep && look_at(at, real, false) is .Ok(st) && st.kind() == .Dir
+    if !is_tree { return tree_leaf(mut sh, name, at, shown, real, work) }
+    let good = true
+    if !(work is .Remove { .. }) { good = tree_leaf(mut sh, name, at, shown, real, work) }
+    let inside = at.enter_real(real, false) catch { std.os.Errno { code } => { if !how.quiet { let _ = failed_on(mut sh, name, shown, code) }; return false } }
+    let names = try { names_in(inside)? } catch { std.os.Errno { code } => {
+        if !how.quiet { let _ = failed_on(mut sh, name, shown, code) }
+        good = false
+        []
+    } }
+    for n in names {
+        if sh.failed { break }
+        if !tree_part(mut sh, name, inside, joined(joined(shown, "/"), base.tok.metafy(n)), n, how, work) { good = false }
+    }
+    inside.leave()
+    if work is .Remove { force, ask, .. } {
+        if ask && !confirm(mut sh, name, "remove", shown, "'? ") { return good }
+        let code = try { bzsys.remove_at(at, real, true)?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 && !force { return failed_on(mut sh, name, shown, code) }
+    }
+    good
+}
+
+/// (C: `rm_leaf`, `chmod_dochmod` and `chown_dochown`)
+priv fn tree_leaf(mut sh: Shell, name: [u8], at: bzsys.At, shown: [u8], real: [u8], work: TreeWork) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let force_all = false
+    if work is .Remove { force, ask, unlink_dirs } {
+        force_all = force
+        if (!unlink_dirs || !force) && look_at(at, real, false) is .Ok(st) {
+            if !unlink_dirs && st.kind() == .Dir { return force || failed_on(mut sh, name, shown, std.os.EISDIR) }
+            if ask { if !confirm(mut sh, name, "remove", shown, "'? ") { return true } }
+            else if !force && st.kind() != .Link && !bzsys.may_write_at(at, real) {
+                if !confirm(mut sh, name, "remove", shown, "', overriding mode ${octal(st.perms())}? ") { return true }
+            }
+        }
+    }
+    let code = try {
+        match work {
+            .Remove { .. } => { bzsys.remove_at(at, real, false)? },
+            .Mode { mode } => { bzsys.chmod_at(at, real, mode)? },
+            .Owner { uid, gid, follow } => { bzsys.chown_at(at, real, uid, gid, follow)? },
+        }
+        0
+    } catch { std.os.Errno { code } => code }
+    if code != 0 && !force_all { return failed_on(mut sh, name, shown, code) }
+    true
+}
+
+/// The names in a directory, as real bytes.
+priv fn names_in(at: bzsys.At) -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let out: Vec<Vec<u8>> = []
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    let d = bzsys.Dir.open(at, b".\0")?
+    while true {
+        let used = d.read(mut buf) catch { std.os.Errno { .. } => 0 }
+        if used == 0 { break }
+        let all = bzsys.Entries.new()
+        while all.next(buf, used) is .Some(e) { out.push(buf[e.from..e.to].to_vec()) }
+    }
+    d.close()
+    out
+}
+
+priv fn run_rm(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let force = flags.has('f')
+    let how = TreeHow { deep: !flags.has('d') && (flags.has('R') || flags.has('r')), safe: flags.has('s'), quiet: force }
+    let good = run_tree(mut sh, name, args, how, .Remove { force, ask: flags.has('i') && !force, unlink_dirs: flags.has('d') })
+    sh.status = if good || force { 0 } else { 1 }
+}
+
+priv fn run_chmod(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let .Some(mode) = file_mode(mut sh, name, args[0]) else { return }
+    if run_tree(mut sh, name, args[1..], TreeHow { deep: flags.has('R'), safe: flags.has('s'), quiet: false }, .Mode { mode }) { sh.status = 0 }
+}
+
+/// A user or group number that isn't a name.
+priv fn plain_id(s: [u8]) -> Option<i64> {
+    if s.len() == 0 || s.len() > 10 { return .None }
+    let n: i64 = 0
+    for c in s { if !is_digit(c) { return .None }; n = n * 10 + (c - '0').to_i64() }
+    if n < 4294967295 { .Some(n) } else { .None }
+}
+
+/// `chown` and `chgrp`
+priv fn run_chown(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>, group_only: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let spec = args[0]
+    let uid: i64 = -1
+    let gid: i64 = -1
+    let group: Option<Vec<u8>> = .Some(spec.clone())
+    if !group_only {
+        let mark = std.bytes.find_byte(spec, 0, spec.len(), ':')
+        if mark == spec.len() { mark = std.bytes.find_byte(spec, 0, spec.len(), '.') }
+        group = if mark < spec.len() { .Some(spec[mark + 1..].to_vec()) } else { .None }
+        if mark > 0 || spec.len() == 0 {
+            let user = spec[..mark]
+            let known: Option<i64> = if bzsys.user_id(c_name(user)) is .Some(n) { .Some(n) } else { plain_id(user) }
+            let .Some(id) = known else { sh.warn_from(name, joined(user, ": no such user")); return }
+            uid = id
+            if group is .Some(g) && g.len() == 0 {
+                let .Some(main) = bzsys.main_group(id) else { sh.warn_from(name, joined(user, ": no such user")); return }
+                gid = main
+                group = .None
+            } else if group == .Some(b":".to_vec()) { group = .None }
+        }
+    }
+    if group is .Some(g) {
+        let known: Option<i64> = if bzsys.group_id(c_name(g)) is .Some(n) { .Some(n) } else { plain_id(g) }
+        let .Some(id) = known else { sh.warn_from(name, joined(g, ": no such group")); return }
+        gid = id
+    }
+    let how = TreeHow { deep: flags.has('R'), safe: flags.has('s'), quiet: false }
+    if run_tree(mut sh, name, args[1..], how, .Owner { uid, gid, follow: !flags.has('h') }) { sh.status = 0 }
+}
+
+/// A name as C takes it.
+priv fn c_name(s: [u8]) -> Vec<u8> {
+    let out = base.tok.unmetafy(s)
+    out.push(0)
+    out
+}
+
+// ---- mapfile and langinfo ----
+
+/// `$mapfile[path]`. As in zsh, an empty file counts as none.
+priv fn file_text(path: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let bytes = try { bzsys.read_regular(base.tok.unmetafy(path))? } catch { std.os.Errno { .. } => [] }
+    if bytes.len() == 0 { .None } else { .Some(base.tok.metafy(bytes)) }
+}
+
+/// The names in the current directory, metafied.
+priv fn names_here() -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let names = try { names_in(bzsys.At.here())? } catch { std.os.Errno { .. } => [] }
+    [base.tok.metafy(n) for n in names]
+}
+
+/// `$langinfo`
+priv fn language_pairs(sh: Shell) -> Vec<(Vec<u8>, Vec<u8>)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let locales: Vec<Vec<u8>> = []
+    for category in ["LC_CTYPE", "LC_NUMERIC", "LC_TIME", "LC_MONETARY", "LC_MESSAGES"] {
+        let locale: Vec<u8> = []
+        for name in ["LC_ALL", category.clone(), "LANG"] {
+            if locale.len() == 0 && sh.params.get(name) is .Some(p) { locale = base.tok.unmetafy(p.text()) }
+        }
+        locales.push(if locale.len() > 0 { move locale } else { b"C".to_vec() })
+    }
+    [(k.clone(), base.tok.metafy(v)) for (k, v) in bzsys.language_facts(locales)]
+}

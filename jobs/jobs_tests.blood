@@ -182,7 +182,7 @@ test "a subshell lists the jobs outside" {
     provide { bzsys.Posix, bzsys.Files } {
         let o = options([.Monitor])
         let t = listed(["sleep 21", "sleep 22"], o)
-        t.enter_subshell(o)
+        t.enter_subshell(o, false)
         o.set(.Monitor, false)
         assert t.shows_saved()
         assert t.listed(o) == [1, 2]

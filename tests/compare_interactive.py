@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Types the same keys into two shells on terminals, and compares what the screens show.
+
+usage: compare_interactive.py BZSH ZSH [NAME...]
+
+ZSH is a zsh 5.9 built with zle. Needs `pyte`, a terminal emulator. After each step both screens must
+show the same text with the cursor in the same place, and at the end both shells must have the same
+exit status. A step is keys to type, or a new `(rows, columns)` for the window."""
+import fcntl, os, pty, re, select, shutil, struct, sys, tempfile, termios, time
+from concurrent.futures import ThreadPoolExecutor
+import pyte
+
+UP, DOWN, LEFT = b"\x1b[A", b"\x1b[B", b"\x1b[D"
+C, D, L, Z = b"\x03", b"\x04", b"\x0c", b"\x1a"
+WAIT = [b""] * 4
+LONG = b"echo " + b"abcdefghi " * 9
+
+FPATH = ""
+FILES = "touch 'one file' two1 two2; mkdir dir; touch dir/a dir/b\n"
+COMPINIT = "autoload -Uz compinit; compinit -u -D\n"
+
+# Name: (steps, .zshrc, more settings)
+CASES = {
+    "one command": ([b"echo hi\r", b"\r", b"false\r", b"echo $?\r", D], ""),
+    "history": ([b"echo one\r", b"echo two\r", UP, UP, DOWN, DOWN, DOWN, UP + b"X", UP, DOWN, b"\r", UP + UP], ""),
+    "edits in history go away": ([b"echo one\r", UP + b"X", DOWN, b"echo 2\r", UP, UP], ""),
+    "history ends": ([UP, b"echo a\r", UP, UP, UP, b"\x1b<", b"\x1b>"], ""),
+    "history without duplicates": ([b"echo a\r", b"echo b\r", b"echo b\r", b"echo b", UP, UP], "setopt histignoredups"),
+    "several lines": ([b"for i in 1 2; do\r", b"echo $i\r", b"done\r", UP, UP, b"\r"], ""),
+    "continuation prompts": ([b"echo 'a\r", b"b'\r", b"if true\r", b"then\r", b"(echo x |\r", b"cat)\r", b"fi\r", b"cat <<E\r", b"x\r", b"E\r"], ""),
+    "backslash": ([b"echo a \\\r", b"b\r", UP], ""),
+    "interrupt": ([b"abc", C, b"echo $?\r", b"echo 'a\r", b"b", C, UP, C], ""),
+    "interrupt a command": ([b"sleep 20\r", C, b"echo $?\r"], ""),
+    "syntax errors": ([b"echo )\r", b"echo $?\r", b"fi\r", b"echo a; done\r", UP], ""),
+    "unknown command": ([b"nosuchthing\r", b"echo $?\r"], ""),
+    "exit": ([b"exit 3\r"], ""),
+    "exit status at the end": ([b"false\r", D], ""),
+    "end of file elsewhere": ([b"ab", LEFT, D, b"\x02" + D, D], ""),
+    "ignoreeof": ([D, D, b"echo a\r"] + [D] * 11, "setopt ignoreeof"),
+    "no newline": ([b"printf abc\r", b"echo $?\r", b"printf 'a\\nb'\r"], ""),
+    "no mark": ([b"printf abc\r", b"printf %80s x\r"], "unsetopt promptsp"),
+    "own mark": ([b"printf abc\r"], "PROMPT_EOL_MARK='<%F{red}no%f>'"),
+    "wrapping": ([LONG, b"\x01", b"\x05", b"\r", UP, b"\x17" * 4], ""),
+    "clear": ([b"echo a\r", b"echo b", L, b"c\r", L], ""),
+    "resize": ([LONG, (24, 60), b"x", (24, 100), b"\r", b"echo $COLUMNS $LINES\r"], ""),
+    "small window": ([(5, 30), b"for i in 1; do\r", b"echo a b c d e f g h i j k l m n o p q\r", b"done\r", UP, b"\x01"], ""),
+    "right prompt": ([b"echo hi\r", b"x" * 60, b"\x15", b"a\r"], "RPS1='[right]'"),
+    "right prompt goes": ([b"echo hi\r", b"echo ho\r"], "RPROMPT='%F{blue}r%f'; setopt transientrprompt"),
+    "second right prompt": ([b"echo 'a\r", b"b'\r"], "RPS2='<%^'"),
+    "prompt with colors": ([b"cd /\r", b"false\r", b"echo a\r"], "PS1='%F{green}%~%f %B%(?.ok.%?)%b %% '"),
+    "prompt on two lines": ([b"echo a\r", b"bcd", L, b"\r", UP], "PS1=$'%~\\n> '"),
+    "prompt with commands": ([b"x=2\r", b"x=3\r"], "setopt promptsubst; x=1; PS1='$x$(echo y) '"),
+    "event numbers": ([b"echo a\r", b"echo b\r", b"\r"], "PS1='%! '"),
+    "precmd and preexec": ([b"echo   a\r", b"\r", b"echo b; echo c\r"], "precmd() { echo pre $? }; preexec() { print -rl - \"$@\" }"),
+    "hook lists": ([b"echo a\r"], "f() { echo f }; g() { echo g }; precmd_functions=(f g); preexec_functions=(g)"),
+    "history references": ([b"echo a b\r", b"echo !$\r", b"!!:s/b/c\r", b"echo !nosuch\r", UP], ""),
+    "histverify": ([b"echo a b\r", b"echo !$\r", b"X\r"], "setopt histverify"),
+    "ignored commands": ([b"echo a\r", b" echo b\r", UP, DOWN, b"echo c\r", UP, UP], "setopt histignorespace"),
+    "input for a command": ([b"cat\r", b"line\r", b"mo\x7fre\r", D, b"echo a\r"], ""),
+    "settings for a command": ([b"stty -a | grep -o ' -*icanon\\| -*echo\\b\\|-*icrnl\\|susp = [^;]*'\r"], ""),
+    "typed ahead": ([b"sleep 1\recho b\r", b"", b"", b"", b""], ""),
+    "read": ([b"read x\r", b"some words\r", b"echo $x\r"], ""),
+    "without zle": ([b"unsetopt zle\r", b"echo a\r", b"echo 'b\r", b"c'\r", C, b"setopt zle\r", b"echo ab\x02X\r"], ""),
+    "paste": ([b"\x1b[200~echo a\necho b\n\x1b[201~", b"\r"], ""),
+    "wide characters": (["echo é中文".encode(), LEFT, b"x", b"\r", "echo e\u0301x".encode(), LEFT + LEFT], ""),
+    "control characters": ([b"echo \x16\x01\x16\x1b[", LEFT, LEFT, b"\r"], ""),
+    "tab": ([b"\techo", b"\r"], ""),
+    "bindkey in zshrc": ([b"echo ab", b"\x07", b"Q\r", b"bindkey '^G'\r"], "bindkey '^G' beginning-of-line"),
+    "bindkey": ([b"bindkey -s '^G' 'echo hi^M'\r", b"\x07", b"bindkey '^G'\r", b"bindkey -M nope\r", b"echo $?\r"], ""),
+    "vi keys": ([b"echo hello world\x1b", b"b", b"cwthere\x1b", b"0", b"x", b"u", b"\r", b"\x1bk", b"k", b"j", b"j"], "bindkey -v"),
+    "vi keys from EDITOR": ([b"echo ab\x1b", b"h", b"rX\r"], "", {"EDITOR": "vim"}),
+    "kill and yank": ([b"echo one two\x17", b"\x17", b"\x19\x19", b"\x1f", b"\r"], ""),
+    "function": ([b"f() {\r", b"echo in f $1\r", b"}\r", b"f x\r", b"return 4\r"], ""),
+    "messages": ([b"cd /nosuch\r", b"echo $(\r", b"echo a)\r", b"typeset -i x=1+\r"], ""),
+    "errors in zshrc": ([b"echo $?\r"], "echo start\nnosuch\nfalse"),
+    "aliases": ([b"alias foo='echo bar'\r", b"foo x\r"], ""),
+    "single line": ([LONG, b"\x01", b"\x05", b"\r"], "setopt singlelinezle"),
+    "dumb terminal": ([b"echo a\r", UP, b"\r"], "", {"TERM": "dumb"}),
+    "complete a file": ([b"echo on\t", b"\r", b"echo d\t", b"\t", b"x\r", b"echo tw\t", b"\x7f\r"], FILES),
+    "complete a command": ([b"whenc\t", b"-w cd\r", b"nosuchcom\t", C, b"ec\t"], FILES),
+    "cycle through files": ([b"echo tw\t", b"\t", b"\t", b"\t", b"\r"], FILES + "setopt menucomplete noautolist"),
+    "complete with functions": ([b"echo on\t", b"\r", b"cd di\t", b"/\t", b"\r", b"echo $HOM\t", b"\r"], FILES + COMPINIT),
+    "complete options": ([b"unseto\t", b"extendedgl\t", b"\r", b"kill -TER\t", C, b"ls /et\t", b"\r"], FILES + COMPINIT),
+    "cycle with functions": ([b"echo tw\t", b"\t", b"\t", b" x\r", b"echo dir/\t", b"\t", b"\r"], FILES + COMPINIT + "setopt menucomplete noautolist"),
+    "complete in the middle": ([b"echo onend", LEFT * 3, b"\t", b"\r", b"echo on;", LEFT, b"\t", b"\r"], FILES + COMPINIT),
+    "complete a later line": ([b"echo 'a\r", b"b'; echo on\t", b"\r"], FILES + COMPINIT),
+    "expand with a key": ([b"echo tw*\t", b"\r", b"echo $((1+2))\t", b"\r", b"x=val; echo a\r", b"echo $x\t", b"\r", b"echo !!\t"], FILES),
+    "trap taken away": ([b"trap 'echo no' INT QUIT\r", b"trap - INT QUIT\r", b"abc", C, b"echo $?\r", b"sleep 9\r", C], ""),
+    "trap in a function": ([b"f\r", b"abc", C, b"echo $?\r"], "f() { setopt localoptions localtraps; TRAPINT() { return 1 } }"),
+    "history file": ([b"echo new\r", UP, UP, UP, C, b"exit\r"], "HISTFILE=~/h; HISTSIZE=100; SAVEHIST=100; echo 'echo old' >~/h"),
+    "login shell": ([b"logout\r"], ""),
+    "stop and fg": ([b"sleep 2\r", Z, b"jobs\r", b"fg\r", *WAIT, b"", b"echo $?\r"], ""),
+    "stop and bg": ([b"sleep 1\r", Z, b"bg\r", *WAIT, b"echo $?\r"], ""),
+    "stop a subshell": ([b"(sleep 9; echo x)\r", Z, b"jobs\r", b"kill %1\r", b"\r"], ""),
+    "stop a function": ([b"f() { sleep 9; echo no }\r", b"f\r", Z, b"jobs\r", b"echo $?\r"], ""),
+    "news about jobs": ([b"sleep 1 &\r", b"echo ab", *WAIT, b"c\r"], ""),
+    "news in a second line": ([b"sleep 1 &\r", b"echo 'ab\r", b"cd", *WAIT, b"c'\r"], ""),
+    "news at the prompt": ([b"sleep 1 &\r", b"echo ab", *WAIT, b"c\r"], "unsetopt notify"),
+    "exit with a running job": ([b"sleep 9 &\r", b"false\r", b"exit 3\r", b"echo $?\r", b"exit 4\r", b"exit 5\r"], ""),
+    "exit with a stopped job": ([b"sleep 9\r", Z, b"exit; echo no\r", b"echo $?\r", b"exit\r", b"exit\r"], ""),
+    "exit in a function": ([b"sleep 9 &\r", b"f() { exit 2; echo in }; f; echo no\r", b"echo $?\r", b"f\r", b"f\r"], ""),
+    "end of file with a job": ([b"sleep 9 &\r", D, D], ""),
+    "interrupt a pipeline": ([b"sleep 9 | cat\r", C, b"echo $? $pipestatus\r"], ""),
+    "interrupt a loop": ([b"while true; do :; done\r", C, b"echo a\r"], ""),
+    "interrupt a function": ([b"f() { sleep 9; echo no }\r", b"f\r", C, b"echo $?\r"], ""),
+    "stty": ([b"stty -echo\r", b"echo a\r", b"cat\r", b"q\r", D, b"stty echo\r"], ""),
+    "own interrupt key": ([b"stty intr ^G\r", b"abc\x07", b"sleep 9\r", b"\x07", b"echo $?\r"], ""),
+    "monitor": ([b"unsetopt monitor\r", b"sleep 9\r", C, b"echo $?\r", b"setopt monitor\r", b"sleep 9\r", Z, b"jobs\r"], "[[ -o monitor ]] && echo on"),
+    "print -z": ([b"print -z echo hi\r", b" x\r"], ""),
+    "traps": ([b"ab", C, b"sleep 1 &\r", b"ab", *WAIT, b"\r"], "trap 'echo int' INT; trap 'echo chld' CHLD"),
+}
+
+def run(shell, case, quiet):
+    steps, rc, *more = case
+    home = tempfile.mkdtemp()
+    with open(home + "/.zshrc", "w") as f: f.write(rc + "\n")
+    env = {"TERM": "xterm-256color", "LC_ALL": "C.UTF-8", "PATH": os.environ["PATH"], "HOME": home, "PS1": "%# ", **({"FPATH": FPATH} if FPATH else {}), **(more[0] if more else {})}
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(home)
+        # Not the system's own startup files.
+        os.execve(shell, ["zsh", "-d"], env)
+    size = lambda rows, cols: fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    size(24, 80)
+    screen = pyte.Screen(80, 24)
+    stream = pyte.ByteStream(screen)
+    def read(wait):
+        until = time.time() + 10
+        while time.time() < until and select.select([fd], [], [], wait)[0]:
+            try: b = os.read(fd, 65536)
+            except OSError: return False
+            if not b: return False
+            stream.feed(b)
+        return True
+    shown = []
+    # Process numbers differ.
+    def look(): shown.append(([re.sub(r"(\[\d+\]) \d+", r"\1 PID", l.rstrip().replace(home, "HOME")) for l in screen.display], (screen.cursor.y, screen.cursor.x)))
+    alive = read(quiet * (8 if COMPINIT in rc else 3))
+    look()
+    for step in steps:
+        if not alive: break
+        try:
+            if isinstance(step, tuple): screen.resize(*step); size(*step)
+            else: os.write(fd, step)
+        except OSError: break
+        # Escape may be the start of a longer key, so both shells wait after it.
+        alive = read(quiet * 2 if step[-1:] == b"\x1b" else quiet)
+        look()
+    if alive:
+        os.close(fd)
+        try: os.kill(pid, 9)
+        except ProcessLookupError: pass
+        os.waitpid(pid, 0)
+        status = "running"
+    else:
+        os.close(fd)
+        status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    saved = open(home + "/h").read() if os.path.exists(home + "/h") else None
+    shutil.rmtree(home, ignore_errors=True)
+    return shown, status, saved
+
+def check(name, shells, quiet=0.4):
+    a, b = (run(s, CASES[name], quiet) for s in shells)
+    out = []
+    steps = ["start"] + CASES[name][0]
+    for i in range(max(len(a[0]), len(b[0]))):
+        x, y = (r[0][i] if i < len(r[0]) else None for r in (a, b))
+        if x != y:
+            out.append(f"  after {steps[i]!r}:")
+            for who, s in (("ours", x), ("zsh ", y)):
+                if s is None: out.append(f"    {who}: had ended"); continue
+                out += [f"    {who}|{l}" for l in s[0] if l] + [f"    {who} cursor {s[1]}"]
+            break
+    if a[1] != b[1]: out.append(f"  exit status: ours {a[1]}, zsh {b[1]}")
+    if a[2] != b[2]: out.append(f"  history file: ours {a[2]!r}, zsh {b[2]!r}")
+    return out
+
+def main():
+    global FPATH
+    shells = [os.path.abspath(p) for p in sys.argv[1:3]]
+    # A zsh in its build directory doesn't know where its functions are.
+    source = os.path.dirname(os.path.dirname(shells[1]))
+    FPATH = ":".join(d for part in ("Completion", "Functions") for d, _, _ in os.walk(source + "/" + part))
+    names = sys.argv[3:] or list(CASES)
+    bad = 0
+    with ThreadPoolExecutor(6) as pool:
+        for name, out in zip(names, pool.map(lambda n: check(n, shells), names)):
+            if out:
+                bad += 1
+                print(f"{name}: differs")
+                print("\n".join(out))
+    print(f"{len(names)} cases, {bad} differ")
+    return bad > 0
+
+if __name__ == "__main__": sys.exit(main())

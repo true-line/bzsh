@@ -1,0 +1,19 @@
+namespace shell
+
+test "the user is looked up only for what the environment lacks" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let sh = Shell.new("zsh", base.Options.new(.Zsh))
+        add_defaults(mut sh, [b"HOME=/x".to_vec(), b"LOGNAME=".to_vec()])
+        assert sh.params.get("HOME") is .None
+        assert sh.params.get("LOGNAME") is .None
+        add_defaults(mut sh, [b"HOMER=/x".to_vec(), b"LOG=y".to_vec()])
+        assert sh.params.get("HOME") is .Some(home) && home.attrs.exported && home.text()[0] == '/'
+        assert sh.params.get("LOGNAME") is .Some(name) && name.text().len() > 0
+        let _ = move sh.close()
+        // In sh, HOME only ever comes from outside.
+        let plain = Shell.new("sh", base.Options.new(.Sh))
+        add_defaults(mut plain, [])
+        assert plain.params.get("HOME") is .None
+        let _ = move plain.close()
+    }
+}

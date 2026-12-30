@@ -1,0 +1,30 @@
+// Every expected value here is what zsh 5.9 prints for the script.
+namespace shell
+
+test "limit and ulimit" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("limit cpu 1:30; limit cpu; limit core 5q; limit nope; limit cpu 5 file; ulimit -c 0; ulimit -c; ulimit -n3; sh -c 'ulimit -t'; ulimit -t; ulimit -")? ==
+            "cputime         0:01:30\nzsh:limit:1: unknown scaling factor: q\nzsh:limit:1: no such resource: nope\nfilesize        unlimited\n0\nzsh:ulimit:1: bad option: -3\n5\n5\nzsh:ulimit:1: missing option letter\n=1"
+    }
+}
+
+test "sched keeps its events in order" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("sched 30 c d; sched -o 10 a; sched 20 b; print -l $$zsh_scheduled_events; sched -2; print $$#zsh_scheduled_events; sched -7; sched 5q x; ttyctl -f; ttyctl")? ==
+            "10:-o:a\n20::b\n30::c d\n2\nzsh:sched:1: not that many entries\nzsh:sched:1: bad time specifier\ntty is frozen\n=0"
+    }
+}
+
+test "zsh/files says what is wrong" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("zmodload zsh/files; mkdir -p / /tmp; mkdir /tmp; mkdir -m 8 q; ln /nonexist/a /tmp; ln /usr x; mv a b /nonexist; chmod 9 x; chown nobody-here x; chgrp 12x x; print $$?")? ==
+            "zsh:mkdir:1: cannot make directory `/tmp': file exists\nzsh:mkdir:1: invalid mode `8'\nzsh:ln:1: /nonexist/a: no such file or directory\nzsh:ln:1: /usr: is a directory\nzsh:mv:1: last of many arguments must be a directory\nzsh:chmod:1: invalid mode `9'\nzsh:chown:1: nobody-here: no such user\nzsh:chgrp:1: 12x: no such group\n1\n=0"
+    }
+}
+
+test "zsh/watch loads by itself" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("disable log; print $$?; enable log; watch=(a b); print $$WATCH $$LOGCHECK $$WATCHFMT; WATCH=c:d; print -l $$watch; log x; f() { local watch; watch=(q r); print $$WATCH; }; f; print $$WATCH")? ==
+            "0\na:b 60 %n has %a %l from %m.\nc\nd\nzsh:log:1: too many arguments\nq:r\nc:d\n=0"
+    }
+}

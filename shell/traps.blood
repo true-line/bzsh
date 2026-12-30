@@ -120,6 +120,21 @@ priv fn tell_system(at: u64, action: bzsys.Action) needs { bzsys.Posix } {
     if at > EXIT && at < signal_places() { bzsys.trap_signal(at.to_i32(), action) }
 }
 
+/// What a signal does without a trap. Some of them an interactive shell needs itself.
+priv fn untrap_signal(sh: Shell, at: u64) needs { bzsys.Posix } {
+    tell_system(at, .Default)
+    if sh.tty_mode is .None || sh.fork_level > 0 || at == EXIT || at >= signal_places() { return }
+    let own: Option<(bzsys.Signal, bzsys.Action)> = match trap_name(at) {
+        b if b == b"INT" => .Some((.Int, .Catch)),
+        b if b == b"WINCH" => .Some((.Winch, .Catch)),
+        b if b == b"QUIT" => .Some((.Quit, .Ignore)),
+        b if b == b"CHLD" && sh.editing => .Some((.Chld, .Catch)),
+        b if b == b"HUP" && sh.editing => .Some((.Hup, .Catch)),
+        _ => .None,
+    }
+    if own is .Some((s, a)) { let _ = try { bzsys.on_signal(s, a)?; true } catch { std.os.Errno { .. } => false } }
+}
+
 /// Sets a trap. False if it can't be, with a message. The function of a `.Function` trap must be
 /// defined after this, as an older one goes away here. (C: `settrap`)
 priv fn set_trap(mut sh: Shell, at: u64, move trap: Trap) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
@@ -166,7 +181,7 @@ priv fn drop_trap(mut sh: Shell, at: u64) needs { bzsys.Posix, bzsys.Files, bzsy
     if kind == .None { return }
     sh.traps.count = sh.traps.count - 1
     sh.traps.all[at] = Trap.none()
-    tell_system(at, .Default)
+    untrap_signal(sh, at)
     if kind == .Function && sh.trap_function(at) is .Some(name) { let _ = forget_function(mut sh, name) }
 }
 

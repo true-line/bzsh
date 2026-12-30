@@ -16,7 +16,15 @@ fn Shell.apply_jobs(mut sh: Shell, move out: jobs.Outcome, from: [u8], fd: i32) 
         }
     }
     if text.len() > 0 {
-        let _ = try { bzsys.write_all(fd, text)?; true } catch { std.os.Errno { .. } => false }
+        if std.mem.replace(mut sh.held_news, .None) is .Some(held) {
+            sh.held_news = .Some(joined(held, text))
+        } else {
+            let _ = try { bzsys.write_all(fd, text)?; true } catch { std.os.Errno { .. } => false }
+        }
+    }
+    if out.adopt_mode && sh.jobs.tty is .Some(tty) {
+        let now: Option<bzsys.TtyMode> = try { .Some(bzsys.save_mode(tty)?) } catch { std.os.Errno { .. } => .None }
+        if now is .Some(_) { sh.tty_mode = move now }
     }
     for w in out.warnings { sh.warn_from(from, w) }
     if out.child_trap && sh.traps.count > 0 { sh.child_due = true }
@@ -44,10 +52,21 @@ fn Shell.apply_jobs(mut sh: Shell, move out: jobs.Outcome, from: [u8], fd: i32) 
 /// Where jobs are reported when no `jobs` command asked: the terminal, or else standard output.
 priv fn report_fd(sh: Shell) -> i32 { sh.jobs.tty ?? 1 }
 
+/// How wide a line of a job may be. A script has no width unless `$COLUMNS` is set, and then each process
+/// gets a line.
+priv fn note_columns(mut sh: Shell) needs { bzsys.Posix } {
+    let set = sh.number_of("COLUMNS") ?? 0
+    sh.jobs.columns = if set > 0 { set.to_u64() } else if sh.jobs.tty is .Some(tty) {
+        let across: i32 = try { bzsys.tty_size(tty)?.cols } catch { std.os.Errno { .. } => 0 }
+        if across > 0 { across.to_u64() } else { 80 }
+    } else { 0 }
+}
+
 /// Takes in one change of a child. With `block`, waits for one. False if there was none.
 fn Shell.reap_child(mut sh: Shell, block: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let got = bzsys.reap(-1, block) catch { std.os.Errno { code } => { return block && code == std.os.EINTR } }
     let .Some(c) = got else { return false }
+    note_columns(mut sh)
     let out = jobs.Outcome {}
     sh.jobs.take(c, sh.options, sh.pwd, mut out)
     let fd = report_fd(sh)
@@ -108,8 +127,12 @@ fn Shell.run_child_trap(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.D
 /// Takes in what happened to children and reports what is due. Call it before a prompt.
 fn Shell.check_jobs(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     while sh.reap_child(false) {}
+    note_columns(mut sh)
     let out = jobs.Outcome {}
-    sh.jobs.report(sh.options, sh.pwd, mut out)
+    // Others were reported when they changed.
+    if !sh.options.is_on(.Notify) { sh.jobs.report(sh.options, sh.pwd, mut out) }
+    // A stopped job with a forked shell may still have the terminal. (`hbegin`)
+    sh.jobs.take_tty(sh.options, mut out)
     let fd = report_fd(sh)
     sh.apply_jobs(move out, [], fd)
 }
@@ -139,6 +162,8 @@ priv fn run_jobs(mut sh: Shell, which: JobCommand, name: [u8], flags: format.Fla
     while sh.reap_child(false) {}
     if !sh.options.is_on(.Notify) { sh.check_jobs() }
     if which != .Jobs || sh.options.is_on(.Monitor) || !sh.jobs.shows_saved() { sh.jobs.settle_current() }
+    // An `exit` right after this doesn't mention stopped jobs.
+    if which == .Jobs { sh.leave_warned = 2 }
     sh.status = 0
 
     let how = jobs.How {
@@ -175,6 +200,7 @@ priv fn run_jobs(mut sh: Shell, which: JobCommand, name: [u8], flags: format.Fla
 }
 
 priv fn list_job(mut sh: Shell, name: [u8], n: u64, how: jobs.How) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    note_columns(mut sh)
     let out = jobs.Outcome {}
     let _ = sh.jobs.print(n, how, sh.options, sh.pwd, mut out)
     sh.apply_jobs(move out, name, 1)
@@ -205,6 +231,7 @@ priv fn run_on_job(mut sh: Shell, which: JobCommand, name: [u8], n: u64, how: jo
     }
     if which == .Fg {
         let _ = sh.wait_for_job(n, false)
+        sh.status = sh.job_status
         sh.jobs.this = outer
     }
     true

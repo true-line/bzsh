@@ -5,13 +5,13 @@ namespace shell
 // ---- options ----
 
 /// Changes an option for a running script. False if it can't be changed. (C: `dosetopt`)
-fn Shell.change_option(mut sh: Shell, s: base.Setting, on: bool) -> bool {
+fn Shell.change_option(mut sh: Shell, s: base.Setting, on: bool) -> bool needs { bzsys.Posix } {
     let value = s.on == on
     match s.opt {
         .Restricted => { if sh.options.is_on(.Restricted) { return value } },
         .Interactive | .ShinStdin | .SingleCommand => { return sh.options.is_on(s.opt) == value },
-        // These need a terminal, which nothing here has yet.
-        .Monitor | .Zle => { if value { return sh.options.is_on(s.opt) } },
+        .Monitor => { if value && !sh.options.is_on(s.opt) && (sh.subshell > 0 || !sh.take_terminal()) { return false } },
+        .Zle => { if value && !sh.options.is_on(.Interactive) { return sh.options.is_on(s.opt) } },
         .Emacs => { if value { sh.options.set(.Vi, false) } },
         .Vi => { if value { sh.options.set(.Emacs, false) } },
         _ => {},
@@ -141,7 +141,23 @@ priv fn run_emulate(mut sh: Shell, name: [u8], flags: format.Flags, move args: V
     let e = base.Emulation.from_name(args[0])
     if flags.has('l') {
         if args.len() > 1 { sh.warn_from(name, "too many arguments for -l"); sh.status = 1; return }
-        sh.unported("emulate -l")
+        let to = sh.options.clone()
+        to.emulate(e, fully)
+        if local { for opt in [base.Opt.LocalOptions, .LocalTraps, .LocalPatterns] { to.set(opt, true) } }
+        // An option belongs to the emulation if it ends up the same whatever it was.
+        let all_on = sh.options.clone()
+        let all_off = sh.options.clone()
+        for opt in all_options() { all_on.set(opt, true); all_off.set(opt, false) }
+        all_on.emulate(e, fully)
+        all_off.emulate(e, fully)
+        let out: Vec<u8> = []
+        for opt in all_options() {
+            if all_on.is_on(opt) != all_off.is_on(opt) { continue }
+            if !to.is_on(opt) { out.push_bytes("no") }
+            out.push_bytes(opt.name())
+            out.push('\n')
+        }
+        say(mut sh, name, 1, out)
         return
     }
     let before = sh.options.clone()
