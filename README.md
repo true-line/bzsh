@@ -28,15 +28,19 @@ brew tap true-line/bzsh https://github.com/true-line/bzsh
 brew install --HEAD true-line/bzsh/bzsh
 ```
 
-This builds from source. `brew upgrade --fetch-HEAD bzsh` updates it; open sessions go on working.
+This builds from source. `brew update && brew upgrade --fetch-HEAD bzsh` updates it; open sessions go
+on working. If a build fails, `brew link bzsh` puts `/opt/homebrew/bin/bzsh` back.
 CI also keeps the program of each run as `bzsh-macos-arm64`.
 
-To make it your login shell, use the path that upgrades keep, not one with `Cellar` in it:
+To make it your login shell, use the path that works during an upgrade. Homebrew removes
+`/opt/homebrew/bin/bzsh` while it builds, and any path with `Cellar` in it for good:
 
 ```sh
-echo /opt/homebrew/bin/bzsh | sudo tee -a /etc/shells
-chsh -s /opt/homebrew/bin/bzsh
+echo /opt/homebrew/opt/bzsh/bin/bzsh | sudo tee -a /etc/shells
+chsh -s /opt/homebrew/opt/bzsh/bin/bzsh
 ```
+
+Don't update it with `brew reinstall`, which removes both paths while it builds.
 
 Before you uninstall it, switch back with `chsh -s /bin/zsh`.
 

@@ -63,6 +63,7 @@ jobs:
       - run: blood build jobcheck.main -o "$RUNNER_TEMP/jobcheck"
       - run: python3 tests/compare_jobs.py "$RUNNER_TEMP/jobcheck" /bin/zsh
       - run: python3 tests/compare_modules.py "$RUNNER_TEMP/bzsh" /bin/zsh
+      - run: python3 tests/compare_compiled.py "$RUNNER_TEMP/bzsh" /bin/zsh
       - run: python3 tests/bench.py /bin/zsh "$RUNNER_TEMP/bzsh"
       - name: Compare typed sessions with macOS's own zsh
         if: ${{ !cancelled() }}
@@ -95,10 +96,17 @@ jobs:
           brew tap true-line/bzsh "$PWD"
           brew install --HEAD true-line/bzsh/bzsh
           brew test --HEAD true-line/bzsh/bzsh
+          codesign --display --verbose=2 "$(brew --prefix)/opt/bzsh/bin/bzsh"
+          codesign --verify --strict --verbose "$(brew --prefix)/opt/bzsh/bin/bzsh"
       - name: Type into it, with macOS's own zsh first to check the test
         run: |
           python3 tests/first_session.py /bin/zsh
           python3 tests/first_session.py "$(brew --prefix)/bin/bzsh"
       - name: Use it as the login shell, and upgrade it while it runs
         if: ${{ !cancelled() }}
-        run: python3 tests/login_shell.py "$(brew --prefix)/opt/bzsh/bin/bzsh" /bin/zsh --during "brew reinstall true-line/bzsh/bzsh" --login
+        run: |
+          python3 tests/login_shell.py "$(brew --prefix)/opt/bzsh/bin/bzsh" /bin/zsh --during "brew reinstall true-line/bzsh/bzsh" --login
+          python3 tests/login_shell.py "$(brew --prefix)/bin/bzsh" /bin/zsh --login
+      - name: Log in while Homebrew upgrades a shell, and after an upgrade fails
+        if: ${{ !cancelled() }}
+        run: python3 tests/brew_upgrade.py "$(brew --prefix)/opt/bzsh/bin/bzsh"
