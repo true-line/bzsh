@@ -1,0 +1,412 @@
+// Ported from zsh 5.9 `Src/Modules/parameter.c`, with the parameters of `datetime.c` and `system.c`.
+// See LICENSE-zsh.
+//
+// A live parameter shows a table of the shell itself. It is in the parameter table like any other, with
+// `Attrs.live` set, and `Shell.freshen` fills in its value just before something reads all of it.
+// Reading or changing one key goes straight to the table behind it.
+namespace shell
+
+@derive(Copy, Eq)
+priv enum LiveKind { Int, Float, List, Hash }
+
+/// What a live parameter is, and whether a script may not change it.
+priv fn live_kind(name: [u8]) -> (LiveKind, bool) {
+    match word_str(name) {
+        "EPOCHSECONDS" => (.Int, true),
+        "EPOCHREALTIME" => (.Float, true),
+        "dirstack" => (.List, false),
+        "epochtime" | "errnos" | "dis_patchars" | "dis_reswords" | "funcfiletrace" | "funcsourcetrace" | "funcstack" | "functrace"
+        | "historywords" | "patchars" | "reswords" => (.List, true),
+        "aliases" | "commands" | "dis_aliases" | "dis_functions" | "dis_galiases" | "dis_saliases" | "functions" | "galiases"
+        | "nameddirs" | "options" | "saliases" => (.Hash, false),
+        _ => (.Hash, true),
+    }
+}
+
+/// Puts a live parameter in the table. The name must be free.
+priv fn add_live(mut sh: Shell, name: [u8]) {
+    let (kind, readonly) = live_kind(name)
+    let data: Data = match kind {
+        .Int => .Int { value: 0 },
+        .Float => .Float { value: 0.0, exp: false },
+        .List => .Array { items: [] },
+        .Hash => .Hash { map: std.OrderedMap.new() },
+    }
+    let attrs = Attrs { special: true, live: true, hide: true, hide_value: true, readonly }
+    let _ = try { sh.params.declare(name, move data, attrs, true)?; true } catch { Refused { .. } => false }
+}
+
+@inline
+fn Shell.is_live(sh: Shell, name: [u8]) -> bool { sh.params.find(name) is .Some(p) && p.attrs.live && p.is_set }
+
+/// Brings a live parameter up to date, and does nothing for any other.
+fn Shell.freshen(mut sh: Shell, name: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.is_live(name) { return }
+    let data = live_data(mut sh, name)
+    sh.params.refill(name, move data)
+}
+
+priv fn live_data(mut sh: Shell, name: [u8]) -> Data needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let (seconds, nanos) = bzsys.time_now() catch { std.os.Errno { .. } => (0i64, 0i64) }
+    match live_kind(name).0 {
+        .Int => .Int { value: seconds },
+        .Float => .Float { value: seconds.to_f64() + nanos.to_f64() * 1e-9, exp: false },
+        .List => .Array { items: live_list(mut sh, name) },
+        .Hash => {
+            let map = std.OrderedMap.new<Vec<u8>, Vec<u8>>()
+            for (key, value) in live_pairs(mut sh, name) { map.insert(key.clone(), value.clone()) }
+            .Hash { map: move map }
+        },
+    }
+}
+
+priv fn live_list(mut sh: Shell, name: [u8]) -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match word_str(name) {
+        "epochtime" => {
+            let (seconds, nanos) = bzsys.time_now() catch { std.os.Errno { .. } => (0i64, 0i64) }
+            [int_text(seconds, 0, .{}), int_text(nanos, 0, .{})]
+        },
+        "errnos" => bzsys.error_names(),
+        "dirstack" => sh.dirs.clone(),
+        "reswords" => reserved_words(sh, false),
+        "dis_reswords" => reserved_words(sh, true),
+        "patchars" => [std.bytes.of_str(n) for n in sh.off_patterns.names(false)],
+        "dis_patchars" => [std.bytes.of_str(n) for n in sh.off_patterns.names(true)],
+        "historywords" => history_words(sh),
+        "funcstack" => call_stack(sh, { f, _ => f.name.clone() }),
+        "functrace" => call_stack(sh, { f, _ => at_line(f.caller, f.line.to_i64()) }),
+        "funcsourcetrace" => call_stack(sh, { f, _ => at_line(f.file, f.file_line.to_i64()) }),
+        "funcfiletrace" => call_stack(sh, { f, by => file_line_of(f, by) }),
+        _ => [],
+    }
+}
+
+priv fn reserved_words(sh: Shell, off: bool) -> Vec<Vec<u8>> {
+    let all = [std.bytes.of_str(w) for (w, _) in syntax.RESERVED]
+    all.retain { w => sh.names.off_words.contains(w) == off }
+    all
+}
+
+priv fn live_pairs(mut sh: Shell, name: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    match word_str(name) {
+        "options" => {
+            for opt in all_options() { out.push((std.bytes.of_str(opt.name()), on_off(sh.options.is_on(opt)))) }
+            for other in OTHER_OPTIONS {
+                let o = std.bytes.of_str(other)
+                if base.Setting.from_name(o) is .Some(s) { out.push((move o, on_off(sh.options.is_on(s.opt) == s.on))) }
+            }
+        },
+        "builtins" | "dis_builtins" => {
+            for (b, there) in builtin_names(sh, name == b"dis_builtins") {
+                out.push((b.clone(), if there { b"defined".to_vec() } else { b"undefined".to_vec() }))
+            }
+        },
+        "modules" => {
+            for m in sh.modules.names() { if module_state(sh, m) is .Some(state) { out.push((m.clone(), move state)) } }
+        },
+        "parameters" => {
+            for p in sh.params.names() { out.push((p.clone(), param_type(mut sh, p) ?? [])) }
+            for p in COMPUTED { if param_type(mut sh, std.bytes.of_str(p)) is .Some(t) { out.push((std.bytes.of_str(p), move t)) } }
+            for (p, _) in sh.modules.stubs_of('p') { out.push((p.clone(), b"undefined".to_vec())) }
+        },
+        "commands" => { check_hash(mut sh); out = all_commands(sh) },
+        "nameddirs" => { sh.named_dirs.for_each { k, v => { out.push((k.clone(), v.clone())) } } },
+        "userdirs" => {
+            for one in bzsys.users() {
+                let colon = std.bytes.find_byte(one, 0, one.len(), ':')
+                out.push((base.tok.metafy(one[..colon]), base.tok.metafy(one[std.num.min(colon + 1, one.len())..])))
+            }
+        },
+        "usergroups" => {
+            let all = bzsys.groups() catch { std.os.Errno { code } => {
+                sh.fail_with(joined("failed to retrieve groups for user: ", error_text(code)))
+                return []
+            } }
+            for g in all { if bzsys.id_name(g, true) is .Some(n) { out.push((base.tok.metafy(n), std.bytes.of_str("$g"))) } }
+        },
+        "sysparams" => {
+            let me = bzsys.pid()
+            let parent = bzsys.ppid()
+            out.push((b"pid".to_vec(), std.bytes.of_str("$me")))
+            out.push((b"ppid".to_vec(), std.bytes.of_str("$parent")))
+            out.push((b"procsubstpid".to_vec(), b"0".to_vec()))
+        },
+        "history" => { out = history_pairs(sh) },
+        "functions" | "dis_functions" | "functions_source" | "dis_functions_source" => {
+            let off = name.len() > 4 && name[..4] == b"dis_"
+            let source = name[name.len() - 1] == 'e'
+            for k in sorted_names(sh.functions) {
+                let .Some(i) = sh.functions.index_of_slice_opt(k) else { continue }
+                if sh.functions.values_view()[i].off == off { out.push((k.clone(), if source { function_file(sh, i, k) } else { function_body(sh, i) })) }
+            }
+        },
+        _ => {
+            if alias_kind(name) is .Some((suffix, global, off)) {
+                (if suffix { sh.names.suffixes } else { sh.names.aliases }).for_each { k, a => {
+                    if (suffix || a.global == global) && a.off == off { out.push((k.clone(), a.text.clone())) }
+                } }
+            }
+        },
+    }
+    out
+}
+
+/// What is running, innermost first, each shown by `show` along with what called it.
+priv fn call_stack(sh: Shell, show: (Frame, Option<Frame>) -> Vec<u8>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let n = sh.calls.len()
+    for i in 0..n {
+        let by: Option<Frame> = if i + 1 < n { .Some(sh.calls[n - i - 2].clone()) } else { .None }
+        out.push(show(sh.calls[n - 1 - i], by))
+    }
+    out
+}
+
+priv fn at_line(name: [u8], line: i64) -> Vec<u8> { joined(name, std.bytes.of_str(":$line")) }
+
+/// Where in a file something was called: for a caller that isn't a file, its own place there counts too.
+priv fn file_line_of(f: Frame, by: Option<Frame>) -> Vec<u8> {
+    let .Some(b) = by else { return at_line(f.caller, f.line.to_i64()) }
+    if b.kind == .Source { return at_line(f.caller, f.line.to_i64()) }
+    // Lines in an `eval` count from 1.
+    at_line(b.file, b.file_line.to_i64() + f.line.to_i64() - (if b.kind == .Eval { 1 } else { 0 }))
+}
+
+/// Which aliases a parameter shows: suffix, global, turned off.
+priv fn alias_kind(name: [u8]) -> Option<(bool, bool, bool)> {
+    match word_str(name) {
+        "aliases" => .Some((false, false, false)),
+        "galiases" => .Some((false, true, false)),
+        "saliases" => .Some((true, false, false)),
+        "dis_aliases" => .Some((false, false, true)),
+        "dis_galiases" => .Some((false, true, true)),
+        "dis_saliases" => .Some((true, false, true)),
+        _ => .None,
+    }
+}
+
+/// A function's body as `$functions` has it. (C: `getfunction`)
+priv fn function_body(sh: Shell, i: u64) -> Vec<u8> {
+    let f = sh.functions.values_view()[i].clone()
+    if f.undefined { return std.bytes.of_str(if f.unaliased { if f.traced { "builtin autoload -XUt" } else { "builtin autoload -XU" } } else if f.traced { "builtin autoload -Xt" } else { "builtin autoload -X" }) }
+    let out: Vec<u8> = if f.redirects.len() > 0 { b"{\n\t".to_vec() } else { b"\t".to_vec() }
+    let shown: Vec<u8> = sh.bodies[f.body].with { b => syntax.text_of(b.body, 1, 0) }
+    out.push_bytes(shown)
+    if f.redirects.len() > 0 {
+        out.push_bytes("\n}")
+        out.push_bytes(redirects_text(f.redirects, 0))
+    }
+    out
+}
+
+priv fn function_file(sh: Shell, i: u64, name: [u8]) -> Vec<u8> {
+    let f = sh.functions.values_view()[i].clone()
+    if f.in_dir { slashed(f.file, name) } else { f.file.clone() }
+}
+
+/// Parameters that are not in the table because the shell works them out.
+priv const COMPUTED: [str; 16] = [
+    "!", "#", "$", "*", "-", "0", "?", "@", "ARGC", "HISTCMD", "LINENO", "ZSH_SUBSHELL", "argv", "pipestatus", "status", "PPID",
+]
+
+/// Second names of options.
+priv const OTHER_OPTIONS: [str; 12] = [
+    "braceexpand", "dotglob", "hashall", "histappend", "histexpand", "log", "mailwarn", "onecmd", "physical", "promptvars", "stdin",
+    "trackall",
+]
+
+priv fn on_off(on: bool) -> Vec<u8> { if on { b"on".to_vec() } else { b"off".to_vec() } }
+
+/// The type as `$parameters` and `${(t)..}` show it.
+priv fn param_type(mut sh: Shell, name: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.modules.has_stub('p', name) { return .Some(b"undefined".to_vec()) }
+    // Its value isn't needed, and `parameters` would never end.
+    if sh.params.find(name) is .Some(p) && p.attrs.live {
+        if !p.is_set { return .None }
+        let out = std.bytes.of_str(kind_name(p.data))
+        add_attr_words(mut out, p.attrs, p.level, p.tied is .Some(_))
+        return .Some(out)
+    }
+    let at: u64 = 0
+    let got = fetch(mut sh, name, mut at, 0, Want {}, false)
+    let .Some(v) = move got else { return .None }
+    if at < name.len() { return .None }
+    .Some(type_name(sh, v))
+}
+
+priv fn module_state(sh: Shell, name: [u8]) -> Option<Vec<u8>> {
+    let m = sh.modules.get(name)
+    if m.alias is .Some(target) { return .Some(joined("alias:", target)) }
+    if m.loaded { return .Some(b"loaded".to_vec()) }
+    if m.autoloads.len() > 0 { return .Some(b"autoloaded".to_vec()) }
+    .None
+}
+
+/// One key of a live parameter. Tables that take long to list are asked directly.
+priv fn live_key(mut sh: Shell, name: [u8], key: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match word_str(name) {
+        "options" => match base.Setting.from_name(key) { .Some(s) => .Some(on_off(sh.options.is_on(s.opt) == s.on)), .None => .None },
+        "modules" => if sh.modules.table.index_of_slice_opt(key) is .Some(_) { module_state(sh, key) } else { .None },
+        "parameters" => param_type(mut sh, key),
+        "commands" => { check_hash(mut sh); find_command(sh, key) },
+        "nameddirs" => sh.named_dirs.get_cloned(key.to_vec()),
+        "functions" | "dis_functions" | "functions_source" | "dis_functions_source" => {
+            let source = name[name.len() - 1] == 'e'
+            let missing: Option<Vec<u8>> = if source { .Some([]) } else { .None }
+            let .Some(i) = sh.functions.index_of_slice_opt(key) else { return missing }
+            if sh.functions.values_view()[i].off != (name[0] == 'd') { return missing }
+            .Some(if source { function_file(sh, i, key) } else { function_body(sh, i) })
+        },
+        "history" => {
+            let n = plain_int(key) ?? -1
+            if key.len() == 0 || !is_digit(key[0]) || (key[0] == '0' && key.len() > 1) || n < 0 { return .None }
+            match sh.history.find(n, .Exact) {
+                .Some(.Past { slot }) => .Some(sh.history.event(slot).text.clone()),
+                _ => .None,
+            }
+        },
+        _ => {
+            for (k, value) in live_pairs(mut sh, name) { if k == key { return .Some(value.clone()) } }
+            .None
+        },
+    }
+}
+
+/// Changes one key. The parameter is not read-only. (C: the `setpm...` functions)
+priv fn live_set(mut sh: Shell, name: [u8], key: [u8], move value: Vec<u8>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match word_str(name) {
+        "options" => {
+            if value != b"on" && value != b"off" { sh.warn(joined("invalid value: ", value)); return }
+            set_live_option(mut sh, key, value == b"on")
+        },
+        "commands" => {
+            check_hash(mut sh)
+            if sh.options.is_on(.Restricted) { sh.warn(joined("restricted: ", value)); return }
+            sh.commands.insert(key.to_vec(), move value)
+        },
+        "nameddirs" => { sh.named_dirs.insert(key.to_vec(), move value) },
+        "functions" | "dis_functions" => { set_function(mut sh, key, value, name[0] == 'd') },
+        _ => {
+            if alias_kind(name) is .Some((suffix, global, off)) {
+                let a = AliasEntry { text: move value, global, off }
+                if suffix { sh.names.suffixes.insert(key.to_vec(), move a) } else { sh.names.aliases.insert(key.to_vec(), move a) }
+            }
+        },
+    }
+}
+
+/// `functions[name]=text`. (C: `setfunction`)
+priv fn set_function(mut sh: Shell, name: [u8], text: [u8], off: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let parsed: Option<base.ast.Program> = try { .Some(syntax.parse(text, sh.names, sh.options, 1)?) } catch {
+        syntax.SyntaxError { messages } => { sh.bad_syntax(messages); .None },
+    }
+    let .Some(p) = move parsed else { sh.warn("invalid function definition"); return }
+    let base.ast.Program { body, patterns } = move p
+    let def = base.ast.Function { names: [name.to_vec()], body: move body, patterns, args: [], traced: false, line: 0 }
+    put_function(mut sh, name, FuncEntry { body: 0, redirects: [], file: [], off }, move def)
+}
+
+priv fn set_live_option(mut sh: Shell, key: [u8], on: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(s) = base.Setting.from_name(key) else { sh.warn(joined("no such option: ", key)); return }
+    if !sh.change_option(s, on) { sh.warn(joined("can't change option: ", key)) }
+}
+
+/// `name=(key value ...)`. Some tables lose what they had, others only gain.
+priv fn live_set_all(mut sh: Shell, name: [u8], items: Vec<Vec<u8>>, append: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { Refused } {
+    if items.len() % 2 != 0 { fail refuse("bad set of key/value pairs for associative array", "", "") }
+    if !append && name == b"nameddirs" { sh.named_dirs = Map.new() }
+    if !append && alias_kind(name) is .Some((suffix, _, _)) {
+        for (k, _) in live_pairs(mut sh, name) { table_remove(mut sh, if suffix { .Suffixes } else { .Aliases }, k) }
+    }
+    for i in 0..items.len() / 2 { live_set(mut sh, name, items[2 * i], items[2 * i + 1].clone()) }
+}
+
+/// `unset 'name[key]'`
+priv fn live_unset(mut sh: Shell, name: [u8], key: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match word_str(name) {
+        "options" => { set_live_option(mut sh, key, false) },
+        "commands" => { let _ = sh.commands.remove(key.to_vec()) },
+        "nameddirs" => { let _ = sh.named_dirs.remove(key.to_vec()) },
+        "functions" | "dis_functions" => { let _ = drop_function(mut sh, key) },
+        _ => { if alias_kind(name) is .Some((suffix, _, _)) { table_remove(mut sh, if suffix { .Suffixes } else { .Aliases }, key) } },
+    }
+}
+
+// ---- commands ----
+
+/// The directories of `$PATH` that count for hashing.
+priv fn hash_dirs(sh: Shell) -> Vec<Vec<u8>> {
+    let dirs: Vec<Vec<u8>> = match sh.params.get("PATH") { .Some(p) => split_tied(p.text(), ':'), .None => [] }
+    dirs.retain { d => at_or_0(d, 0) == '/' }
+    dirs
+}
+
+/// Where a command is, from the table or else `$PATH`.
+priv fn find_command(sh: Shell, name: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.commands.get_cloned(name.to_vec()) is .Some(path) { return .Some(path) }
+    if name.len() == 0 || std.bytes.find_byte(name, 0, name.len(), '/') < name.len() || !sh.options.is_on(.HashListAll) { return .None }
+    for dir in hash_dirs(sh) {
+        let path = joined(dir, "/")
+        path.push_bytes(name)
+        if try { let _ = bzsys.stat_full(base.tok.unmetafy(path), false)?; true } catch { std.os.Errno { .. } => false } { return .Some(path) }
+    }
+    .None
+}
+
+/// Every command: those in the table, then every file in `$PATH`, where the first of a name counts.
+priv fn all_commands(sh: Shell) -> Vec<(Vec<u8>, Vec<u8>)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    let seen: Set<Vec<u8>> = Set.new()
+    sh.commands.for_each { k, v => { let _ = seen.insert(k.clone()); out.push((k.clone(), v.clone())) } }
+    if !sh.options.is_on(.HashListAll) { return out }
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    for dir in hash_dirs(sh) {
+        let path = base.tok.unmetafy(dir)
+        path.push(0)
+        let d = bzsys.Dir.open(bzsys.At.here(), path) catch { std.os.Errno { .. } => continue }
+        while true {
+            let used = d.read(mut buf) catch { std.os.Errno { .. } => 0 }
+            if used == 0 { break }
+            let all = bzsys.Entries.new()
+            while all.next(buf, used) is .Some(e) {
+                let name = base.tok.metafy(buf[e.from..e.to])
+                if !seen.insert(name.clone()) { continue }
+                let full = joined(dir, "/")
+                full.push_bytes(name)
+                out.push((move name, move full))
+            }
+        }
+        d.close()
+    }
+    out
+}
+
+// ---- history ----
+
+/// Every event before the current one, newest first.
+priv fn past_events(sh: Shell) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = sh.history.find(sh.history.current() - 1, .Older)
+    while at is .Some(.Past { slot }) {
+        out.push(slot)
+        at = sh.history.older(.Past { slot })
+    }
+    out
+}
+
+priv fn history_pairs(sh: Shell) -> Vec<(Vec<u8>, Vec<u8>)> {
+    [(int_text(sh.history.event(s).num, 0, .{}), sh.history.event(s).text.clone()) for s in past_events(sh)]
+}
+
+priv fn history_words(sh: Shell) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for s in past_events(sh) {
+        let n = sh.history.event(s).words.len()
+        for i in 0..n {
+            let w = sh.history.event(s).words[n - 1 - i]
+            out.push(sh.history.event(s).text[w.from.to_u64()..w.to.to_u64()].to_vec())
+        }
+    }
+    out
+}

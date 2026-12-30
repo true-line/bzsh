@@ -1,0 +1,225 @@
+// Ported from `bin_enable`, `bin_hash` and `bin_unhash` in zsh 5.9 `Src/builtin.c`, and `pat_enables`
+// in `Src/pattern.c`. See LICENSE-zsh.
+namespace shell
+
+/// The tables whose entries can be turned off, removed or listed.
+@derive(Copy, Eq)
+priv enum Table { Builtins, Functions, Words, Suffixes, Aliases, Commands, Dirs }
+
+/// The names in a table, sorted, and whether each is turned off.
+priv fn table_names(sh: Shell, t: Table) -> Vec<(Vec<u8>, bool)> {
+    let out: Vec<(Vec<u8>, bool)> = []
+    match t {
+        .Builtins => {
+            for off in [false, true] { for (n, _) in builtin_names(sh, off) { out.push((n.clone(), off)) } }
+        },
+        .Functions => { sh.functions.for_each { k, f => { out.push((k.clone(), f.off)) } } },
+        .Words => { for off in [false, true] { for w in reserved_words(sh, off) { out.push((w.clone(), off)) } } },
+        .Suffixes => { sh.names.suffixes.for_each { k, a => { out.push((k.clone(), a.off)) } } },
+        .Aliases => { sh.names.aliases.for_each { k, a => { out.push((k.clone(), a.off)) } } },
+        .Commands => { sh.commands.for_each { k, _ => { out.push((k.clone(), false)) } } },
+        .Dirs => { sh.named_dirs.for_each { k, _ => { out.push((k.clone(), false)) } } },
+    }
+    out.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    out
+}
+
+priv fn list_off(mut list: Vec<Vec<u8>>, name: [u8], off: bool) {
+    list.retain { x => x != name }
+    if off { list.push(name.to_vec()) }
+}
+
+priv fn turn_off(mut sh: Shell, t: Table, name: [u8], off: bool) {
+    match t {
+        .Builtins => { list_off(mut sh.names.off_builtins, name, off) },
+        .Words => { list_off(mut sh.names.off_words, name, off) },
+        .Functions => {
+            if sh.functions.index_of_slice_opt(name) is .Some(i) { let all = sh.functions.values_view_mut(); all[i].off = off }
+        },
+        .Suffixes => {
+            if sh.names.suffixes.index_of_slice_opt(name) is .Some(i) { let all = sh.names.suffixes.values_view_mut(); all[i].off = off }
+        },
+        .Aliases => {
+            if sh.names.aliases.index_of_slice_opt(name) is .Some(i) { let all = sh.names.aliases.values_view_mut(); all[i].off = off }
+        },
+        .Commands | .Dirs => {},
+    }
+}
+
+priv fn table_remove(mut sh: Shell, t: Table, name: [u8]) {
+    match t {
+        .Functions => { let _ = drop_function(mut sh, name) },
+        .Suffixes => { let _ = sh.names.suffixes.remove(name.to_vec()) },
+        .Aliases => { let _ = sh.names.aliases.remove(name.to_vec()) },
+        .Commands => { let _ = sh.commands.remove(name.to_vec()) },
+        .Dirs => { let _ = sh.named_dirs.remove(name.to_vec()) },
+        .Builtins | .Words => {},
+    }
+}
+
+/// An entry as listings show it.
+priv fn table_line(mut sh: Shell, t: Table, name: [u8], as_command: bool) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match t {
+        .Builtins | .Words => joined(base.tok.unmetafy(name), "\n"),
+        .Functions => function_text(sh, name, .Usual, false, 0),
+        .Suffixes => match sh.names.suffixes.get_cloned(name.to_vec()) { .Some(a) => alias_line(mut sh, name, a, true, .Usual), .None => [] },
+        .Aliases => match sh.names.aliases.get_cloned(name.to_vec()) { .Some(a) => alias_line(mut sh, name, a, false, .Usual), .None => [] },
+        .Commands | .Dirs => {
+            let value = (if t == .Dirs { sh.named_dirs.get_cloned(name.to_vec()) } else { sh.commands.get_cloned(name.to_vec()) }) ?? []
+            let out: Vec<u8> = []
+            if as_command {
+                out.push_bytes(if t == .Dirs { "hash -d " } else { "hash " })
+                if at_or_0(name, 0) == '-' { out.push_bytes("-- ") }
+            }
+            out.push_bytes(sh.quoted(name))
+            out.push('=')
+            out.push_bytes(sh.quoted(value))
+            out.push('\n')
+            out
+        },
+    }
+}
+
+priv fn run_enable(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>, on: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 0
+    if flags.has('p') { enable_patterns(mut sh, name, args, on); return }
+    let t: Table = if flags.has('f') { .Functions } else if flags.has('r') { .Words } else if flags.has('s') { .Suffixes }
+        else if flags.has('a') { .Aliases } else { .Builtins }
+    let all = table_names(sh, t)
+    if args.len() == 0 {
+        let out: Vec<u8> = []
+        for (n, off) in all { if off != on { out.push_bytes(table_line(mut sh, t, n, false)) } }
+        let _ = show(mut sh, name, out)
+        return
+    }
+    let bad = false
+    let any = false
+    for a in args {
+        if flags.has('m') {
+            let .Some(prog) = sh.name_pattern(name, a) else { bad = true; continue }
+            for (n, _) in all { if prog.matches(n, sh.env) { any = true; turn_off(mut sh, t, n, !on) } }
+            continue
+        }
+        let known = false
+        for (n, _) in all { if n == a { known = true } }
+        if known { turn_off(mut sh, t, a, !on) } else { sh.warn_from(name, joined("no such hash table element: ", a)); bad = true }
+    }
+    sh.status = if bad || (flags.has('m') && !any) { 1 } else { 0 }
+}
+
+/// `enable -p` and `disable -p`
+priv fn enable_patterns(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>, on: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if args.len() == 0 {
+        let out: Vec<u8> = []
+        for p in sh.off_patterns.names(!on) {
+            if out.len() > 0 { out.push(' ') }
+            out.push_bytes("'$p'")
+        }
+        if out.len() > 0 { out.push('\n') }
+        let _ = show(mut sh, name, out)
+        return
+    }
+    for a in args {
+        if !sh.off_patterns.set(a, !on) {
+            if !sh.failed { sh.warn_from(name, joined("invalid pattern: ", a)) }
+            sh.failed = true
+            sh.status = 1
+        }
+    }
+}
+
+// ---- hash ----
+
+/// Fills the table of commands, or of named directories with every user's home.
+priv fn rehash(mut sh: Shell, dirs: bool, empty: bool, fill: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if empty { if dirs { sh.named_dirs = Map.new() } else { sh.commands = Map.new() } }
+    if !fill { return }
+    // Homes are looked up when they are needed, so there is nothing to fill in for them.
+    if !dirs { for (k, path) in all_commands(sh) { sh.commands.insert(k.clone(), path.clone()) } }
+}
+
+priv fn is_user_name(s: [u8]) -> bool {
+    for c in s { if !is_name(c) && c != '-' && c != '.' && c < 128 { return false } }
+    true
+}
+
+/// Forgets the commands found along another `$PATH`, which a function may have had for itself.
+priv fn check_hash(mut sh: Shell) {
+    let path: Vec<u8> = if sh.params.get("PATH") is .Some(p) { p.text() } else { [] }
+    if path == sh.modules.hashed_path { return }
+    sh.commands = Map.new()
+    sh.modules.hashed_path = move path
+}
+
+priv fn run_hash(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    check_hash(mut sh)
+    let dirs = flags.has('d')
+    let t: Table = if dirs { .Dirs } else { .Commands }
+    if flags.has('r') || flags.has('f') {
+        sh.status = 0
+        if args.len() > 0 { sh.warn_from("hash", "too many arguments"); sh.status = 1; return }
+        rehash(mut sh, dirs, flags.has('r'), flags.has('f'))
+        return
+    }
+    let bad = false
+    let out: Vec<u8> = []
+    if args.len() == 0 { for (n, _) in table_names(sh, t) { out.push_bytes(table_line(mut sh, t, n, flags.has('L'))) } }
+    for a in args {
+        if flags.has('m') {
+            let .Some(prog) = sh.name_pattern(name, a) else { bad = true; continue }
+            for (n, _) in table_names(sh, t) { if prog.matches(n, sh.env) { out.push_bytes(table_line(mut sh, t, n, flags.has('L'))) } }
+            continue
+        }
+        let eq = std.bytes.find_byte(a, 0, a.len(), '=')
+        let key = a[..eq].to_vec()
+        if eq == 0 { sh.warn_from(name, "bad assignment"); bad = true; break }
+        if eq < a.len() {
+            let value = a[eq + 1..].to_vec()
+            if sh.options.is_on(.Restricted) { sh.warn_from(name, joined("restricted: ", value)); bad = true; continue }
+            if dirs && !is_user_name(key) { sh.warn_from(name, joined("invalid character in directory name: ", key)); bad = true; continue }
+            if dirs { sh.named_dirs.insert(key.clone(), move value) } else { sh.commands.insert(key.clone(), move value) }
+        } else if dirs {
+            if sh.named_dirs.index_of_slice_opt(key) is .None && !learn_dir(mut sh, key) {
+                sh.warn_from(name, joined("no such directory name: ", key))
+                bad = true
+                continue
+            }
+        } else if sh.commands.index_of_slice_opt(key) is .None {
+            let found = false
+            for path in candidates(sh, key, false) { if !found && at_or_0(path, 0) == '/' && is_command(path) { found = true; sh.commands.insert(key.clone(), path.clone()) } }
+            if !found { sh.warn_from(name, joined("no such command: ", key)); bad = true; continue }
+        }
+        if flags.has('v') { out.push_bytes(table_line(mut sh, t, key, false)) }
+    }
+    sh.status = 0
+    let _ = show(mut sh, name, out)
+    if bad { sh.status = 1 }
+}
+
+/// A parameter with a path, or a user, becomes a named directory. (C: `getnameddir`)
+priv fn learn_dir(mut sh: Shell, name: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let dir: Option<Vec<u8>> = .None
+    if sh.params.get(name) is .Some(p) && p.data is .Scalar { text } && at_or_0(text, 0) == '/' { dir = .Some(text.clone()) }
+    if dir is .None && bzsys.home_of_user(base.tok.unmetafy(name)) is .Some(home) { dir = .Some(base.tok.metafy(home)) }
+    match move dir { .Some(d) => { sh.named_dirs.insert(name.to_vec(), move d); true }, .None => false }
+}
+
+priv fn run_unhash(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let t: Table = if flags.has('d') { .Dirs } else if flags.has('f') { .Functions } else if flags.has('s') { .Suffixes }
+        else if flags.has('a') { .Aliases } else { .Commands }
+    let bad = false
+    let any = false
+    for a in args {
+        let prog: Option<pattern.Prog> = .None
+        if flags.has('m') {
+            prog = sh.name_pattern(name, a)
+            if prog is .None { bad = true; continue }
+        }
+        let gone = false
+        for (n, _) in table_names(sh, t) {
+            if match prog { .Some(p) => p.matches(n, sh.env), .None => n == a } { gone = true; table_remove(mut sh, t, n) }
+        }
+        if gone { any = true } else if prog is .None { sh.warn_from(name, joined("no such hash table element: ", a)); bad = true }
+    }
+    sh.status = if bad || (flags.has('m') && !any) { 1 } else { 0 }
+}
