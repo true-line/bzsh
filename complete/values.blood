@@ -1,0 +1,312 @@
+// `compvalues`: which values can come at the cursor in a list such as `a,b=1,c`, for `_values`. Ported
+// from zsh 5.9 `Src/Zle/computil.c`. See LICENSE-zsh.
+namespace complete
+
+/// `struct cvval` in C.
+priv struct ValueSpec {
+    name: Vec<u8>,
+    about: Option<Vec<u8>>,
+    excludes: Vec<Vec<u8>>,
+    /// The message and action of its argument.
+    arg: Option<(Vec<u8>, Vec<u8>)>,
+    is_optional: bool,
+    active: bool = true,
+}
+
+/// `struct cvdef` in C.
+priv struct ValueSpecs {
+    about: Vec<u8> = [],
+    /// `-s`: what is between values. Without a character, each letter is one.
+    separator: Option<Option<u8>> = .None,
+    /// `-S`: what is between a value and its argument.
+    equals: Option<u8> = .Some('='),
+    /// `-w`: values are in the other words, too.
+    words: bool = false,
+    values: Vec<ValueSpec> = [],
+}
+
+priv struct KnownValues { argv: Vec<Vec<u8>>, specs: ValueSpecs }
+
+/// `struct cvstate` in C.
+priv struct ValueState {
+    known: Vec<KnownValues> = [],
+    is_read: bool = false,
+    /// The value whose argument is at the cursor.
+    arg_of: Option<u64> = .None,
+    /// The values on the line and their arguments, in turn.
+    given: Vec<Vec<u8>> = [],
+}
+
+priv fn run_values(mut h: ValueState, mut v: Vars, argv: [Vec<u8>], e: Env, ask: Ask -> Answer) -> Helped {
+    let word: [u8] = argv[0]
+    if word.len() != 2 || word[0] != '-' { return failed_with(b"invalid argument: ", word) }
+    let o = word[1]
+    if o != 'i' && !h.is_read { return failed_with(b"no parsed state", b"") }
+    let least: u64 = 1
+    let most: Option<u64> = .Some(1)
+    match o {
+        'i' => { least = 2; most = .None },
+        'D' => { least = 2; most = .Some(2) },
+        'V' => { least = 3; most = .Some(3) },
+        'L' => { least = 3; most = .Some(4) },
+        'C' | 's' | 'S' | 'd' | 'v' => {},
+        _ => { return failed_with(b"invalid option: ", word) },
+    }
+    if check_count(argv, least, most) is .Some(bad) { return bad }
+    if o == 'i' {
+        h.is_read = false
+        let at: u64 = 0
+        while at < h.known.len() && h.known[at].argv != argv[1..] { at += 1 }
+        if at < h.known.len() {
+            move_last(mut h.known, at)
+        } else {
+            let specs = try { read_values(argv[1..])? } catch {
+                BadSpec { message } => { return Helped { status: 1, messages: [message.clone() ?? []] } },
+            }
+            if h.known.len() >= MOST_KNOWN { drop_first(mut h.known) }
+            h.known.push(KnownValues { argv: argv[1..].to_vec(), specs: move specs })
+        }
+        let k = std.mem.take(mut h.known)
+        let last = k.len() - 1
+        read_value_word(mut h, mut k[last].specs, mut v, e, ask)
+        h.known = move k
+        h.is_read = true
+        return Helped { status: 0 }
+    }
+    let d: view ValueSpecs = h.known[h.known.len() - 1].specs
+    match o {
+        'D' | 'C' => {
+            let .Some(i) = h.arg_of else { return failed_quietly() }
+            let .Some((message, action)) = d.values[i].arg else { return failed_quietly() }
+            if o == 'C' { return gave_text(argv[1], d.values[i].name.clone()) }
+            gave([(argv[1].clone(), .Text(message.clone())), (argv[2].clone(), .Text(action.clone()))])
+        },
+        'V' => {
+            let lists: Vec<Vec<Vec<u8>>> = [[], [], []]
+            for x in d.values {
+                if !x.active { continue }
+                let which: u64 = if x.arg is .None { 0 } else if x.is_optional { 2 } else { 1 }
+                let s = x.name.clone()
+                if x.about is .Some(about) {
+                    s.push(':')
+                    s.push_bytes(about)
+                }
+                lists[which].push(move s)
+            }
+            gave([(argv[i + 1].clone(), .Words(lists[i].clone())) for i in 0..3u64])
+        },
+        's' => if d.separator is .Some(c) { gave_text(argv[1], if c is .Some(x) { [x] } else { [] }) } else { failed_quietly() },
+        'S' => gave_text(argv[1], if d.equals is .Some(x) { [x] } else { [] }),
+        'd' => gave_text(argv[1], d.about.clone()),
+        'L' => {
+            let .Some(i) = find_value(d, argv[1]) else { return failed_quietly() }
+            let .Some((message, action)) = d.values[i].arg else { return failed_quietly() }
+            let out: Vec<(Vec<u8>, New)> = [(argv[2].clone(), .Text(message.clone())), (argv[3].clone(), .Text(action.clone()))]
+            if argv.len() > 4 { out.push((argv[4].clone(), .Text(d.values[i].name.clone()))) }
+            gave(move out)
+        },
+        _ => gave([(argv[1].clone(), .Pairs(h.given.clone()))]),
+    }
+}
+
+/// `parse_cvdef` in C.
+priv fn read_values(argv: [Vec<u8>]) -> ValueSpecs fails { BadSpec } {
+    let d = ValueSpecs {}
+    let at: u64 = 0
+    while at + 1 < argv.len() && argv[at].len() == 2 && argv[at][0] == '-' {
+        let first: Option<u8> = if argv[at + 1].len() > 0 { .Some(argv[at + 1][0]) } else { .None }
+        match argv[at][1] {
+            's' => { d.separator = .Some(first); at += 2 },
+            'S' => { d.equals = first; at += 2 },
+            'w' => { d.words = true; at += 1 },
+            _ => break,
+        }
+    }
+    if at + 1 >= argv.len() { fail bad_spec(b"not enough arguments", b"") }
+    d.about = argv[at].clone()
+    let letters = d.separator is .Some(.None)
+    for w in argv[at + 1..] {
+        let i: u64 = 0
+        let excludes: Vec<Vec<u8>> = []
+        if byte_at(w, 0) == '(' {
+            let .Some(names) = read_excluded(w, mut i) else { fail bad_spec(b"invalid argument: ", w) }
+            excludes = move names
+        }
+        let many = byte_at(w, i) == '*'
+        if many { i += 1 }
+        let from = i
+        let slash: u64 = 0
+        while i < w.len() && w[i] != ':' && w[i] != '[' {
+            if w[i] == '\\' && i + 1 < w.len() {
+                i += 1
+                slash = 1
+            }
+            i += 1
+        }
+        let name = w[from..i].to_vec()
+        if letters && from + slash + 1 < i { fail bad_spec(b"no multi-letter values with empty separator allowed", b"") }
+        let about: Option<Vec<u8>> = .None
+        if byte_at(w, i) == '[' {
+            i += 1
+            let start = i
+            skip_to(w, mut i, ']')
+            if i >= w.len() { fail bad_spec(b"invalid value definition: ", w) }
+            about = .Some(w[start..i].to_vec())
+            i += 1
+        }
+        if i < w.len() && w[i] != ':' { fail bad_spec(b"invalid value definition: ", w) }
+        let arg: Option<(Vec<u8>, Vec<u8>)> = .None
+        let is_optional = false
+        if i < w.len() {
+            if letters { fail bad_spec(b"no value with argument with empty separator allowed", b"") }
+            i += 1
+            if byte_at(w, i) == ':' {
+                is_optional = true
+                i += 1
+            }
+            let a = read_arg(w, mut i, false, .Normal, 0, 0, .None, .None)
+            arg = .Some((a.message.clone(), a.action.clone()))
+        }
+        if !many { excludes.push(name.clone()) }
+        d.values.push(ValueSpec { name: move name, about: move about, excludes: move excludes, arg: move arg, is_optional })
+    }
+    d
+}
+
+priv fn find_value(d: ValueSpecs, name: [u8]) -> Option<u64> {
+    for i in 0..d.values.len() { if d.values[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The same for text that may have quotes.
+priv fn find_quoted(d: ValueSpecs, name: [u8], ask: Ask -> Answer) -> Option<u64> {
+    let plain = true
+    for c in name { plain = plain && !(c == '\\' || c == '\'' || c == '"' || c == '$' || c == '`') }
+    if !plain && ask(.Unquote { text: name.to_vec() }) is .Text(t) { return find_value(d, t) }
+    find_value(d, name)
+}
+
+priv fn takes_arg(d: ValueSpecs, value: Option<u64>) -> bool { value is .Some(i) && d.values[i].arg is .Some(_) }
+
+/// The next value at `at`, and where its argument starts. Moves `at` to the one after it, or to `None` if
+/// there can't be one. `cv_next` in C.
+priv fn next_value(d: ValueSpecs, s: [u8], mut at: Option<u64>, ask: Ask -> Answer) -> (Option<u64>, Option<u64>) {
+    let from = at ?? s.len()
+    if from >= s.len() {
+        at = .None
+        return (.None, .None)
+    }
+    let between: Option<u8> = d.separator ?? .None
+    if d.separator is .Some(.None) || d.equals is .None {
+        // Without a mark after it, a value ends as soon as there is one with this name.
+        let stop = between ?? (d.equals ?? 0)
+        let i = from
+        let found: Option<u64> = .None
+        loop {
+            i += 1
+            found = find_quoted(d, s[from..i], ask)
+            if found is .Some(_) || i >= s.len() || s[i] == stop { break }
+        }
+        at = if between is .Some(c) { if find_from(s, i, c) is .Some(n) { .Some(n + 1) } else { .None } } else { .Some(i) }
+        if d.equals is .Some(c) && i < s.len() && s[i] == c {
+            at = .None
+            return (found, .Some(i + 1))
+        }
+        return (found, if takes_arg(d, found) { .Some(i) } else { .None })
+    }
+    let equals = find_from(s, from, d.equals ?? 0)
+    let .Some(c) = between else {
+        at = .None
+        return (find_quoted(d, s[from..equals ?? s.len()], ask), if equals is .Some(n) { .Some(n + 1) } else { .None })
+    }
+    let next = find_from(s, from, c)
+    let has_arg = equals is .Some(q) && !(next is .Some(n) && n < q)
+    if !has_arg {
+        at = if next is .Some(n) { .Some(n + 1) } else { .None }
+        return (find_quoted(d, s[from..next ?? s.len()], ask), .None)
+    }
+    let q = equals ?? 0
+    let found = find_quoted(d, s[from..q], ask)
+    // What is after a value that takes no argument counts as the next value.
+    let after: Option<u64> = if takes_arg(d, found) { find_from(s, q + 1, c) } else { .Some(q) }
+    at = if after is .Some(n) { .Some(n + 1) } else { .None }
+    (found, .Some(q + 1))
+}
+
+/// The argument from `from` up to the mark before `next`.
+priv fn value_arg(s: [u8], from: u64, next: u64) -> Vec<u8> { if next > from { s[from..next - 1].to_vec() } else { s[from..].to_vec() } }
+
+priv fn exclude_values(mut d: ValueSpecs, value: u64) {
+    for name in d.values[value].excludes.clone() { if find_value(d, name) is .Some(i) { d.values[i].active = false } }
+}
+
+/// Reads the word at the cursor, and takes what is before and after the value there out of `$PREFIX` and
+/// `$SUFFIX`. `cv_parse_word` in C.
+priv fn read_value_word(mut h: ValueState, mut d: ValueSpecs, mut v: Vars, e: Env, ask: Ask -> Answer) {
+    let _ = e
+    h.arg_of = .None
+    h.given = []
+    for i in 0..d.values.len() { d.values[i].active = true }
+    if d.words {
+        for i in 1..v.words.len() {
+            if i.to_i64() == v.current - 1 { continue }
+            let w: [u8] = v.words[i]
+            let at: Option<u64> = .Some(0)
+            while at is .Some(n) && n < w.len() {
+                let (value, arg) = next_value(d, w, mut at, ask)
+                let .Some(x) = value else { continue }
+                h.given.push(d.values[x].name.clone())
+                h.given.push(if arg is .Some(from) { value_arg(w, from, at ?? 0) } else { [] })
+                if i.to_i64() + 1 < v.current { exclude_values(mut d, x) }
+            }
+        }
+    }
+    let s = v.prefix.clone()
+    let at: Option<u64> = .Some(0)
+    let last: Option<u64> = .None
+    let last_arg: Option<u64> = .None
+    let start: u64 = 0
+    let whole = false
+    while at is .Some(n) && n < s.len() {
+        let (value, arg) = next_value(d, s, mut at, ask)
+        last = value
+        last_arg = arg
+        let .Some(x) = value else { continue }
+        h.given.push(d.values[x].name.clone())
+        if arg is .None { h.given.push([]) } else if at is .Some(next) { h.given.push(value_arg(s, arg ?? 0, next)) } else {
+            h.given.push(joined_bytes([s[arg ?? 0..], v.suffix]))
+            whole = true
+        }
+        exclude_values(mut d, x)
+        if at is .Some(next) { start = next } else { d.values[x].active = true }
+    }
+    if last_arg is .Some(_) && at is .None && takes_arg(d, last) { h.arg_of = last }
+    if whole || d.separator is .None {
+        ignore_prefix(mut v, last_arg ?? start)
+        return
+    }
+    ignore_prefix(mut v, start)
+    let suffix = v.suffix.clone()
+    let ignored: u64 = 0
+    let more: Vec<u8> = []
+    if d.separator is .Some(.Some(c)) {
+        let next = find_from(suffix, 0, c)
+        let equals: Option<u64> = if d.equals is .Some(q) { find_from(suffix, 0, q) } else { .None }
+        if equals is .Some(q) && !(next is .Some(n) && n < q) { ignored = suffix.len() - q } else if next is .Some(n) { ignored = suffix.len() - n }
+        if next is .Some(n) { more = suffix[n + 1..].to_vec() }
+    } else if !takes_arg(d, last) {
+        ignored = suffix.len()
+        more = suffix.clone()
+    } else if d.equals is .Some(q) && find_from(suffix, 0, q) is .Some(n) { ignored = suffix.len() - n }
+    ignore_suffix(mut v, ignored)
+    let rest: Option<u64> = .Some(0)
+    while rest is .Some(n) && n < more.len() {
+        let (value, arg) = next_value(d, more, mut rest, ask)
+        let .Some(x) = value else { continue }
+        h.given.push(d.values[x].name.clone())
+        if arg is .None { h.given.push([]) } else if rest is .Some(next) { h.given.push(value_arg(more, arg ?? 0, next)) } else {
+            h.given.push(joined_bytes([more[arg ?? 0..], v.suffix]))
+        }
+        exclude_values(mut d, x)
+    }
+}
