@@ -3,7 +3,7 @@
 namespace shell
 
 /// The modules there are, with their features in zsh's order. `zsh/main` has none that can change.
-priv const MODULES: [(str, str); 11] = [
+priv const MODULES: [(str, str); 17] = [
     ("zsh/main", ""),
     ("zsh/complete", "b:compadd b:compset c:after c:between c:prefix c:suffix"),
     ("zsh/datetime", "b:strftime p:EPOCHSECONDS p:EPOCHREALTIME p:epochtime"),
@@ -24,7 +24,7 @@ priv const MODULES: [(str, str); 11] = [
 ]
 
 /// Modules whose features load them on first use.
-priv const LOADS_ITSELF: [str; 7] = ["zsh/parameter", "zsh/rlimits", "zsh/sched", "zsh/termcap", "zsh/terminfo", "zsh/watch", "zsh/zutil"]
+priv const LOADS_ITSELF: [str; 8] = ["zsh/complete", "zsh/parameter", "zsh/rlimits", "zsh/sched", "zsh/termcap", "zsh/terminfo", "zsh/watch", "zsh/zutil"]
 
 priv const PARAMETER_FEATURES: str = "p:aliases p:builtins p:commands p:dirstack p:dis_aliases p:dis_builtins p:dis_functions p:dis_functions_source p:dis_galiases p:dis_patchars p:dis_reswords p:dis_saliases p:funcfiletrace p:funcsourcetrace p:funcstack p:functions p:functions_source p:functrace p:galiases p:history p:historywords p:jobdirs p:jobstates p:jobtexts p:modules p:nameddirs p:options p:parameters p:patchars p:reswords p:saliases p:userdirs p:usergroups"
 
@@ -69,7 +69,9 @@ pub fn Modules.new() -> Modules {
     let m = Modules { table: Map.new(), on: Map.new(), stubs: Map.new(), opt_at: 0, locks: [], hashed_path: [], seed: [], styles: Map.new(), events: [], tty_frozen: false, watching: Watching {} }
     m.table.insert(b"zsh/main".to_vec(), Module { loaded: true })
     for (name, features) in MODULES {
-        if name != "zsh/parameter" && name != "zsh/complete" && name != "zsh/termcap" && name != "zsh/terminfo" && name != "zsh/zutil" { continue }
+        let loads = false
+        for m in LOADS_ITSELF { if m == name { loads = true } }
+        if !loads { continue }
         let auto = split_plain(features)
         for f in auto { m.stubs.insert(f.clone(), Stub { module: std.bytes.of_str(name), all: false }) }
         m.table.insert(std.bytes.of_str(name), Module { autoloads: move auto })
