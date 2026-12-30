@@ -35,10 +35,12 @@ pub struct Pipeline {
     pub commands: Vec<Command>,
 }
 
+pub const NO_LINE: u32 = 0xffffffff
+
 /// `|&` appears as a plain `|`, with `2>&1` as the last redirection of the command before it.
 pub struct Command {
     /// What `$LINENO` becomes. A script starts at line 1, a function at line 0. The one command of
-    /// `name() command` has 0 wherever it is, because zsh leaves `$LINENO` alone there.
+    /// `name() command` has `NO_LINE`, because zsh leaves `$LINENO` alone there.
     pub line: u32,
     pub redirects: Vec<Redirect>,
     pub kind: Kind,

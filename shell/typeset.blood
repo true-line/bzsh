@@ -256,8 +256,15 @@ priv fn typeset_one(mut sh: Shell, job: Job, move item: Item) -> bool needs { bz
     true
 }
 
-/// `typeset` and its kin. `items` come after `args`, already told apart by the parser.
+/// `typeset` never warns about scope: it says what it wants.
 priv fn run_typeset(mut sh: Shell, cname: [u8], given: Given, args: Vec<Vec<u8>>, move items: Vec<Item>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let off = std.mem.replace(mut sh.warned_off, true)
+    typeset_all(mut sh, cname, given, args, move items)
+    sh.warned_off = off
+}
+
+/// `typeset` and its kin. `items` come after `args`, already told apart by the parser.
+priv fn typeset_all(mut sh: Shell, cname: [u8], given: Given, args: Vec<Vec<u8>>, move items: Vec<Item>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let g = given.clone()
     let posix = sh.options.is_on(.PosixBuiltins)
     let is_readonly = cname == b"readonly"

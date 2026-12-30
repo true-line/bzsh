@@ -31,11 +31,16 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
         if sh.params.get(name) is .None { sh.assign(std.bytes.of_str(name), std.bytes.of_str(value)) }
     }
     sh.arg0 = []
+    sh.assign(b"ZSH_ARGZERO", arg0.clone())
+    // How `login` and terminals ask for a login shell.
+    if arg0.len() > 0 && arg0[0] == '-' { sh.options.set(.Login, true) }
     if read_command_line(mut sh, typed) is .Some(start) {
         if start.stdin && arg0.len() > 0 { sh.name = arg0.clone() }
         if sh.arg0.len() == 0 { sh.arg0 = move arg0 }
         default_prompts(mut sh, start.command is .None && start.script is .None && sh.options.is_on(.Interactive))
-        run_start(mut sh, start)
+        run_startup_files(mut sh, sh.options.is_on(.Login))
+        if !sh.exiting { run_start(mut sh, start) }
+        run_logout_files(mut sh)
         sh.run_exit_trap()
     }
     sh.close()
@@ -214,6 +219,7 @@ priv fn run_start(mut sh: Shell, start: Start) needs { bzsys.Posix, bzsys.Files,
     }
     if start.script is .Some(given) {
         let path = given.clone()
+        sh.options.set(.ShinStdin, false)
         let text = read_script(mut sh, mut path) catch { std.os.Errno { .. } => {
             // This message starts with the program's own path.
             let shown = std.mem.replace(mut sh.name, sh.arg0.clone())
@@ -222,11 +228,10 @@ priv fn run_start(mut sh: Shell, start: Start) needs { bzsys.Posix, bzsys.Files,
             sh.status = 127
             return
         } }
-        sh.options.set(.ShinStdin, false)
         sh.name = path.clone()
         sh.arg0 = path.clone()
         sh.file = path.clone()
-        run_file(mut sh, move text)
+        let _ = run_file(mut sh, move text)
         return
     }
     if sh.options.is_on(.Interactive) { run_interactive(mut sh) } else { run_input(mut sh) }
@@ -273,20 +278,21 @@ priv fn run_text(mut sh: Shell, text: [u8], last: bool) needs { bzsys.Posix, bzs
 }
 
 /// Runs a script. Each command runs before the next is parsed, so options it sets take effect.
-/// Returns false if the script stopped at a syntax error.
-priv fn run_file(mut sh: Shell, move text: Vec<u8>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+/// Gives whether there was anything to run, or `.None` if the script stopped at a syntax error.
+priv fn run_file(mut sh: Shell, move text: Vec<u8>) -> Option<bool> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let parser = syntax.Parser.new(move text, .File, 1)
+    let ran = false
     while !sh.stops() {
         let e = parser.event(sh.names, sh.options) catch {
-            syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return false },
+            syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return .None },
         }
         match e {
-            .Program { program } => { if sh.options.is_on(.Exec) { sh.run(program, false) } },
+            .Program { program } => { ran = true; if sh.options.is_on(.Exec) { sh.run(program, false) } },
             .Blank => {},
             .End | .More { .. } => { break },
         }
     }
-    true
+    .Some(ran)
 }
 
 /// Runs standard input, which the commands read too: no byte is taken before it is needed.
@@ -333,8 +339,11 @@ priv fn run_eval(mut sh: Shell, args: [Vec<u8>]) needs { bzsys.Posix, bzsys.File
         text.push_bytes(args[i])
     }
     if text.len() == 0 { sh.status = 0; return }
-    let name = std.mem.replace(mut sh.name, b"(eval)".to_vec())
+    let renames = sh.options.is_on(.EvalLineno)
+    let name = sh.name.clone()
+    if renames { sh.name = b"(eval)".to_vec() }
     let line = sh.line
+    let keeps_line = sh.keeps_line
     let p = syntax.parse(text, sh.names, sh.options, 1) catch {
         syntax.SyntaxError { messages } => {
             sh.bad_syntax(messages)
@@ -344,10 +353,12 @@ priv fn run_eval(mut sh: Shell, args: [Vec<u8>]) needs { bzsys.Posix, bzsys.File
             return
         },
     }
+    sh.keeps_line = !renames
     sh.evals = sh.evals + 1
     sh.calls.push(Frame { name: b"(eval)".to_vec(), caller: name.clone(), line, file: name.clone(), file_line: line, kind: .Eval })
     if p.body.items.len() == 0 { sh.status = 0 } else { sh.run(p, false) }
     sh.evals = sh.evals - 1
+    sh.keeps_line = keeps_line
     let _ = sh.calls.try_pop()
     // An error ends the text, not the command line that `eval` is on.
     if sh.failed && sh.status == 0 { sh.status = 1 }
@@ -387,28 +398,119 @@ priv fn run_source(mut sh: Shell, command: [u8], args: [Vec<u8>]) needs { bzsys.
         if sh.options.is_on(.PosixBuiltins) { sh.failed = true }
         return
     }
-    let name = std.mem.replace(mut sh.name, path.clone())
-    let file = std.mem.replace(mut sh.file, path.clone())
-    let arg0 = sh.arg0.clone()
-    if sh.options.is_on(.FunctionArgzero) { sh.arg0 = move path }
-    let line = sh.line
-    let loops = std.mem.replace(mut sh.loops, 0)
     let own = args.len() > 1
     let old_args: Vec<Vec<u8>> = if own { std.mem.replace(mut sh.args, args[1..].to_vec()) } else { [] }
+    let arg0 = sh.arg0.clone()
+    if sh.options.is_on(.FunctionArgzero) { sh.arg0 = path.clone() }
+    if !source_text(mut sh, path, move found) { sh.status = 126 }
+    if own { sh.args = move old_args }
+    sh.arg0 = move arg0
+}
+
+/// Runs the text of the file `path` in this shell. False if a syntax error ended it. (C: `source`)
+priv fn source_text(mut sh: Shell, path: Vec<u8>, move text: Vec<u8>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let name = std.mem.replace(mut sh.name, path.clone())
+    let file = std.mem.replace(mut sh.file, path.clone())
+    let line = std.mem.replace(mut sh.line, 1)
+    let loops = std.mem.replace(mut sh.loops, 0)
+    // Comments and messages in a file are not those of typed text.
+    let typed = sh.options.is_on(.ShinStdin)
+    sh.options.set(.ShinStdin, false)
+    if sh.options.is_on(.SourceTrace) { sh.trace_line(b"<sourcetrace>") }
     sh.sourcing = sh.sourcing + 1
     sh.calls.push(Frame { name: sh.name.clone(), caller: name.clone(), line, file: sh.file.clone(), file_line: 0, kind: .Source })
-    let parsed = run_file(mut sh, move found)
+    let keeps_line = std.mem.replace(mut sh.keeps_line, false)
+    let ran = run_file(mut sh, move text)
+    let parsed = ran is .Some(_)
+    // A file with nothing in it succeeds.
+    if ran == .Some(false) { sh.status = 0 }
+    sh.keeps_line = keeps_line
     sh.sourcing = sh.sourcing - 1
     let _ = sh.calls.try_pop()
     sh.file = move file
     sh.returning = false
-    if !parsed {
-        sh.failed = false
-        sh.status = 126
-    }
-    if own { sh.args = move old_args }
+    if !parsed { sh.failed = false }
+    sh.options.set(.ShinStdin, typed)
     sh.loops = loops
-    sh.arg0 = move arg0
     sh.name = move name
     sh.line = line
+    parsed
+}
+
+// ---- startup files ----
+
+/// Where macOS keeps files that a company sets up for `/etc`; they come first.
+priv const MANAGED: str = "/private/var/db/ManagedConfigurationFiles/com.apple.zsh"
+
+/// Runs a file in `/etc` if it is there. (C: `check_managed_config`)
+priv fn source_system(mut sh: Shell, path: str) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let managed = joined(MANAGED, path)
+    let there = try { let _ = bzsys.file_info(managed, true)?; true } catch { std.os.Errno { .. } => false }
+    source_if_there(mut sh, if there { managed } else { std.bytes.of_str(path) })
+}
+
+/// Runs a file if it is there.
+priv fn source_if_there(mut sh: Shell, path: Vec<u8>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.exiting { return }
+    let text = read_file(path) catch { std.os.Errno { .. } => { return } }
+    if !source_text(mut sh, path, move text) { sh.status = 0 }
+    // An error in one file does not keep the shell from starting.
+    sh.failed = false
+}
+
+/// A file in `$ZDOTDIR` or the home directory. (C: `sourcehome`)
+priv fn source_home(mut sh: Shell, name: str) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let other = sh.options.emulation == .Sh || sh.options.emulation == .Ksh
+    let dir: Option<Vec<u8>> = .None
+    if !other && sh.params.get("ZDOTDIR") is .Some(p) { dir = .Some(p.text()) }
+    if dir is .None && sh.params.get("HOME") is .Some(p) { dir = .Some(p.text()) }
+    if dir is .Some(d) { source_if_there(mut sh, joined(d, joined("/", name))) }
+}
+
+/// `/etc/zprofile` and the like, unless options keep them out.
+priv fn source_global(mut sh: Shell, path: str) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.options.is_on(.Rcs) && sh.options.is_on(.GlobalRcs) { source_system(mut sh, path) }
+}
+
+/// A user's own file, which a privileged shell doesn't trust.
+priv fn source_own(mut sh: Shell, name: str) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.options.is_on(.Rcs) && !sh.options.is_on(.Privileged) { source_home(mut sh, name) }
+}
+
+/// Runs the startup files. (C: `run_init_scripts`)
+priv fn run_startup_files(mut sh: Shell, login: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let quiet = std.mem.replace(mut sh.quiet, true)
+    let quiet_return = std.mem.replace(mut sh.quiet_return, true)
+    let interactive = sh.options.is_on(.Interactive)
+    if sh.options.emulation == .Sh || sh.options.emulation == .Ksh {
+        if login { source_system(mut sh, "/etc/profile") }
+        if sh.options.is_on(.Privileged) { source_system(mut sh, "/etc/suid_profile") } else {
+            if login { source_home(mut sh, ".profile") }
+            if interactive && sh.params.get("ENV") is .Some(p) {
+                let marked: Option<Vec<u8>> = try { .Some(syntax.mark_quoted(p.text(), sh.names, sh.options, 0)?) } catch { syntax.SyntaxError { .. } => .None }
+                if marked is .Some(text) && sh.expand_single(text) is .Some(path) { source_if_there(mut sh, path) }
+                sh.failed = false
+            }
+        }
+    } else {
+        source_system(mut sh, "/etc/zshenv")
+        source_own(mut sh, ".zshenv")
+        if login { source_global(mut sh, "/etc/zprofile"); source_own(mut sh, ".zprofile") }
+        if interactive { source_global(mut sh, "/etc/zshrc"); source_own(mut sh, ".zshrc") }
+        if login { source_global(mut sh, "/etc/zlogin"); source_own(mut sh, ".zlogin") }
+    }
+    sh.quiet = quiet
+    sh.quiet_return = quiet_return
+}
+
+/// What an interactive login shell runs when it ends.
+priv fn run_logout_files(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.options.is_on(.Rcs) || !sh.options.is_on(.Interactive) || !sh.options.is_on(.Login) || sh.subshell > 0 { return }
+    let status = sh.status
+    sh.exiting = false
+    sh.failed = false
+    source_own(mut sh, ".zlogout")
+    source_global(mut sh, "/etc/zlogout")
+    sh.status = status
+    sh.exiting = true
 }
