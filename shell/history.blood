@@ -204,7 +204,12 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
                         match sh.edit_line(typed.text()) {
                             .Line(t) => t.clone(),
                             .End => [],
-                            .Broken => { sh.failed = true; wrong = true; break },
+                            .Broken => {
+                                sh.failed = true
+                                wrong = true
+                                if sh.desk is .Some(d) && d.took_back { typed = sh.history.begin(bzsys.now()) }
+                                break
+                            },
                         }
                     } else {
                         if lines.ready is .None { show_prompt(mut sh, typed.text().len() == 0) }

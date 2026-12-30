@@ -14,6 +14,9 @@ pub enum Ask {
     Complete { like: Command, function: Vec<u8>, args: Vec<Vec<u8>> },
     /// The text of an event in the history, as it was last edited. Answer `Text`, or `Missing`.
     Event { number: i64 },
+    /// The event `by` steps after `from`, or before it if `by` is negative. With `own`, those of other
+    /// shells don't count. Answer `Past`, or `Missing`.
+    Past { from: i64, by: i64, own: bool },
     /// Keep what an event was edited to.
     Edited { event: i64, text: Vec<u8> },
     /// Show a message below the line. Metafied.
@@ -39,6 +42,8 @@ pub enum Answer {
     TimedOut,
     End,
     Text(Vec<u8>),
+    /// An event, with the text it was last edited to. `repeated` if a later one was the same.
+    Past { number: i64, text: Vec<u8>, repeated: bool },
     /// The words, and which one the cursor is on.
     Words { words: Vec<Vec<u8>>, at: u64 },
     Status(i32),

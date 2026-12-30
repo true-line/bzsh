@@ -16,6 +16,7 @@ WAIT = [b""] * 4
 LONG = b"echo " + b"abcdefghi " * 9
 
 FPATH = ""
+EVENTS = "".join(f"print -s {e!r}\n" for e in ["echo one", "echo two", "ls one two", "echo one", "Echo One", "echo three one", "cat x", "echo two one; ls", "true"]) + "unsetopt flowcontrol\n"
 FILES = "touch 'one file' two1 two2; mkdir dir; touch dir/a dir/b\n"
 COMPINIT = "autoload -Uz compinit; compinit -u -D\n"
 
@@ -87,6 +88,20 @@ CASES = {
     "expand with a key": ([b"echo tw*\t", b"\r", b"echo $((1+2))\t", b"\r", b"x=val; echo a\r", b"echo $x\t", b"\r", b"echo !!\t"], FILES),
     "trap taken away": ([b"trap 'echo no' INT QUIT\r", b"trap - INT QUIT\r", b"abc", C, b"echo $?\r", b"sleep 9\r", C], ""),
     "trap in a function": ([b"f\r", b"abc", C, b"echo $?\r"], "f() { setopt localoptions localtraps; TRAPINT() { return 1 } }"),
+    "search": ([b"\x12", b"on", b"\x12", b"\x12", b"\x12", b"\x7f", b"\x7f\x7f", b"\x13", b"zz", b"\x07", b"\x12tw", b"\x1b[D", b"\r"], EVENTS),
+    "search again": ([b"\x12one\r", b"\x12\x12", b"\x12", b"\x13", b"\x13", b"\x05\r", b"\x12^echo", b"\x12", b"\x12", C, b"\x12TWO", b"\x7f\x7f\x7ftwo", b"\x17", b"\r"], EVENTS),
+    "search with an accent": (["\x12é".encode(), b"\x12", b"\x7f", "ü".encode(), b"\r"], "print -s 'echo é1é'; print -s 'echo éü'; print -s plain"),
+    "pattern search": ([b"\x12e*o", b" ?w", b"\x12", b"\x12", b"\x7f\x7f\x7f[", b"o]", b"\x13", b"\x07", b"\x12^e*1", b"\x12", b"\r"], EVENTS + "bindkey '^R' history-incremental-pattern-search-backward; bindkey '^S' history-incremental-pattern-search-forward"),
+    "search by first word": ([b"ec\x1bp", b"\x1bp", b"\x1bp", b"\x1bn", b"\x1bn\x1bn", C, b"echo t\x1bp", b"\x1bp", b"\x1b3\x1bp", b"\r"], EVENTS),
+    "search to the cursor": ([b"echo t\x07", b"\x07", b"\x07", b"\x0f", b"\x0f", b"\x0f", b"\x1b-1\x07", C], EVENTS + "bindkey '^G' history-beginning-search-backward; bindkey '^O' history-beginning-search-forward"),
+    "arrow keys of the system": ([b"echo\x1bOA", b"\x1bOA", b"\x1bOA", b"\x1bOB", b"\x1bOB", b"\x1bOB\x1bOB", b"\x15\x1bOA", b"\x1bOA", b"\r"], EVENTS + "bindkey '^[OA' up-line-or-search; bindkey '^[OB' down-line-or-search"),
+    "search without duplicates": ([b"\x12one", b"\x12", b"\x12", b"\x12", C, b"echo\x1bp", b"\x1bp", b"\x1bp"], EVENTS + "setopt histfindnodups"),
+    "vi search": ([b"\x1b/one\r", b"n", b"n", b"N", b"/^echo t\r", b"n", b"?\r", b"/zz\x7f\x7f\x7f", b"/a b\x17\x17\r", b"3G", b"G", b"\r"], EVENTS + "bindkey -v"),
+    "infer the next event": ([b"echo one\x18\x0e", C, b"echo one\x18a", b"\r", b"\x1b[A\x1b[A\x0f", b"\r"], EVENTS + "bindkey '^Xa' accept-and-infer-next-history"),
+    "last word": ([b"cat \x1b.", b"\x1b.", b"\x1b.", b"\x1b.\x1b.\x1b.", b" \x1b2\x1b.", b"\r", b"echo a 'b c' \x1b.\r", b"\x1b.\x1b_"], EVENTS),
+    "last word of a list": ([b"echo x;\r", b"echo \x1b.", b"\x1b-1\x1b.", b"\x1b0\x1b."], EVENTS),
+    "hold a line": ([b"echo hold it\x02\x1bq", b"echo now\r", b"\r", b"echo again\x1ba", b"\r", b"a\x1bq\x1bqb\x1bg", b"\r"], EVENTS),
+    "hold several lines": ([b"if true\r", b"then x\x02\x1bq", b"fi\r", b"\r", C, b"echo 'a\r", b"b'\x18p", b"\r", b"echo 'c\r", b"d'\x18i", b"e'\r", b"\r", b"\x1b[A"], EVENTS + "bindkey '^Xp' push-line-or-edit; bindkey '^Xi' push-input"),
     "history file": ([b"echo new\r", UP, UP, UP, C, b"exit\r"], "HISTFILE=~/h; HISTSIZE=100; SAVEHIST=100; echo 'echo old' >~/h"),
     "login shell": ([b"logout\r"], ""),
     "stop and fg": ([b"sleep 2\r", Z, b"jobs\r", b"fg\r", *WAIT, b"", b"echo $?\r"], ""),

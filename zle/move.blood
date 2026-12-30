@@ -47,11 +47,11 @@ priv fn lines_on(mut e: Editor) -> i64 {
     n
 }
 
-/// Runs a history command of the caller with another count.
+/// Runs a history command with another count.
 priv fn with_count(mut e: Editor, n: i64, command: Command, ask: (mut Editor, Ask) -> Answer) -> bool {
     let old = e.modifier.count
     e.modifier.count = n
-    let ok = ask_run(mut e, command, [], ask) == 0
+    let ok = do_command(mut e, command, [], ask) == 0
     e.modifier.count = old
     ok
 }
