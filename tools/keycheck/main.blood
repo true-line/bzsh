@@ -65,6 +65,10 @@ priv fn answer(mut e: zle.Editor, q: zle.Ask, mut out: Vec<u8>) -> zle.Answer {
         .Byte { timed } => if timed { .TimedOut } else { .End },
         .Run { .. } => .Status(1),
         .Function { .. } => { state(mut e, mut out); e.done = true; .Status(0) },
+        .Argument { text, cursor, count } => {
+            let (from, to) = syntax.argument_at(text, cursor, count, syntax.NoNames {}, base.Options.new(.Zsh))
+            .Range { from, to }
+        },
         .Message(m) => { field(mut out, m); .Done },
         _ => .Done,
     }

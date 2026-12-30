@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Types the same keys into real zsh and into the `zle` package, and compares what happens.
 
-usage: compare_zle.py ZSH KEYCHECK [SEED [SESSIONS]] [--small | --bindkey]
+usage: compare_zle.py ZSH KEYCHECK [SEED [SESSIONS]] [--vi] [--small | --bindkey]
        compare_zle.py ZSH KEYCHECK --tests X02zlevi.ztst
 
 ZSH is a zsh 5.9 built with zle, and KEYCHECK is `blood build keycheck`. A session is a few random
 options and then random keys on several lines, so cut text and changes carry over. What the package
 leaves to the shell (history, completion, search, drawing) is turned into `beep` on both sides.
-`--small` looks for the shortest keys that still differ, and `--bindkey` compares random `bindkey`
-commands and their listings."""
+`--vi` types only vi commands, on text of several lines: operators with counts, text objects, visual
+mode, buffers, put and repeat. `--small` looks for the shortest keys that still differ, and `--bindkey`
+compares random `bindkey` commands and their listings.
+
+zsh reads past its line in places. Built with `-fsanitize=address`, it stops there, and few differences
+are left that come from zsh itself."""
 import os, pty, random, re, select, subprocess, sys, tempfile, time
 
 LEFT_OUT = """accept-and-hold accept-and-infer-next-history accept-and-menu-complete accept-line
@@ -21,7 +25,7 @@ history-incremental-search-forward history-incremental-pattern-search-backward
 history-incremental-pattern-search-forward history-search-backward history-search-forward
 infer-next-history insert-last-word list-choices list-expand magic-space menu-complete
 menu-expand-or-complete push-input push-line push-line-or-edit read-command recursive-edit redisplay
-reset-prompt reverse-menu-complete run-help select-a-shell-word select-in-shell-word send-break
+reset-prompt reverse-menu-complete run-help send-break
 set-local-history spell-word vi-caps-lock-panic vi-fetch-history vi-history-search-backward
 vi-history-search-forward vi-repeat-search vi-rev-repeat-search where-is which-command
 what-cursor-position undefined-key""".split()
@@ -174,6 +178,46 @@ def random_session(r):
         steps.append("K " + hexed([keys]))
     return steps
 
+LINES = [b"foo bar  baz", b"", b"  two words", b"a.b/c-d (x [y]) {z}", b"\x16\tx = 'q r' \"s\"", "\u00e9t\u00e9 \u4e2d\u6587 na\u00efve".encode(),
+         b"x", b"   ", b"end; of,line ", b"UPPER lower Mixed", b"a  b\x16\t c", b"__x__ --y--",
+         b"ls `echo x`  $((3+4)) \"a b\" $'\\t' ${d%/}", b"if [[ -n $a && b == (c|d)* ]]; then x=(1 '2 3'); fi", b"cat <in 2>&1 >>'o t' | wc -l&", b"f() { echo $(ls \"$x\") }",
+         b"for ((i=0; i<3; i++)) echo \\; # not", b"it's open", b"a\\ b c\\", b"\"\" '' $'' ${}"]
+OBJECTS = [b"iw", b"aw", b"iW", b"aW", b"ia", b"aa"]
+PLACES = [b"gg", b"G", b"0", b"^", b"$", b"j", b"k", b"w", b"W", b"b", b"B", b"e", b"E", b"ge", b"gE", b"h", b"l", b"%", b"3|", b"fo", b"t ", b"Fo", b"T ", b";", b","]
+REGISTERS = [b""] * 4 + [b'"' + bytes([c]) for c in b"aabAB_01239"]
+COUNTS = [b""] * 5 + [b"2", b"3", b"5", b"12"]
+
+def vi_command(r):
+    """One whole command, which leaves command mode as it was."""
+    kind, count, buffer = r.randrange(12), r.choice(COUNTS), r.choice(REGISTERS)
+    typed = r.choice([b"N", b"new w", b"p\nq", b""])
+    front = r.choice([buffer + count, count + buffer])
+    op = r.choice(OPERATORS)
+    end = typed + b"\x1b" if op == b"c" else b""
+    if kind < 3:
+        where = r.choice([r.choice(OBJECTS), r.choice(PLACES), op[-1:]])
+        # `g~2~` runs vi-swap-case. zsh should undo that, but it looks at only a quarter of the line.
+        return front + op + (b"" if where == b"~" else r.choice(COUNTS)) + where + end
+    if kind < 6:
+        keys = r.choice([b"v", b"v", b"V"]) + b"".join(r.choice(COUNTS) + r.choice([r.choice(OBJECTS), r.choice(PLACES), b"o"]) for _ in range(r.randrange(4)))
+        if r.random() < 0.2: keys += r.choice([b"v", b"V"])
+        last = r.choice([buffer + op, buffer + op, b"p", b"P", b"x", b"X", b"~", b"u", b"U", b"J", b"D", b"Y", b"rz", b"s", b"S", b"C", b"R", b"I", b"A"])
+        if last in (b"s", b"S", b"C", b"R", b"I", b"A") or last[-1:] == b"c": last += typed + b"\x1b"
+        return keys + last + r.choice([b"", b"\x1b"])
+    if kind < 8: return front + r.choice([b"p", b"P", b"p", b"gp", b"gP", b"yy", b"dd", b"Y", b"x", b"X", b"D"])
+    if kind == 8: return r.choice(COUNTS) + r.choice([b"."] * 4 + [b"u", b"\x12"])
+    if kind == 9: return front + r.choice([b"i", b"a", b"A", b"I", b"o", b"O", b"s", b"S", b"C", b"cc", b"R"]) + typed + b"\x1b"
+    if kind == 10: return r.choice(COUNTS) + r.choice([b"~", b"J", b"rz", b"r\n", b">>", b"<<", b"guu", b"gUU", b"g~~"])
+    return r.choice(COUNTS) + r.choice(PLACES)
+
+def vi_session(r):
+    steps = setup(False, [], [])
+    for _ in range(40):
+        keys = b"\n".join(r.choice(LINES) for _ in range(r.randrange(1, 6))) + b"\x1b" + r.choice(COUNTS) + r.choice(PLACES)
+        keys += b"".join(vi_command(r) for _ in range(r.randrange(1, 7)))
+        steps.append("K " + hexed([keys]))
+    return steps
+
 MAPS = [b"emacs", b"viins", b"vicmd", b"viopp", b"visual", b"main", b".safe", b"isearch", b"command", b"mine", b"-odd", b"it's", b"nope"]
 SEQS = [b"a", b"b", b"c", b"-", b"^A", b"^[a", b"\\ex", b"^X^A", b"^X^Ab", b"^X", b"\\M-a", b"^?", b"\\^", b"\\\\", b'"', b"$", b"`x", b"", b"a-c", b"^A-^D",
         b"c-a", b"abc", b"\\M-^A", b"ab", b"\\C-a", b"\\x41", b"\\101", b"^[[A", b"^@", b"\\n"]
@@ -258,6 +302,8 @@ def main():
     if small: sys.argv.remove("--small")
     keymaps = "--bindkey" in sys.argv
     if keymaps: sys.argv.remove("--bindkey")
+    vi = "--vi" in sys.argv
+    if vi: sys.argv.remove("--vi")
     zsh, ours = sys.argv[1:3]
     if sys.argv[3:4] == ["--tests"]:
         words = subprocess.run([zsh, "-fc", 'for l in "$@"; do eval "a=( $l )"; print -rN -- "${(j::)a}"; done', "x"] + list(ztst(sys.argv[4])),
@@ -273,7 +319,7 @@ def main():
     count = int(sys.argv[4]) if len(sys.argv) > 4 else 10
     bad = lines = 0
     for n in range(seed, seed + count):
-        steps = (bindkey_session if keymaps else random_session)(random.Random(n))
+        steps = (bindkey_session if keymaps else vi_session if vi else random_session)(random.Random(n))
         ok, i = compare(zsh, ours, steps, f"session {n}")
         if not ok and small:
             at = i - sum(s[0] == "B" for s in steps)

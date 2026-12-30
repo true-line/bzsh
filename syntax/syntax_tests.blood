@@ -235,6 +235,20 @@ test "a packed program comes back the same" {
     assert pack_program(back) == bytes
 }
 
+priv fn argument(s: str, cursor: u64, count: u64) -> (u64, u64) { argument_at(std.bytes.of_str(s), cursor, count, NoNames {}, zsh()) }
+
+test "the shell argument at the cursor" {
+    assert argument("ls 'a b' c", 5, 1) == (2, 8)
+    assert argument("ls 'a b' c", 5, 2) == (0, 8)
+    assert argument("ls 'a b' c", 9, 1) == (8, 10)
+    assert argument("a|b", 1, 1) == (0, 1)
+    assert argument("a|b", 2, 1) == (1, 2)
+    // An open quote is part of the word.
+    assert argument("it's }", 0, 1) == (0, 6)
+    assert argument("  ", 1, 1) == (0, 0)
+    assert argument("", 0, 3) == (0, 0)
+}
+
 test "damaged packed programs are refused or read, never worse" {
     let good = pack_program(parse(base.tok.metafy(std.bytes.of_str(EVERY_KIND)), NoNames {}, zsh(), 1)?)
     for n in 0..good.len() { assert (try unpack_program(good[..n].to_vec())) is .Err(_) }
