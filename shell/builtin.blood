@@ -29,7 +29,7 @@ priv struct Style {
     most: u64 = 1000000000,
 }
 
-priv const TABLE: [(str, Builtin, Style); 57] = [
+priv const TABLE: [(str, Builtin, Style); 56] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -71,7 +71,6 @@ priv const TABLE: [(str, Builtin, Style); 57] = [
     ("echoti", .Echoti, Style { least: 1 }),
     ("pwd", .Pwd, Style { letters: "rLP", most: 0 }),
     ("read", .Read, Style { letters: "cd:ek:%lnpqrst:%zu:AE" }),
-    ("getln", .Read, Style { letters: "ecnAlE", always: "zr" }),
     ("umask", .Umask, Style { letters: "S", most: 1 }),
     ("fc", .Fc, Style { letters: "aAdDe:EfiIlLmnpPrRst:W" }),
     ("history", .Fc, Style { letters: "adDEfiLmnpPrt:", always: "l" }),
