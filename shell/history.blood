@@ -136,6 +136,8 @@ priv fn run_hook(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) -> i32 needs { b
     for f in names {
         if sh.find_function(f) is .Some(i) {
             call_function(mut sh, i, f, args.clone())
+            // `exit` in a hook ends the shell with its status.
+            if sh.exiting { return sh.status }
             if result == 0 { result = sh.status }
         }
     }
@@ -289,6 +291,9 @@ priv fn run_interactive(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.D
         // An error only ends the command it is in.
         sh.failed = false
         sh.returning = false
+        sh.run_prompt_hooks()
+        if sh.exiting { break }
+        sh.failed = false
         if !run_typed(mut sh, mut parser, mut lines) { break }
     }
     save_history(mut sh)
