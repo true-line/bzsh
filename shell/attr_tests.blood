@@ -1,0 +1,17 @@
+// Every expected value here is what zsh 5.9 prints for the script.
+namespace shell
+
+test "zsh/zprof counts calls" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let counts = "zprof | sed -n 's/^ *[0-9]*) *\\([0-9]*\\) .* /\\1 /p' | sort -u"
+        assert output("zmodload zsh/zprof; g() { :; }; f() { g; g; (( $$1 )) && f 0; return 0 }; f 1; $counts; zprof | grep -c /; zprof -c; g; $counts")? == "2 f\n4 g\n4\n1 g\n=0"
+        assert output("g() { zmodload -u zsh/zprof; zmodload zsh/zprof; }; zmodload zsh/zprof; g; $counts; g; h() { g; }; h; $counts")? == "=0"
+    }
+}
+
+test "zsh/attr and zsh/cap" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("zmodload zsh/attr zsh/cap; zgetattr /nonexist/x a; print $$?; zlistattr -h /nonexist/x l; zdelattr /nonexist/x; cap; print $$?")? ==
+            "zsh:zgetattr:1: /nonexist/x: no such file or directory\n1\nzsh:zlistattr:1: /nonexist/x: no such file or directory\nzsh:zdelattr:1: not enough arguments\nzsh:cap:1: not available on this system\n1\n=0"
+    }
+}

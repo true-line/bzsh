@@ -3,5 +3,5 @@ Package {
     name: "keycheck"
     version: "0.1.0"
     entry: "keycheck.main"
-    deps: [Dep { name: "base" }, Dep { name: "format" }, Dep { name: "zle" }]
+    deps: [Dep { name: "base" }, Dep { name: "format" }, Dep { name: "syntax" }, Dep { name: "zle" }]
 }

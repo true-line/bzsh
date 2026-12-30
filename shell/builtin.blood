@@ -10,6 +10,7 @@ priv enum Builtin {
     Echotc, Echoti, Compadd, Compset, Computil, Zcompile,
     Jobs, Fg, Bg, Disown, Wait, Kill, Suspend,
     Zpty, Zsocket, Ztcp,
+    NotHere, Zprof, Zdelattr, Zgetattr, Zlistattr, Zsetattr,
 }
 
 /// How a builtin takes its options.
@@ -35,7 +36,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 130] = [
+priv const TABLE: [(str, Builtin, Style); 138] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -73,8 +74,8 @@ priv const TABLE: [(str, Builtin, Style); 130] = [
     ("pushd", .Pushd, Style { letters: "qsPL", skip_invalid: true, skip_dash: true, dashes_end: true, most: 2 }),
     ("popd", .Popd, Style { letters: "q", skip_invalid: true, skip_dash: true, dashes_end: true, most: 1 }),
     ("dirs", .Dirs, Style { letters: "clpv" }),
-    ("bindkey", .Bindkey, Style { letters: "evaM:ldDANmrsLRp" }),
-    ("zle", .Zle, Style { letters: zle.ZLE_OPTIONS }),
+    ("bindkey", .Bindkey, Style { letters: "evaM:ldDANmrsLRp", in_module: true }),
+    ("zle", .Zle, Style { letters: zle.ZLE_OPTIONS, in_module: true }),
     ("echotc", .Echotc, Style { least: 1, in_module: true }),
     ("echoti", .Echoti, Style { least: 1, in_module: true }),
     ("pwd", .Pwd, Style { letters: "rLP", most: 0 }),
@@ -132,6 +133,14 @@ priv const TABLE: [(str, Builtin, Style); 130] = [
     ("unlimit", .Unlimit, Style { letters: "hs", in_module: true }),
     ("ulimit", .Ulimit, Style { own: true, in_module: true }),
     ("sched", .Sched, Style { own: true, in_module: true }),
+    ("cap", .NotHere, Style { most: 1, in_module: true }),
+    ("getcap", .NotHere, Style { least: 1, in_module: true }),
+    ("setcap", .NotHere, Style { least: 2, in_module: true }),
+    ("zdelattr", .Zdelattr, Style { letters: "h", least: 2, in_module: true }),
+    ("zgetattr", .Zgetattr, Style { letters: "h", least: 2, most: 3, in_module: true }),
+    ("zlistattr", .Zlistattr, Style { letters: "h", least: 1, most: 2, in_module: true }),
+    ("zsetattr", .Zsetattr, Style { letters: "h", least: 3, most: 3, in_module: true }),
+    ("zprof", .Zprof, Style { letters: "c", most: 0, in_module: true }),
     ("zsocket", .Zsocket, Style { letters: "ad:ltv", most: 3, in_module: true }),
     ("private", .Typeset, Style { letters: "AE:%F:%HL:%PR:%TUZ:%ahi:%lmp:%rtux", plus: true, always: "P", in_module: true }),
     ("ztcp", .Ztcp, Style { letters: "acd:flLtv", most: 3, in_module: true }),
@@ -360,6 +369,12 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Sysseek => { run_sysseek(mut sh, name, flags, args) },
         .Syserror => { run_syserror(mut sh, name, flags, args) },
         .Zsystem => { run_zsystem(mut sh, name, move args) },
+        .NotHere => { sh.warn_from(name, "not available on this system"); sh.status = 1 },
+        .Zdelattr => { run_attr(mut sh, name, .Drop, flags, args) },
+        .Zgetattr => { run_attr(mut sh, name, .Get, flags, args) },
+        .Zlistattr => { run_attr(mut sh, name, .List, flags, args) },
+        .Zsetattr => { run_attr(mut sh, name, .Set, flags, args) },
+        .Zprof => { run_zprof(mut sh, name, flags) },
         .Zsocket => { run_zsocket(mut sh, name, flags, args) },
         .Ztcp => { run_ztcp(mut sh, name, flags, args) },
         .Zpty => { run_zpty(mut sh, name, flags, args) },

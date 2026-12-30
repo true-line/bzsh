@@ -67,9 +67,6 @@ pub enum Ask {
     TimeText { conversion: Vec<u8>, at: Clock },
     /// The terminal's sequence for a color, without padding, if `Terminal` says that it has one.
     SetColor { index: u32, foreground: bool },
-    /// `Number`: the nearest color that the terminal has, if `zsh/nearcolor` is loaded. Below 0 if
-    /// it can't tell.
-    NearColor { red: u8, green: u8, blue: u8 },
 }
 
 pub enum Answer {
@@ -566,14 +563,7 @@ priv fn color_argument(
             w.at = w.at - 1
         }
     }
-    let .To(color) = paint else { return .None }
-    if color is .Rgb { red, green, blue } {
-        if ask(.NearColor { red, green, blue }) is .Number(n) {
-            if n < 0 { return .None }
-            color = .Index(n.to_u32())
-        }
-    }
-    if color is .Index(n) && !term.has_color(n, foreground) { return .None }
+    let .To(color) = resolve(term, paint, foreground) else { return .None }
     .Some(color)
 }
 

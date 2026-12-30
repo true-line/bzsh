@@ -113,8 +113,6 @@ priv fn answer_prompt(mut sh: Shell, ask: prompt.Ask) -> prompt.Answer needs { b
         // These wait for jobs and spelling correction.
         .Jobs => .Number(0),
         .Suggestion | .Typed => .None,
-        .NearColor { red, green, blue } =>
-            if sh.modules.is_loaded(b"zsh/nearcolor") { .Number(nearest_color(sh.screen.caps.colors.to_i64(), red, green, blue)) } else { .None },
     }
 }
 

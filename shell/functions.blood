@@ -234,6 +234,7 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
     sh.start_trap_scope()
     if sh.traps.state == .Primed { sh.traps.result = sh.traps.result - 1 }
     let completing = sh.start_completion_call()
+    let profiled: Option<u64> = if sh.modules.profile.on { .Some(sh.start_profile(name)) } else { .None }
     sh.params.enter()
     let quiet_return = std.mem.replace(mut sh.quiet_return, false)
     let keeps_line = std.mem.replace(mut sh.keeps_line, false)
@@ -266,6 +267,7 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
     }
     sh.around = move around
     if sh.params.leave() { sh.find_locale() }
+    if profiled is .Some(round) { sh.end_profile(round) }
     sh.end_completion_call(move completing)
     sh.leave_options(old_opts)
     sh.quiet_return = quiet_return

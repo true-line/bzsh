@@ -18,6 +18,9 @@ priv const CODES: [str; 34] = [
     "md", "so", "us", "me", "se", "ue", "ch", "ku", "kd", "kl", "kr", "sc", "rc", "bc", "AF", "AB",
 ]
 
+/// Its termcap code, such as `cl`.
+pub fn Cap.code(c: Cap) -> str { CODES[std.arena.Ordinal.index(c)] }
+
 /// The parts of a description that are needed all the time.
 pub struct Caps {
     /// Empty where the terminal can't.

@@ -1,0 +1,182 @@
+// Ported from zsh 5.9 `Src/Modules/zprof.c`. See LICENSE-zsh.
+namespace shell
+
+/// Times are in milliseconds. `own` leaves out the functions that were called. (C: `pfunc`)
+priv struct Profiled { name: Vec<u8>, calls: i64 = 0, time: f64 = 0.0, own: f64 = 0.0, number: u64 = 0 }
+
+/// Calls of one function from another, as places in `funcs`. (C: `parc`)
+@derive(Copy)
+priv struct Arc { from: u64, to: u64, calls: i64 = 0, time: f64 = 0.0, own: f64 = 0.0 }
+
+/// A call that hasn't ended. `own_from` moves on by the time that others take. (C: `sfunc`)
+@derive(Copy)
+priv struct Running { func: u64, arc: Option<u64>, start: f64, own_from: f64 }
+
+/// What zsh/zprof has counted since it was loaded or cleared.
+priv struct Profile {
+    on: bool = false,
+    funcs: Vec<Profiled> = [],
+    places: Map<Vec<u8>, u64> = Map.new(),
+    arcs: Vec<Arc> = [],
+    /// Places in `arcs`, by `from` and `to`.
+    arc_places: Map<(u64, u64), u64> = Map.new(),
+    running: Vec<Running> = [],
+    /// Goes up when everything is cleared, as calls that began before don't count then.
+    round: u64 = 0,
+}
+
+/// Forgets everything.
+priv fn clear_profile(mut p: Profile, on: bool) { p = Profile { on, round: p.round + 1 } }
+
+priv fn millis() -> f64 needs { bzsys.Files } {
+    let (seconds, nanos) = bzsys.time_now() catch { std.os.Errno { .. } => (0i64, 0i64) }
+    seconds.to_f64() * 1000.0 + nanos.to_f64() / 1000000.0
+}
+
+/// A function begins. Gives what `end_profile` needs. (C: `zprof_wrapper`)
+fn Shell.start_profile(mut sh: Shell, name: [u8]) -> u64 needs { bzsys.Files } {
+    let label = name.to_vec()
+    if name == b"(anon)" && sh.calls.len() > 0 {
+        let c = sh.calls[sh.calls.len() - 1].clone()
+        label.push_bytes(" [")
+        label.push_bytes(c.file)
+        label.push_bytes(":${c.file_line}]")
+    }
+    let func = match sh.modules.profile.places.get_cloned(label) {
+        .Some(i) => i,
+        .None => {
+            let i = sh.modules.profile.funcs.len()
+            sh.modules.profile.funcs.push(Profiled { name: label.clone() })
+            sh.modules.profile.places.insert(move label, i)
+            i
+        },
+    }
+    let arc: Option<u64> = .None
+    let depth = sh.modules.profile.running.len()
+    if depth > 0 {
+        let from = sh.modules.profile.running[depth - 1].func
+        arc = sh.modules.profile.arc_places.get_cloned((from, func))
+        if arc is .None {
+            let i = sh.modules.profile.arcs.len()
+            sh.modules.profile.arcs.push(Arc { from, to: func })
+            sh.modules.profile.arc_places.insert((from, func), i)
+            arc = .Some(i)
+        }
+    }
+    sh.modules.profile.funcs[func].calls += 1
+    let now = millis()
+    sh.modules.profile.running.push(Running { func, arc, start: now, own_from: now })
+    sh.modules.profile.round
+}
+
+/// It has ended.
+fn Shell.end_profile(mut sh: Shell, round: u64) needs { bzsys.Files } {
+    if round != sh.modules.profile.round { return }
+    let .Some(r) = sh.modules.profile.running.try_pop() else { return }
+    let now = millis()
+    let own = now - r.own_from
+    let time = now - r.start
+    sh.modules.profile.funcs[r.func].own += own
+    // The time of a function that calls itself counts once.
+    if !(sh.modules.profile.running.any(|o| o.func == r.func)) { sh.modules.profile.funcs[r.func].time += time }
+    if r.arc is .Some(i) {
+        sh.modules.profile.arcs[i].calls += 1
+        sh.modules.profile.arcs[i].own += own
+        sh.modules.profile.arcs[i].time += time
+    }
+    let depth = sh.modules.profile.running.len()
+    if depth > 0 { sh.modules.profile.running[depth - 1].own_from += time }
+}
+
+/// C: `%*.2f`
+priv fn put_fixed(mut out: Vec<u8>, v: f64, width: u64) {
+    let text = math.float_text(v, .Fixed { digits: 2 })
+    for _ in text.len()..std.num.max(width, text.len()) { out.push(' ') }
+    out.push_bytes(text)
+}
+
+priv fn put_count(mut out: Vec<u8>, n: i64, width: u64) {
+    let text = int_text(n, 0, .{})
+    for _ in text.len()..std.num.max(width, text.len()) { out.push(' ') }
+    out.push_bytes(text)
+}
+
+/// Time, time for each call and share of the total.
+priv fn put_times(mut out: Vec<u8>, time: f64, calls: i64, total: f64) {
+    put_fixed(mut out, time, 8)
+    out.push(' ')
+    put_fixed(mut out, time / calls.to_f64(), 8)
+    out.push_bytes("  ")
+    put_fixed(mut out, time / total * 100.0, 6)
+    out.push('%')
+}
+
+priv fn put_profiled(mut out: Vec<u8>, f: Profiled, total: f64) {
+    put_count(mut out, f.number.to_i64(), 2)
+    out.push_bytes(") ")
+    put_count(mut out, f.calls, 4)
+    out.push_bytes("       ")
+    put_times(mut out, f.time, f.calls, total)
+    out.push_bytes("  ")
+    put_times(mut out, f.own, f.calls, total)
+    out.push_bytes("  ")
+    out.push_bytes(base.tok.unmetafy(f.name))
+    out.push('\n')
+}
+
+/// `other` is the function at the far end, and `calls` is how often the called one ran.
+priv fn put_arc(mut out: Vec<u8>, a: Arc, calls: i64, other: Profiled, total: f64) {
+    out.push_bytes("    ")
+    put_count(mut out, a.calls, 4)
+    out.push('/')
+    let count = int_text(calls, 0, .{})
+    out.push_bytes(count)
+    for _ in count.len()..std.num.max(4, count.len()) { out.push(' ') }
+    out.push_bytes("  ")
+    put_times(mut out, a.time, a.calls, total)
+    out.push_bytes("  ")
+    put_fixed(mut out, a.own, 8)
+    out.push(' ')
+    put_fixed(mut out, a.own / a.calls.to_f64(), 8)
+    out.push_bytes("             ")
+    out.push_bytes(base.tok.unmetafy(other.name))
+    out.push_bytes(" [${other.number}]\n")
+}
+
+priv fn more_first(a: f64, b: f64) -> std.Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+
+priv fn run_zprof(mut sh: Shell, name: [u8], flags: format.Flags) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 0
+    if flags.has('c') { clear_profile(mut sh.modules.profile, sh.modules.profile.on); return }
+    let funcs = sh.modules.profile.funcs.clone()
+    let arcs = sh.modules.profile.arcs.clone()
+    let total = 0.0
+    for f in funcs { total += f.own }
+    // C looks at the newest first.
+    let order: Vec<u64> = [funcs.len() - 1 - i for i in 0..funcs.len()]
+    order.sort_by { a, b => more_first(funcs[a].own, funcs[b].own) }
+    arcs.reverse()
+    arcs.sort_by { a, b => more_first(a.time, b.time) }
+    let out = b"num  calls                time                       self            name\n".to_vec()
+    let line: Vec<u8> = Vec.filled(83, '-')
+    out.push_bytes(line)
+    out.push('\n')
+    for i in 0..order.len() {
+        funcs[order[i]].number = i + 1
+        put_profiled(mut out, funcs[order[i]], total)
+    }
+    order.sort_by { a, b => more_first(funcs[a].time, funcs[b].time) }
+    for at in order {
+        out.push('\n')
+        out.push_bytes(line)
+        out.push_bytes("\n\n")
+        // A call that hasn't ended has no times yet.
+        for a in arcs { if a.to == at && a.calls > 0 { put_arc(mut out, a, funcs[at].calls, funcs[a.from], total) } }
+        put_profiled(mut out, funcs[at], total)
+        for i in 0..arcs.len() {
+            let a = arcs[arcs.len() - 1 - i]
+            if a.from == at && a.calls > 0 { put_arc(mut out, a, funcs[a.to].calls, funcs[a.to], total) }
+        }
+    }
+    say(mut sh, name, 1, out)
+}

@@ -580,6 +580,8 @@ priv fn show_one(sh: Shell, mut out: Vec<u8>, name: [u8], p: Param, how: Listing
     let bits = bits_of(p)
     // zsh gives no command for a private one.
     if p.attrs.private && (how.command || how.posix != 0) { return }
+    // Nor for one that a module made read-only, as the command would fail.
+    if (how.command || how.posix != 0) && p.attrs.live && p.attrs.readonly && live_kind(name).1 { return }
     if (how.only != 0 && bits & how.only == 0) || bits & how.but != 0 { return }
     let names = how.names
     if !p.is_set {

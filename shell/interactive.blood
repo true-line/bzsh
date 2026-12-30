@@ -180,6 +180,7 @@ priv fn send(d: Desk, text: [u8]) needs { bzsys.Posix } {
 
 /// Lets the user type a line. `before` is what has been read of the command.
 fn Shell.edit_line(mut sh: Shell, before: [u8]) -> Entry needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.modules.is_loaded(b"zsh/zle") { let _ = require(mut sh, b"zsh/zle", .None, true) }
     let first = before.len() == 0
     if !sh.options.is_on(.Zle) { return unedited_line(mut sh, first) }
     let .Some(e) = std.mem.replace(mut sh.editor, .None) else { return .End }
@@ -238,15 +239,37 @@ priv fn unedited_line(mut sh: Shell, first: bool) -> Entry needs { bzsys.Posix, 
     sh.note_hangup()
     if sh.hung_up { return .End }
     let _ = bzsys.take_signals()
+    watch_signals(sh, .Catch)
+    let entry = read_unedited(mut sh, 0)
+    watch_signals(sh, .Default)
+    entry
+}
+
+/// A line as the terminal gives it. News about jobs and traps don't wait for its end.
+priv fn read_unedited(mut sh: Shell, fd: i32) -> Entry needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let line: Vec<u8> = []
     let one: Vec<u8> = [0]
+    let found: Vec<i32> = [0, 0]
     let broken = false
+    let signals = try { bzsys.signal_fd()? } catch { std.os.Errno { .. } => -1 }
+    // What ended before anyone listened.
+    while sh.reap_child(false) {}
     loop {
-        let n = try { bzsys.read(0, mut one)? } catch { std.os.Errno { code } => {
+        sh.note_hangup()
+        if sh.hung_up { return .End }
+        let n = try {
+            let _ = bzsys.wait_any([fd, signals], mut found, -1)?
+            if found[1] != 0 { fail std.os.Errno { code: std.os.EINTR } }
+            bzsys.read(fd, mut one)?
+        } catch { std.os.Errno { code } => {
             if code != std.os.EINTR { return .End }
-            sh.note_hangup()
-            if sh.hung_up { return .End }
-            if bzsys.take_signals().has(.Int) { sh.status = 130; broken = true }
+            let set = bzsys.take_signals()
+            if set.has(.Hup) { hang_up(mut sh) }
+            if set.has(.Chld) { while sh.reap_child(false) {} }
+            let trapped = sh.trapped((bzsys.signal_number("INT") ?? 2).to_u64())
+            sh.poll_traps()
+            if sh.exiting { return .End }
+            if set.has(.Int) && !trapped { sh.status = 130; broken = true }
             continue
         } }
         if n == 0 { return if line.len() == 0 { .End } else { .Line(move line) } }
@@ -379,10 +402,11 @@ priv fn draw(mut sh: Shell, mut d: Desk, e: zle.Editor, last: bool) needs { bzsy
         line: e.line, cursor: e.cursor.to_u64(), before: e.before, after: e.after,
         status: if e.status is .Some(t) { .Some(t) } else { .None },
         spots: screen.Spots { selection: span(e.region_range()), search: span(e.found), suffix: span(e.suffix_range()), pasted: span(e.pasted_range()) },
-        highlights: [], columns, lines: d.size.rows.to_u64(), single_line: sh.options.is_on(.SingleLineZle),
+        highlights: placed_highlights(e, d.looks), columns, lines: d.size.rows.to_u64(), single_line: sh.options.is_on(.SingleLineZle),
         combining: sh.options.is_on(.CombiningChars), transient_right: sh.options.is_on(.TransientRprompt),
         right_indent: sh.number_of("ZLE_RPROMPT_INDENT") ?? 1, expands_tabs: d.expands_tabs, post_edit: false,
     }
+    d.screen.note_uses = sh.modules.rewriter is .Some(_)
     if last { d.screen.finish(sh.screen.caps, look, palette, frame, []) } else {
         // True asks for a completion list. There is none yet.
         if d.screen.refresh(sh.screen.caps, look, palette, frame) {
@@ -392,7 +416,8 @@ priv fn draw(mut sh: Shell, mut d: Desk, e: zle.Editor, last: bool) needs { bzsy
         }
     }
     let out = std.mem.replace(mut d.screen.out, [])
-    send(d, out)
+    let uses = std.mem.replace(mut d.screen.uses, [])
+    send(d, rewrite_codes(mut sh, out, uses))
 }
 
 /// Prints a message below the text. The next `draw` goes back up if the terminal can, and the message
@@ -446,6 +471,10 @@ priv fn answer_editor(mut sh: Shell, mut d: Desk, mut e: zle.Editor, q: zle.Ask)
             let words = history.command_words(text.text.view_of()[..text.cursor], sh.options)
             let at = if words.len() > 0 { words.len() - 1 } else { 0 }
             .Words { words: [text.text.view_of()[w.from.to_u64()..w.to.to_u64()].to_vec() for w in words], at }
+        },
+        .Argument { text, cursor, count } => {
+            let (from, to) = syntax.argument_at(text, cursor, count, sh.names, sh.options)
+            .Range { from, to }
         },
         .Function { name, args, kind } => call_widget(mut sh, mut d, mut e, name, args, kind),
         .Complete { like, function, args } => .Status(complete_typed(mut sh, mut d, mut e, like, .Some(function.clone()), args)),
@@ -820,7 +849,7 @@ priv fn run_zle(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8
             if listing.status != 0 { sh.status = listing.status }
         },
         'F' => run_watch(mut sh, name, flags, args),
-        'T' => sh.warn_from(name, "-T isn't supported yet"),
+        'T' => run_transform(mut sh, name, flags, args),
         _ if has_line(sh) && !(op == 0 && args.len() == 0) => run_on_line(mut sh, name, op, flags, args),
         'M' | 'U' | 'K' => sh.warn_from(name, "can only be called from widget function"),
         'R' | 'I' => {},

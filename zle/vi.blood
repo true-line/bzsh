@@ -565,9 +565,8 @@ priv fn vi_pound_insert(mut e: Editor) -> bool {
     start_change(mut e, .Same)
     let _ = vi_first_non_blank(mut e)
     if here(e) != '#' {
-        let start = e.vi.insert_from
         insert_one(mut e, '#')
-        if e.cursor <= start { e.vi.insert_from = next(e, e.vi.insert_from) }
+        if e.cursor <= e.vi.insert_from { e.vi.insert_from = next(e, e.vi.insert_from) }
         if e.cursor <= from { from = next(e, from) }
     } else {
         delete_right(mut e, reach_right(e, 1))

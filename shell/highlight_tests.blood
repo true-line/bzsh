@@ -1,0 +1,62 @@
+namespace shell
+
+fn editor(text: str) -> zle.Editor {
+    let none = zle.Arrows { up: .None, down: .None, left: .None, right: .None }
+    let e = zle.Editor.new(zle.Rules.new(b"", '!', base.Options.new(.Zsh), true), none, false)
+    for c in text.chars() { let n: u32 = c; e.line.push(n) }
+    e
+}
+
+test "region_highlight keeps what it was given, and follows the text" {
+    let e = editor("true word")
+    let looks: Vec<screen.Highlight> = []
+    let t = prompt.Terminal.dumb(80, true)
+    let items: Vec<Vec<u8>> = [b"0 4 fg=green memo=mine,later=x".to_vec(), b"P5 9 bold,bg=#010203".to_vec(), b"5 x none".to_vec()]
+    set_highlights(mut e, mut looks, items, t)
+    assert list_highlights(e, looks) == [b"0 4 fg=green memo=mine".to_vec(), b"P5 9 bg=#010203,bold".to_vec(), b"5 -1 none".to_vec()]
+    e.highlights[0].end = 6
+    assert list_highlights(e, looks)[0] == b"0 6 fg=green memo=mine"
+    set_highlights(mut e, mut looks, [], t)
+    assert list_highlights(e, looks).is_empty() && e.highlights.is_empty()
+}
+
+test "zsh/nearcolor replaces colors by the nearest of the terminal" {
+    let t = prompt.Terminal.dumb(80, true)
+    t.sets_fg = true
+    t.colors = .Some(256)
+    t.near = .Some(prompt.Nearest.of(t.colors))
+    assert screen.Highlight.read(b"0 1 fg=#040810", t).describe() == b"0 1 fg=232"
+    assert screen.Highlight.read(b"0 1 fg=#cc0000", t).describe() == b"0 1 fg=160"
+    // With another number of colors none is near, and that part has no effect.
+    t.near = .Some(prompt.Nearest.of(.Some(8)))
+    assert screen.Highlight.read(b"0 1 fg=#cc0000,bold", t).describe() == b"0 1 bold"
+}
+
+test "zle -T names the function that rewrites terminal codes" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("zle -T tc 'a b'; zle -TL; zle -TL x; zle -T tc; zle -Tr tc; zle -TL; print $$?")? ==
+            "zle -T tc 'a b'\nzsh:zle:1: -T: no such transformation 'x'\nzsh:zle:1: too few arguments for option -T\n0\n=0"
+    }
+}
+
+test "the nearest of 256 and of 88 colors" {
+    let all = prompt.Nearest.of(.Some(256))
+    assert [all.find(0x12, 0x34, 0x56), all.find(0xff, 0x88, 0), all.find(0x8b, 0x8b, 0x8b), all.find(0, 0, 0)] == [.Some(24), .Some(208), .Some(245), .Some(16)]
+    // zsh gives 81 for the first one.
+    let few = prompt.Nearest.of(.Some(88))
+    assert [few.find(0x2e, 0x2e, 0x2e), few.find(0xe7, 0xe7, 0xe7)] == [.Some(80), .Some(87)]
+}
+
+test "a parameter declared ahead belongs to the next function, whatever is private in this one" {
+    let p = Params.new()
+    p.enter()
+    p.enter()
+    p.declare_local("x", .Scalar { text: b"own".to_vec() }, .{}, true)?
+    assert p.make_private().is_empty()
+    let _ = p.leave()
+    p.declare_ahead("x", .Scalar { text: b"next".to_vec() }, .{}, true)?
+    p.enter()
+    assert p.get("x") is .Some(q) && q.text() == b"next"
+    let _ = p.leave()
+    assert p.get("x") is .Some(q) && q.text() == b"own"
+}

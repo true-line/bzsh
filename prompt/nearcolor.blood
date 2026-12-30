@@ -1,0 +1,69 @@
+// Ported from zsh 5.9 `Src/Modules/nearcolor.c`. See LICENSE-zsh.
+namespace prompt
+
+/// The colors of a terminal, to find the one nearest to any other. `zsh/nearcolor` turns this on for
+/// terminals that don't take red, green and blue. zsh works all of them out again for every color it
+/// looks for.
+pub struct Nearest { priv colors: Vec<Known> }
+
+@derive(Copy)
+priv struct Known { lab: Lab, index: u32 }
+
+/// CIE L*a*b*, where distances are about what the eye sees.
+@derive(Copy)
+priv struct Lab { l: f64, a: f64, b: f64 }
+
+/// For a terminal with 256 or 88 colors. With any other number, no color is near.
+pub fn Nearest.of(colors: Option<u32>) -> Nearest {
+    let n = Nearest { colors: [] }
+    if colors == .Some(256) {
+        n.add_cube([0, 0x5f, 0x87, 0xaf, 0xd7, 0xff])
+        for i in 0..24u32 { n.add(8 + i * 10, 8 + i * 10, 8 + i * 10) }
+    } else if colors == .Some(88) {
+        n.add_cube([0, 0x8b, 0xcd, 0xff])
+        // zsh leaves out 0x73 and then numbers the two darker ones one too high.
+        for grey in [0x2eu32, 0x5c, 0x73, 0x8b, 0xa2, 0xb9, 0xd0, 0xe7] { n.add(grey, grey, grey) }
+    }
+    n
+}
+
+priv fn Nearest.add_cube(mut n: Nearest, steps: [u32]) {
+    for r in steps { for g in steps { for b in steps { n.add(r, g, b) } } }
+}
+
+/// The numbers follow the 16 basic colors, whose looks nobody knows.
+priv fn Nearest.add(mut n: Nearest, red: u32, green: u32, blue: u32) {
+    let index = 16 + n.colors.len().to_u32()
+    n.colors.push(Known { lab: Lab.of(red, green, blue), index })
+}
+
+pub fn Nearest.find(n: Nearest, red: u8, green: u8, blue: u8) -> Option<u32> {
+    let want = Lab.of(red.to_u32(), green.to_u32(), blue.to_u32())
+    let best: Option<u32> = .None
+    let least = 0.0
+    for k in n.colors {
+        let (l, a, b) = (want.l - k.lab.l, want.a - k.lab.a, want.b - k.lab.b)
+        let far = l * l + a * a + b * b
+        if best is .None || far < least {
+            best = .Some(k.index)
+            least = far
+        }
+    }
+    best
+}
+
+/// For an observer at 2 degrees and the D65 white point.
+priv fn Lab.of(red: u32, green: u32, blue: u32) -> Lab {
+    let (r, g, b) = (linear(red), linear(green), linear(blue))
+    let x = root((r * 0.4124 + g * 0.3576 + b * 0.1805) / 95.047)
+    let y = root((r * 0.2126 + g * 0.7152 + b * 0.0722) / 100.0)
+    let z = root((r * 0.0193 + g * 0.1192 + b * 0.9505) / 108.883)
+    Lab { l: 116.0 * y - 16.0, a: 500.0 * (x - y), b: 200.0 * (y - z) }
+}
+
+priv fn linear(part: u32) -> f64 {
+    let v = part.to_f64() / 255.0
+    100.0 * if v > 0.04045 { std.f64.pow((v + 0.055) / 1.055, 2.4) } else { v / 12.92 }
+}
+
+priv fn root(v: f64) -> f64 { if v > 0.008856 { std.f64.pow(v, 1.0 / 3.0) } else { 7.787 * v + 16.0 / 116.0 } }
