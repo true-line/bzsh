@@ -1,38 +1,93 @@
-// Sockets, for zsh/net/socket and zsh/net/tcp. `net.c` has the C side.
+// Sockets, for zsh/net/socket and zsh/net/tcp. `net.c` asks for the names of hosts and services.
 namespace bzsys
 
 /// Where a socket is, or is to be.
+@derive(Eq, Show)
 pub enum Address { Path { path: Vec<u8> }, Inet { host: i64, port: i32 } }
 
-pub fn new_socket(a: Address) -> i32 needs { Files } fails { std.os.Errno } { Files.socket(if a is .Path { .. } { 1 } else { 0 })? }
+/// How long the path in a `struct sockaddr_un` may be, with its NUL. It starts at the third byte.
+priv const PATH_ROOM: u64 = if std.os.linux() { 108 } else { 104 }
+
+/// The byte that has the family. On macOS the first one is a length, which the system fills in.
+priv const FAMILY_AT: u64 = if std.os.linux() { 0 } else { 1 }
+
+/// The address as `struct sockaddr_un` or `struct sockaddr_in`.
+priv fn Address.raw(a: Address) -> Vec<u8> fails { std.os.Errno } {
+    match a {
+        .Path { path } => {
+            let text = c_bytes(path)?
+            if text.len() > PATH_ROOM { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
+            let out: Vec<u8> = Vec.filled(2 + PATH_ROOM, 0)
+            out[FAMILY_AT] = std.os.AF_UNIX.to_u8()
+            for i in 0..text.len() { out[2 + i] = text[i] }
+            out
+        },
+        .Inet { host, port } => {
+            let out: Vec<u8> = Vec.filled(16, 0)
+            out[FAMILY_AT] = std.os.AF_INET.to_u8()
+            // Both numbers have their highest byte first.
+            out[2] = ((port >> 8) & 0xff).to_u8()
+            out[3] = (port & 0xff).to_u8()
+            for i in 0u64..4 { out[4 + i] = ((host >> (24 - 8 * i).to_i64()) & 0xff).to_u8() }
+            out
+        },
+    }
+}
+
+priv fn address_of(raw: [u8]) -> Address {
+    if raw[FAMILY_AT].to_i32() == std.os.AF_INET {
+        let host: i64 = 0
+        for i in 4u64..8 { host = host * 256 + raw[i].to_i64() }
+        return .Inet { host, port: raw[2].to_i32() * 256 + raw[3].to_i32() }
+    }
+    if raw[FAMILY_AT].to_i32() != std.os.AF_UNIX { return .Path { path: [] } }
+    let path = raw[2..2 + PATH_ROOM].to_vec()
+    path.truncate(std.bytes.find_byte(path, 0, path.len(), 0))
+    .Path { path }
+}
+
+/// `std.os` lacks this one: data out of the ordinary stays in line with the rest.
+priv const SO_OOBINLINE: i32 = if std.os.linux() { 10 } else { 0x100 }
+
+pub fn new_socket(a: Address) -> i32 needs { Files } fails { std.os.Errno } {
+    if a is .Path { .. } { return Files.socket(std.os.AF_UNIX, std.os.SOCK_STREAM, 0)? }
+    let fd = Files.socket(std.os.AF_INET, std.os.SOCK_STREAM, 0)?
+    // With the second one a server can start again at once.
+    for option in [SO_OOBINLINE, std.os.SO_REUSEADDR] {
+        let _ = try { Files.setsockopt(fd, std.os.SOL_SOCKET, option, [1], 4)? } catch { std.os.Errno { .. } => 0 }
+    }
+    fd
+}
 
 pub fn bind_socket(fd: i32, a: Address) needs { Files } fails { std.os.Errno } {
-    let _ = match a {
-        .Path { path } => Files.bind_unix(fd, c_bytes(path)?)?,
-        .Inet { host, port } => Files.bind_inet(fd, host, port)?,
-    }
+    let to = a.raw()?
+    let _ = Files.bind(fd, to, to.len().to_u32())?
 }
 
 pub fn listen(fd: i32) needs { Files } fails { std.os.Errno } { let _ = Files.listen(fd, 1)? }
 
 /// After `EINTR` the connection is still being made: go on with `end_connect`.
 pub fn connect(fd: i32, a: Address) needs { Files } fails { std.os.Errno } {
-    let _ = match a {
-        .Path { path } => Files.connect_unix(fd, c_bytes(path)?)?,
-        .Inet { host, port } => Files.connect_inet(fd, host, port)?,
-    }
+    let to = a.raw()?
+    let _ = Files.connect(fd, to, to.len().to_u32())?
 }
 
-pub fn end_connect(fd: i32) needs { Files } fails { std.os.Errno } { let _ = Files.connect_end(fd)? }
+/// A signal doesn't stop `connect`, which goes on by itself. This waits for the end.
+pub fn end_connect(fd: i32) needs { Files, Posix } fails { std.os.Errno } {
+    let one: Vec<std.os.PollFd> = [std.os.PollFd { fd, events: std.os.POLLOUT, revents: 0 }]
+    let _ = poll(mut one, -1)?
+    let code: i32 = 0
+    let len: u32 = 4
+    let _ = Files.getsockopt(fd, std.os.SOL_SOCKET, std.os.SO_ERROR, mut code, mut len)?
+    if code != 0 { fail std.os.Errno { code: if code == std.os.EINTR { std.os.ECONNABORTED } else { code } } }
+}
 
 /// The new descriptor, and who is at the other end.
 pub fn accept(fd: i32) -> (i32, Address) needs { Files } fails { std.os.Errno } {
-    let from: Vec<i64> = [-1, 0]
-    let path: Vec<u8> = Vec.filled(256, 0)
-    let got = Files.accept(fd, mut from, mut path)?
-    if from[0] >= 0 { return (got, .Inet { host: from[0], port: from[1].to_i32() }) }
-    path.truncate(std.bytes.find_byte(path, 0, path.len(), 0))
-    (got, .Path { path })
+    let from: Vec<u8> = Vec.filled(128, 0)
+    let len: u32 = 128
+    let got = Files.accept(fd, mut from, mut len)?
+    (got, address_of(from))
 }
 
 /// The port of a TCP service that has a name.
