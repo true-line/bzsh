@@ -79,6 +79,12 @@ static void on_signal(int signo) {
     errno = saved;
 }
 
+/* 0, or -1 with errno: -1 is also a good result of nice(). */
+int bzsys_be_nice(int more) {
+    errno = 0;
+    return nice(more) == -1 && errno != 0 ? -1 : 0;
+}
+
 int bzsys_signo(int tag) {
     if (tag < 0 || tag >= NSIGNALS) {
         errno = EINVAL;

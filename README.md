@@ -53,5 +53,6 @@ blood build jobcheck.main -o ./jobcheck
 python3 tests/compare_jobs.py ./jobcheck /bin/zsh
 python3 tests/login_shell.py ./bzsh /bin/zsh          # each way to start a shell
 python3 tests/compare_interactive.py ./bzsh /bin/zsh   # needs `pyte`
+python3 tests/compare_programs.py ./bzsh /bin/zsh      # what a full-screen program gets
 python3 tests/compare_sessions.py ./bzsh /bin/zsh      # history files
 ```
