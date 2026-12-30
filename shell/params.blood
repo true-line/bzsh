@@ -233,6 +233,19 @@ pub fn Params.unset(mut p: Params, name: [u8]) fails { Refused } {
     let _ = p.table.remove(name.to_vec())
 }
 
+/// Every exported scalar or number, as the environment shows it.
+pub fn Params.for_exported(p: Params, f: |[u8], [u8]| -> ()) {
+    p.table.for_each { name, q => {
+        if q.attrs.exported && q.is_set {
+            match q.data {
+                .Scalar { text } => f(name, text),
+                .Int { value } => f(name, int_text(value, q.attrs.base, .{})),
+                _ => {},
+            }
+        }
+    } }
+}
+
 /// `typeset -U`: drops every repeat.
 pub fn keep_first(mut items: Vec<Vec<u8>>) {
     let seen: Set<Vec<u8>> = Set.new()

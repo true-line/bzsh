@@ -3,5 +3,5 @@ Package {
     name: "shell"
     src: "."
     caps: []
-    deps: [Dep { name: "base" }]
+    deps: [Dep { name: "base" }, Dep { name: "bzsys", allow_ffi: true }]
 }

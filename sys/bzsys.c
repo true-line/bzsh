@@ -13,9 +13,11 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -132,6 +134,82 @@ int bzsys_signal_fd(void) {
 
 int bzsys_dup_high(int fd) {
     return fcntl(fd, F_DUPFD_CLOEXEC, 10);
+}
+
+/* Moves a new descriptor out of the range scripts use. */
+static int lift(int fd) {
+    if (fd < 0 || fd >= 10) return fd;
+    int high = bzsys_dup_high(fd), saved = errno;
+    close(fd);
+    errno = saved;
+    return high;
+}
+
+/* Modes are numbered as `Open` in bzsys.blood. */
+int bzsys_open(const char *path, int mode) {
+    static const int flags[] = {
+        O_RDONLY,
+        O_RDWR | O_CREAT,
+        O_WRONLY | O_CREAT | O_TRUNC,
+        O_WRONLY | O_CREAT | O_EXCL,
+        O_WRONLY | O_CREAT | O_APPEND,
+        O_WRONLY | O_APPEND,
+    };
+    if (mode < 0 || (size_t)mode >= sizeof flags / sizeof *flags) {
+        errno = EINVAL;
+        return -1;
+    }
+    int common = O_NOCTTY | O_CLOEXEC;
+    int fd = open(path, flags[mode] | common, 0666);
+    if (fd < 0 && mode == 3) {
+        /* Refusing to overwrite only protects regular files, so /dev/null still works. */
+        int saved = errno;
+        struct stat st;
+        fd = open(path, O_WRONLY | common);
+        if (fd >= 0 && (fstat(fd, &st) != 0 || S_ISREG(st.st_mode))) {
+            close(fd);
+            fd = -1;
+        }
+        errno = saved;
+    }
+    return lift(fd);
+}
+
+/* A file that has no name, holds data and is ready to read from the start. */
+int bzsys_temp(const uint8_t *data, size_t len) {
+    const char *dir = getenv("TMPDIR");
+    char path[1024];
+    int n = snprintf(path, sizeof path, "%s/zshXXXXXX", dir != NULL && *dir ? dir : "/tmp");
+    if (n < 0 || (size_t)n >= sizeof path) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    int fd = mkstemp(path);
+    if (fd < 0) return -1;
+    unlink(path);
+    while (len > 0) {
+        ssize_t got = write(fd, data, len);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) {
+            close(fd);
+            return -1;
+        }
+        data += got;
+        len -= (size_t)got;
+    }
+    if (lseek(fd, 0, SEEK_SET) != 0) {
+        close(fd);
+        return -1;
+    }
+    return lift(fd);
+}
+
+int64_t bzsys_strerror(int code, uint8_t *buf, size_t len) {
+    const char *msg = strerror(code);
+    size_t n = strlen(msg);
+    if (n > len) n = len;
+    memcpy(buf, msg, n);
+    return (int64_t)n;
 }
 
 int bzsys_dup2(int from, int to) {

@@ -29,6 +29,9 @@ pub extern service Posix {
     fn pipe(mut r: i32, mut w: i32) -> i32 fails { std.os.Errno } = "bzsys_pipe";
     fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "bzsys_dup2";
     fn dup_high(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_dup_high";
+    fn open(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "bzsys_open";
+    fn temp(data: [u8]) -> i32 fails { std.os.Errno } = "bzsys_temp";
+    fn strerror(code: i32, mut buf: [u8]) -> i64 = "bzsys_strerror";
     fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
     fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "bzsys_read";
     fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "bzsys_write";
@@ -144,6 +147,17 @@ pub fn exec(path: str, argv: Vec<str>, env: Option<Vec<str>>) needs { Posix } fa
 
 /// Ends the process at once, without running `defer`s.
 pub fn exit_now(code: i32) needs { Posix } { Posix.exit_now(code) }
+
+/// `exec` for byte strings that need not be UTF-8. `argv` and `env` hold NUL-terminated strings back
+/// to back, and `path` ends in NUL.
+pub fn exec_raw(path: [u8], argv: [u8], env: [u8]) needs { Posix } fails { std.os.Errno } {
+    let _ = Posix.exec(path, argv, env, 0)?
+}
+
+/// `spawn` for byte strings, laid out as for `exec_raw`. The child stays in this process's group.
+pub fn spawn_raw(path: [u8], argv: [u8], env: [u8]) -> i32 needs { Posix } fails { std.os.Errno } {
+    Posix.spawn(path, argv, env, 0, [], -1, -1)?
+}
 
 pub fn pid() -> i32 needs { Posix } { Posix.getpid() }
 
@@ -280,6 +294,36 @@ pub fn pipe() -> Pipe needs { Posix } fails { std.os.Errno } {
     let w: i32 = -1
     let _ = Posix.pipe(mut r, mut w)?
     Pipe { r, w }
+}
+
+/// In the order `bzsys_open` in `bzsys.c` numbers them.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Open {
+    Read,
+    /// Creates the file if needed and keeps what is in it.
+    ReadWrite,
+    Truncate,
+    /// Fails with `EEXIST` on a regular file that is already there.
+    Fresh,
+    Append,
+    /// Like `Append`, but the file must exist.
+    AppendExisting,
+}
+
+/// Opens a file on a close-on-exec descriptor numbered 10 or higher. `path` ends in NUL.
+pub fn open(path: [u8], how: Open) -> i32 needs { Posix } fails { std.os.Errno } {
+    Posix.open(path, std.arena.Ordinal.index(how).to_i32())?
+}
+
+/// A nameless file holding `data`, open for reading from the start.
+pub fn temp(data: [u8]) -> i32 needs { Posix } fails { std.os.Errno } { Posix.temp(data)? }
+
+/// The platform's message for an error number.
+pub fn error_text(code: i32) -> Vec<u8> needs { Posix } {
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let n = Posix.strerror(code, mut buf)
+    buf.truncate(n.to_u64())
+    buf
 }
 
 /// Makes `to` a copy of `from` in this process.
