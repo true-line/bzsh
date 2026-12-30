@@ -1,0 +1,235 @@
+// Writes a tree with every field but line and pattern numbers, to compare two.
+namespace parsecheck
+
+priv struct Dump { out: Vec<u8> }
+
+pub fn dump(l: base.ast.List) -> Vec<u8> {
+    let d = Dump { out: [] }
+    d.list(l)
+    d.out
+}
+
+priv fn Dump.tag(mut d: Dump, s: str) {
+    d.out.push_str(s)
+    d.out.push(' ')
+}
+
+/// Tokens stay as they are, so a mark that is lost shows.
+priv fn Dump.word(mut d: Dump, w: [u8]) {
+    d.out.push_u64(w.len())
+    d.out.push(':')
+    d.out.push_bytes(w)
+}
+
+priv fn Dump.words(mut d: Dump, ws: [Vec<u8>]) {
+    d.out.push('[')
+    for w in ws { d.word(w) }
+    d.out.push(']')
+}
+
+/// `a|b)` is printed as `(a | b)`, which reads back as the one pattern `a|b`, in zsh too. So both
+/// are written the same way. That shifts the numbers of later patterns, so those are left out.
+priv fn Dump.alternatives(mut d: Dump, ps: [base.ast.Pattern]) {
+    let all: Vec<u8> = []
+    for i in 0..ps.len() {
+        if i > 0 { all.push(base.tok.BAR) }
+        all.push_bytes(ps[i].text)
+    }
+    d.word(all)
+}
+
+priv fn Dump.list(mut d: Dump, l: base.ast.List) {
+    d.out.push('(')
+    for i in l.items {
+        d.tag("${i.run}")
+        d.pipeline(i.chain.first)
+        for k in i.chain.rest {
+            d.tag("${k.join}")
+            d.pipeline(k.pipeline)
+        }
+    }
+    d.out.push(')')
+}
+
+priv fn Dump.pipeline(mut d: Dump, p: base.ast.Pipeline) {
+    d.tag("pipe ${p.negate} ${p.coproc}")
+    for c in p.commands {
+        for r in c.redirects {
+            d.tag("${r.op} ${r.fd}")
+            if r.into is .Some(i) { d.word(i) }
+            d.word(r.target)
+            if r.marker is .Some(m) { d.word(m) }
+        }
+        d.kind(c.kind)
+    }
+}
+
+priv fn Dump.assigns(mut d: Dump, xs: [base.ast.Assign]) {
+    for a in xs {
+        d.tag("assign ${a.append}")
+        d.word(a.name)
+        match a.value {
+            .Scalar { word } => d.word(word),
+            .Array { words } => d.words(words),
+            .Absent => d.tag("absent"),
+        }
+    }
+}
+
+priv fn Dump.over(mut d: Dump, o: base.ast.Over) { if o is .Words { words } { d.words(words) } else { d.tag("args") } }
+
+priv fn Dump.maybe(mut d: Dump, l: Option<base.ast.List>) { if l is .Some(x) { d.list(x) } else { d.tag("none") } }
+
+priv fn Dump.kind(mut d: Dump, k: base.ast.Kind) {
+    match k {
+        .Simple { assigns, words } => {
+            d.tag("simple")
+            d.assigns(assigns)
+            d.words(words)
+        },
+        .Typeset { assigns, words, args } => {
+            d.tag("typeset")
+            d.assigns(assigns)
+            d.words(words)
+            d.assigns(args)
+        },
+        .Subshell { body } => {
+            d.tag("subshell")
+            d.list(body)
+        },
+        .Group { body, always } => {
+            d.tag("group")
+            d.list(body)
+            d.maybe(always)
+        },
+        .For { names, over, body } => {
+            d.tag("for")
+            d.words(names)
+            d.over(over)
+            d.list(body)
+        },
+        .ForArith { init, cond, step, body } => {
+            d.tag("forarith")
+            // The printer puts a space after each `;`, as zsh's does.
+            d.word(trimmed(init))
+            d.word(trimmed(cond))
+            d.word(trimmed(step))
+            d.list(body)
+        },
+        .Select { name, over, body } => {
+            d.tag("select")
+            d.word(name)
+            d.over(over)
+            d.list(body)
+        },
+        .While { until, cond, body } => {
+            d.tag("while $until")
+            d.list(cond)
+            d.list(body)
+        },
+        .Repeat { count, body } => {
+            d.tag("repeat")
+            d.word(count)
+            d.list(body)
+        },
+        .Case { word, arms } => {
+            d.tag("case")
+            d.word(word)
+            for a in arms {
+                d.alternatives(a.patterns)
+                d.list(a.body)
+                d.tag("${a.then}")
+            }
+        },
+        .If { arms, otherwise } => {
+            d.tag("if")
+            for a in arms {
+                d.list(a.cond)
+                d.list(a.body)
+            }
+            d.maybe(otherwise)
+        },
+        .Cond { expr } => d.cond(expr),
+        .Arith { expr } => {
+            d.tag("arith")
+            d.word(expr)
+        },
+        .Time { what } => {
+            d.tag("time")
+            if what is .Some(p) { d.pipeline(p.view()) }
+        },
+        .Function { def } => {
+            d.tag("function ${def.traced}")
+            d.words(def.names)
+            d.list(def.body)
+            d.words(def.args)
+        },
+    }
+}
+
+priv fn trimmed(w: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i < w.len() && w[i] == ' ' { i += 1 }
+    w[i..]
+}
+
+/// `(a && b) && c` is printed without the parentheses, so how a run of one operator is grouped is
+/// left out.
+priv fn Dump.joined(mut d: Dump, c: base.ast.Cond, and: bool) {
+    match c {
+        .And { left, right } if and => {
+            d.joined(left.view(), and)
+            d.joined(right.view(), and)
+        },
+        .Or { left, right } if !and => {
+            d.joined(left.view(), and)
+            d.joined(right.view(), and)
+        },
+        _ => d.cond(c),
+    }
+}
+
+priv fn Dump.cond(mut d: Dump, c: base.ast.Cond) {
+    d.out.push('(')
+    match c {
+        .Not { of } => {
+            d.tag("not")
+            d.cond(of.view())
+        },
+        .And { left, right } => {
+            d.tag("and")
+            d.joined(left.view(), true)
+            d.joined(right.view(), true)
+        },
+        .Or { left, right } => {
+            d.tag("or")
+            d.joined(left.view(), false)
+            d.joined(right.view(), false)
+        },
+        .Match { left, pattern, negate, double } => {
+            d.tag("match $negate $double")
+            d.word(left)
+            d.word(pattern.text)
+        },
+        .Regex { left, right } => {
+            d.tag("regex")
+            d.word(left)
+            d.word(right)
+        },
+        .Binary { op, left, right } => {
+            d.tag("$op")
+            d.word(left)
+            d.word(right)
+        },
+        .Unary { op, arg } => {
+            d.out.push(op)
+            d.word(arg)
+        },
+        .Module { name, args, infix } => {
+            d.tag("module $infix")
+            d.word(name)
+            d.words(args)
+        },
+    }
+    d.out.push(')')
+}

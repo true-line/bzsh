@@ -1,0 +1,98 @@
+/// Checks the parser on whole files. The first argument is a mode:
+/// `text` prints each file as `functions` would, `trip` checks that printing and parsing again gives
+/// the same tree, `lines` feeds a file line by line, and `time` parses each file 100 times.
+namespace parsecheck
+
+priv fn show_error(file: str, e: view syntax.SyntaxError) needs { std.sys.Stdio } {
+    for m in e.messages {
+        let text = std.text.from_utf8_lossy(base.tok.unmetafy(m.text))
+        std.sys.Stdio.eprintln("$file:${m.line}: $text")
+    }
+    if e.messages.len() == 0 { std.sys.Stdio.eprintln("$file: failed without a message") }
+}
+
+priv fn read(file: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(file)?
+    // As `$(<file)`.
+    while raw.len() > 0 && raw[raw.len() - 1] == '\n' { raw.truncate(raw.len() - 1) }
+    base.tok.metafy(raw)
+}
+
+/// Whether the tree of `text` survives being printed and parsed again.
+priv fn survives(text: [u8], tab: i64) -> bool fails { syntax.SyntaxError } {
+    let o = base.Options.new(.Zsh)
+    let names = syntax.NoNames {}
+    let first = syntax.parse(text, names, o, 1)?
+    let printed = syntax.text_of(first.body, 0, tab)
+    let second = syntax.parse(printed, names, o, 1)?
+    dump(first.body) == dump(second.body)
+}
+
+/// Feeds the lines of `text` one at a time and counts the events.
+priv fn by_line(text: [u8]) -> u64 fails { syntax.SyntaxError } {
+    let o = base.Options.new(.Zsh)
+    let names = syntax.NoNames {}
+    let p = syntax.Parser.new([], .Lines, 1)
+    let at: u64 = 0
+    let events: u64 = 0
+    while true {
+        match p.event(names, o)? {
+            .Program { .. } => { events += 1 },
+            .Blank => {},
+            .End | .More { .. } => {
+                if at >= text.len() {
+                    p.close_input()
+                    if p.event(names, o)? is .Program { .. } { events += 1 }
+                    return events
+                }
+                let end = std.bytes.find_byte(text, at, text.len(), '\n')
+                end = std.num.min(end + 1, text.len())
+                p.feed(text[at..end])
+                at = end
+            },
+        }
+    }
+    events
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let mode = args[0].clone()
+        let failures: u64 = 0
+        for file in args.view_of()[1..] {
+            let text = read(file)?
+            let o = base.Options.new(.Zsh)
+            try {
+                if mode == "trip" {
+                    if !survives(text, 0)? {
+                        failures += 1
+                        std.sys.Stdio.eprintln("$file: changed")
+                    }
+                } else if mode == "lines" {
+                    let n = by_line(text)?
+                    std.sys.Stdio.write_out("$file: $n\n")?
+                } else if mode == "time" {
+                    let from = std.perf.now_ns()
+                    let n: u64 = 0
+                    for _ in 0..100u64 { n += syntax.parse(text, syntax.NoNames {}, o, 1)?.body.items.len() }
+                    let us = (std.perf.now_ns() - from) / 100000
+                    std.sys.Stdio.write_out("$file: ${text.len()} bytes, $us us, ${n / 100} commands\n")?
+                } else {
+                    let p = syntax.parse(text, syntax.NoNames {}, o, 1)?
+                    let out: Vec<u8> = b"f () {\n\t".to_vec()
+                    out.push_bytes(base.tok.unmetafy(syntax.text_of(p.body, 1, 0)))
+                    out.push_bytes(b"\n}\n")
+                    std.sys.Stdio.write_out(out)?
+                }
+            } catch {
+                syntax.SyntaxError { messages } => {
+                    failures += 1
+                    show_error(file, syntax.SyntaxError { messages })
+                },
+                std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+            }
+        }
+        if failures > 0 { 1 } else { 0 }
+    }
+}

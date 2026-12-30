@@ -1,0 +1,511 @@
+// Ported from zsh 5.9 `Src/text.c`. See LICENSE-zsh.
+namespace syntax
+
+/// How long a job's text gets before it is cut (`JOBTEXTSIZE`).
+priv const JOB_TEXT: u64 = 79
+
+/// Writes commands as text.
+priv struct Printer {
+    out: Vec<u8>,
+    /// On one line, for `jobs`, and no longer than that shows.
+    job: bool,
+    indent: u64,
+    /// Spaces for one level: 0 for a tab, less for nothing at all.
+    tab: i64,
+    /// Here-documents to write after the end of the line.
+    pending: Vec<u8>,
+}
+
+/// The commands as `functions` shows them, starting `indent` levels deep (`getpermtext`). `tab` is
+/// how many spaces one level takes: 0 for a tab, less than 0 for no indentation.
+pub fn text_of(l: base.ast.List, indent: u64, tab: i64) -> Vec<u8> {
+    let t = Printer { out: [], job: false, indent, tab, pending: [] }
+    t.list(l)
+    t.flush()
+    t.out
+}
+
+/// The commands on one line, cut to the length that `jobs` shows (`getjobtext`).
+pub fn job_text(l: base.ast.List) -> Vec<u8> {
+    let t = Printer { out: [], job: true, indent: 0, tab: 0, pending: [] }
+    t.list(l)
+    t.cut()
+}
+
+/// As `job_text`, for one pipeline.
+pub fn pipeline_job_text(p: base.ast.Pipeline) -> Vec<u8> {
+    let t = Printer { out: [], job: true, indent: 0, tab: 0, pending: [] }
+    t.pipeline(p)
+    t.cut()
+}
+
+priv fn Printer.cut(mut t: Printer) -> Vec<u8> {
+    if t.out.len() > JOB_TEXT {
+        t.out.truncate(JOB_TEXT)
+        if t.out[JOB_TEXT - 1] == base.tok.META { t.out.truncate(JOB_TEXT - 1) }
+    }
+    std.mem.take(mut t.out)
+}
+
+/// Enough is written that the rest would be cut off.
+priv fn Printer.is_full(t: Printer) -> bool { t.job && t.out.len() > JOB_TEXT }
+
+priv fn Printer.str(mut t: Printer, s: str) { t.out.push_str(s) }
+
+/// A word as it was typed.
+priv fn Printer.word(mut t: Printer, w: [u8]) {
+    if t.is_full() { return }
+    let i: u64 = 0
+    while i < w.len() {
+        let c = w[i]
+        i += 1
+        if c == base.tok.META && i < w.len() {
+            t.out.push(c)
+            t.out.push(w[i])
+            i += 1
+        } else if c == '\n' && t.job {
+            t.out.push(' ')
+        } else if c == base.tok.BNULL_KEEP {
+            t.out.push('\\')
+        } else if c != base.tok.NULARG {
+            t.out.push(base.tok.typed(c))
+        }
+    }
+}
+
+priv fn Printer.words(mut t: Printer, ws: [Vec<u8>]) {
+    for i in 0..ws.len() {
+        if i > 0 { t.out.push(' ') }
+        t.word(ws[i])
+    }
+}
+
+/// Writes here-documents whose line has ended.
+priv fn Printer.flush(mut t: Printer) {
+    if t.pending.len() == 0 { return }
+    t.out.push('\n')
+    let p = std.mem.take(mut t.pending)
+    t.out.push_bytes(p)
+}
+
+/// Starts a new line, or writes what stands for one.
+priv fn Printer.newline(mut t: Printer) {
+    if t.job {
+        t.str("; ")
+    } else {
+        t.line_break()
+    }
+}
+
+/// A new line where none is needed.
+priv fn Printer.soft_newline(mut t: Printer) { if t.job { t.out.push(' ') } else { t.line_break() } }
+
+priv fn Printer.line_break(mut t: Printer) {
+    t.flush()
+    t.out.push('\n')
+    for _ in 0..t.indent {
+        if t.tab == 0 { t.out.push('\t') }
+        for _ in 0..t.tab { t.out.push(' ') }
+    }
+}
+
+/// Ends an indented part.
+priv fn Printer.dedent(mut t: Printer) {
+    if t.indent > 0 { t.indent -= 1 }
+    t.newline()
+}
+
+priv fn Printer.list(mut t: Printer, l: base.ast.List) {
+    for i in 0..l.items.len() {
+        if t.is_full() { return }
+        if i > 0 {
+            if t.job && l.items[i - 1].run != .Wait { t.out.push(' ') } else { t.newline() }
+        }
+        t.pipeline(l.items[i].chain.first)
+        for link in l.items[i].chain.rest {
+            t.str(if link.join == .Or { " || " } else { " && " })
+            t.pipeline(link.pipeline)
+        }
+        match l.items[i].run {
+            .Wait => {},
+            .Background => t.str(" &"),
+            .Disown => t.str(" &|"),
+        }
+    }
+}
+
+priv fn Printer.pipeline(mut t: Printer, p: base.ast.Pipeline) {
+    if p.negate { t.str("!") }
+    if p.coproc { t.str("coproc") }
+    if (p.negate || p.coproc) && p.commands.len() > 0 { t.out.push(' ') }
+    for i in 0..p.commands.len() {
+        if t.is_full() { return }
+        if i > 0 { t.str(" | ") }
+        t.kind(p.commands[i].kind)
+        for r in p.commands[i].redirects { t.redirect(r) }
+    }
+}
+
+priv fn Printer.assign(mut t: Printer, a: base.ast.Assign) {
+    t.word(a.name)
+    match a.value {
+        .Absent => {},
+        .Scalar { word } => {
+            t.str(if a.append { "+=" } else { "=" })
+            t.word(word)
+        },
+        .Array { words } => {
+            t.str(if a.append { "+=(" } else { "=(" })
+            t.words(words)
+            t.out.push(')')
+        },
+    }
+    t.out.push(' ')
+}
+
+priv fn Printer.over(mut t: Printer, o: base.ast.Over) {
+    if o is .Words { words } {
+        t.str(" in ")
+        t.words(words)
+    }
+}
+
+/// `do`, the body and `done`.
+priv fn Printer.loop_body(mut t: Printer, body: base.ast.List) {
+    t.newline()
+    t.str("do")
+    t.indent += 1
+    t.newline()
+    t.list(body)
+    t.dedent()
+    t.str("done")
+}
+
+priv fn Printer.kind(mut t: Printer, k: base.ast.Kind) {
+    match k {
+        .Simple { assigns, words } => {
+            for a in assigns { t.assign(a) }
+            t.words(words)
+        },
+        .Typeset { assigns, words, args } => {
+            for a in assigns { t.assign(a) }
+            t.words(words)
+            if args.len() > 0 { t.out.push(' ') }
+            for a in args { t.assign(a) }
+        },
+        .Subshell { body } => {
+            t.str("(")
+            t.indent += 1
+            t.soft_newline()
+            t.list(body)
+            t.dedent()
+            t.str(")")
+        },
+        .Group { body, always } => {
+            t.str("{")
+            t.indent += 1
+            if always is .Some(_) { t.newline() } else { t.soft_newline() }
+            t.list(body)
+            t.dedent()
+            t.str("}")
+            if always is .Some(a) {
+                t.str(" always {")
+                t.indent += 1
+                t.newline()
+                t.list(a)
+                t.dedent()
+                t.str("}")
+            }
+        },
+        .For { names, over, body } => {
+            t.str("for ")
+            t.words(names)
+            t.over(over)
+            t.loop_body(body)
+        },
+        .ForArith { init, cond, step, body } => {
+            t.str("for ((")
+            t.word(init)
+            t.str("; ")
+            t.word(cond)
+            t.str("; ")
+            t.word(step)
+            t.str(")) do")
+            t.indent += 1
+            t.newline()
+            t.list(body)
+            t.dedent()
+            t.str("done")
+        },
+        .Select { name, over, body } => {
+            t.str("select ")
+            t.word(name)
+            t.over(over)
+            t.newline()
+            t.str("do")
+            // zsh indents the first command of the body one level too little.
+            t.newline()
+            t.indent += 1
+            t.list(body)
+            t.dedent()
+            t.str("done")
+        },
+        .While { until, cond, body } => {
+            t.str(if until { "until " } else { "while " })
+            t.indent += 1
+            t.list(cond)
+            t.indent -= 1
+            t.loop_body(body)
+        },
+        .Repeat { count, body } => {
+            t.str("repeat ")
+            t.word(count)
+            t.loop_body(body)
+        },
+        .Case { word, arms } => t.case_of(word, arms),
+        .If { arms, otherwise } => {
+            for i in 0..arms.len() {
+                t.str(if i == 0 { "if " } else { "elif " })
+                t.indent += 1
+                t.list(arms[i].cond)
+                t.dedent()
+                t.str("then")
+                t.indent += 1
+                t.newline()
+                t.list(arms[i].body)
+                t.dedent()
+            }
+            if otherwise is .Some(o) {
+                t.str("else")
+                t.indent += 1
+                t.newline()
+                t.list(o)
+                t.dedent()
+            }
+            t.str("fi")
+        },
+        .Cond { expr } => {
+            t.str("[[ ")
+            t.cond(expr)
+            t.str(" ]]")
+        },
+        .Arith { expr } => {
+            t.str("((")
+            t.word(expr)
+            t.str("))")
+        },
+        .Time { what } => {
+            t.str("time")
+            if what is .Some(p) {
+                t.out.push(' ')
+                t.indent += 1
+                t.pipeline(p.view())
+                t.indent -= 1
+            }
+        },
+        .Function { def } => {
+            t.words(def.names)
+            if def.names.len() > 0 { t.out.push(' ') }
+            if t.job {
+                t.str("() { ... }")
+                return
+            }
+            t.str("() {")
+            t.indent += 1
+            t.soft_newline()
+            t.list(def.body)
+            t.dedent()
+            t.str("}")
+            if def.args.len() > 0 {
+                t.out.push(' ')
+                t.words(def.args)
+            }
+        },
+    }
+}
+
+priv fn Printer.case_of(mut t: Printer, word: [u8], arms: [base.ast.Arm]) {
+    t.str("case ")
+    t.word(word)
+    t.str(" in")
+    t.indent += 1
+    for a in arms {
+        t.soft_newline()
+        t.str("(")
+        for i in 0..a.patterns.len() {
+            if i > 0 { t.str(" | ") }
+            t.word(a.patterns[i].text)
+        }
+        t.str(") ")
+        t.indent += 1
+        t.list(a.body)
+        t.indent -= 1
+        t.str(match a.then {
+            .Stop => " ;;",
+            .FallThrough => " ;&",
+            .KeepTesting => " ;|",
+        })
+    }
+    t.indent -= 1
+    // With no arms zsh writes `esac` after a separator, which here is the same.
+    t.soft_newline()
+    t.str("esac")
+}
+
+priv fn Printer.cond_in(mut t: Printer, c: base.ast.Cond, parens: bool) {
+    if parens { t.str("( ") }
+    t.cond(c)
+    if parens { t.str(" )") }
+}
+
+priv fn Printer.binary(mut t: Printer, left: [u8], op: str, right: [u8]) {
+    t.word(left)
+    t.out.push(' ')
+    t.str(op)
+    t.out.push(' ')
+    t.word(right)
+}
+
+priv fn Printer.cond(mut t: Printer, c: base.ast.Cond) {
+    if t.is_full() { return }
+    match c {
+        .Not { of } => {
+            t.str("! ")
+            let inner = of.view()
+            t.cond_in(inner, inner is .Not { .. } | .And { .. } | .Or { .. })
+        },
+        .And { left, right } => {
+            t.cond_in(left.view(), left.view() is .Or { .. })
+            t.str(" && ")
+            t.cond_in(right.view(), right.view() is .Or { .. })
+        },
+        .Or { left, right } => {
+            t.cond_in(left.view(), left.view() is .And { .. })
+            t.str(" || ")
+            t.cond_in(right.view(), right.view() is .And { .. })
+        },
+        .Match { left, pattern, negate, double } => {
+            t.binary(left, if negate { "!=" } else if double { "==" } else { "=" }, pattern.text)
+        },
+        .Regex { left, right } => t.binary(left, "=~", right),
+        .Binary { op, left, right } => t.binary(left, match op {
+            .Before => "<",
+            .After => ">",
+            .NewerThan => "-nt",
+            .OlderThan => "-ot",
+            .SameFile => "-ef",
+            .Eq => "-eq",
+            .Ne => "-ne",
+            .Lt => "-lt",
+            .Gt => "-gt",
+            .Le => "-le",
+            .Ge => "-ge",
+        }, right),
+        .Unary { op, arg } => {
+            t.out.push('-')
+            t.out.push(op)
+            t.out.push(' ')
+            t.word(arg)
+        },
+        .Module { name, args, infix } => {
+            if infix && args.len() == 2 {
+                t.word(args[0])
+                t.out.push(' ')
+                t.word(name)
+                t.out.push(' ')
+                t.word(args[1])
+            } else {
+                t.word(name)
+                t.out.push(' ')
+                t.words(args)
+            }
+        },
+    }
+}
+
+/// A redirection with a space in front (`getredirs`).
+priv fn Printer.redirect(mut t: Printer, r: base.ast.Redirect) {
+    t.out.push(' ')
+    let input = match r.op {
+        .Read | .ReadWrite | .HereString | .MergeIn | .InPipe => true,
+        _ => false,
+    }
+    if r.into is .Some(name) {
+        t.out.push('{')
+        t.word(name)
+        t.out.push('}')
+    } else if r.fd != (if input { 0 } else { 1 }) {
+        t.out.push('0' + r.fd.to_u8())
+    }
+    if r.marker is .Some(m) {
+        t.here_doc(m, r.target)
+        return
+    }
+    t.str(match r.op {
+        .Write | .OutPipe => "> ",
+        .WriteNow => ">| ",
+        .Append => ">> ",
+        .AppendNow => ">>| ",
+        .ErrWrite => "&> ",
+        .ErrWriteNow => "&>| ",
+        .ErrAppend => "&>> ",
+        .ErrAppendNow => "&>>| ",
+        .ReadWrite => "<> ",
+        .Read | .InPipe => "< ",
+        .HereString => "<<< ",
+        .MergeIn => "<&",
+        .MergeOut => ">&",
+    })
+    t.word(r.target)
+}
+
+/// A here-document, or on one line something close to it: a quoted here-string.
+priv fn Printer.here_doc(mut t: Printer, marker: [u8], text: [u8]) {
+    if !t.job {
+        t.str("<<")
+        t.word(marker)
+        let (end, _) = marker_line(marker)
+        if t.pending.len() > 0 { t.pending.push('\n') }
+        t.pending.push_bytes(base.tok.untokenize(text))
+        t.pending.push_bytes(end)
+        return
+    }
+    t.str("<<<")
+    let n = text.len()
+    let body = if n > 0 && text[n - 1] == '\n' { text[0..n - 1] } else { text }
+    let live = base.tok.has_token(body)
+    t.out.push(if live { '"' } else { '\'' })
+    let i: u64 = 0
+    while i < body.len() && !t.is_full() {
+        let c = body[i]
+        let end = subst_end(body, i)
+        if end > i {
+            t.word(body[i..end])
+            i = end
+            continue
+        }
+        if live && (c == '"' || c == '\\' || c == '$' || c == '`') { t.out.push('\\') }
+        if !live && c == '\'' { t.str("'\\'") }
+        t.word(body[i..i + 1])
+        i += 1
+    }
+    t.out.push(if live { '"' } else { '\'' })
+}
+
+/// The end of the `$(...)`, `${...}` or `$[...]` at `at`, or `at` if there is none.
+priv fn subst_end(s: [u8], at: u64) -> u64 {
+    if at + 1 >= s.len() || (s[at] != base.tok.STRING && s[at] != base.tok.QSTRING) { return at }
+    let start = s[at + 1]
+    let end: u8 = 0
+    if start == base.tok.INPAR { end = base.tok.OUTPAR }
+    if start == base.tok.INBRACE { end = base.tok.OUTBRACE }
+    if start == base.tok.INBRACK { end = base.tok.OUTBRACK }
+    if end == 0 { return at }
+    let depth: u64 = 0
+    for i in at + 1..s.len() {
+        if s[i] == start { depth += 1 }
+        if s[i] == end { depth -= 1 }
+        if depth == 0 { return i + 1 }
+    }
+    s.len()
+}

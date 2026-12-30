@@ -1,0 +1,283 @@
+// Ported from the conditions in zsh 5.9 `Src/parse.c` and `testlex` in `Src/builtin.c`.
+// See LICENSE-zsh.
+namespace syntax
+
+/// The letters of the unary tests.
+priv const UNARY: str = "abcdefgknoprstuvwxzhLONGS"
+priv const NUMERIC: [(str, base.ast.Binary); 9] = [
+    ("nt", .NewerThan),
+    ("ot", .OlderThan),
+    ("ef", .SameFile),
+    ("eq", .Eq),
+    ("ne", .Ne),
+    ("lt", .Lt),
+    ("gt", .Gt),
+    ("le", .Le),
+    ("ge", .Ge),
+]
+
+priv fn is_dash(c: u8) -> bool { c == '-' || c == base.tok.DASH }
+
+/// What `test` was asked.
+pub struct Test {
+    pub cond: base.ast.Cond,
+    /// Turn the answer around, unless there was an error.
+    pub negate: bool,
+    /// How many `Pattern.id`s the condition uses.
+    pub patterns: u32,
+}
+
+/// A complaint to print with the name of the builtin, `test` or `[`, in front.
+pub struct BadTest { pub text: str }
+
+/// Parses the arguments of `test`, or those of `[` without the `]`. They are metafied, and there
+/// must be at least one.
+pub fn parse_test(args: [Vec<u8>], o: base.Options) -> Test fails { SyntaxError, BadTest } {
+    let n = args.len()
+    let from: u64 = 0
+    let to = n
+    let negate = false
+    if n == 3 || n == 4 {
+        // `( x )`, unless the middle is an operator.
+        if args[0] == b"(" && args[n - 1] == b")" && (n != 3 || !is_infix(args[1])) {
+            from = 1
+            to = n - 1
+        }
+        if n == 4 && args[from] == b"!" {
+            negate = true
+            from += 1
+        }
+    }
+    let p = Parser.new([], .Text, 0)
+    let names = NoNames {}
+    p.opts = Flags.of(o, .Text)
+    p.start()
+    while to > from {
+        to -= 1
+        p.test_args.push(args[to].clone())
+    }
+    p.testing = true
+    p.m.tok = .Bang
+    p.next(names)
+    let c: Option<base.ast.Cond> = try { .Some(p.cond(names)?) } catch { Bad { .. } => .None }
+    if p.failed { fail SyntaxError { messages: p.take_messages() } }
+    let .Some(cond) = move c else {
+        fail BadTest { text: if p.m.has_word { "parse error" } else { "argument expected" } }
+    }
+    if p.m.tok != .Null { fail BadTest { text: "too many arguments" } }
+    Test { cond, negate, patterns: p.m.patterns }
+}
+
+/// `is_cond_binary_op` in `Src/text.c`.
+priv fn is_infix(w: [u8]) -> bool { is_binary(w) || w == b"<" || w == b">" || w == b"=~" }
+
+/// The next token of a condition (`condlex`).
+priv fn Parser.next<N: Names>(mut p: Parser, names: N) {
+    if !p.testing {
+        p.lex(names)
+        return
+    }
+    if p.m.tok == .Bad { return }
+    let .Some(a) = p.test_args.try_pop() else {
+        p.m.tok = if p.m.tok == .Null { .Bad } else { .Null }
+        p.m.has_word = false
+        return
+    }
+    p.m.tok = if a == b"-o" { .OrOr } else if a == b"-a" { .AndAnd } else if a == b"!" { .Bang } else if a == b"(" {
+        .InPar
+    } else if a == b")" { .OutPar } else { .Word }
+    p.word = move a
+    p.m.has_word = true
+    p.m.shown = .Word
+}
+
+/// Skips newlines but not `;`.
+priv fn Parser.skip_lines<N: Names>(mut p: Parser, names: N) {
+    while p.m.tok == .Sep && p.m.shown != (Shown.Symbol { tok: .Semi }) { p.next(names) }
+}
+
+priv fn Parser.next_on_any_line<N: Names>(mut p: Parser, names: N) {
+    p.next(names)
+    p.skip_lines(names)
+}
+
+/// The whole expression (`par_cond`).
+fn Parser.cond<N: Names>(mut p: Parser, names: N) -> base.ast.Cond fails { Bad } {
+    if !p.enter() { fail Bad {} }
+    let left = p.cond_and(names)?
+    p.skip_lines(names)
+    if p.m.tok == .OrOr {
+        p.next_on_any_line(names)
+        let right = p.cond(names)?
+        left = .Or { left: Box.new(move left), right: Box.new(move right) }
+    }
+    p.m.depth -= 1
+    left
+}
+
+priv fn Parser.cond_and<N: Names>(mut p: Parser, names: N) -> base.ast.Cond fails { Bad } {
+    if !p.enter() { fail Bad {} }
+    let left = p.cond_one(names)?
+    p.skip_lines(names)
+    if p.m.tok == .AndAnd {
+        p.next_on_any_line(names)
+        let right = p.cond_and(names)?
+        left = .And { left: Box.new(move left), right: Box.new(move right) }
+    }
+    p.m.depth -= 1
+    left
+}
+
+/// The argument of `test` after the current one.
+priv fn Parser.peek_arg(p: Parser) -> [u8] {
+    let n = p.test_args.len()
+    if n > 0 { p.test_args[n - 1] } else { b"" }
+}
+
+priv fn is_binary(w: [u8]) -> bool {
+    w == b"=" || w == b"==" || w == b"!=" || (w.len() > 0 && is_dash(w[0]) && numeric(w[1..]).is_some())
+}
+
+priv fn numeric(w: [u8]) -> Option<base.ast.Binary> {
+    for (name, op) in NUMERIC { if std.bytes.of_str(name) == w { return .Some(op) } }
+    .None
+}
+
+priv fn is_dash_letter(w: [u8]) -> bool { w.len() == 2 && is_dash(w[0]) }
+
+/// One test, or a group (`par_cond_2`).
+priv fn Parser.cond_one<N: Names>(mut p: Parser, names: N) -> base.ast.Cond fails { Bad } {
+    // With `test`, how many arguments are left counting this one.
+    let count: u64 = if p.testing { p.test_args.len() + 1 } else { 0 }
+    if count > 0 {
+        if p.m.tok == .Null { return .Unary { op: 'n', arg: [] } }
+        if count == 1 {
+            let a = p.text()
+            p.next(names)
+            if !p.opts.posix_builtins && a.len() == 2 && is_dash(a[0]) && a[1] == 't' {
+                return .Unary { op: 't', arg: b"1".to_vec() }
+            }
+            return .Unary { op: 'n', arg: a }
+        }
+        if count > 2 && is_binary(p.peek_arg()) {
+            let a = p.text()
+            p.next(names)
+            let b = p.text()
+            p.next(names)
+            let c = p.text()
+            p.next(names)
+            return p.cond_triple(move a, move b, move c)?
+        }
+    } else {
+        p.skip_lines(names)
+    }
+    if p.m.tok == .Bang {
+        // `test ! -a x` asks whether "!" and "x" are both non-empty.
+        let after = p.peek_arg()
+        let joined = count > 2 && is_dash_letter(after) && (after[1] == 'a' || after[1] == 'o')
+        if !joined {
+            p.next(names)
+            if !p.enter() { fail Bad {} }
+            let of = p.cond_one(names)?
+            p.m.depth -= 1
+            return .Not { of: Box.new(move of) }
+        }
+    }
+    if p.m.tok == .InPar {
+        p.next_on_any_line(names)
+        let c = p.cond(names)?
+        p.skip_lines(names)
+        p.expect(.OutPar)?
+        p.next(names)
+        return c
+    }
+    let has_word = p.m.has_word
+    let a = if has_word { p.text() } else { [] }
+    let letter = is_dash_letter(a) && (count == 0 || test_letter(a[1]))
+    if p.m.tok != .Word {
+        if !has_word || p.m.tok == .Bad || (letter && count == 0) { fail Bad {} }
+        p.next_on_any_line(names)
+        return .Unary { op: 'n', arg: a }
+    }
+    p.next(names)
+    if count == 2 && p.m.tok != .Word && p.m.has_word && a.len() > 0 && is_dash(a[0]) {
+        // Such as `test -z "("`.
+        p.m.tok = .Word
+    } else {
+        p.skip_lines(names)
+    }
+    if p.m.tok == .Less || p.m.tok == .Great {
+        let op: base.ast.Binary = if p.m.tok == .Less { .Before } else { .After }
+        p.next_on_any_line(names)
+        p.expect(.Word)?
+        let b = p.text()
+        p.next_on_any_line(names)
+        return .Binary { op, left: a, right: b }
+    }
+    if p.m.tok != .Word {
+        if p.m.tok == .Bad { fail Bad {} }
+        if !letter || count > 0 { return .Unary { op: 'n', arg: a } }
+        return p.cond_module(move a, [])?
+    }
+    let b = p.text()
+    if count == 0 { letter = is_dash_letter(b) }
+    // Parentheses in the next word belong to a pattern.
+    p.m.cond += 1
+    p.next_on_any_line(names)
+    p.m.cond -= 1
+    if p.m.tok != .Word || letter { return p.cond_double(move a, move b)? }
+    let c = p.text()
+    p.next_on_any_line(names)
+    if p.m.tok != .Word { return p.cond_triple(move a, move b, move c)? }
+    let args: Vec<Vec<u8>> = [b, c]
+    while p.m.tok == .Word {
+        args.push(p.text())
+        p.next_on_any_line(names)
+    }
+    p.cond_module(move a, move args)?
+}
+
+priv fn test_letter(c: u8) -> bool {
+    for x in b"abcdefghknoprstuvwxzLONGS" { if x == c { return true } }
+    false
+}
+
+/// Fails with a message of its own.
+priv fn Parser.cond_error(mut p: Parser, what: [u8], word: [u8]) -> Bad {
+    let text = what.to_vec()
+    text.push_bytes(base.tok.untokenize(word))
+    p.error(move text)
+    Bad {}
+}
+
+/// `-f file`, or a module's condition with one argument.
+priv fn Parser.cond_double(mut p: Parser, move a: Vec<u8>, move b: Vec<u8>) -> base.ast.Cond fails { Bad } {
+    if a.len() < 2 || !is_dash(a[0]) { fail p.cond_error(b"parse error: condition expected: ", a) }
+    if a.len() == 2 {
+        for x in std.bytes.of_str(UNARY) { if x == a[1] { return .Unary { op: x, arg: b } } }
+    }
+    .Module { name: a, args: [b], infix: false }
+}
+
+/// Two words with an operator between them.
+priv fn Parser.cond_triple(mut p: Parser, move a: Vec<u8>, move b: Vec<u8>, move c: Vec<u8>) -> base.ast.Cond fails { Bad } {
+    // An `=` that starts a word, or ends one after it, may be a token.
+    let op = base.tok.untokenize(b)
+    if op == b"=" || op == b"==" || op == b"!=" {
+        let pattern = p.pattern(move c)
+        return .Match { left: a, pattern, negate: op == b"!=", double: op == b"==" }
+    }
+    if op == b"=~" { return .Regex { left: a, right: c } }
+    if b.len() > 0 && is_dash(b[0]) {
+        if numeric(b.view_of()[1..]) is .Some(op) { return .Binary { op, left: a, right: c } }
+        return .Module { name: b, args: [a, c], infix: true }
+    }
+    if a.len() > 1 && is_dash(a[0]) { return .Module { name: a, args: [b, c], infix: false } }
+    fail p.cond_error(b"condition expected: ", b)
+}
+
+/// A module's condition with any number of arguments.
+priv fn Parser.cond_module(mut p: Parser, move a: Vec<u8>, move args: Vec<Vec<u8>>) -> base.ast.Cond fails { Bad } {
+    if a.len() < 2 || !is_dash(a[0]) { fail p.cond_error(b"condition expected: ", a) }
+    .Module { name: a, args, infix: false }
+}
