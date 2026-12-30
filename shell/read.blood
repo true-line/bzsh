@@ -57,7 +57,7 @@ priv fn Reader.word(mut r: Reader, last: bool, env: pattern.Env) -> Vec<u8> need
 priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.status = 1
     for c in b"lcz" { if flags.has(c) { sh.unported("read -l, -c and -z"); return } }
-    if flags.has('p') { sh.warn_from(name, "-p: no coprocess"); return }
+    let from_coproc = flags.has('p') || flags.value('u') == .Some(b"p".to_vec())
     let count: i64 = 1
     if flags.value('k') is .Some(v) {
         let .Some(n) = plain_int(v) else { sh.warn_from(name, joined("number expected after -k: ", v)); return }
@@ -74,8 +74,10 @@ priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<
     }
     if into_array && args.len() > 0 { sh.warn_from(name, "only one array argument allowed"); return }
     let fd: i32 = 0
-    if flags.value('u') is .Some(v) {
-        if v == b"p" { sh.warn_from(name, "-p: no coprocess"); return }
+    if from_coproc {
+        let .Some(c) = sh.coproc else { sh.warn_from(name, "-p: no coprocess"); return }
+        fd = c.r
+    } else if flags.value('u') is .Some(v) {
         let .Some(n) = plain_int(v) else { sh.warn_from(name, joined("number expected after -u: ", v)); return }
         fd = n.to_i32()
     } else if flags.has('k') || flags.has('q') { sh.unported("read -k and -q from the terminal"); return }

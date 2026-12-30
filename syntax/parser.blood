@@ -98,6 +98,10 @@ fn Flags.of(o: base.Options, source: Source) -> Flags {
     }
 }
 
+/// zsh's defaults, for a parser that hasn't been given options yet.
+priv const ZSH_TEXT: Flags = Flags.of(base.Options.new(.Zsh), .Text)
+priv const ZSH_LINES: Flags = Flags.of(base.Options.new(.Zsh), .Lines)
+
 /// Which text a message about the current token quotes.
 @derive(Copy, Eq)
 priv enum Shown { Nothing, Word, Symbol { tok: Tok } }
@@ -254,7 +258,7 @@ pub fn Parser.new(move text: Vec<u8>, source: Source, line: u64) -> Parser {
             patterns: 0,
             depth: 0,
         },
-        opts: Flags.of(base.Options.new(.Zsh), source),
+        opts: if source == .Text { ZSH_TEXT } else { ZSH_LINES },
         word: [],
         raw: [],
         scratch: [],
