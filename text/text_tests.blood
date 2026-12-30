@@ -24,6 +24,12 @@ priv fn one(s: [u8]) -> str { std.text.from_utf8_lossy(base.tok.unmetafy(s)) }
 
 priv fn quoted(s: str, how: Quote) -> str { one(quote_whole(base.tok.metafy(s), how, plain(), zsh())) }
 
+// zsh prints the control characters too.
+test "PRINT_EIGHT_BIT and control characters" {
+    let o = with(.PrintEightBit, true)
+    assert base.tok.unmetafy(visible(base.tok.metafy(b"\xc3\xa9\xe9\x9b\xc2\x9bx"), plain(), o)) == b"\xc3\xa9\xe9\\M-^[\\M-^[x"
+}
+
 test "quoting" {
     assert quoted("a b'c\n=d", .BackslashShown) == "a\\ b\\'c$$'\\n'=d"
     assert quoted("=x ~y", .BackslashShown) == "\\=x\\ ~y"

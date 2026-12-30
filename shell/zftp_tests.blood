@@ -34,8 +34,21 @@ test "a reply that never ends" {
 }
 
 test "a listing for a terminal" {
-    assert shown_ftp_list(b"a\x1b[2J\tb\nc\x07\n\nd") == b"a^[[2J\tb\nc^G\n\nd"
-    assert shown_ftp_list(b"\xc3\xa9\xc2\x9b") == b"\xc3\xa9?"
+    let rest: Vec<u8> = []
+    assert shown_ftp_list(b"a\x1b[2J\tb\nc\x07\n\nd", mut rest, false) == b"a^[[2J\tb\nc^G\n\nd"
+    assert shown_ftp_list(b"\xc3\xa9\xc2\x9b\x9b\xe2\x82\xac\xc3\x9f\xe9.", mut rest, false) == b"\xc3\xa9??\xe2\x82\xac\xc3\x9f\xe9."
+    // A character may come in two parts.
+    assert shown_ftp_list(b"a\xc2", mut rest, false) == b"a" && shown_ftp_list(b"\x9b\xe2\x82", mut rest, false) == b"?"
+    assert shown_ftp_list(b"\xac\xf0\x9f\x98", mut rest, false) == b"\xe2\x82\xac" && shown_ftp_list(b"\x80\xc3", mut rest, false) == b"\xf0\x9f\x98\x80"
+    assert shown_ftp_list(b"", mut rest, true) == b"\xc3" && rest.len() == 0
+}
+
+// zsh gives a server that never stops sending all the time it wants.
+test "a reply without an end or a pause" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let server = "zmodload zsh/net/tcp zsh/zftp; ztcp -l 45394; l=$$REPLY; { ztcp -a $$l; c=$$REPLY; x=$${(l:7000::220-hi\n:)}; SECONDS=0; while (( SECONDS < 15 )); do print -rn -u $$c -- $$x || break; done } 2>/dev/null & "
+        assert output("${server}ZFTP_TMOUT=1; ZFTP_VERBOSE=; SECONDS=0; zftp open 127.0.0.1:45394; print $$? $$(( SECONDS < 8 )); kill %1 2>/dev/null; true")? == "zsh:zftp:2: timeout getting response\n1 1\n=0"
+    }
 }
 
 test "replies about the data connection" {

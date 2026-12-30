@@ -58,12 +58,23 @@ test "what restricted mode refuses" {
     }
 }
 
+// zsh allows both.
+test "restricted mode and modules that others need" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("setopt restricted; zmodload -d zsh/stat zsh/mapfile; zmodload zsh/stat; print $$? $$+mapfile $$+builtins[zstat]")? ==
+            "zsh:1: zsh/mapfile: restricted\n1 0 0\n=0"
+        assert output("setopt restricted; zmodload -d zsh/stat zsh/regex; zmodload -d zsh/regex zsh/files; zmodload -s zsh/stat; print $$? $$+builtins[mv]")? == "1 0\n=0"
+        assert output("zmodload -d zsh/stat zsh/mapfile; zmodload zsh/stat; print $$? $$+mapfile")? == "0 1\n=0"
+    }
+}
+
 test "a user that doesn't exist" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         // zsh goes on as root.
         let want = if bzsys.effective_user() == 0 { "zsh:1: failed to change user ID: no such user\n=1" } else { "on\n=0" }
         assert output("USERNAME=no-such-user; print on")? == want
         assert output("USERNAME=no-such-user sh -c 'echo on'")? == want
+        assert output("USERNAME=$$'root\\0' sh -c 'echo on'")? == want
     }
 }
 

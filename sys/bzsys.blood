@@ -420,7 +420,7 @@ pub enum Open {
     Append,
     /// Like `Append`, but the file must exist.
     AppendExisting,
-    /// Like `Fresh`, but an empty file counts as new.
+    /// Like `Fresh`, but an empty file counts as new. A link to one doesn't.
     FreshOrEmpty,
 }
 
@@ -447,8 +447,17 @@ pub fn open(path: [u8], how: Open) -> i32 needs { Posix } fails { std.os.Errno }
     lift(fd)?
 }
 
-/// Opens what is at a path for writing unless it is a regular file, or -1. `or_empty` takes an empty one.
+/// Opens what is at a path for writing unless it is a regular file, or -1. `or_empty` takes an empty one
+/// that isn't reached through a link.
 priv fn open_special(path: [u8], base: i32, or_empty: bool) -> i32 needs { Posix } {
+    if or_empty {
+        let fd = open_unless_regular(path, base | std.os.o_nofollow(), true)
+        if fd >= 0 { return fd }
+    }
+    open_unless_regular(path, base, false)
+}
+
+priv fn open_unless_regular(path: [u8], base: i32, or_empty: bool) -> i32 needs { Posix } {
     let fd = try { Posix.open(path, std.os.O_WRONLY | base, 0)? } catch { std.os.Errno { .. } => return -1 }
     let st = std.sys.zero_stat()
     let known = try { let _ = Posix.fstat(fd, mut st)?; true } catch { std.os.Errno { .. } => false }

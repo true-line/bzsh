@@ -73,7 +73,7 @@ Package {
             "kill",
             "ldexp",
             "lgamma",
-            "link",
+            "linkat", "renameat", "symlinkat",
             "listen",
             "localtime_r",
             "log",

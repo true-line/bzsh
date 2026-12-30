@@ -34,10 +34,11 @@ test "chmod -R and chown -R leave what links in a tree point to alone" {
     }
 }
 
+// zsh also writes to `e` through the link.
 test "an empty file may be written without clobber" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {
-        assert in_empty_dir("setopt noclobber clobberempty; print >|full; : >|e; ln -s e l; print 1 >l; cat e; print 2 >e; print 3 >full; cat e; print 4 >new; cat new; print 5 >/dev/null; print $$?; unsetopt clobberempty; : >|e; print 6 >e")? ==
-            "1\nzsh:1: file exists: e\nzsh:1: file exists: full\n1\n4\n0\nzsh:1: file exists: e\n=1"
+        assert in_empty_dir("setopt noclobber clobberempty; print >|full; : >|e; ln -s e l; print 1 >l; print 1 >e; cat l; print 2 >e; print 3 >full; cat e; print 4 >new; cat new; print 5 >/dev/null; print $$?; unsetopt clobberempty; : >|e; print 6 >e")? ==
+            "zsh:1: file exists: l\n1\nzsh:1: file exists: e\nzsh:1: file exists: full\n1\n4\n0\nzsh:1: file exists: e\n=1"
     }
 }
 

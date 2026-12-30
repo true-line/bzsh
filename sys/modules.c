@@ -177,7 +177,7 @@ int64_t bzsys_signgam(void) { return signgam; }
 /* 0, the errno of the group that couldn't be set, or that of the user, negative. */
 int bzsys_become_user(const char *name) {
     struct passwd *p = getpwnam(name);
-    if (!p) return geteuid() == 0 ? -ENOENT : 0;
+    if (!p) return -ENOENT;
     uid_t uid = p->pw_uid;
     gid_t gid = p->pw_gid;
     if (uid == getuid() && uid == geteuid()) return 0;

@@ -19,11 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Install the pinned Blood toolchain
-        run: |
-          ver=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)
-          curl -fsSL https://blood-lang.org/install.sh -o "$RUNNER_TEMP/install.sh"
-          sh "$RUNNER_TEMP/install.sh" --version "$ver"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        run: sh tests/fetch-blood.sh "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - run: blood check
       - run: blood lint
       - run: blood test
@@ -42,11 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Install the pinned Blood toolchain
-        run: |
-          ver=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)
-          curl -fsSL https://blood-lang.org/install.sh -o "$RUNNER_TEMP/install.sh"
-          sh "$RUNNER_TEMP/install.sh" --version "$ver"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        run: sh tests/fetch-blood.sh "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - run: blood build bzsh --release -o "$RUNNER_TEMP/bzsh"
       - name: Pack the program
         run: |

@@ -28,3 +28,20 @@ test "zsh/watch loads by itself" {
             "0\na:b 60 %n has %a %l from %m.\nc\nd\nzsh:log:1: too many arguments\nq:r\nc:d\n=0"
     }
 }
+
+test "moves and modes through a link to a folder" {
+    provide { std.sys.Host, bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let t = std.r#test.TempDir.with_prefix("bztree")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let go = "zmodload zsh/files zsh/stat; cd ${t.path()} || exit; "
+        assert output("${go}mkdir -p a/b d; ln -s a l; : > 1; : > 2; mv 1 2 l; mv a/2 l/b/3; ln l/1 d/one; ln -s x l; print -r - a/* a/b/* d/*; mv a none/x; mv none d/x; mv none l; print $$?")? ==
+            "a/1 a/b a/x a/b/3 d/one\nzsh:mv:1: `none/x': no such file or directory\nzsh:mv:1: `none': no such file or directory\nzsh:mv:1: `none': no such file or directory\n1\n=0"
+        // The second name has the byte that marks others in the shell's own strings.
+        assert output("${go}m=$$'\\xc3\\x83b'; mkdir -p é/x $$m/x; chmod -R 700 l/b/ é $$m/; chmod -R 750 l/b//; for f in l/b a/b/3 é/x $$m/x; do zstat -s +mode $$f; done; chmod -R 700 none/x")? ==
+            "drwxr-x---\n-rwxr-x---\ndrwx------\ndrwx------\nzsh:chmod:1: none/x: no such file or directory\n=1"
+    }
+}
+
+test "control characters in the name of a folder" {
+    assert tame(b"a\x1b]0;b\x07\n\xc3\xa9\xc2\x85\x85\x7f") == b"a^[]0;b^G^J\xc3\xa9??^?"
+}

@@ -147,8 +147,9 @@ priv fn wait_ftp(mut sh: Shell, fd: i32, end: Option<i64>, owed: bool) -> FtpWai
     while true {
         if owed { if ftp_gives_up(mut sh) { return .Late } } else if sh.is_interrupted() { return .Stopped }
         let ms = ftp_left(end)
-        if bzsys.ready(fd, ms) { return .Ready }
+        // A server that never stops sending doesn't get more time.
         if ms == 0 { return .Late }
+        if bzsys.ready(fd, ms) { return .Ready }
     }
     .Late
 }
@@ -205,33 +206,38 @@ priv fn read_ftp_line(mut sh: Shell, fd: i32, end: Option<i64>) -> Vec<u8> needs
 
 /// What a server says, fit for a terminal.
 priv fn shown_ftp(text: [u8]) -> Vec<u8> {
-    let out = tame_ftp(text)
+    let out = tame(text)
     out.push('\n')
     out
 }
 
-/// The same for a listing, where the lines stay.
-priv fn shown_ftp_list(text: [u8]) -> Vec<u8> {
+/// The same for the next part of a listing, where the lines stay. The start of a character at its end
+/// waits in `rest` for the next part.
+priv fn shown_ftp_list(part: [u8], mut rest: Vec<u8>, is_last: bool) -> Vec<u8> {
+    let text = std.mem.replace(mut rest, [])
+    text.push_bytes(part)
+    if !is_last {
+        let whole = text.len() - cut_length(text)
+        rest = text[whole..].to_vec()
+        text.truncate(whole)
+    }
     let out: Vec<u8> = []
     let from: u64 = 0
     for i in 0..text.len() {
         if text[i] == '\n' { out.push_bytes(shown_ftp(text[from..i])); from = i + 1 }
     }
-    out.push_bytes(tame_ftp(text[from..]))
+    out.push_bytes(tame(text[from..]))
     out
 }
 
-priv fn tame_ftp(text: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = []
-    for i in 0..text.len() {
-        let c = text[i]
-        if c == 127 { out.push_bytes("^?") }
-        else if c < 32 && c != '\t' { out.push('^'); out.push(c + 64) }
-        // The other control characters, in UTF-8.
-        else if c >= 128 && c < 160 && i > 0 && text[i - 1] == 0xc2 { let _ = out.try_pop(); out.push('?') }
-        else { out.push(c) }
+/// How many bytes at the end begin a UTF-8 character that isn't complete.
+priv fn cut_length(text: [u8]) -> u64 {
+    for n in 1..std.num.min(text.len(), 3) + 1 {
+        let c = text[text.len() - n]
+        if c >= 0xc0 { return if n < (if c < 0xe0 { 2u64 } else if c < 0xf0 { 3 } else { 4 }) { n } else { 0 } }
+        if c < 0x80 { return 0 }
     }
-    out
+    0
 }
 
 priv fn tell_ftp(text: [u8]) needs { bzsys.Posix } {
@@ -612,6 +618,7 @@ priv fn move_ftp(mut sh: Shell, name: [u8], gets: bool, shows: bool, start: i64)
     sh.modules.ftp.late = false
     // Only listings don't show how far they are.
     let is_list = gets && !shows && sh.says_to_terminal()
+    let rest: Vec<u8> = []
     let buf: Vec<u8> = Vec.filled(if ascii && !gets { 16384 } else { 32768 }, 0)
     hold_pipe(sh, true)
     while end == .Fine && !is_last {
@@ -631,7 +638,7 @@ priv fn move_ftp(mut sh: Shell, name: [u8], gets: bool, shows: bool, start: i64)
             if part.len() == 0 { is_last = true }
             if ascii { part = if gets { from_ftp_lines(part, mut half, is_last) } else { to_ftp_lines(part) } }
             reads = false
-            if gets { deliver_here(mut sh, if is_list { shown_ftp_list(part) } else { part })? } else if part.len() > 0 { deliver_ftp(mut sh, fd, part, blocks)? }
+            if gets { deliver_here(mut sh, if is_list { shown_ftp_list(part, mut rest, is_last) } else { part })? } else if part.len() > 0 { deliver_ftp(mut sh, fd, part, blocks)? }
             0
         } catch { std.os.Errno { code } => code }
         done += part.len().to_i64()
