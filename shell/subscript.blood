@@ -466,7 +466,7 @@ priv fn get_arg(mut sh: Shell, w: [u8], mut pos: u64, mut v: Lookup, second: boo
     }
     let r = sh.arith_int(as_number(part)) ?? 0
     if sh.failed { return Arg { at: 0 } }
-    if sh.options.is_on(.KshArrays) && r >= 0 { r += 1 }
+    if sh.options.is_on(.KshArrays) && r >= 0 { r = std.i64.saturating_add(r, 1) }
     if v.list { return Arg { at: r, inverse } }
     let text = str_value(sh, v)
     if by_word { return nth_word(sh, text, r, sep, second, pos < w.len(), inverse) }

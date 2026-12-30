@@ -140,7 +140,7 @@ priv fn modify(mut sh: Shell, s: [u8], mut at: u64, braces: bool, mut w: Work) -
                 'a' | 'A' | 'c' | 'r' | 'e' | 'l' | 'u' | 'q' | 'Q' | 'P' => { c = x },
                 'h' | 't' => {
                     c = x
-                    while braces && is_digit(at_or_0(s, i)) { count = count * 10 + (s[i] - '0').to_u64(); i += 1 }
+                    while braces && is_digit(at_or_0(s, i)) { count = std.num.min(count * 10 + (s[i] - '0').to_u64(), 1 << 40); i += 1 }
                 },
                 's' => {
                     c = x

@@ -287,15 +287,14 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
         sh.loops = old_loops
     }
     if sh.options.is_on(.LocalPatterns) { sh.off_patterns = old_patterns }
+    // What may not come back: `restricted`, and `privileged` once its rights are gone.
+    for o in [base.Opt.Restricted, .Privileged] { old_options.set(o, sh.options.is_on(o)) }
     if switches {
         sh.options = move old_options
         sh.sticky = move old_sticky
         sh.renew_env()
     } else if sh.options.is_on(.LocalOptions) {
-        // The one thing that may not come back.
-        let restricted = sh.options.is_on(.Restricted)
         sh.options = move old_options
-        if restricted { sh.options.set(.Restricted, true) }
         sh.renew_env()
     } else {
         for o in [base.Opt.Xtrace, .PrintExitValue, .LocalOptions, .LocalLoops, .WarnNestedVar] { sh.options.set(o, old_options.is_on(o)) }

@@ -21,6 +21,27 @@ test "read-only and private parameters" {
     }
 }
 
+test "numbers at the edge of what fits" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("[ -9223372036854775808 -lt 0 ]; print $$?; s=/a/b/c; print $${s:t99999999999999999999} $${s:h99999999999999999999}")? == "0\n/a/b/c /a/b/c\n=0"
+        assert output("setopt ksharrays; a=(1 2 3); print \"$${a[1,9223372036854775807]}\" \"$${a[9223372036854775807]}\"; SECONDS=-9223372036854775807; typeset -F SECONDS=1e300; print $$(( SECONDS != 0 ))")? == "2 3 \n1\n=0"
+    }
+}
+
+test "restricted mode can't be left" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("setopt restricted; PATH=/x; print no")? == "zsh:1: PATH: restricted\n=1"
+        assert output("setopt restricted; f() { emulate -L zsh; setopt norestricted }; f; [[ -o restricted ]] && print still")? ==
+            "f:setopt: can't change option: norestricted\nstill\n=0"
+    }
+}
+
+test "rights that were given up don't come back" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("setopt privileged; f() { setopt localoptions noprivileged }; f; [[ -o privileged ]]; print $$?")? == "1\n=0"
+    }
+}
+
 test "math functions written in the shell" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         assert output("functions -M sq 1 1; sq() { (( $$1 * $$1 )) }; false; print $$(( sq(3) + sq(1.5) )) $$?; functions -Ms len 1 1 sf; sf() { print $$0; (( $$#1 )) }; print $$(( len( a, b) )); functions -M nope; print $$(( nope() ))")? ==

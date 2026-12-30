@@ -28,6 +28,9 @@ pub extern service Posix {
     fn stack_left() -> i64 = "bzsys_stack_left";
     fn euid() -> u32 = "bzsys_euid";
     fn egid() -> u32 = "bzsys_egid";
+    fn is_elevated() -> i32 = "bzsys_is_elevated";
+    fn drop_privileges() -> i32 fails { std.os.Errno } = "bzsys_drop_privileges";
+    fn in_installer() -> i32 = "bzsys_in_installer";
 
     fn reap(pid: i32, nohang: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_reap";
     fn usage(children: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_usage";
@@ -285,6 +288,20 @@ pub fn stack_is_low() -> bool needs { Posix } {
 /// The effective user and group.
 pub fn user() -> u32 needs { Posix } { Posix.euid() }
 pub fn group() -> u32 needs { Posix } { Posix.egid() }
+
+/// Whether this process has rights that the user who started it lacks.
+pub fn is_elevated() -> bool needs { Posix } { Posix.is_elevated() != 0 }
+
+/// Gives those rights up for good. Fails if any could be taken back.
+pub fn drop_privileges() needs { Posix } fails { std.os.Errno } { let _ = Posix.drop_privileges()? }
+
+/// Whether macOS runs this for an installer package, whose rights the user's files must not get.
+@derive(Copy, Eq, Show)
+pub enum Installer { No, Said, Known }
+
+pub fn in_installer() -> Installer needs { Posix } {
+    match Posix.in_installer() { 0 => .No, 1 => .Said, _ => .Known }
+}
 
 // ---- signals ----
 

@@ -150,7 +150,7 @@ priv fn special_value(sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Posix
             let (s0, us0) = sh.specials.clock
             let seconds = s.wrapping_sub(s0)
             if sh.params.find(name) is .Some(p) && p.data is .Float { exp, .. } {
-                return .Some(.Float { value: seconds.to_f64() + (us - us0).to_f64() / 1000000.0, exp })
+                return .Some(.Float { value: seconds.to_f64() + us.wrapping_sub(us0).to_f64() / 1000000.0, exp })
             }
             .Some(.Int { value: if us < us0 { seconds.wrapping_sub(1) } else { seconds } })
         },

@@ -79,8 +79,9 @@ pub fn Editor.change_number(mut e: Editor) -> i64 {
 
 /// Shows another event of the history. False if it is gone.
 pub fn Editor.show_event(mut e: Editor, number: i64, ask: (mut Editor, Ask) -> Answer) -> bool {
-    let .Text(text) = ask(mut e, .Event { number }) else { return false }
+    // First, because it may be this event that is shown again.
     let _ = ask(mut e, .Edited { event: e.event, text: encode(e.line) })
+    let .Text(text) = ask(mut e, .Event { number }) else { return false }
     note_change(mut e)
     e.event = number
     e.replace(text, .End)
@@ -90,8 +91,11 @@ pub fn Editor.show_event(mut e: Editor, number: i64, ask: (mut Editor, Ask) -> A
     true
 }
 
+/// The text of an event may not be what it was when a change was made, so no place is sure to be in it.
+priv fn within(e: Editor, at: i64) -> i64 { std.num.clamp(at, 0, len(e)) }
+
 priv fn swap_text(mut e: Editor, at: i64, gone: i64, added: [u32]) {
-    e.cursor = at
+    e.cursor = within(e, at)
     if gone > 0 { delete_right(mut e, gone) }
     if added.len() > 0 { insert(mut e, added) }
 }
@@ -101,11 +105,11 @@ priv fn take_back(mut e: Editor, i: u64, ask: (mut Editor, Ask) -> Answer) -> bo
     let c = e.undo.changes[i].clone()
     if c.event != e.event {
         if !e.show_event(c.event, ask) { return true }
-        e.cursor = c.to
+        e.cursor = within(e, c.to)
         return false
     }
     swap_text(mut e, c.at, c.added.len().to_i64(), c.gone)
-    e.cursor = c.from
+    e.cursor = within(e, c.from)
     true
 }
 
@@ -113,11 +117,11 @@ priv fn make_again(mut e: Editor, i: u64, ask: (mut Editor, Ask) -> Answer) -> b
     let c = e.undo.changes[i].clone()
     if c.event != e.event {
         if !e.show_event(c.event, ask) { return true }
-        e.cursor = c.from
+        e.cursor = within(e, c.from)
         return false
     }
     swap_text(mut e, c.at, c.gone.len().to_i64(), c.added)
-    e.cursor = c.to
+    e.cursor = within(e, c.to)
     true
 }
 

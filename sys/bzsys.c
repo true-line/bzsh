@@ -228,6 +228,7 @@ int bzsys_temp(const uint8_t *data, size_t len) {
     int fd = mkstemp(path);
     if (fd < 0) return -1;
     unlink(path);
+    fcntl(fd, F_SETFD, FD_CLOEXEC); /* lift only does this below 10 */
     while (len > 0) {
         ssize_t got = write(fd, data, len);
         if (got < 0 && errno == EINTR) continue;
