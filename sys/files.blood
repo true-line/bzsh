@@ -16,6 +16,36 @@ pub extern service Files {
     fn symlink(@ptr target: [u8], @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlink";
     fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink";
     fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename";
+
+    // For the loadable modules; see modules.blood.
+    fn set_zone(@ptr zone: [u8], set: i32) -> i32 fails { std.os.Errno } = "bzsys_set_zone";
+    fn set_time_locale(@ptr name: [u8]) -> i32 fails { std.os.Errno } = "bzsys_set_time_locale";
+    fn time_fields(seconds: i64, gmt: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_time_fields";
+    fn time_text_in(seconds: i64, gmt: i32, @ptr format: [u8], mut buf: [u8]) -> i64 = "bzsys_time_text_in";
+    fn parse_time(@ptr text: [u8], @ptr format: [u8], mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_parse_time";
+    fn time_now(steady: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_time_now";
+    fn sleep_us(us: i64) -> i32 fails { std.os.Errno } = "bzsys_sleep_us";
+    fn stat_full(@ptr path: [u8], fd: i32, follow: i32, mut out: [u64]) -> i32 fails { std.os.Errno } = "bzsys_stat_full";
+    fn read_link(@ptr path: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_read_link";
+    fn id_name(id: u32, group: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_id_name";
+    fn groups(mut out: [u32]) -> i64 fails { std.os.Errno } = "bzsys_groups";
+    fn users_start() = "bzsys_users_start";
+    fn users_next(mut out: [u8]) -> i64 = "bzsys_users_next";
+    fn users_end() = "bzsys_users_end";
+    fn ppid() -> i32 = "bzsys_ppid";
+    fn sys_open(@ptr path: [u8], bits: i32, mode: i32) -> i32 fails { std.os.Errno } = "bzsys_sys_open";
+    fn seek_to(fd: i32, to: i64, whence: i32) -> i64 fails { std.os.Errno } = "bzsys_seek_to";
+    fn close_on_exec(fd: i32, on: i32) -> i32 fails { std.os.Errno } = "bzsys_close_on_exec";
+    fn lock_file(fd: i32, shared: i32, wait: i32) -> i32 fails { std.os.Errno } = "bzsys_lock_file";
+    fn error_name(code: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_error_name";
+    fn error_count() -> i32 = "bzsys_error_count";
+    fn math(which: i32, a: f64, b: f64, n: i64) -> f64 = "bzsys_math";
+    fn ilogb(a: f64) -> i64 = "bzsys_ilogb";
+    fn signgam() -> i64 = "bzsys_signgam";
+    fn rand48(mut seed: [i64]) -> f64 = "bzsys_rand48";
+    fn has_noatime() -> i32 = "bzsys_has_noatime";
+    fn fresh_seed(mut seed: [i64]) = "bzsys_fresh_seed";
+    fn wait_many(mut items: [i64], ms: i64) -> i32 fails { std.os.Errno } = "bzsys_wait_many";
 }
 
 /// In the order `bzsys_private_open` in `files.c` numbers them.
