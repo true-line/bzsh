@@ -15,7 +15,7 @@ priv struct Place { name: Vec<u8>, at: Option<Index> }
 
 /// Evaluates `text`, whose words are expanded already. On an error the message is out, the shell has
 /// `failed`, and the result is `.None`. (C: `matheval`)
-pub fn Shell.arith(mut sh: Shell, text: [u8]) -> Option<math.Number> needs { bzsys.Posix } {
+pub fn Shell.arith(mut sh: Shell, text: [u8]) -> Option<math.Number> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     try { .Some(evaluate(mut sh, text)?) } catch { math.Error { message } => {
         sh.fail_with(message)
         .None
@@ -23,21 +23,21 @@ pub fn Shell.arith(mut sh: Shell, text: [u8]) -> Option<math.Number> needs { bzs
 }
 
 /// C: `mathevali`
-pub fn Shell.arith_int(mut sh: Shell, text: [u8]) -> Option<i64> needs { bzsys.Posix } {
+pub fn Shell.arith_int(mut sh: Shell, text: [u8]) -> Option<i64> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     match sh.arith(text) {
         .Some(n) => .Some(n.to_int()),
         .None => .None,
     }
 }
 
-priv fn evaluate(mut sh: Shell, text: [u8]) -> math.Number needs { bzsys.Posix } fails { math.Error } {
+priv fn evaluate(mut sh: Shell, text: [u8]) -> math.Number needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { math.Error } {
     math.eval<Place, Shell>(mut sh, text, { mut sh, move ask, name => answer(mut sh, move ask, name)? })?
 }
 
 priv fn bad(message: str) -> math.Error { math.Error { message: std.bytes.of_str(message) } }
 
 /// Splits `name[subscript]` and works out the subscript.
-priv fn resolve(mut sh: Shell, name: [u8]) -> Place needs { bzsys.Posix } fails { math.Error } {
+priv fn resolve(mut sh: Shell, name: [u8]) -> Place needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { math.Error } {
     let open: u64 = 0
     while open < name.len() && name[open] != '[' { open = open + 1 }
     let base_name = name[..open].to_vec()
@@ -56,7 +56,7 @@ priv fn resolve(mut sh: Shell, name: [u8]) -> Place needs { bzsys.Posix } fails 
 }
 
 /// The number a parameter holds. Text is an expression of its own.
-priv fn read_place(mut sh: Shell, p: Place) -> Option<math.Number> needs { bzsys.Posix } fails { math.Error } {
+priv fn read_place(mut sh: Shell, p: Place) -> Option<math.Number> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { math.Error } {
     let text: Vec<u8> = match sh.params.get(p.name) {
         .None => return .None,
         .Some(q) => match p.at {
@@ -75,13 +75,20 @@ priv fn read_place(mut sh: Shell, p: Place) -> Option<math.Number> needs { bzsys
     .Some(evaluate(mut sh, text)?)
 }
 
+/// How integers print under the options now.
+fn Shell.int_style(sh: Shell, group: i32) -> IntStyle {
+    IntStyle { c_bases: sh.options.is_on(.CBases), octal_zeroes: sh.options.is_on(.OctalZeroes), group: std.num.max(group, 0).to_u32() }
+}
+
 priv fn write_place(mut sh: Shell, p: Place, n: math.Number) -> math.Kind fails { math.Error } {
     let radix = sh.math.radix
-    let group = sh.math.group
+    let style = sh.int_style(sh.math.group)
+    let posix = sh.options.is_on(.PosixIdentifiers)
+    let last_base = sh.math.base
     try {
         match p.at {
-            .Some(at) => { sh.params.set_element(p.name, at, number_text(n, radix, group))? },
-            .None => { sh.params.set_number(p.name, n, radix, group)? },
+            .Some(at) => { sh.params.set_element(p.name, at, number_text(n, radix, style))? },
+            .None => { sh.params.set_number(p.name, n, radix, style, last_base, posix)? },
         }
     } catch { Refused { message } => { fail math.Error { message: message.clone() } } }
     if p.at is .Some(_) { return .Other }
@@ -96,7 +103,7 @@ priv fn write_place(mut sh: Shell, p: Place, n: math.Number) -> math.Kind fails 
 }
 
 priv fn answer(mut sh: Shell, move ask: math.Ask<Place>, name: [u8]) -> math.Answer<Place>
-    needs { bzsys.Posix } fails { math.Error } {
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { math.Error } {
     match move ask {
         .Read => {
             let place = resolve(mut sh, name)?
@@ -133,8 +140,8 @@ priv fn answer(mut sh: Shell, move ask: math.Ask<Place>, name: [u8]) -> math.Ans
 }
 
 /// `(( expr ))`: 0 for a result other than zero, 1 for zero, 2 for an error, which goes no further.
-priv fn run_arith(mut sh: Shell, expr: [u8]) needs { bzsys.Posix } {
-    sh.status = match sh.arith(expand_text(expr)) {
+priv fn run_arith(mut sh: Shell, expr: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = match sh.arith(sh.expand_text(expr) ?? []) {
         .Some(n) => if n.is_zero() { 1 } else { 0 },
         .None => {
             sh.failed = false
@@ -144,12 +151,12 @@ priv fn run_arith(mut sh: Shell, expr: [u8]) needs { bzsys.Posix } {
 }
 
 /// `for (( init; cond; step ))`
-priv fn run_for_arith(mut sh: Shell, init: [u8], cond: [u8], step: [u8], body: base.ast.List) needs { bzsys.Posix } {
-    if sh.arith(expand_text(init)) is .None { sh.status = 1; return }
+priv fn run_for_arith(mut sh: Shell, init: [u8], cond: [u8], step: [u8], body: base.ast.List) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.arith(sh.expand_text(init) ?? []) is .None { sh.status = 1; return }
     sh.status = 0
     sh.loops = sh.loops + 1
     while true {
-        let test_text = expand_text(cond)
+        let test_text = sh.expand_text(cond) ?? []
         let blank = true
         for c in test_text { if c != ' ' && c != '\t' { blank = false } }
         if !blank {
@@ -160,7 +167,7 @@ priv fn run_for_arith(mut sh: Shell, init: [u8], cond: [u8], step: [u8], body: b
         }
         run_list(mut sh, body, false)
         if leaves_loop(mut sh) { break }
-        if sh.arith(expand_text(step)) is .None { sh.status = 1; break }
+        if sh.arith(sh.expand_text(step) ?? []) is .None { sh.status = 1; break }
     }
     sh.loops = sh.loops - 1
 }

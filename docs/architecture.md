@@ -11,14 +11,20 @@ at a time, and zsh's own test suite decides when a subsystem is done.
 | `base` | `options.c`, `ztype.h`, token bytes and metafying from `zsh.h` and `utils.c`, the syntax tree | nothing |
 | `bzsys` | the OS layer | nothing |
 | `pattern` | `pattern.c` | `base` |
+| `glob` | file name generation from `glob.c` | `base`, `pattern`, `bzsys` |
 | `math` | `math.c` | `base` |
+| `text` | string helpers from `utils.c`, `hist.c`, `subst.c` and `sort.c`, and brace expansion from `glob.c` | `base` |
+| `format` | `bin_print` from `builtin.c`, `getkeystring` and `quotestring` (backslashes only) from `utils.c` | `base` |
 | `syntax` | `lex.c`, `parse.c`, `input.c`, and `text.c` to print a tree again | `base` |
 | `prompt` | `prompt.c`, `wcwidth9.h`, `ztrftime` from `utils.c` | `base` |
-| `shell` | parameters, expansion, globbing, execution, builtins, jobs | all of the above |
+| `history` | `hist.c`: the history list, `!` expansion and the history file | `base`, `bzsys` |
+| `shell` | parameters, expansion, execution, builtins, jobs | all of the above |
+| `bzsh` | the program | `shell`, `bzsys` |
 | `zle` | the line editor and completion | `shell` |
 
-`pattern`, `math`, `syntax` and `prompt` never touch the OS or each other, so they can be ported at the same
-time and tested without a shell.
+`pattern`, `math`, `text`, `format`, `syntax` and `prompt` never touch the OS or each other, so they
+can be ported at the same time and tested without a shell. `glob` reads directories through `bzsys`,
+and runs shell code in qualifiers through a closure from its caller.
 
 ## Shared rules
 

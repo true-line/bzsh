@@ -96,7 +96,7 @@ priv fn assign(name: str, value: str) -> base.ast.Assign {
 
 /// What a script printed on both outputs, then `=` and its exit status.
 priv fn result(items: Vec<base.ast.Item>, on: Vec<base.Opt>) -> str
-    needs { bzsys.Posix } fails { std.os.Errno, std.Malformed } {
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno, std.Malformed } {
     let p = bzsys.pipe()?
     let out = bzsys.dup_high(1)?
     let err = bzsys.dup_high(2)?
@@ -127,7 +127,7 @@ priv fn result(items: Vec<base.ast.Item>, on: Vec<base.Opt>) -> str
 }
 
 test "lists and chains" {
-    provide { bzsys.Posix } {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         // false || echo x; false && echo z
         let r = result([joined_by(s("false"), .Or, s("echo x")), joined_by(s("false"), .And, s("echo z"))], [])?
         assert r == "x\n=1"
@@ -138,7 +138,7 @@ test "lists and chains" {
 }
 
 test "errexit follows zsh" {
-    provide { bzsys.Posix } {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         let skip = joined_by(s("false"), .And, s("true"))
         let a = one(s("echo a"))
         let e: Vec<base.Opt> = [.ErrExit]
@@ -169,7 +169,7 @@ test "errexit follows zsh" {
 }
 
 test "pipelines" {
-    provide { bzsys.Posix } {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         assert result([item(chain(pipe_of([s("echo a b"), s("tr a-z A-Z"), s("cat")])))], [])? == "A B\n=0"
         let codes = item(chain(pipe_of([subshell([one(s("exit 3"))]), subshell([one(s("exit 4"))]), s("true")])))
         assert result([codes.clone()], [])? == "=0"
@@ -186,7 +186,7 @@ test "pipelines" {
 }
 
 test "loops, break and continue" {
-    provide { bzsys.Posix } {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         // for i in 1 2; do for j in a b; do echo j; continue 2; done; echo no; done
         let inner = one(each("j", "a b", [one(s("echo j")), one(s("continue 2"))]))
         assert result([one(each("i", "1 2", [inner, one(s("echo no"))]))], [])? == "j\nj\n=0"
@@ -204,7 +204,7 @@ test "loops, break and continue" {
 }
 
 test "functions" {
-    provide { bzsys.Posix } {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         // f() { echo one; f() { echo two; }; echo still; }; f; f
         let f = define("f", [one(s("echo one")), define("f", [one(s("echo two"))]), one(s("echo still"))])
         assert result([f, one(s("f")), one(s("f"))], [])? == "one\nstill\ntwo\n=0"
@@ -218,7 +218,7 @@ test "functions" {
 }
 
 test "always blocks" {
-    provide { bzsys.Posix } {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         let al = one(s("echo al"))
         assert result([one(always([one(s("false"))], [al.clone()]))], [])? == "al\n=1"
         assert result([one(always([one(s("exit 3"))], [al.clone()])), one(s("echo no"))], [])? == "=3"
@@ -231,7 +231,7 @@ test "always blocks" {
 }
 
 test "programs that cannot run" {
-    provide { bzsys.Posix } {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         assert result([one(s("nosuch"))], [])? == "zsh:1: command not found: nosuch\n=127"
         assert result([one(s("/etc/passwd"))], [])? == "zsh:1: permission denied: /etc/passwd\n=126"
         assert result([one(s("/no/such"))], [])? == "zsh:1: no such file or directory: /no/such\n=127"
@@ -241,7 +241,7 @@ test "programs that cannot run" {
 }
 
 test "redirections" {
-    provide { bzsys.Posix } {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         let a = s("echo a")
         assert result([one(to(a, .Write, 1, "/dev/null")), one(a)], [])? == "a\n=0"
         assert result([one(to(a, .Write, 1, "/no/dir"))], [])? == "zsh:1: no such file or directory: /no/dir\n=1"
@@ -259,7 +259,7 @@ test "redirections" {
 }
 
 test "noclobber protects files but not devices" {
-    provide { bzsys.Posix } {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         let options = base.Options.new(.Zsh)
         options.set(.Clobber, false)
         let sh = Shell.new("zsh", options)
@@ -272,7 +272,7 @@ test "noclobber protects files but not devices" {
 }
 
 test "assignments and the environment" {
-    provide { bzsys.Posix } {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         let sh = Shell.new("zsh", base.Options.new(.Zsh))
         // x=5; x=6 y=7 env
         sh.run(program([one(command(.Simple { assigns: [assign("x", "5")], words: [] }))]), false)
