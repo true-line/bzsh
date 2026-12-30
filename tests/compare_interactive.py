@@ -274,7 +274,7 @@ a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=
     "login shell": ([b"logout\r"], ""),
     "stop and fg": ([b"sleep 2\r", Z, b"jobs\r", b"fg\r", *WAIT, b"", b"echo $?\r"], ""),
     "stop and bg": ([b"sleep 1\r", Z, b"bg\r", *WAIT, b"echo $?\r"], ""),
-    "stop a subshell": ([b"(sleep 9; echo x)\r", Z, b"jobs\r", b"kill %1\r", b"\r"], ""),
+    "stop a subshell": ([b"(sleep 9; echo x)\r", Z, b"jobs\r", b"kill %1; sleep .2\r", b"\r"], ""),
     "stop a function": ([b"f() { sleep 9; echo no }\r", b"f\r", Z, b"jobs\r", b"echo $?\r"], ""),
     "fg a function": ([b"f() { sleep 1; echo end }\r", b"f\r", Z, b"jobs -l | wc -l\r", b"fg\r", *WAIT, b"echo $?\r", b"jobs\r"], ""),
     "bg a loop": ([b"for i in 1 2; do sleep 1; echo $i; done\r", Z, b"bg\r", *WAIT * 2, b"jobs\r"], ""),
@@ -465,7 +465,7 @@ def main():
     shells = [os.path.abspath(p) for p in sys.argv[1:3]]
     # A zsh in its build directory doesn't know where its functions are.
     source = os.path.dirname(os.path.dirname(shells[1]))
-    FPATH = ":".join(d for part in ("Completion", "Functions") for d, _, _ in os.walk(source + "/" + part))
+    FPATH = ":".join(d for part in ("Completion", "Functions") for d, _, _ in os.walk(source + "/" + part)) or os.environ.get("FPATH", "")
     # macOS's zsh loses everything that is pasted if some of it isn't UTF-8. Ours keeps it, as zsh does on Linux.
     known = {"paste invalid bytes"} if sys.platform == "darwin" else set()
     names = sys.argv[3:] or [n for n in CASES if n not in known]
