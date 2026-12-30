@@ -1,0 +1,105 @@
+// Ported from `raw_getbyte`, `getbyte`, `getrestchar` and `ungetbyte` in zsh 5.9
+// `Src/Zle/zle_main.c`. See LICENSE-zsh.
+namespace term
+
+/// Reads what is typed, byte by byte: whatever is not used yet belongs to the next program.
+pub struct Keys {
+    /// The terminal.
+    pub fd: i32,
+    /// Whether characters are UTF-8.
+    pub utf8: bool,
+    /// Whether the terminal exchanges carriage return and newline, as `bzsys.edit_mode` asks it to.
+    pub swapped: bool,
+    /// Bytes given back, the next one last.
+    priv held: Vec<u8>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Byte(u8),
+    /// Nothing came in time.
+    TimedOut,
+    /// A signal arrived first.
+    Interrupted,
+    /// The terminal is gone. zsh with `ignoreeof` tries up to 20 times before it believes this.
+    End,
+    /// The descriptor with this index in `watch` has something. `state` is made of `bzsys.READY` and
+    /// its neighbors.
+    Watched { index: u64, state: i32 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Typed {
+    Char(u32),
+    /// These bytes are no character.
+    Bad,
+    /// The rest of a character didn't come in time; zsh takes it for `?`.
+    Partial,
+    Interrupted,
+    End,
+}
+
+pub fn Keys.new(fd: i32, utf8: bool) -> Keys { Keys { fd, utf8, swapped: true, held: [] } }
+
+/// Gives bytes back, to be read again in the same order.
+pub fn Keys.give_back(mut k: Keys, bytes: [u8]) { for i in 0..bytes.len() { k.held.push(bytes[bytes.len() - 1 - i]) } }
+
+/// Whether there are bytes that were given back.
+pub fn Keys.has_held(k: Keys) -> bool { k.held.len() > 0 }
+
+/// The next byte. Waits at most `wait_ms`, or for as long as it takes if that is below 0. Returns early
+/// if one of the `watch` descriptors has something; what is typed goes first.
+pub fn Keys.next(mut k: Keys, wait_ms: i64, watch: [i32]) -> Event needs { bzsys.Posix } fails { std.os.Errno } {
+    if k.held.len() > 0 { return .Byte(k.held.pop() ?? 0) }
+    if wait_ms >= 0 || watch.len() > 0 {
+        let fds: Vec<i32> = [k.fd]
+        for fd in watch { fds.push(fd) }
+        let found: Vec<i32> = Vec.filled(fds.len(), 0)
+        let n: i32 = try { bzsys.wait_any(fds, mut found, wait_ms)? } catch { std.os.Errno { code } => {
+            if code == std.os.EINTR { return .Interrupted }
+            fail std.os.Errno { code }
+        } }
+        if n == 0 { return .TimedOut }
+        if found[0] == 0 {
+            for i in 0..watch.len() { if found[i + 1] != 0 { return .Watched { index: i, state: found[i + 1] } } }
+        }
+    }
+    let one: Vec<u8> = [0]
+    let unblocked = false
+    while true {
+        let n = try { bzsys.read(k.fd, mut one)? } catch { std.os.Errno { code } => {
+            if code == std.os.EINTR { return .Interrupted }
+            // Another program left the terminal in non-blocking mode.
+            if code == std.os.EAGAIN && !unblocked { bzsys.make_blocking(k.fd)?; unblocked = true; continue }
+            fail std.os.Errno { code }
+        } }
+        if n == 0 { return .End }
+        break
+    }
+    let c = one[0]
+    .Byte(if k.swapped && c == '\r' { '\n' } else if k.swapped && c == '\n' { '\r' } else { c })
+}
+
+/// The rest of the character that starts with `first`. `wait_ms` is `$KEYTIMEOUT`: the bytes of one
+/// character should come together. `rest` gets the bytes after `first`.
+pub fn Keys.finish(mut k: Keys, first: u8, wait_ms: i64, mut rest: Vec<u8>) -> Typed needs { bzsys.Posix } fails { std.os.Errno } {
+    if !k.utf8 || first < 0x80 { return .Char(first.to_u32()) }
+    let need: u64 = if first >= 0xc2 && first < 0xe0 { 1 } else if first >= 0xe0 && first < 0xf0 { 2 } else if first >= 0xf0 && first < 0xf5 { 3 } else { return .Bad }
+    let value = first.to_u32() & (0x3fu32 >> need.to_u32())
+    for i in 0..need {
+        match k.next(wait_ms, [])? {
+            .Byte(c) => {
+                rest.push(c)
+                // Neither a longer form than needed, nor half of a UTF-16 pair, nor past the last character.
+                let low: u8 = if i > 0 { 0x80 } else if first == 0xe0 { 0xa0 } else if first == 0xf0 { 0x90 } else { 0x80 }
+                let high: u8 = if i > 0 { 0xbf } else if first == 0xed { 0x9f } else if first == 0xf4 { 0x8f } else { 0xbf }
+                if c < low || c > high { return .Bad }
+                value = (value << 6) | (c & 0x3f).to_u32()
+            },
+            .TimedOut => return .Partial,
+            .Interrupted => return .Interrupted,
+            .End | .Watched { .. } => return .End,
+        }
+    }
+    .Char(value)
+}

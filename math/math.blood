@@ -74,6 +74,9 @@ pub trait Shell {
     fn pid(sh: Self) -> i64;
     fn status(sh: Self) -> i64;
     fn arg_count(sh: Self) -> i64;
+    /// The value of the parameter `name` if it is set and holds a number as it is. `.None` sends the
+    /// evaluation to `Ask.Read`, so this only saves time.
+    fn number(sh: Self, name: [u8]) -> Option<Number> { .None }
 }
 
 /// What an expression asks of the shell, about the name or message that comes with it. `P` is a

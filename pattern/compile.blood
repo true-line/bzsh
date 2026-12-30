@@ -112,7 +112,7 @@ pub fn Disabled.names(d: Disabled, off: bool) -> Vec<str> {
 priv fn Disabled.has(d: Disabled, i: u64) -> bool { (d.bits >> i.to_u32()) & 1 == 1 }
 
 /// The options and disabled characters a pattern is read with. `patcompcharsset` in C.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Rules {
     /// Each special character's token, or `MARKER` where it isn't special.
     priv special: [u8; 19]
@@ -141,14 +141,11 @@ pub fn Rules.new(o: base.Options, d: Disabled, utf8: bool) -> Rules {
         case_glob: o.is_on(.CaseGlob),
         utf8: utf8 && o.is_on(.Multibyte),
     }
-    for i in 0..19u64 {
-        let off = d.has(i)
-            || (!r.extended && (i == TILDE || i == HAT || i == HASH))
-            || (!r.ksh && i >= KSH_QUEST)
-            // `|` stays for `case`, and `)` because a ksh group may need it.
-            || (r.sh && (i == INPAR || i == 9))
-        if off { r.special[i] = base.tok.MARKER }
-    }
+    if !r.extended { for i in [TILDE, HAT, HASH] { r.special[i] = base.tok.MARKER } }
+    if !r.ksh { for i in KSH_QUEST..19 { r.special[i] = base.tok.MARKER } }
+    // `|` stays for `case`, and `)` because a ksh group may need it.
+    if r.sh { for i in [INPAR, 9] { r.special[i] = base.tok.MARKER } }
+    if d.bits != 0 { for i in 0..19u64 { if d.has(i) { r.special[i] = base.tok.MARKER } } }
     r
 }
 
@@ -196,7 +193,7 @@ priv enum Op {
     /// Matches nothing. C's `P_BACK` is one of these with `next` pointing back.
     Nothing,
     /// `a`: offset in `Prog.text`, `b`: length. `clean` when comparing bytes compares characters.
-    Exactly { clean: bool },
+    Exactly,
     /// Zero or more of the one-character node `a`.
     OneHash,
     TwoHash,
@@ -235,7 +232,7 @@ priv fn is_exclude(op: Op) -> bool { op is .Exclude | .ExcludePath }
 
 /// `next` and `a` index `Prog.nodes`. Node 0 is a dummy, so 0 means none.
 @derive(Copy)
-priv struct Node { op: Op, next: u32 = 0, a: u32 = 0, b: u32 = 0 }
+priv struct Node { op: Op, clean: bool = false, next: u32 = 0, a: u32 = 0, b: u32 = 0 }
 
 @derive(Copy)
 priv struct Bounds { min: u64, max: u64 }
@@ -345,7 +342,7 @@ priv fn finish_single(mut p: Prog, first: u32, got: Piece) {
     if got.pure {
         while at != 0 {
             let n = p.nodes[at.to_u64()]
-            if n.op is .Exactly { .. } {
+            if n.op == .Exactly {
                 p.text = p.text[n.a.to_u64()..(n.a + n.b).to_u64()].to_vec()
                 p.kind = .Pure
                 return
@@ -360,7 +357,7 @@ priv fn finish_single(mut p: Prog, first: u32, got: Piece) {
         while at != 0 {
             let n = p.nodes[at.to_u64()]
             if n.op == .SetFlags { break }
-            if n.op is .Exactly { .. } && n.b >= best {
+            if n.op == .Exactly && n.b >= best {
                 best = n.b
                 p.must = .Some(Span { from: n.a.to_u64(), to: (n.a + n.b).to_u64() })
             }
@@ -782,7 +779,7 @@ priv fn Compiler.literal(mut c: Compiler, begin: u64) -> u32 {
     let raw = c.out.text[offset..c.out.text.len()]
     let clean = !c.flags.utf8 || std.bytes.is_valid_utf8(raw)
     let len = raw.len().to_u32()
-    c.emit(Node { op: .Exactly { clean }, a: offset.to_u32(), b: len })
+    c.emit(Node { op: .Exactly, clean, a: offset.to_u32(), b: len })
 }
 
 /// After `[`.

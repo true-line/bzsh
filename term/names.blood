@@ -1,0 +1,83 @@
+// The names of capabilities, in the order in which compiled terminfo files hold them.
+namespace term
+
+// `terminfo name:termcap code`.
+priv const FLAGS: [str; 3] = [
+    r"bw:bw am:am xsb:xb xhp:xs xenl:xn eo:eo gn:gn hc:hc km:km hs:hs in:in da:da db:db mir:mi msgr:ms os:os eslok:es",
+    r"xt:xt hz:hz ul:ul xon:xo nxon:nx mc5i:5i chts:HC nrrmc:NR npc:NP ndscr:ND ccc:cc bce:ut hls:hl xhpa:YA crxm:YB",
+    r"daisy:YC xvpa:YD sam:YE cpix:YF lpix:YG OTbs:bs OTns:ns OTnc:nc OTMT:MT OTNL:NL OTpt:pt OTxr:xr",
+]
+priv const NUMBERS: [str; 3] = [
+    r"cols:co it:it lines:li lm:lm xmc:sg pb:pb vt:vt wsl:ws nlab:Nl lh:lh lw:lw ma:ma wnum:MW colors:Co pairs:pa",
+    r"ncv:NC bufsz:Ya spinv:Yb spinh:Yc maddr:Yd mjump:Ye mcs:Yf mls:Yg npins:Yh orc:Yi orl:Yj orhi:Yk orvi:Yl cps:Ym",
+    r"widcs:Yn btns:BT bitwin:Yo bitype:Yp OTug:ug OTdC:dC OTdN:dN OTdB:dB OTdT:dT OTkn:kn",
+]
+priv const TEXTS: [str; 30] = [
+    r"cbt:bt bel:bl cr:cr csr:cs tbc:ct clear:cl el:ce ed:cd hpa:ch cmdch:CC cup:cm cud1:do home:ho civis:vi cub1:le",
+    r"mrcup:CM cnorm:ve cuf1:nd ll:ll cuu1:up cvvis:vs dch1:dc dl1:dl dsl:ds hd:hd smacs:as blink:mb bold:md smcup:ti",
+    r"smdc:dm dim:mh smir:im invis:mk prot:mp rev:mr smso:so smul:us ech:ec rmacs:ae sgr0:me rmcup:te rmdc:ed rmir:ei",
+    r"rmso:se rmul:ue flash:vb ff:ff fsl:fs is1:i1 is2:is is3:i3 if:if ich1:ic il1:al ip:ip kbs:kb ktbc:ka kclr:kC",
+    r"kctab:kt kdch1:kD kdl1:kL kcud1:kd krmir:kM kel:kE ked:kS kf0:k0 kf1:k1 kf10:k; kf2:k2 kf3:k3 kf4:k4 kf5:k5",
+    r"kf6:k6 kf7:k7 kf8:k8 kf9:k9 khome:kh kich1:kI kil1:kA kcub1:kl kll:kH knp:kN kpp:kP kcuf1:kr kind:kF kri:kR",
+    r"khts:kT kcuu1:ku rmkx:ke smkx:ks lf0:l0 lf1:l1 lf10:la lf2:l2 lf3:l3 lf4:l4 lf5:l5 lf6:l6 lf7:l7 lf8:l8 lf9:l9",
+    r"rmm:mo smm:mm nel:nw pad:pc dch:DC dl:DL cud:DO ich:IC indn:SF il:AL cub:LE cuf:RI rin:SR cuu:UP pfkey:pk",
+    r"pfloc:pl pfx:px mc0:ps mc4:pf mc5:po rep:rp rs1:r1 rs2:r2 rs3:r3 rf:rf rc:rc vpa:cv sc:sc ind:sf ri:sr sgr:sa",
+    r"hts:st wind:wi ht:ta tsl:ts uc:uc hu:hu iprog:iP ka1:K1 ka3:K3 kb2:K2 kc1:K4 kc3:K5 mc5p:pO rmp:rP acsc:ac",
+    r"pln:pn kcbt:kB smxon:SX rmxon:RX smam:SA rmam:RA xonc:XN xoffc:XF enacs:eA smln:LO rmln:LF kbeg:@1 kcan:@2",
+    r"kclo:@3 kcmd:@4 kcpy:@5 kcrt:@6 kend:@7 kent:@8 kext:@9 kfnd:@0 khlp:%1 kmrk:%2 kmsg:%3 kmov:%4 knxt:%5 kopn:%6",
+    r"kopt:%7 kprv:%8 kprt:%9 krdo:%0 kref:&1 krfr:&2 krpl:&3 krst:&4 kres:&5 ksav:&6 kspd:&7 kund:&8 kBEG:&9 kCAN:&0",
+    r"kCMD:*1 kCPY:*2 kCRT:*3 kDC:*4 kDL:*5 kslt:*6 kEND:*7 kEOL:*8 kEXT:*9 kFND:*0 kHLP:#1 kHOM:#2 kIC:#3 kLFT:#4",
+    r"kMSG:%a kMOV:%b kNXT:%c kOPT:%d kPRV:%e kPRT:%f kRDO:%g kRPL:%h kRIT:%i kRES:%j kSAV:!1 kSPD:!2 kUND:!3 rfi:RF",
+    r"kf11:F1 kf12:F2 kf13:F3 kf14:F4 kf15:F5 kf16:F6 kf17:F7 kf18:F8 kf19:F9 kf20:FA kf21:FB kf22:FC kf23:FD kf24:FE",
+    r"kf25:FF kf26:FG kf27:FH kf28:FI kf29:FJ kf30:FK kf31:FL kf32:FM kf33:FN kf34:FO kf35:FP kf36:FQ kf37:FR kf38:FS",
+    r"kf39:FT kf40:FU kf41:FV kf42:FW kf43:FX kf44:FY kf45:FZ kf46:Fa kf47:Fb kf48:Fc kf49:Fd kf50:Fe kf51:Ff kf52:Fg",
+    r"kf53:Fh kf54:Fi kf55:Fj kf56:Fk kf57:Fl kf58:Fm kf59:Fn kf60:Fo kf61:Fp kf62:Fq kf63:Fr el1:cb mgc:MC smgl:ML",
+    r"smgr:MR fln:Lf sclk:SC dclk:DK rmclk:RC cwin:CW wingo:WG hup:HU dial:DI qdial:QD tone:TO pulse:PU hook:fh",
+    r"pause:PA wait:WA u0:u0 u1:u1 u2:u2 u3:u3 u4:u4 u5:u5 u6:u6 u7:u7 u8:u8 u9:u9 op:op oc:oc initc:Ic initp:Ip",
+    r"scp:sp setf:Sf setb:Sb cpi:ZA lpi:ZB chr:ZC cvr:ZD defc:ZE swidm:ZF sdrfq:ZG sitm:ZH slm:ZI smicm:ZJ snlq:ZK",
+    r"snrmq:ZL sshm:ZM ssubm:ZN ssupm:ZO sum:ZP rwidm:ZQ ritm:ZR rlm:ZS rmicm:ZT rshm:ZU rsubm:ZV rsupm:ZW rum:ZX",
+    r"mhpa:ZY mcud1:ZZ mcub1:Za mcuf1:Zb mvpa:Zc mcuu1:Zd porder:Ze mcud:Zf mcub:Zg mcuf:Zh mcuu:Zi scs:Zj smgb:Zk",
+    r"smgbp:Zl smglp:Zm smgrp:Zn smgt:Zo smgtp:Zp sbim:Zq scsd:Zr rbim:Zs rcsd:Zt subcs:Zu supcs:Zv docr:Zw zerom:Zx",
+    r"csnm:Zy kmous:Km minfo:Mi reqmp:RQ getm:Gm setaf:AF setab:AB pfxl:xl devt:dv csin:ci s0ds:s0 s1ds:s1 s2ds:s2",
+    r"s3ds:s3 smglr:ML smgtb:MT birep:Xy binel:Zz bicr:Yv colornm:Yw defbi:Yx endbi:Yy setcolor:Yz slines:YZ dispc:S1",
+    r"smpch:S2 rmpch:S3 smsc:S4 rmsc:S5 pctrm:S6 scesc:S7 scesa:S8 ehhlm:Xh elhlm:Xl elohlm:Xo erhlm:Xr ethlm:Xt",
+    r"evhlm:Xv sgr1:sA slength:YI OTi2:i2 OTrs:rs OTnl:nl OTbc:bc OTko:ko OTma:ma OTG2:G2 OTG3:G3 OTG1:G1 OTG4:G4",
+    r"OTGR:GR OTGL:GL OTGU:GU OTGD:GD OTGH:GH OTGV:GV OTGC:GC meml:ml memu:mu box1:bx",
+]
+
+/// Finds a name in one of the lists above. A termcap code counts by its first two bytes, as in ncurses, and
+/// the last of two names with the same code.
+priv fn find_name(list: [str], name: [u8], code: bool) -> Option<u64> {
+    if name.len() == 0 || (code && name.len() < 2) { return .None }
+    let want = if code { name[..2] } else { name }
+    let n: u64 = 0
+    let found: Option<u64> = .None
+    for line in list {
+        let s = std.bytes.of_str(line)
+        let at: u64 = 0
+        while at < s.len() {
+            let mid = std.bytes.find_byte(s, at, s.len(), ':')
+            let end = std.bytes.find_byte(s, mid, s.len(), ' ')
+            if (if code { s[mid + 1..end] } else { s[at..mid] }) == want { found = .Some(n) }
+            n += 1
+            at = end + 1
+        }
+    }
+    found
+}
+
+/// Every name in a list, for `$terminfo` and `$termcap`.
+priv fn all_names(list: [str], code: bool) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for line in list {
+        let s = std.bytes.of_str(line)
+        let at: u64 = 0
+        while at < s.len() {
+            let mid = std.bytes.find_byte(s, at, s.len(), ':')
+            let end = std.bytes.find_byte(s, mid, s.len(), ' ')
+            out.push(if code { s[mid + 1..end].to_vec() } else { s[at..mid].to_vec() })
+            at = end + 1
+        }
+    }
+    out
+}

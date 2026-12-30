@@ -126,20 +126,21 @@ priv fn row_of(t: Token) -> Row { ROWS[std.arena.Ordinal.index(t)] }
 
 /// Something on the stack.
 @derive(Copy)
-priv struct Slot<P> {
+priv struct Slot {
     value: Number,
     /// `value` is still to be read from the parameter `name`. It waits because `=` doesn't want it.
     unread: bool = false,
+    /// `value` came from `Shell.number`, so there is no place to write it back to.
+    quick: bool = false,
     /// What to assign to.
     name: Option<Span> = .None,
-    place: Option<P> = .None,
 }
 
-priv struct Eval<P> {
+priv struct Eval {
     lx: Lexer,
     /// The last token read.
     token: Token,
-    stack: Vec<Slot<P>>,
+    stack: Vec<Slot>,
     /// Above 0, only the syntax counts.
     skip: u32,
     depth: u32,
@@ -186,7 +187,7 @@ priv fn whole_run<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     mut sh: S, src: [u8], extent: Extent, depth: u32,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) -> Outcome fails { Error, E } {
-    let e: Eval<P> = Eval {
+    let e: Eval = Eval {
         lx: Lexer { at: 0, operand: true, num: .Int(0), name: Span { from: 0, to: 0 } },
         token: .End,
         stack: [],
@@ -199,20 +200,20 @@ priv fn whole_run<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     if e.token == .Close { fail Error { message: b"bad math expression: unexpected ')'" } }
     let value: Number = .Int(0)
     if e.stack.len() > 0 {
-        e.load(mut sh, src, 0, ask)?
+        let _ = e.load(mut sh, src, 0, ask)?
         value = e.stack[0].value
     }
     Outcome { value, end: e.lx.at, comma: e.token == .Comma }
 }
 
 @inline
-priv fn Eval.order<P>(e: Eval<P>, t: Token) -> u8 {
+priv fn Eval.order(e: Eval, t: Token) -> u8 {
     if e.c_order { row_of(t).c } else { row_of(t).z }
 }
 
 /// Reads the next token and checks that it may stand here.
 priv fn Eval.advance<P: std.Storable, S: Shell + std.Storable + ?Discard>(
-    mut e: Eval<P>, mut sh: S, src: [u8],
+    mut e: Eval, mut sh: S, src: [u8],
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) fails { Error, E } {
     let from = e.lx.at
@@ -221,7 +222,7 @@ priv fn Eval.advance<P: std.Storable, S: Shell + std.Storable + ?Discard>(
 }
 
 priv fn Eval.read_token<P: std.Storable, S: Shell + std.Storable + ?Discard>(
-    mut e: Eval<P>, mut sh: S, src: [u8],
+    mut e: Eval, mut sh: S, src: [u8],
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) fails { Error, E } {
     e.token = next_token(mut e.lx, mut sh, src)?
@@ -231,7 +232,7 @@ priv fn Eval.read_token<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     }
 }
 
-priv fn Eval.place_token<P>(mut e: Eval<P>, src: [u8], from: u64) fails { Error } {
+priv fn Eval.place_token(mut e: Eval, src: [u8], from: u64) fails { Error } {
     let place = row_of(e.token).place
     let wants_operand = place == .Before || place == .Operand
     if wants_operand != e.lx.operand { fail misplaced(src, from, e.lx.operand) }
@@ -264,7 +265,7 @@ priv fn misplaced(src: [u8], from: u64, operand: bool) -> Error {
 
 /// Reads and computes until an operator that binds more loosely than `limit`. (C: `mathparse`)
 priv fn Eval.parse<P: std.Storable, S: Shell + std.Storable + ?Discard>(
-    mut e: Eval<P>, mut sh: S, src: [u8], limit: u8,
+    mut e: Eval, mut sh: S, src: [u8], limit: u8,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) fails { Error, E } {
     if e.depth >= MAX_DEPTH { fail too_deep(src) }
@@ -280,7 +281,7 @@ priv fn Eval.parse<P: std.Storable, S: Shell + std.Storable + ?Discard>(
 }
 
 priv fn Eval.climb<P: std.Storable, S: Shell + std.Storable + ?Discard>(
-    mut e: Eval<P>, mut sh: S, src: [u8], limit: u8,
+    mut e: Eval, mut sh: S, src: [u8], limit: u8,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) fails { Error, E } {
     while e.order(e.token) <= limit {
@@ -311,9 +312,10 @@ priv fn Eval.climb<P: std.Storable, S: Shell + std.Storable + ?Discard>(
             _ => {
                 let side = row_of(t).side
                 let skip = e.skip
+                let place: Option<P> = .None
                 if side == .Short {
                     let top = e.stack.len() - 1
-                    e.load(mut sh, src, top, ask)?
+                    place = e.load(mut sh, src, top, ask)?
                     let yes = e.stack[top].value.to_int() != 0
                     if yes == (t == .OrOr || t == .OrOrSet) { e.skip += 1 }
                 }
@@ -322,7 +324,7 @@ priv fn Eval.climb<P: std.Storable, S: Shell + std.Storable + ?Discard>(
                 if row_of(t).types == .None {
                     e.one(mut sh, src, t, ask)?
                 } else {
-                    e.two(mut sh, src, t, ask)?
+                    e.two(mut sh, src, t, move place, ask)?
                 }
                 continue
             }
@@ -333,11 +335,11 @@ priv fn Eval.climb<P: std.Storable, S: Shell + std.Storable + ?Discard>(
 
 /// `?` and `:`, with the condition on the stack.
 priv fn Eval.choose<P: std.Storable, S: Shell + std.Storable + ?Discard>(
-    mut e: Eval<P>, mut sh: S, src: [u8],
+    mut e: Eval, mut sh: S, src: [u8],
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) fails { Error, E } {
     let at = e.stack.len() - 1
-    e.load(mut sh, src, at, ask)?
+    let _ = e.load(mut sh, src, at, ask)?
     let yes = !e.stack[at].value.is_zero()
     let skip = e.skip
     if !yes { e.skip = skip + 1 }
@@ -347,42 +349,58 @@ priv fn Eval.choose<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     e.parse(mut sh, src, e.order(.Quest), ask)?
     e.skip = skip
     // C reads both, though it only wants one; a parameter that was skipped is already 0.
-    e.load(mut sh, src, at + 2, ask)?
-    e.load(mut sh, src, at + 1, ask)?
+    let _ = e.load(mut sh, src, at + 2, ask)?
+    let _ = e.load(mut sh, src, at + 1, ask)?
     let value = e.stack[if yes { at + 1 } else { at + 2 }].value
     e.stack.truncate(at)
     e.push(Slot { value })?
 }
 
-priv fn Eval.push<P>(mut e: Eval<P>, move s: Slot<P>) fails { Error } {
+priv fn Eval.push(mut e: Eval, s: Slot) fails { Error } {
     if e.stack.len() >= MAX_STACK { fail Error { message: b"stack overflow" } }
-    e.stack.push(move s)
+    e.stack.push(s)
 }
 
-priv fn Eval.pop<P>(mut e: Eval<P>) -> Slot<P> fails { Error } {
+priv fn Eval.pop(mut e: Eval) -> Slot fails { Error } {
     e.stack.pop() catch { _ => fail Error { message: b"bad math expression: stack empty" } }
 }
 
 /// Lets an evaluation that the shell starts know how deep this one is.
-priv fn Eval.lend<P: std.Storable, S: Shell + std.Storable + ?Discard>(e: Eval<P>, mut sh: S) {
+priv fn Eval.lend<S: Shell + std.Storable + ?Discard>(e: Eval, mut sh: S) {
     let st = sh.state()
     st.depth = e.depth
     sh.set_state(st)
 }
 
-/// Makes sure that the value of slot `i` has been read. (C: `getmathparam`)
+/// Makes sure that the value of slot `i` has been read. Gives the parameter if it was read now and
+/// exists. (C: `getmathparam`)
+@inline
 priv fn Eval.load<P: std.Storable, S: Shell + std.Storable + ?Discard>(
-    mut e: Eval<P>, mut sh: S, src: [u8], i: u64,
+    mut e: Eval, mut sh: S, src: [u8], i: u64,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
-) fails { Error, E } {
-    if !e.stack[i].unread { return }
-    let .Some(name) = e.stack[i].name else { return }
+) -> Option<P> fails { Error, E } {
+    if !e.stack[i].unread { return .None }
+    let .Some(name) = e.stack[i].name else { return .None }
+    if src[name.to - 1] != ']' && sh.number(src[name.from..name.to]) is .Some(n) {
+        e.stack[i].value = if sh.options().is_on(.ForceFloat) { .Float(n.to_float()) } else { n }
+        e.stack[i].unread = false
+        e.stack[i].quick = true
+        return .None
+    }
+    e.fetch(mut sh, src, i, name, ask)?
+}
+
+priv fn Eval.fetch<P: std.Storable, S: Shell + std.Storable + ?Discard>(
+    mut e: Eval, mut sh: S, src: [u8], i: u64, name: Span,
+    ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
+) -> Option<P> fails { Error, E } {
     e.lend(mut sh)
     let n: Number = .Int(0)
+    let found: Option<P> = .None
     match move ask(mut sh, .Read, src[name.from..name.to])? {
         .Found { place, value } => {
             n = value
-            e.stack[i].place = .Some(place)
+            found = .Some(place)
         }
         .Missing => {
             if !sh.options().is_on(.Unset) {
@@ -396,6 +414,7 @@ priv fn Eval.load<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     if sh.options().is_on(.ForceFloat) { n = .Float(n.to_float()) }
     e.stack[i].value = n
     e.stack[i].unread = false
+    found
 }
 
 /// The shell answered something else than it was asked.
@@ -404,7 +423,7 @@ priv fn confused() -> Error { Error { message: b"bad math expression: confused a
 
 /// `#name` (C: `getcvar`)
 priv fn Eval.char_of<P: std.Storable, S: Shell + std.Storable + ?Discard>(
-    mut e: Eval<P>, mut sh: S, src: [u8], name: Span,
+    mut e: Eval, mut sh: S, src: [u8], name: Span,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) -> i64 fails { Error, E } {
     e.lend(mut sh)
@@ -420,7 +439,7 @@ priv fn Eval.char_of<P: std.Storable, S: Shell + std.Storable + ?Discard>(
 
 /// (C: `callmathfunc`)
 priv fn Eval.call<P: std.Storable, S: Shell + std.Storable + ?Discard>(
-    mut e: Eval<P>, mut sh: S, src: [u8], span: Span,
+    mut e: Eval, mut sh: S, src: [u8], span: Span,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) -> Number fails { Error, E } {
     let all = src[span.from..span.to]
@@ -459,18 +478,19 @@ priv fn Eval.call<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     }
 }
 
-/// Assigns `n` to what `s` came from and returns the value of the assignment. (C: `setmathvar`)
+/// Assigns `n` to what `to` came from, or to `place` if it was read before,
+/// and returns the value of the assignment. (C: `setmathvar`)
 priv fn Eval.store<P: std.Storable, S: Shell + std.Storable + ?Discard>(
-    mut e: Eval<P>, mut sh: S, src: [u8], move s: Slot<P>, n: Number,
+    mut e: Eval, mut sh: S, src: [u8], to: Slot, move place: Option<P>, n: Number,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) -> Number fails { Error, E } {
-    let .Some(span) = s.name else { fail Error { message: b"bad math expression: lvalue required" } }
+    let .Some(span) = to.name else { fail Error { message: b"bad math expression: lvalue required" } }
     if e.skip > 0 { return n }
     e.lend(mut sh)
     let name = src[span.from..span.to]
-    match move s.place {
-        .Some(place) => {
-            if ask(mut sh, .Write { place: move place, value: n }, name)? is .Done { return n }
+    match move place {
+        .Some(known) => {
+            if ask(mut sh, .Write { place: move known, value: n }, name)? is .Done { return n }
         }
         .None => {}
     }
@@ -479,6 +499,8 @@ priv fn Eval.store<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     } else {
         ask(mut sh, .Assign { value: n }, name)?
     }
+    // An assignment to something that was read isn't converted, as with `place`.
+    if to.quick && done is .Assigned(_) { return n }
     match done {
         .Assigned(.Integer) => .Int(n.to_int()),
         .Assigned(.Float) => .Float(n.to_float()),
@@ -489,12 +511,12 @@ priv fn Eval.store<P: std.Storable, S: Shell + std.Storable + ?Discard>(
 
 /// An operator with one operand. (C: the second half of `op`)
 priv fn Eval.one<P: std.Storable, S: Shell + std.Storable + ?Discard>(
-    mut e: Eval<P>, mut sh: S, src: [u8], t: Token,
+    mut e: Eval, mut sh: S, src: [u8], t: Token,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) fails { Error, E } {
     if e.stack.len() == 0 { fail Error { message: b"bad math expression: stack empty" } }
     let top = e.stack.len() - 1
-    e.load(mut sh, src, top, ask)?
+    let place: Option<P> = e.load(mut sh, src, top, ask)?
     let s = e.pop()?
     let old = s.value
     let value: Number = match t {
@@ -511,7 +533,7 @@ priv fn Eval.one<P: std.Storable, S: Shell + std.Storable + ?Discard>(
                 .Int(i) => .Int(if up { i.wrapping_add(1) } else { i.wrapping_sub(1) }),
                 .Float(f) => .Float(if up { f + 1.0 } else { f - 1.0 }),
             }
-            let _ = e.store(mut sh, src, move s, new, ask)?
+            let _ = e.store(mut sh, src, s, move place, new, ask)?
             if t == .PreInc || t == .PreDec { new } else { old }
         }
         .Colon => fail Error { message: b"bad math expression: ':' without '?'" },
@@ -520,17 +542,18 @@ priv fn Eval.one<P: std.Storable, S: Shell + std.Storable + ?Discard>(
     e.push(Slot { value })?
 }
 
-/// An operator with two operands. (C: the first half of `op`)
+/// An operator with two operands. `place` is the left one if it has been read. (C: the first half
+/// of `op`)
 priv fn Eval.two<P: std.Storable, S: Shell + std.Storable + ?Discard>(
-    mut e: Eval<P>, mut sh: S, src: [u8], t: Token,
+    mut e: Eval, mut sh: S, src: [u8], t: Token, move place: Option<P>,
     ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
 ) fails { Error, E } {
     let row = row_of(t)
     let n = e.stack.len()
     if n < 2 { fail Error { message: b"bad math expression: stack empty" } }
     // The right one first, as in C: it shows when a subscript has side effects.
-    e.load(mut sh, src, n - 1, ask)?
-    if t != .Set { e.load(mut sh, src, n - 2, ask)? }
+    let _ = e.load(mut sh, src, n - 1, ask)?
+    if t != .Set && e.stack[n - 2].unread { place = e.load(mut sh, src, n - 2, ask)? }
     let right = e.pop()?
     let left = e.pop()?
     let value: Number = .Int(0)
@@ -547,9 +570,8 @@ priv fn Eval.two<P: std.Storable, S: Shell + std.Storable + ?Discard>(
         }
     }
     if !row.assigns { return e.push(Slot { value })? }
-    let name = left.name
-    let stored = e.store(mut sh, src, move left, value, ask)?
-    e.push(Slot { value: stored, name })?
+    let stored = e.store(mut sh, src, left, move place, value, ask)?
+    e.push(Slot { value: stored, name: left.name })?
 }
 
 priv fn bit(b: bool) -> i64 { if b { 1 } else { 0 } }

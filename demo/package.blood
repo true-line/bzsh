@@ -3,5 +3,5 @@ Package {
     name: "bzdemo"
     version: "0.1.0"
     entry: "bzdemo.main"
-    deps: [Dep { name: "bzsys", allow_ffi: true }]
+    deps: [Dep { name: "bzsys", allow_ffi: true }, Dep { name: "term", allow_ffi: true }]
 }

@@ -528,7 +528,7 @@ priv fn show_one(sh: Shell, mut out: Vec<u8>, name: [u8], p: Param, how: Listing
 }
 
 /// `typeset` as a reserved word: assignments after it are not split.
-priv fn typeset_word(mut sh: Shell, words: Vec<Vec<u8>>, args: Vec<base.ast.Assign>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn typeset_word(mut sh: Shell, words: Vec<Vec<u8>>, args: Vec<base.ast.Assign>, trace_to: i32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let .Some(argv) = expand_words(mut sh, words, false) else { sh.status = 1; return }
     let items: Vec<Item> = []
     for a in args {
@@ -553,6 +553,24 @@ priv fn typeset_word(mut sh: Shell, words: Vec<Vec<u8>>, args: Vec<base.ast.Assi
         }
     }
     if argv.len() == 0 { sh.status = 0; return }
+    if sh.traces() {
+        sh.trace_start()
+        for i in 0..argv.len() { if i > 0 { sh.trace_text(b" ") }; sh.trace_quoted(argv[i]) }
+        for item in items {
+            sh.trace_text(b" ")
+            sh.trace_text(base.tok.unmetafy(item.name))
+            match item.value {
+                .None => {},
+                .Some(.Text { text }) => { sh.trace_text(b"="); sh.trace_quoted(text) },
+                .Some(.Items { items: list }) => {
+                    sh.trace_text(b"=(")
+                    for t in list { sh.trace_text(b" "); sh.trace_quoted(t) }
+                    sh.trace_text(b" )")
+                },
+            }
+        }
+        sh.trace_end(trace_to)
+    }
     let name = argv.remove(0) ?? []
     let .Some(which) = sh.find_builtin(name) else { sh.warn(joined("command not found: ", name)); sh.status = 127; return }
     let (_, b, style) = TABLE[which]
