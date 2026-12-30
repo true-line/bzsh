@@ -1,0 +1,562 @@
+// Ported from `bin_typeset` and `typeset_single` in zsh 5.9 `Src/builtin.c`, and `printparamnode` in
+// `Src/params.c`. See LICENSE-zsh.
+namespace shell
+
+// The bits that options turn on and off, in C's order (`PM_...`).
+priv const ARRAY: u32 = 1
+priv const INTEGER: u32 = 2
+priv const EFLOAT: u32 = 4
+priv const FFLOAT: u32 = 8
+priv const HASHED: u32 = 16
+priv const LEFT: u32 = 32
+priv const RIGHT_B: u32 = 64
+priv const RIGHT_Z: u32 = 128
+priv const LOWER: u32 = 256
+priv const UPPER: u32 = 512
+priv const READONLY: u32 = 1024
+priv const TAGGED: u32 = 2048
+priv const EXPORTED: u32 = 4096
+priv const UNIQUE: u32 = 8192
+priv const HIDE: u32 = 16384
+priv const HIDEVAL: u32 = 32768
+priv const TIED: u32 = 65536
+priv const LOCAL: u32 = 131072
+/// The bits that say what kind of value it is.
+priv const KINDS: u32 = 31
+priv const LETTERS: str = "aiEFALRZlurtxUhHT"
+
+/// One thing to declare.
+priv struct Item { name: Vec<u8>, value: Option<New> }
+
+/// What `typeset_single` needs to know about the whole command.
+priv struct Job {
+    cname: Vec<u8>,
+    on: u32,
+    off: u32,
+    /// `off` as typed, without what follows from `on`.
+    roff: u32,
+    given: Given,
+}
+
+priv fn bits_of(p: Param) -> u32 {
+    let a = p.attrs
+    let b: u32 = match p.data {
+        .Scalar { .. } => 0,
+        .Array { .. } => ARRAY,
+        .Int { .. } => INTEGER,
+        .Float { exp, .. } => if exp { EFLOAT } else { FFLOAT },
+        .Hash { .. } => HASHED,
+    }
+    b = b | match a.pad { .None => 0, .Left => LEFT, .RightBlank => RIGHT_B, .RightZero => RIGHT_Z, .LeftNoZero => LEFT | RIGHT_Z }
+    b = b | match a.case { .Asis => 0, .Lower => LOWER, .Upper => UPPER }
+    if a.readonly { b = b | READONLY }
+    if a.tagged { b = b | TAGGED }
+    if a.exported { b = b | EXPORTED }
+    if a.unique { b = b | UNIQUE }
+    if a.hide { b = b | HIDE }
+    if a.hide_value { b = b | HIDEVAL }
+    if p.tied is .Some(_) { b = b | TIED }
+    b
+}
+
+/// `old` with everything that `b` says. Width, base and what makes a parameter special stay.
+priv fn with_bits(old: Attrs, b: u32) -> Attrs {
+    let a = old
+    a.pad = if b & LEFT != 0 { if b & RIGHT_Z != 0 { .LeftNoZero } else { .Left } } else if b & RIGHT_B != 0 { .RightBlank }
+        else if b & RIGHT_Z != 0 { .RightZero } else { .None }
+    a.case = if b & LOWER != 0 { .Lower } else if b & UPPER != 0 { .Upper } else { .Asis }
+    a.readonly = b & READONLY != 0
+    a.tagged = b & TAGGED != 0
+    a.exported = b & EXPORTED != 0
+    a.unique = b & UNIQUE != 0
+    a.hide = b & HIDE != 0
+    a.hide_value = b & HIDEVAL != 0
+    a
+}
+
+priv fn blank(b: u32) -> Data {
+    if b & ARRAY != 0 { return .Array { items: [] } }
+    if b & HASHED != 0 { return .Hash { map: std.OrderedMap.new() } }
+    if b & INTEGER != 0 { return .Int { value: 0 } }
+    if b & (EFLOAT | FFLOAT) != 0 { return .Float { value: 0.0, exp: b & EFLOAT != 0 } }
+    .Scalar { text: [] }
+}
+
+/// The number after an option. False if it isn't one.
+priv fn option_number(mut sh: Shell, job: Job, letter: u8, what: str, mut into: i32) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(text) = job.given.minus.value(letter) else { return true }
+    let .Some(n) = plain_int(text) else {
+        let m = joined("bad ", std.bytes.of_str(what))
+        m.push_bytes(" value: ")
+        m.push_bytes(text)
+        sh.warn_from(job.cname, m)
+        return false
+    }
+    into = n.to_i32()
+    true
+}
+
+/// Takes the base, precision and width from the options. `.None` if one is wrong.
+priv fn sizes(mut sh: Shell, job: Job, on: u32, old: Attrs) -> Option<Attrs> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let a = old
+    let width: i32 = a.width.to_i32()
+    let widths: [(u32, u8); 3] = [(LEFT, 'L'), (RIGHT_B, 'R'), (RIGHT_Z, 'Z')]
+    for (bit, letter) in widths {
+        if on & bit != 0 && !option_number(mut sh, job, letter, "width", mut width) { return .None }
+    }
+    a.width = std.num.max(width, 0).to_u32()
+    if on & INTEGER != 0 {
+        if !option_number(mut sh, job, 'i', "base", mut a.base) { return .None }
+        if job.given.minus.value('i') is .Some(_) && (a.base < 2 || a.base > 36) {
+            sh.warn_from(job.cname, std.bytes.of_str("invalid base (must be 2 to 36 inclusive): ${a.base}"))
+            return .None
+        }
+    }
+    if on & EFLOAT != 0 && !option_number(mut sh, job, 'E', "precision", mut a.base) { return .None }
+    if on & FFLOAT != 0 && !option_number(mut sh, job, 'F', "precision", mut a.base) { return .None }
+    .Some(a)
+}
+
+/// A message about one parameter, which ends the command line.
+priv fn typeset_error(mut sh: Shell, job: Job, name: [u8], what: str) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.warn_from(job.cname, joined(name, std.bytes.of_str(what)))
+    sh.failed = true
+    false
+}
+
+/// Declares, changes or shows one parameter. (C: `typeset_single`)
+priv fn typeset_one(mut sh: Shell, job: Job, move item: Item) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let Item { name, value } = move item
+    let on = job.on
+    let off = job.off
+    let is_array = value is .Some(.Items { .. })
+    let has_value = value.is_some()
+    let level = sh.params.level()
+    let old: Option<Param> = .None
+    if sh.params.find(name) is .Some(p) { old = .Some(p.to_owned()) }
+    let use_old = false
+    let bits: u32 = 0
+    let special = false
+    let old_level: u32 = 0
+    let old_attrs = Attrs {}
+    if old is .Some(p) {
+        bits = bits_of(p)
+        special = p.attrs.special
+        old_attrs = p.attrs
+        old_level = p.level
+        use_old = p.is_set || special || (sh.options.is_on(.PosixBuiltins) && (p.attrs.readonly || p.attrs.exported))
+    }
+    let fresh_special = false
+    if use_old && old_level != level && on & LOCAL != 0 {
+        fresh_special = special && on & HIDE == 0 && bits & HIDE & ~off == 0
+        use_old = false
+    }
+    // Whether the kind of value changes, so that the parameter is made again.
+    let remake = false
+    if is_array && on & KINDS == 0 && !(use_old && bits & (ARRAY | HASHED) != 0) { on = on | ARRAY }
+    if use_old && is_array && bits & (ARRAY | HASHED) == 0 {
+        if on & (EFLOAT | FFLOAT | INTEGER) != 0 { return typeset_error(mut sh, job, name, ": can't assign array value to non-array") }
+        if special { return typeset_error(mut sh, job, name, ": can't assign array value to non-array special") }
+        remake = true
+        use_old = false
+    } else if use_old || fresh_special {
+        let changes = ((off & bits) | (on & ~bits)) & (KINDS | TIED)
+        if changes != 0 && changes != EFLOAT | FFLOAT { remake = true; use_old = false }
+    }
+    if special && ((off & bits & READONLY != 0 && (use_old || fresh_special)) || remake) {
+        return typeset_error(mut sh, job, name, ": can't change type of a special parameter")
+    }
+    let unset_now = false
+    if sh.options.is_on(.PosixBuiltins) {
+        if on & (READONLY | EXPORTED) != 0 && !has_value && !(use_old && old is .Some(p) && p.is_set) { unset_now = true }
+        else if use_old && bits & READONLY != 0 && on & READONLY == 0 && job.cname != b"export" {
+            sh.fail_with(joined("read-only variable: ", name))
+            return false
+        }
+    }
+    if use_old {
+        if if is_array { bits & (ARRAY | HASHED) == 0 } else { has_value && bits & (ARRAY | HASHED) != 0 } {
+            return typeset_error(mut sh, job, name, ": inconsistent type for assignment")
+        }
+        on = on & ~LOCAL
+        if on == 0 && job.roff == 0 && !has_value {
+            if !job.given.minus.has('g') && (!sh.options.is_on(.TypesetSilent) || job.given.minus.has('m')) {
+                show_params(mut sh, job.cname, [name], Listing { value: true })
+            }
+            return true
+        }
+        if old_attrs.restricted && sh.params.restricted { return typeset_error(mut sh, job, name, ": restricted") }
+        let next = (bits | (on & ~READONLY)) & ~off
+        let .Some(a) = sizes(mut sh, job, on, with_bits(old_attrs, next)) else { return false }
+        // C leaves an array marked read-only until after the assignment, which then fails.
+        sh.params.set_attrs(name, a)
+        if on & (EFLOAT | FFLOAT) != 0 { sh.params.set_exponent(name, on & EFLOAT != 0) }
+        if on & UNIQUE != 0 && !a.readonly { sh.params.drop_repeats(name) }
+        if move value is .Some(v) { sh.store(name, move v, false) }
+        if sh.failed { return false }
+        if on & READONLY != 0 { a.readonly = true; sh.params.set_attrs(name, a) }
+        return true
+    }
+    if if is_array { on & (ARRAY | HASHED) == 0 } else { has_value && on & (ARRAY | HASHED) != 0 } {
+        return typeset_error(mut sh, job, name, ": inconsistent type for assignment")
+    }
+    let keep_level: Option<u32> = .None
+    if remake {
+        on = on | (~off & (READONLY | EXPORTED) & bits)
+        if old is .Some(p) && !has_value && (bits | on) & (ARRAY | HASHED) == 0 {
+            value = .Some(.Text { text: p.text() })
+        }
+        if old_level > 0 || !(on & LOCAL != 0) { keep_level = .Some(old_level) }
+    }
+    let open: u64 = 0
+    while open < name.len() && name[open] != '[' { open += 1 }
+    if open < name.len() && !fresh_special {
+        let var = name[..open].to_vec()
+        if on & READONLY != 0 { return typeset_error(mut sh, job, name, ": can't create readonly array elements") }
+        if on & LOCAL != 0 && level > 0 && !(sh.params.find(var) is .Some(p) && p.level == level) {
+            return typeset_error(mut sh, job, name, ": can't create local array elements")
+        }
+        if !((on & KINDS == 0 && !is_array) || (on & KINDS == ARRAY && is_array)) {
+            return typeset_error(mut sh, job, name, ": inconsistent array element or slice assignment")
+        }
+        sh.store(name, move value ?? .Text { text: [] }, false)
+        return !sh.failed
+    }
+    if !is_identifier(name) || (is_digit(at_or_0(name, 0)) && name != b"0") {
+        let m = if is_digit(at_or_0(name, 0)) { "not an identifier: " } else { "not valid in this context: " }
+        sh.warn_from(job.cname, joined(m, name))
+        sh.failed = true
+        return false
+    }
+    let start = Attrs {}
+    if fresh_special {
+        if old_attrs.restricted && sh.params.restricted { return typeset_error(mut sh, job, name, ": restricted") }
+        start.special = true
+        start.restricted = old_attrs.restricted
+        start.unique = old_attrs.unique
+        on = on | (bits & (KINDS | READONLY | UNIQUE))
+    }
+    let .Some(a) = sizes(mut sh, job, on, with_bits(start, on & ~READONLY)) else { return false }
+    let is_set = !unset_now && (has_value || !sh.options.is_on(.TypesetToUnset))
+    let r = try {
+        if keep_level is .Some(at) { sh.params.remake(name, blank(on), a, is_set, at) }
+        else if on & LOCAL != 0 { sh.params.declare_local(name, blank(on), a, is_set)? }
+        else { sh.params.declare(name, blank(on), a, is_set)? }
+        Option<Vec<u8>>.None
+    } catch { Refused { message } => .Some(message.clone()) }
+    if r is .Some(m) { sh.fail_with(m); return false }
+    if fresh_special && old is .Some(p) && p.tied is .Some(other) { sh.params.tie_one(name, other, p.join) }
+    if move value is .Some(v) { sh.store(name, move v, false) } else { sh.params.follow(name) }
+    if sh.failed { return false }
+    if on & READONLY != 0 && sh.params.find(name) is .Some(p) {
+        let ro = p.attrs
+        ro.readonly = true
+        sh.params.set_attrs(name, ro)
+    }
+    true
+}
+
+/// `typeset` and its kin. `items` come after `args`, already told apart by the parser.
+priv fn run_typeset(mut sh: Shell, cname: [u8], given: Given, args: Vec<Vec<u8>>, move items: Vec<Item>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let g = given.clone()
+    let posix = sh.options.is_on(.PosixBuiltins)
+    let is_readonly = cname == b"readonly"
+    let is_export = cname == b"export"
+    let count = args.len() + items.len()
+    if g.minus.has('f') { sh.unported("typeset -f"); return }
+    let show = g.minus.has('p') && !((is_readonly || is_export) && posix && count > 0)
+    if is_readonly && posix && !g.plus.has('g') { g.minus.set('g') }
+    let on: u32 = 0
+    let off: u32 = 0
+    let letters = std.bytes.of_str(LETTERS)
+    for i in 0..letters.len() {
+        let bit: u32 = 1 << i.to_u32()
+        if g.minus.has(letters[i]) { on = on | bit } else if g.plus.has(letters[i]) { off = off | bit }
+    }
+    let roff = off
+    let others = UPPER | ARRAY | HASHED
+    if on & FFLOAT != 0 { off = off | others | INTEGER | EFLOAT; on = on & ~EFLOAT }
+    if on & EFLOAT != 0 { off = off | others | INTEGER | FFLOAT }
+    if on & INTEGER != 0 { off = off | others | EFLOAT | FFLOAT }
+    if on & (LEFT | RIGHT_Z) != 0 { off = off | RIGHT_B }
+    if on & RIGHT_B != 0 { off = off | LEFT | RIGHT_Z }
+    if on & UPPER != 0 { off = off | LOWER }
+    if on & LOWER != 0 { off = off | UPPER }
+    if on & HASHED != 0 { off = off | ARRAY }
+    if on & TIED != 0 { off = off | INTEGER | EFLOAT | FFLOAT | ARRAY | HASHED }
+    on = on & ~off
+    let look = Listing { command: show }
+    if show {
+        if posix && sh.options.emulation != .Ksh { look.posix = if is_export { 'x' } else if is_readonly { 'r' } else { 0 } }
+        if g.minus.value('p') is .Some(text) {
+            if plain_int(text) == .Some(1) { look.lines = true } else if plain_int(text) != .Some(0) {
+                sh.warn_from(cname, joined("bad argument to -p: ", text))
+                sh.status = 1
+                return
+            }
+        }
+    }
+    sh.status = 0
+    if count == 0 {
+        if !show {
+            look.kind = on | roff == 0
+            look.names = roff != 0 || g.plus.has('+')
+        }
+        look.only = on | roff
+        if look.posix != 0 { look.but = (ARRAY | HASHED) & ~(on | roff) }
+        show_params(mut sh, cname, sh.params.names(), look)
+        return
+    }
+    if !(g.minus.has('g') || g.plus.has('g') || g.minus.has('x') || g.plus.has('x') || g.minus.has('m') || g.plus.has('m')) ||
+        g.plus.has('g') || cname[0] == 'l' || (!sh.options.is_on(.GlobalExport) && !g.minus.has('g')) { on = on | LOCAL }
+    let all: Vec<Item> = []
+    for a in args {
+        let eq = std.bytes.find_byte(a, 0, a.len(), '=')
+        if eq == 0 && a.len() > 0 { sh.fail_with("bad assignment"); sh.status = 1; return }
+        all.push(Item { name: a[..eq].to_vec(), value: if eq < a.len() { .Some(.Text { text: a[eq + 1..].to_vec() }) } else { .None } })
+    }
+    all.append_move(move items)
+    let job = Job { cname: cname.to_vec(), on, off, roff, given: move g }
+    if on & TIED != 0 && !show { sh.status = if run_tie(mut sh, job, move all) { 0 } else { 1 }; return }
+    if off & TIED != 0 && roff & TIED != 0 {
+        sh.warn_from(cname, "use unset to remove tied variables")
+        sh.failed = true
+        sh.status = 1
+        return
+    }
+    let ok = true
+    if job.given.minus.has('m') || job.given.plus.has('m') {
+        if !show { look.kind = on & ~LOCAL | roff == 0; look.names = on & ~LOCAL == 0 }
+        look.only = (on & ~LOCAL) | roff
+        for item in move all {
+            let text = item.name.clone()
+            sh.make_pattern(mut text)
+            let .Some(prog) = quiet_compile(mut sh, text) else {
+                sh.warn_from(cname, joined("bad pattern : ", item.name))
+                ok = false
+                continue
+            }
+            let hits = [n.clone() for n in sh.params.names() if prog.matches(n, sh.env)]
+            if show || (job.given.plus.has('m') && item.value is .None) { show_params(mut sh, cname, hits, look); continue }
+            for n in hits { if !typeset_one(mut sh, job, Item { name: n.clone(), value: item.value.clone() }) { ok = false } }
+        }
+    } else {
+        for item in move all {
+            if show {
+                if sh.params.find(item.name) is .Some(_) { show_params(mut sh, cname, [item.name.clone()], look) } else {
+                    sh.warn_from(cname, joined("no such variable: ", item.name))
+                    ok = false
+                }
+                continue
+            }
+            if !typeset_one(mut sh, job, move item) { ok = false }
+        }
+    }
+    sh.status = if ok { 0 } else { 1 }
+}
+
+/// `typeset -T SCALAR array [join]`
+priv fn run_tie(mut sh: Shell, job: Job, move all: Vec<Item>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if job.given.minus.has('m') { sh.warn_from(job.cname, "incompatible options for -T"); return false }
+    if all.len() < 2 { sh.warn_from(job.cname, "-T requires names of scalar and array"); return false }
+    if all.len() > 3 { sh.warn_from(job.cname, "too many arguments for -T"); return false }
+    let join: u8 = ':'
+    if all.len() == 3 {
+        if all[2].value is .Some(_) { sh.warn_from(job.cname, "third argument of tie must be join character"); return false }
+        join = at_or_0(base.tok.unmetafy(all[2].name), 0)
+    }
+    let scalar = all[0].clone()
+    let array = all[1].clone()
+    if scalar.value is .Some(.Items { .. }) {
+        sh.warn_from(job.cname, joined("first argument of tie must be scalar: ", scalar.name))
+        return false
+    }
+    if array.value is .Some(.Text { .. }) {
+        sh.warn_from(job.cname, joined("second argument of tie must be array: ", array.name))
+        return false
+    }
+    let problem = ""
+    if scalar.name == array.name { problem = "can't tie a variable to itself: " }
+    for n in [scalar.name.clone(), array.name.clone()] { for c in n { if c == '[' { problem = "can't tie array elements: " } } }
+    if problem == "" && scalar.value is .Some(_) && array.value is .Some(_) { problem = "only one tied parameter can have value: " }
+    if problem != "" {
+        sh.warn_from(job.cname, joined(problem, scalar.name))
+        sh.failed = true
+        return false
+    }
+    let level = sh.params.level()
+    let j = job.clone()
+    let kept: Option<Vec<u8>> = .None
+    let again = false
+    let pair: [(Vec<u8>, Vec<u8>)] = [(scalar.name.clone(), array.name.clone()), (array.name.clone(), scalar.name.clone())]
+    for (name, other) in pair {
+        if sh.params.find(name) is .Some(p) && p.attrs.special && p.tied is .Some(peer) {
+            if peer != other {
+                let m = joined(name, " special parameter can only be tied to special parameter ")
+                m.push_bytes(peer)
+                sh.warn_from(job.cname, m)
+                return false
+            }
+            if join != ':' {
+                sh.warn_from(job.cname, "cannot change the join character of special tied parameters")
+                return false
+            }
+            again = true
+        }
+    }
+    if !again && sh.params.find(scalar.name) is .Some(p) && p.is_set && (p.level == level || job.on & LOCAL == 0) {
+        if p.tied is .Some(peer) {
+            if p.data is .Array { .. } { sh.warn_from(job.cname, joined("already tied as non-scalar: ", scalar.name)); return false }
+            if peer != array.name { sh.warn_from(job.cname, joined("can't tie already tied scalar: ", scalar.name)); return false }
+            again = true
+        } else {
+            if scalar.value is .None && array.value is .None && !(p.data is .Array { .. } | .Hash { .. }) { kept = .Some(p.text()) }
+            if p.attrs.exported && job.roff & EXPORTED == 0 { j.on = j.on | EXPORTED }
+        }
+    }
+    let k = j.clone()
+    k.on = (k.on | ARRAY) & ~EXPORTED
+    k.off = k.off & ~ARRAY
+    if again {
+        if !typeset_one(mut sh, j, move scalar) { return false }
+        if !typeset_one(mut sh, k, move array) { return false }
+        return true
+    }
+    j.on = j.on & ~TIED
+    k.on = k.on & ~TIED
+    let name = scalar.name.clone()
+    let list = array.name.clone()
+    if !typeset_one(mut sh, k, Item { name: list.clone(), value: .None }) { return false }
+    if !typeset_one(mut sh, j, move scalar) { return false }
+    sh.params.tie(name, list, join)
+    if move array.value is .Some(v) { sh.store(list, move v, false) } else {
+        if kept is .Some(text) { sh.store(name, .Text { text: text.clone() }, false) }
+        sh.params.follow(name)
+    }
+    !sh.failed
+}
+
+// ---- showing them ----
+
+/// How a listing looks.
+@derive(Copy)
+priv struct Listing {
+    /// `-p`: as a command that recreates it.
+    command: bool = false,
+    /// `x` or `r` for `export -p` and `readonly -p` with `posixbuiltins`.
+    posix: u8 = 0,
+    /// `-p1`
+    lines: bool = false,
+    /// Say what kind of parameter it is.
+    kind: bool = false,
+    names: bool = false,
+    /// Listing even hidden values.
+    value: bool = false,
+    /// Only those with one of these bits, and none with those.
+    only: u32 = 0,
+    but: u32 = 0,
+}
+
+priv const WORDS: [(u32, str, u8); 16] = [
+    (INTEGER, "integer", 'i'), (EFLOAT, "float", 'E'), (FFLOAT, "float", 'F'), (ARRAY, "array", 'a'),
+    (HASHED, "association", 'A'), (LOCAL, "local", 0), (LEFT, "left justified", 'L'), (RIGHT_B, "right justified", 'R'),
+    (RIGHT_Z, "zero filled", 'Z'), (LOWER, "lowercase", 'l'), (UPPER, "uppercase", 'u'), (READONLY, "readonly", 'r'),
+    (TAGGED, "tagged", 't'), (EXPORTED, "exported", 'x'), (UNIQUE, "unique", 'U'), (TIED, "tied", 'T'),
+]
+
+priv fn show_params(mut sh: Shell, cname: [u8], names: Vec<Vec<u8>>, how: Listing) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<u8> = []
+    for name in names { if sh.params.find(name) is .Some(p) { show_one(sh, mut out, name, p, how) } }
+    if out.len() > 0 { say(mut sh, cname, 1, out) }
+}
+
+/// C: `printparamnode`
+priv fn show_one(sh: Shell, mut out: Vec<u8>, name: [u8], p: Param, how: Listing) {
+    let bits = bits_of(p)
+    if (how.only != 0 && bits & how.only == 0) || bits & how.but != 0 { return }
+    let names = how.names
+    if !p.is_set {
+        if how.posix != 0 && bits & (READONLY | EXPORTED) != 0 { names = true } else { return }
+    }
+    let level = sh.params.level()
+    let is_list = bits & (ARRAY | HASHED) != 0
+    if how.posix != 0 {
+        if how.posix == 'x' { if bits & EXPORTED == 0 { return }; out.push_bytes("export ") } else {
+            if bits & READONLY == 0 { return }
+            out.push_bytes("readonly ")
+        }
+    } else if how.command {
+        out.push_bytes(if level > 0 && p.level >= level { "typeset " } else if bits & EXPORTED != 0 && !is_list { "export " }
+            else if level > 0 { "typeset -g " } else { "typeset " })
+    }
+    let shown = name.to_vec()
+    let peer: Option<Vec<u8>> = .None
+    if how.kind || how.command {
+        let dash = false
+        for (bit, word, letter) in WORDS {
+            if bit == LOCAL { if p.level == 0 { continue } }
+            else if bits & bit == 0 || (bit == EXPORTED && p.level == 0 && !is_list) { continue }
+            if how.command {
+                if letter != 0 {
+                    if !dash { out.push('-'); dash = true }
+                    out.push(letter)
+                }
+            } else { out.push_bytes(word); out.push(' ') }
+            if bit == INTEGER && p.attrs.base != 0 { out.push_bytes("${p.attrs.base} "); dash = false }
+            if bit & (LEFT | RIGHT_B | RIGHT_Z) != 0 && p.attrs.width != 0 { out.push_bytes("${p.attrs.width} "); dash = false }
+        }
+        if dash { out.push(' ') }
+        if p.tied is .Some(other) {
+            // The array's value is shown for both, as the scalar can't tell no element from an empty one.
+            if how.command && !(p.data is .Array { .. }) {
+                peer = .Some(name.to_vec())
+                shown = other.clone()
+            } else { peer = .Some(other.clone()) }
+            out.push_bytes(sh.quoted(peer ?? []))
+            out.push(' ')
+        }
+    }
+    out.push_bytes(sh.quoted(shown))
+    if sh.params.find(shown) is .Some(q) {
+        if !names && !(q.attrs.hide_value && !how.value) { out.push('='); out.push_bytes(value_text(sh, q, how.lines)) }
+        if peer is .Some(_) && how.command && !q.attrs.special && q.join != ':' {
+            out.push(' ')
+            out.push_bytes(sh.quoted(base.tok.metafy([q.join])))
+        }
+    }
+    out.push('\n')
+}
+
+/// `typeset` as a reserved word: assignments after it are not split.
+priv fn typeset_word(mut sh: Shell, words: Vec<Vec<u8>>, args: Vec<base.ast.Assign>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(argv) = expand_words(mut sh, words, false) else { sh.status = 1; return }
+    let items: Vec<Item> = []
+    for a in args {
+        match a.value {
+            .Absent => {
+                let .Some(more) = expand_words(mut sh, [a.name.clone()], true) else { sh.status = 1; return }
+                for m in more {
+                    let eq = std.bytes.find_byte(m, 0, m.len(), '=')
+                    items.push(Item { name: m[..eq].to_vec(), value: if eq < m.len() { .Some(.Text { text: m[eq + 1..].to_vec() }) } else { .None } })
+                }
+            },
+            .Scalar { word } => {
+                let .Some(name) = sh.expand_single(a.name) else { sh.status = 1; return }
+                let .Some(text) = expand_assigned(mut sh, word) else { sh.status = 1; return }
+                items.push(Item { name: base.tok.untokenize(name), value: .Some(.Text { text: move text }) })
+            },
+            .Array { words: list } => {
+                let .Some(name) = sh.expand_single(a.name) else { sh.status = 1; return }
+                let .Some(more) = expand_words(mut sh, list, true) else { sh.status = 1; return }
+                items.push(Item { name: base.tok.untokenize(name), value: .Some(.Items { items: move more }) })
+            },
+        }
+    }
+    if argv.len() == 0 { sh.status = 0; return }
+    let name = argv.remove(0) ?? []
+    let .Some(which) = find_builtin(name) else { sh.warn(joined("command not found: ", name)); sh.status = 127; return }
+    let (_, b, style) = TABLE[which]
+    if b != .Typeset { sh.unported("this word in front of assignments"); return }
+    let .Some(given) = take_options(mut sh, name, style, mut argv) else { sh.status = 1; return }
+    run_typeset(mut sh, name, given, argv, move items)
+}

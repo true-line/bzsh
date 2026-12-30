@@ -1,0 +1,347 @@
+// Ported from the builtin table and `execbuiltin` in zsh 5.9 `Src/builtin.c`. See LICENSE-zsh.
+namespace shell
+
+@derive(Copy, Eq)
+priv enum Builtin {
+    True, False, Echo, Print, Pushln, Printf, Exit, Return, Break, Continue, Exec, Eval, Dot, Let, Test,
+    Set, Shift, Typeset, Setopt, Unsetopt, Emulate, Unset, Cd, Pushd, Popd, Dirs, Pwd, Read, Umask,
+    Fc, Again,
+}
+
+/// How a builtin takes its options.
+priv struct Style {
+    /// The letters. `:` after one means it takes an argument.
+    letters: str = "",
+    /// It looks for options itself.
+    own: bool = false,
+    /// Options may start with `+`.
+    plus: bool = false,
+    /// A word with a letter that isn't listed is an argument.
+    skip_invalid: bool = false,
+    /// So is a lone `-`.
+    skip_dash: bool = false,
+    /// `--` ends the options even where `-` is no letter.
+    dashes_end: bool = false,
+    print: bool = false,
+    /// Options that are always on.
+    always: str = "",
+    least: u64 = 0,
+    most: u64 = 1000000000,
+}
+
+priv const TABLE: [(str, Builtin, Style); 44] = [
+    (":", .True, Style {}),
+    ("true", .True, Style {}),
+    ("false", .False, Style {}),
+    ("echo", .Echo, Style { letters: "neE", skip_invalid: true }),
+    ("print", .Print, Style { letters: "abcC:Df:ilmnNoOpPrRsSu:v:x:X:z-", print: true }),
+    ("pushln", .Pushln, Style {}),
+    ("printf", .Printf, Style { letters: "v:", skip_invalid: true, skip_dash: true, least: 1 }),
+    ("exit", .Exit, Style { most: 1 }),
+    ("bye", .Exit, Style { most: 1 }),
+    ("return", .Return, Style { most: 1 }),
+    ("break", .Break, Style { most: 1 }),
+    ("continue", .Continue, Style { most: 1 }),
+    ("exec", .Exec, Style { own: true }),
+    ("eval", .Eval, Style {}),
+    (".", .Dot, Style { least: 1 }),
+    ("source", .Dot, Style { least: 1 }),
+    ("let", .Let, Style { least: 1 }),
+    ("test", .Test, Style { own: true }),
+    ("[", .Test, Style { own: true }),
+    ("set", .Set, Style { own: true }),
+    ("shift", .Shift, Style { letters: "p" }),
+    ("setopt", .Setopt, Style { own: true }),
+    ("unsetopt", .Unsetopt, Style { own: true }),
+    ("emulate", .Emulate, Style { letters: "lLR" }),
+    ("unset", .Unset, Style { letters: "fmv", least: 1 }),
+    ("typeset", .Typeset, Style { letters: "AE:%F:%HL:%R:%TUZ:%afghi:%klp:%rtuxmz", plus: true }),
+    ("declare", .Typeset, Style { letters: "AE:%F:%HL:%R:%TUZ:%afghi:%klmp:%rtuxz", plus: true }),
+    ("local", .Typeset, Style { letters: "AE:%F:%HL:%R:%TUZ:%ahi:%lp:%rtux", plus: true }),
+    ("export", .Typeset, Style { letters: "E:%F:%HL:%R:%TUZ:%afhi:%lp:%rtu", plus: true, always: "xg" }),
+    ("readonly", .Typeset, Style { letters: "AE:%F:%HL:%R:%TUZ:%afghi:%lptux", plus: true, always: "r" }),
+    ("integer", .Typeset, Style { letters: "HL:%R:%Z:%ghi:%lp:%rtux", plus: true, always: "i" }),
+    ("float", .Typeset, Style { letters: "E:%F:%HL:%R:%Z:%ghlp:%rtux", plus: true, always: "E" }),
+    ("cd", .Cd, Style { letters: "qsPL", skip_invalid: true, skip_dash: true, dashes_end: true, most: 2 }),
+    ("chdir", .Cd, Style { letters: "qsPL", skip_invalid: true, skip_dash: true, dashes_end: true, most: 2 }),
+    ("pushd", .Pushd, Style { letters: "qsPL", skip_invalid: true, skip_dash: true, dashes_end: true, most: 2 }),
+    ("popd", .Popd, Style { letters: "q", skip_invalid: true, skip_dash: true, dashes_end: true, most: 1 }),
+    ("dirs", .Dirs, Style { letters: "clpv" }),
+    ("pwd", .Pwd, Style { letters: "rLP", most: 0 }),
+    ("read", .Read, Style { letters: "cd:ek:%lnpqrst:%zu:AE" }),
+    ("umask", .Umask, Style { letters: "S", most: 1 }),
+    ("fc", .Fc, Style { letters: "aAdDe:EfiIlLmnpPrRst:W" }),
+    ("history", .Fc, Style { letters: "adDEfiLmnpPrt:", always: "l" }),
+    ("r", .Again, Style { letters: "IlLnr" }),
+    ("logout", .Exit, Style { most: 1 }),
+]
+
+priv fn find_builtin(name: [u8]) -> Option<u64> {
+    for i in 0..TABLE.len() { if std.bytes.of_str(TABLE[i].0) == name { return .Some(i) } }
+    .None
+}
+
+/// What was asked for with `-x` and, for the builtins that care, `+x`.
+priv struct Given { minus: format.Flags, plus: format.Flags }
+
+priv fn letter_at(letters: [u8], c: u8) -> Option<u64> {
+    if c == ':' || c == '%' { return .None }
+    for i in 0..letters.len() { if letters[i] == c { return .Some(i) } }
+    .None
+}
+
+/// Takes the options off `args`. `.None` after a mistake, whose message is out.
+priv fn take_options(mut sh: Shell, name: [u8], style: Style, mut args: Vec<Vec<u8>>) -> Option<Given> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let given = Given { minus: format.Flags.new(), plus: format.Flags.new() }
+    let letters = std.bytes.of_str(style.letters)
+    let skip_invalid = style.skip_invalid
+    let at: u64 = 0
+    if letters.len() == 0 {
+        if args.len() > 0 && args[0] == b"--" { at = 1 }
+    }
+    while letters.len() > 0 && at < args.len() {
+        let arg = args[at].clone()
+        let minus = at_or_0(arg, 0) == '-'
+        if !minus && !(style.plus && at_or_0(arg, 0) == '+') { break }
+        if is_digit(at_or_0(arg, 1)) || (style.skip_dash && arg.len() == 1) { break }
+        if style.dashes_end && arg == b"--" { at += 1; break }
+        if skip_invalid {
+            let known = true
+            for i in 1..arg.len() { if letter_at(letters, arg[i]) is .None { known = false } }
+            if !known { break }
+        }
+        let i: u64 = 1
+        if at_or_0(arg, 1) == '-' { i = 2 }
+        let ends = arg.len() == i
+        if ends && !minus { given.plus.set('+') }
+        while i < arg.len() {
+            let c = arg[i]
+            let .Some(found) = letter_at(letters, c) else {
+                let shown = if c == base.tok.META && i + 1 < arg.len() { arg[i + 1] ^ 32 } else { c }
+                sh.warn_from(name, joined(if minus { "bad option: -" } else { "bad option: +" }, base.tok.metafy([shown])))
+                return .None
+            }
+            if minus { given.minus.set(c) } else { given.plus.set(c) }
+            i += 1
+            if at_or_0(letters, found + 1) == ':' {
+                let value = arg[i..].to_vec()
+                if at_or_0(letters, found + 2) == '%' {
+                    // Only a number counts, here or in the next word.
+                    if value.len() == 0 && at + 1 < args.len() && is_digit(at_or_0(args[at + 1], 0)) {
+                        at += 1
+                        value = args[at].clone()
+                    }
+                    if !is_digit(at_or_0(value, 0)) { continue }
+                }
+                if value.len() == 0 {
+                    at += 1
+                    if at >= args.len() {
+                        sh.warn_from(name, joined("argument expected: -", [c]))
+                        return .None
+                    }
+                    value = args[at].clone()
+                }
+                given.minus.set_value(c, move value)
+                break
+            }
+        }
+        at += 1
+        if style.print && given.minus.has('R') && !given.minus.has('f') {
+            letters = b"ne".to_vec()
+            skip_invalid = true
+        }
+        if ends { break }
+    }
+    for c in std.bytes.of_str(style.always) { if !given.plus.has(c) { given.minus.set(c) } }
+    drop_front(mut args, at)
+    .Some(move given)
+}
+
+priv fn drop_front(mut args: Vec<Vec<u8>>, n: u64) { args = [a.clone() for a in args[n..]] }
+
+/// Runs entry `which` of `TABLE`. True for `exec` with only redirections, which stay in place.
+priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let (_, b, style) = TABLE[which]
+    let args = argv.clone()
+    let name = args.remove(0) ?? []
+    let flags = format.Flags.new()
+    if b == .Typeset {
+        let .Some(given) = take_options(mut sh, name, style, mut args) else { sh.status = 1; return false }
+        run_typeset(mut sh, name, given, args, [])
+        return false
+    }
+    if !style.own {
+        let .Some(given) = take_options(mut sh, name, style, mut args) else { sh.status = 1; return false }
+        flags = given.minus.clone()
+        if args.len() < style.least || args.len() > style.most {
+            sh.warn_from(name, if args.len() < style.least { "not enough arguments" } else { "too many arguments" })
+            sh.status = 1
+            return false
+        }
+    }
+    match b {
+        .True => { sh.status = 0 },
+        .False => { sh.status = 1 },
+        .Echo => { run_print(mut sh, name, .Echo, move flags, move args) },
+        .Print => { run_print(mut sh, name, .Print, move flags, move args) },
+        .Pushln => {
+            flags.set('n')
+            flags.set('z')
+            run_print(mut sh, name, .Print, move flags, move args)
+        },
+        .Printf => { run_print(mut sh, name, .Printf, move flags, move args) },
+        .Exit | .Return | .Break | .Continue => { run_leave(mut sh, b, name, args) },
+        .Eval => { run_eval(mut sh, args) },
+        .Dot => { run_source(mut sh, name, args) },
+        .Test => { run_test(mut sh, name, args) },
+        .Let => {
+            // An argument that makes no sense counts as 0, once its message is out.
+            let n: math.Number = .Int { value: 0 }
+            for a in args { n = sh.arith(a) ?? .Int { value: 0 } }
+            sh.failed = false
+            sh.status = if n.to_float() == 0.0 { 1 } else { 0 }
+        },
+        .Typeset => {},
+        .Cd | .Pushd | .Popd => { run_cd(mut sh, b, name, flags, args) },
+        .Dirs => { run_dirs(mut sh, name, flags, move args) },
+        .Pwd => {
+            let here = if flags.has('r') || flags.has('P') || (sh.options.is_on(.ChaseLinks) && !flags.has('L')) { real_cwd() } else { sh.pwd.clone() }
+            here.push('\n')
+            say(mut sh, name, 1, base.tok.unmetafy(here))
+        },
+        .Read => { run_read(mut sh, name, flags, move args) },
+        .Umask => { run_umask(mut sh, name, flags, args) },
+        .Fc | .Again => { run_fc(mut sh, name, flags, move args, b == .Again) },
+        .Set => { run_set(mut sh, name, move args) },
+        .Shift => { run_shift(mut sh, name, flags, move args) },
+        .Setopt | .Unsetopt => { run_setopt(mut sh, name, move args, b == .Setopt) },
+        .Emulate => { run_emulate(mut sh, name, flags, move args) },
+        .Unset => { run_unset(mut sh, name, flags, args) },
+        .Exec => {
+            if args.len() == 0 { sh.status = 0; return true }
+            run_program(mut sh, [], args, true, How {})
+        },
+    }
+    false
+}
+
+/// C: `bin_break`
+priv fn run_leave(mut sh: Shell, b: Builtin, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let count: Option<i32> = .None
+    if args.len() > 0 { count = .Some((sh.arith_int(args[0]) ?? 0).to_i32()) }
+    if b == .Exit {
+        sh.status = count ?? sh.status
+        leave_shell(mut sh)
+        return
+    }
+    if b == .Return {
+        sh.status = count ?? sh.status
+        // Outside a function this ends the script.
+        if sh.params.level() > 0 || sh.sourcing > 0 { sh.returning = true } else { leave_shell(mut sh) }
+        return
+    }
+    if count is .Some(n) && n <= 0 {
+        sh.warn_from(name, std.bytes.of_str("argument is not positive: $n"))
+        sh.failed = true
+        sh.status = 1
+        return
+    }
+    if sh.loops == 0 {
+        sh.warn_from(name, "not in while, until, select, or repeat loop")
+        sh.failed = true
+        sh.status = 1
+        return
+    }
+    sh.breaks = std.num.min((count ?? 1).to_u32(), sh.loops)
+    sh.continuing = b == .Continue
+    sh.status = 0
+}
+
+// ---- output ----
+
+/// Writes real bytes for a builtin, and sets `$?`.
+priv fn say(mut sh: Shell, name: [u8], fd: i32, text: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = try { bzsys.write_all(fd, text)?; 0 } catch { std.os.Errno { code } => {
+        sh.warn_from(name, joined("write error: ", error_text(code)))
+        1
+    } }
+}
+
+priv fn which_match(prog: pattern.Prog, words: Vec<Vec<u8>>, env: pattern.Env) -> Vec<bool> {
+    [prog.matches(w, env) for w in words]
+}
+
+priv fn answer_print(mut sh: Shell, ask: format.Ask) -> format.Answer needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match ask {
+        // The message is out; the command line goes on. (C: `errflag &= ~ERRFLAG_ERROR`)
+        .Int { expr } => match sh.arith(expr) { .Some(n) => .Int(n.to_int()), .None => { sh.failed = false; .Failed } },
+        .Float { expr } => match sh.arith(expr) { .Some(n) => .Float(n.to_float()), .None => { sh.failed = false; .Failed } },
+        .Store { name, count } => {
+            sh.assign(name, int_text(count, 0, .{}))
+            if sh.failed { .Failed } else { .Done }
+        },
+        .Matching { pattern: typed, words } => {
+            let text = typed.clone()
+            sh.make_pattern(mut text)
+            match quiet_compile(mut sh, text) { .Some(p) => .Keep(which_match(p, words, sh.env)), .None => .Failed }
+        },
+        .Prompt { text } => .Text(sh.expand_prompt(text)),
+        .Directory { text } => .Text(short_dir(sh, text)),
+    }
+}
+
+priv fn run_print(mut sh: Shell, name: [u8], b: format.Builtin, move flags: format.Flags, move args: Vec<Vec<u8>>)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let into = flags.value('v')
+    let into_array = false
+    if into is .Some(var) && sh.params.get(var) is .Some(p) { into_array = p.data is .Array { .. } }
+    sh.refresh_env()
+    let setting = format.Setting {
+        options: sh.options.clone(), classes: sh.env.classes.clone(), utf8: sh.utf8(), point: b".".to_vec(), separator: [],
+        columns: 80, into_array,
+    }
+    let r = format.run(b, move flags, move args, setting, { ask => answer_print(mut sh, ask) })
+    if r.message is .Some(m) {
+        if r.fatal { sh.fail_with(m) } else { sh.warn_from(name, m) }
+    }
+    let fd: i32 = match r.target {
+        .Out => 1,
+        .Fd(n) => n,
+        .Parameter => {
+            match r.output {
+                .Text(text) => { sh.store(into ?? [], .Text { text: base.tok.metafy(text) }, false) },
+                .Array(items) => { sh.store(into ?? [], .Items { items: items.clone() }, false) },
+                _ => {},
+            }
+            sh.status = if sh.failed { 1 } else { r.status }
+            return
+        },
+        .Coproc => {
+            sh.warn_from(name, "-p: no coprocess")
+            sh.status = 1
+            return
+        },
+        .Buffer => { sh.unported("print -z"); return },
+        .History | .HistoryLine => {
+            match r.output {
+                .Words(words) => { remember_words(mut sh, words, r.target == .HistoryLine) },
+                .Text(text) => { remember_words(mut sh, [base.tok.metafy(text)], false) },
+                _ => {},
+            }
+            sh.status = if sh.failed { 1 } else { r.status }
+            return
+        },
+    }
+    if r.target is .Fd(n) {
+        // The descriptor is only looked at once there is something to say.
+        let ok = try { let copy = bzsys.dup_high(n)?; close_quietly(copy); true } catch { std.os.Errno { .. } => false }
+        if !ok {
+            sh.warn_from(name, std.bytes.of_str("bad file number: $n"))
+            sh.status = 1
+            return
+        }
+    }
+    if r.output is .Text(text) { say(mut sh, name, fd, text) }
+    if r.status != 0 || sh.failed { sh.status = std.num.max(r.status, 1) }
+    else if r.output is .Nothing { sh.status = 0 }
+}
