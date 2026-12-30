@@ -2,11 +2,14 @@
 """Types the same keys into two shells on terminals, and compares what the screens show.
 
 usage: compare_interactive.py BZSH ZSH [NAME...]
+       compare_interactive.py BZSH ZSH --menus SEED COUNT
+
+The second form makes up sessions in which a match is chosen from a list.
 
 ZSH is a zsh 5.9 built with zle. Needs `pyte`, a terminal emulator. After each step both screens must
 show the same text with the cursor in the same place, and at the end both shells must have the same
 exit status. A step is keys to type, or a new `(rows, columns)` for the window."""
-import fcntl, os, pty, re, select, shutil, signal, struct, sys, tempfile, termios, time
+import fcntl, os, pty, random, re, select, shutil, signal, struct, sys, tempfile, termios, time
 from concurrent.futures import ThreadPoolExecutor
 import pyte
 
@@ -26,8 +29,39 @@ w() { zle -N $1; bindkey $2 $1 }
 FILES = "touch 'one file' two1 two2; mkdir dir; touch dir/a dir/b\n"
 COMPINIT = "autoload -Uz compinit; compinit -u -D\n"
 
+MENU = "unsetopt flowcontrol; zmodload zsh/complist; MENUSELECT=0; bindkey -M menuselect '^X' undo '^O' accept-and-hold '^P' accept-and-infer-next-history '^R' history-incremental-search-backward '^S' history-incremental-search-forward '^V' vi-insert '^G' send-break '^F' forward-word '^B' backward-word '^A' beginning-of-line '^E' end-of-line '^T' beginning-of-history '^N' end-of-history '^Y' vi-forward-blank-word '^Q' vi-backward-blank-word '^[[Z' reverse-menu-complete '^L' clear-screen\n"
+RIGHT = b"\x1b[C"
+MANY = "touch {apple,banana,cherry,date,elder,fig,grape}{1..9}\n"
+
 # Name: (steps, .zshrc, more settings)
 CASES = {
+    "pages": ([(8, 40), b"ls \t", b"\t", b"\r", b"\r", b" ", b"\x15ls \t", DOWN, b"x", b"\r"], MANY + MENU + "LISTPROMPT=\n"),
+    "pages of another list": ([(8, 40), b"ls \t", b"\x07", b"\t", b"\t", C, b"ls \t", b"\t\t\t", b"\r"], MANY + MENU + "unset MENUSELECT; unsetopt automenu; LISTPROMPT='%S%m %L %P%s'\n"),
+    "pages without last prompt": ([(8, 40), b"ls \t", b"\t\t\t\t", b"b\t", b"\r"], MANY + MENU + "unsetopt automenu alwayslastprompt; LISTPROMPT='%l'\n"),
+    "select": ([b"ls \t\t", RIGHT, DOWN, RIGHT, LEFT, UP, UP, b"\r", b"\r"], FILES + MENU),
+    "select and move": ([b"ls \t\t", DOWN, DOWN, DOWN, RIGHT, RIGHT, UP * 5, UP, LEFT * 6, RIGHT * 9, b"\x05", b"\x01", b"\x0e", b"\x14", b"\x1b[Z", b"\t", b" x\r"], MANY + MENU),
+    "select in a small window": ([(9, 50), b"ls \t\t", *[DOWN] * 14, UP, UP, b"\x06", b"\x06", b"\x06", b"\x02", b"\x0e", b"\x14", b"\x0e", RIGHT, b"\t", b"\r", b"\r"], MANY + MENU),
+    "select and scroll": ([(9, 50), b"ls \t\t", *[DOWN] * 9, *[UP] * 9, b"\x0e", UP, b"\r"], MANY + MENU + "MENUSCROLL=0; MENUPROMPT=\n"),
+    "select and scroll back": ([(10, 50), b"ls \t\t", *[DOWN] * 9, *[UP] * 9, b"\x0e", UP, b"\r"], MANY + MENU + "MENUSCROLL=-3; MENUPROMPT='%S%m %l %p%s'\n"),
+    "select and give up": ([b"ls \t\t", DOWN, b"\x07", b"a\t\t", DOWN, C, b"ls \t\t", RIGHT, b"x", b"\r"], MANY + MENU),
+    "select and hold": ([b"ls \t\t", b"\x0f", b"\x0f", DOWN, b"\x0f", b"\x18", b"\x18", b"\x18", RIGHT, b"\x18"], MANY + MENU),
+    "select and go on": ([b"ls d\t\t", b"\x10", RIGHT, b"\x18", b"\x10", b"\x10", b"\r", b"\r"], FILES + "mkdir dir2 dir/c; touch dir2/x dir/c/{p,q}\n" + MENU),
+    "select and search": ([b"ls \t\t", b"\x13", b"gr", b"\x13", b"\x13", b"\x12", b"5", b"\x7f", b"zz", b"\x7f\x7f", b"\r", b"\x13\x13", DOWN, b"\r"], MANY + MENU),
+    "search from the start": ([b"ls \t\t", b"e", b"r", b"\x13", b"\r", b"\r"], MANY + MENU + "MENUMODE=search-forward\n"),
+    "select and type": ([b"ls \t\t", b"b", b"a", b"\x7f", b"\x7f", b"ch", b"\t", DOWN, b"\r", b"\r"], MANY + MENU + "MENUMODE=interactive\n"),
+    "select and type nothing": ([b"ls a\t\t", b"q", b"r", b"\x7f", b"\x7f", b"\x7f", b"\r"], MANY + MENU + "MENUMODE=interactive\n"),
+    "type after a move": ([b"ls \t\t", DOWN, b"\x16", b"f", b"\x16", RIGHT, b"\r", b"\r"], MANY + MENU),
+    "select in color": ([b"ls \t\t", RIGHT, DOWN, b"\r"], FILES + MENU + "ZLS_COLORS='di=34:ma=41;33:fi=32'\n"),
+    "select with functions": ([b"ls \t\t", RIGHT, DOWN, b"\r", b"\r", b"kill -\t\t", DOWN, b"\r", C, (8, 40), b"kill -\t", b"y", b"\t", DOWN, b"\x07", C], FILES + COMPINIT + "zmodload zsh/complist; zstyle ':completion:*' menu select; zstyle ':completion:*' group-name ''; zstyle ':completion:*:descriptions' format '%B%d%b'\n" + MENU),
+    "select and change group": ([b"typeset -\t\t", b"\x19", b"\x11", b"\r", C, b"wh\t\t", b"\x19", b"\x19", b"\x11", b"\r"], COMPINIT + "zstyle ':completion:*' menu select; zstyle ':completion:*' group-name ''; zstyle ':completion:*:descriptions' format '%d'\n" + MENU),
+    "type with functions": ([b"ls \t\t", b"t", b"w", b"\t", b"\x7f", b"z", b"\x7f", b"\r"], FILES + COMPINIT + "zstyle ':completion:*' menu select interactive; zstyle ':completion:*:warnings' format 'none: %d'\n" + MENU),
+    "select with fewer matches": ([b"ls \t\t", DOWN, b"\r"], FILES + MENU + "MENUSELECT=9\n"),
+    "widget menu-select": ([b"ls \x18m", DOWN, b"\x07", b"\x18m", b"\r", b"\r"], FILES + MENU + "unset MENUSELECT; bindkey '^Xm' menu-select\n"),
+    "select below long text": ([(12, 40), b"echo " + b"abc " * 18 + b"\t\t", DOWN, DOWN, DOWN, b"\r"], MANY + MENU),
+    "select without last prompt": ([b"ls \t\t", DOWN, b"\r"], FILES + MENU + "unsetopt alwayslastprompt\n"),
+    "select a long list": ([b"tst \x18l", DOWN, b"\r", C, b"tst \x18l", b"x", C], COMPINIT + "zmodload zsh/complist; _tst() { local d=({a..z}); compadd -ld d $d }; compdef _tst tst; zstyle ':completion:*' menu select=long-list; bindkey '^Xl' list-choices\n"),
+    "select a long list without last prompt": ([b"tst \x18l", b"\r"], COMPINIT + "zmodload zsh/complist; unsetopt alwayslastprompt; _tst() { local d=({a..z}); compadd -ld d $d }; compdef _tst tst; zstyle ':completion:*' menu select=long-list; bindkey '^Xl' list-choices\n"),
+    "select, clear and resize": ([b"ls \t\t", DOWN, L, DOWN, (24, 50), RIGHT, b"\r"], MANY + MENU),
     "one command": ([b"echo hi\r", b"\r", b"false\r", b"echo $?\r", D], ""),
     "history": ([b"echo one\r", b"echo two\r", UP, UP, DOWN, DOWN, DOWN, UP + b"X", UP, DOWN, b"\r", UP + UP], ""),
     "edits in history go away": ([b"echo one\r", UP + b"X", DOWN, b"echo 2\r", UP, UP], ""),
@@ -36,6 +70,7 @@ CASES = {
     "several lines": ([b"for i in 1 2; do\r", b"echo $i\r", b"done\r", UP, UP, b"\r"], ""),
     "continuation prompts": ([b"echo 'a\r", b"b'\r", b"if true\r", b"then\r", b"(echo x |\r", b"cat)\r", b"fi\r", b"cat <<E\r", b"x\r", b"E\r"], ""),
     "backslash": ([b"echo a \\\r", b"b\r", UP], ""),
+    "broken pipe": ([b"{ sleep .3; pwd } | true; echo $pipestatus\r", b"(sleep .3; echo hi) | true; echo $pipestatus\r"], ""),
     "autocd": ([b"usr/lib\r", b"pwd\r", b"..\r", b"pwd\r", b"lib/\r", b"..; pwd\r", b"/nosuch\r", b"d=/usr/lib\r", b"d\r", b"command /\r", b"pwd\r", b"/ x\r"],
         "cd /; setopt autocd cdablevars"),
     "interrupt": ([b"abc", C, b"echo $?\r", b"echo 'a\r", b"b", C, UP, C], ""),
@@ -53,6 +88,7 @@ CASES = {
     "clear": ([b"echo a\r", b"echo b", L, b"c\r", L], ""),
     "resize": ([LONG, (24, 60), b"x", (24, 100), b"\r", b"echo $COLUMNS $LINES\r"], ""),
     "small window": ([(5, 30), b"for i in 1; do\r", b"echo a b c d e f g h i j k l m n o p q\r", b"done\r", UP, b"\x01"], ""),
+    "history character in quotes": ([b"x='a!b'; typeset x; print -r - ${(q)x} ${(qqq)x}; alias f=$x; alias f; printf '%q\\n' $x\r", b"histchars='%^#'; typeset x; y=a%b; typeset y\r", b"setopt nobanghist; typeset y\r"], ""),
     "history characters": ([b"echo a\r", b"histchars='@%='\r", b"echo @@ !!\r", b"%a%b\r", b"echo a = b\r", b"unset histchars\r", b"echo !!\r"], "setopt interactivecomments"),
     "keyboard hack": ([b"echo a\\\r", b"KEYBOARD_HACK=\"'\"\r", b"echo 'b'\r", b"echo c'\r", UP], "KEYBOARD_HACK='\\'"),
     "local prompt": ([b"f() { local PROMPT=x; }; f\r", b"PROMPT='b> '\r", b"unset PS1\r", b"echo a\r"], ""),
@@ -67,6 +103,17 @@ CASES = {
     "hook lists": ([b"echo a\r"], "f() { echo f }; g() { echo g }; precmd_functions=(f g); preexec_functions=(g)"),
     "history references": ([b"echo a b\r", b"echo !$\r", b"!!:s/b/c\r", b"echo !nosuch\r", UP], ""),
     "histverify": ([b"echo a b\r", b"echo !$\r", b"X\r"], "setopt histverify"),
+    "correct": ([b"ehco a\r", b"y", UP, b"\x15ehco b\r", b"n", b"ehco c\r", b"a", UP, b"\x15ehco d\r", b"e", b"X\r", b"\r", b"echo ehco; ehco e | ct\r", b"y", b"y", b"nocorrect ehco f\r", b"\\ehco g\r", b"xyzzyq\r", b"echo $?\r"], "setopt correct"),
+    "answers to a correction": ([b"ehco a\r", b"Y", b"ehco a\r", b"x", b"\r", b"ehco a\r", b"N", b"ehco a\r", b"A", C, b"echo $?\r", b"ehco a\recho b\r"], "setopt correct"),
+    "correct in constructs": ([b"for i in 1; do ehco $i\r", b"y", b"done\r", b"ehco() echo f\r", b"ehco 1\r", b"function ecoh { pritn a }\r", b"y", b"ecoh\r", b"case a in (a) ehco 2x ;; esac; if treu; then flase; fi\r", b"y", b"y", b"echo $(ecohh)\r", b"(ecoo b)\r", b"y", UP], "setopt correct"),
+    "correct with aliases": ([b"lls\r", b"y", b"gti a\r", b"y", b"alias q='ehco z'\r", b"q\r", b"x=1 ehco 3\r", b"y", b">fiel ehco 4\r", b"y"], "setopt correct; alias lla='echo lla'; gito() { echo git $@ }"),
+    "correctall": ([b"echo on\\ file\r", b"echo tow1\r", b"y", b"cat dri/a dir/\r", b"y", b"echo $HOEM\r", b"y", b"cd ~/dri\r", b"y", b"echo =sl\r", b"y", b"echo -x new > twoo1\r", b"cat < tow1\r", b"y", b"echo a=b 'tow1' two*\r", b"echo in nosuchthingatall\r", UP], FILES + "setopt correctall"),
+    "own correction prompt": ([b"ehco a\r", b"y", b"_x\r", b"n", b"_ecoh\r", b"twoo1\r", b"echo ofo.o\r", b"echo ~/oen\r"], FILES + "touch foo.o oneo; setopt correctall; SPROMPT='%BFix %R? %r!%b '; CORRECT_IGNORE='_*'; CORRECT_IGNORE_FILE='*.o'"),
+    "correct with autocd": ([b"dri\r", b"y", b"cd\r", b"subb\r", b"y"], FILES + "mkdir -p up/subq; cdpath=(~/up); setopt correct autocd"),
+    "correct with zle off": ([b"ehco a\r", b"y", b"ehco a\r", b"e", b"\r"], "setopt correct; unsetopt zle"),
+    "correct and history": ([b"echo a\r", b"ehco !$ \\!x b\r", b"y", UP, b"\r", b"ehco !#:0\r", b"n"], "setopt correct"),
+    "correct in Dvorak": ([b"echi a\r", b"n", b"ecjo b\r", b"n", b"ECHO c\r", b"n"], "setopt correct dvorak"),
+    "spell-word": ([b"ehco\x1bs", b" tow1\x1bs", b" dri/a\x1bs", b" 'dri'/b\x1bs", b" $HOEM\x1b$", b" ~/tow2\x1bs", b" nosuchatall\x1bs", b"\r", b"; gti\x1bs", b"\x15echo tow1 x\x02\x02\x1bs", b"\x15echo a > tow2\x1bs", b"\x15echo $(ehco\x1bs", b" {tow1,dri\x1bs", b"\x15echo =sl\x1bs", b"\x15one\\ fiel\x1bs"], FILES + "gito() :"),
     "ignored commands": ([b"echo a\r", b" echo b\r", UP, DOWN, b"echo c\r", UP, UP], "setopt histignorespace"),
     "input for a command": ([b"cat\r", b"line\r", b"mo\x7fre\r", D, b"echo a\r"], ""),
     "settings for a command": ([b"stty -a | grep -o ' -*icanon\\| -*echo\\b\\|-*icrnl\\|susp = [^;]*'\r"], ""),
@@ -272,6 +319,23 @@ a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=
     "context of an autoloaded widget": ([b"\x18a", b"\x18a"], "mkdir fn; print 'zle -M \"$zsh_eval_context\"' >fn/ff; fpath=($PWD/fn $fpath); autoload -Uz ff; zle -N ff; bindkey '^Xa' ff"),
 }
 
+def menu_case(seed):
+    """A random session with a menu."""
+    r = random.Random(seed)
+    names = {"".join(r.choices("ab-.cé", k=r.choice([1, 2, 3, 9, 25]))).strip("-.") + r.choice(["", "", "x", "1"]) for _ in range(r.choice([3, 8, 20, 60]))} - {""}
+    rc = "touch " + " ".join(sorted(names)) + "; mkdir abc ba; touch abc/{one,two} ba/{1..5}\n" + MENU
+    if r.random() < .3: rc += "MENUPROMPT=%s\n" % r.choice(["", "'%S%m %l %p%s'", "'%M|%L|%P'"])
+    if r.random() < .3: rc += f"MENUSCROLL={r.choice([0, 2, 5, -1, -3])}\n"
+    if r.random() < .2: rc += "MENUMODE=%s\n" % r.choice(["interactive", "search", "search-backward"])
+    if r.random() < .3: rc += "ZLS_COLORS='di=34:ma=41;33:*x=32:lc=\\e[:rc=m'\n"
+    for o in ("listpacked", "listrowsfirst", "completeinword", "menucomplete"):
+        if r.random() < .2: rc += f"setopt {o}\n"
+    if seed % 10 == 7: rc += "unsetopt alwayslastprompt\n"
+    if r.random() < .3: rc = COMPINIT + rc + "zstyle ':completion:*' menu select; zstyle ':completion:*' group-name ''; zstyle ':completion:*:descriptions' format '%B%d%b'; zstyle ':completion:*' file-patterns '%p(-/):dirs:directories' '%p(^-/):files:files'\n"
+    keys = [UP, DOWN, LEFT, RIGHT] * 4 + [b"\t", b"\x1b[Z", b"\x06", b"\x02", b"\x01", b"\x05", b"\x14", b"\x0e", b"\x19", b"\x11", b"\x18", b"\x18", b"\x0f", b"\x10", b"\x13", b"\x12", b"\x16", b"a", b"b", b"x", b"\x7f", b"\x7f"]
+    steps = [(r.choice([6, 9, 12, 24]), r.choice([30, 50, 80])), r.choice([b"echo ", b"echo a", b"echo b", b"echo {a,", b"echo x a z\x02\x02"]) + b"\t", b"\t"]
+    return steps + r.choices(keys, k=14) + [b"\r"], rc
+
 def styles(screen):
     """The parts of the screen that aren't plain: line, first and last column, and how they look."""
     out = []
@@ -325,18 +389,22 @@ def run(shell, case, quiet):
     if alive:
         os.close(fd)
         try: os.kill(pid, 9)
-        except ProcessLookupError: pass
+        except ProcessLookupError: pass  # it has already ended
         os.waitpid(pid, 0)
         status = "running"
     else:
         os.close(fd)
         status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
-    saved = open(home + "/h").read() if os.path.exists(home + "/h") else None
+    saved = None
+    if os.path.exists(home + "/h"):
+        with open(home + "/h") as f: saved = f.read()
     shutil.rmtree(home, ignore_errors=True)
     return shown, status, saved
 
 def check(name, shells, quiet=0.4):
     a, b = (run(s, CASES[name], quiet) for s in shells)
+    # zsh frees some of its lists twice.
+    if name.startswith("menu ") and isinstance(b[1], int) and b[1] < 0: return []
     out = []
     steps = ["start"] + CASES[name][0]
     for i in range(max(len(a[0]), len(b[0]))):
@@ -358,6 +426,10 @@ def main():
     source = os.path.dirname(os.path.dirname(shells[1]))
     FPATH = ":".join(d for part in ("Completion", "Functions") for d, _, _ in os.walk(source + "/" + part))
     names = sys.argv[3:] or list(CASES)
+    if names[0] == "--menus":
+        first, count = int(names[1]), int(names[2])
+        CASES.update({f"menu {i}": menu_case(i) for i in range(first, first + count)})
+        names = [f"menu {i}" for i in range(first, first + count)]
     bad = 0
     with ThreadPoolExecutor(6) as pool:
         for name, out in zip(names, pool.map(lambda n: check(n, shells), names)):

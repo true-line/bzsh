@@ -62,6 +62,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
         sh.specials.origin = .None
         if bzsys.was_ignored(.Hup) { sh.options.set(.Hup, false) } else { sh.catch_hangup() }
         sh.modules.last_mail = bzsys.now()
+        sh.specials.is_typed = sh.options.is_on(.Interactive) && (start.stdin || (start.command is .None && start.script is .None))
         run_startup_files(mut sh, sh.options.is_on(.Login))
         if restricted { let _ = sh.change_option(base.Setting { opt: .Restricted, on: true }, true) }
         sh.specials.origin = .Some(if start.command is .Some(_) { "cmdarg" } else { "toplevel" })
@@ -372,7 +373,7 @@ priv fn run_file(mut sh: Shell, move text: Vec<u8>) -> Option<bool> needs { bzsy
         match e {
             .Program { program } => { ran = true; if sh.options.is_on(.Exec) { sh.run_owned(move program, false) } },
             .Blank => {},
-            .End | .More { .. } => { break },
+            .End | .More { .. } | .Check { .. } => { break },
         }
     }
     .Some(ran)
@@ -397,7 +398,7 @@ priv fn run_input(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } 
         match e {
             .Program { program } => { if sh.options.is_on(.Exec) { sh.run(program, false) }; if sh.failed && sh.options.is_on(.ContinueOnError) { sh.failed = false } },
             .Blank => {},
-            .End | .More { .. } => {
+            .End | .More { .. } | .Check { .. } => {
                 if ended { return }
                 let line = read_line(0)
                 show_input(sh, line)

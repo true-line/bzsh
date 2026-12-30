@@ -17,6 +17,7 @@ $ZLS_COLORS, which zsh reads as another character, and other than ASCII text wit
 numbers in zsh's $LISTPROMPT, after a match of several lines that (#b) colors.
 """
 import fcntl, os, pty, random, re, select, struct, subprocess, sys, tempfile, termios, time
+from pathlib import Path
 
 ZSH, TABCHECK = sys.argv[1:3]
 SEED = int(sys.argv[3]) if len(sys.argv) > 3 else 1
@@ -93,17 +94,17 @@ LOAD = 'zmodload zsh/complist; alias -s x=y\n' if COMPLIST else ''
 
 def ours():
     d = tempfile.mkdtemp()
-    open(d + '/s', 'wb').write(f'cd {d}\n{FILES}{LOAD}OUT={d}/out\n{SCRIPT}'.encode(errors='surrogateescape'))
-    open(d + '/c', 'w').write('lcmd |\n' * len(cases))
+    Path(d + '/s').write_bytes(f'cd {d}\n{FILES}{LOAD}OUT={d}/out\n{SCRIPT}'.encode(errors='surrogateescape'))
+    Path(d + '/c').write_text('lcmd |\n' * len(cases))
     env = {'TERM': 'xterm', 'LANG': 'C.UTF-8', 'HOME': d, 'PATH': os.environ['PATH'], 'COLUMNS': str(COLUMNS), 'LINES': str(ROWS), 'LISTMAX': '100000', 'KEYS': KEYS}
     p = subprocess.run([TABCHECK, d + '/s', d + '/c', str(COLUMNS), str(ROWS)], capture_output=True, timeout=300, env=env)
     if p.returncode or p.stderr: print('ours:', p.returncode, p.stderr[-2000:].decode(errors='replace'))
     lists = [part.partition(b'\n') for part in p.stdout.split(b'\x1e')]
-    return [(a.decode(), b) for a, _, b in lists], open(d + '/out').read().split('\n')
+    return [(a.decode(), b) for a, _, b in lists], Path(d + '/out').read_text().split('\n')
 
 def theirs():
     d = tempfile.mkdtemp()
-    open(d + '/s', 'wb').write(f'cd {d}\n{FILES}{LOAD}OUT={d}/out\nPS1=; LISTMAX=100000; unsetopt beep promptsp promptcr\n{SCRIPT}zle -C w list-choices fn; bindkey "^X" w; : > {d}/ready\n'.encode(errors='surrogateescape'))
+    Path(d + '/s').write_bytes(f'cd {d}\n{FILES}{LOAD}OUT={d}/out\nPS1=; LISTMAX=100000; unsetopt beep promptsp promptcr\n{SCRIPT}zle -C w list-choices fn; bindkey "^X" w; : > {d}/ready\n'.encode(errors='surrogateescape'))
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(d)
@@ -124,7 +125,7 @@ def theirs():
     os.write(fd, b'cmd ')
     read(.2)
     lists = []
-    count = lambda: open(d + '/out').read().count('\n') if os.path.exists(d + '/out') else 0
+    count = lambda: Path(d + '/out').read_text().count('\n') if os.path.exists(d + '/out') else 0
     for i in range(len(cases)):
         os.write(fd, b'\x18')
         got = read(.03, lambda: count() > i)
@@ -137,7 +138,7 @@ def theirs():
         lists.append(got)
     os.kill(pid, 9)
     os.waitpid(pid, 0)
-    return lists, open(d + '/out').read().split('\n')
+    return lists, Path(d + '/out').read_text().split('\n')
 
 def cut(raw):
     """What zsh printed for the list itself, and how many lines it went back up."""

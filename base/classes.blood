@@ -77,6 +77,13 @@ priv fn fixed() -> Classes {
     t
 }
 
+/// The same with `c` in one more class.
+pub fn Classes.with(t: Classes, c: u8, class: Class) -> Classes {
+    let out = Classes { bits: t.bits }
+    out.add(c, class)
+    out
+}
+
 /// Takes real bytes, not metafied ones. `history` is the `!` of history expansion while that is on.
 pub fn Classes.new(ifs: [u8], wordchars: [u8], history: Option<u8>) -> Classes {
     let t = Classes { bits: FIXED.bits }

@@ -16,7 +16,17 @@ pub enum Event {
     End,
     /// `Lines` only: the commands go on after the text so far. `feed` a line and ask again.
     More { open: Vec<Open> },
+    /// See `Parser.checks`. Call `answer`, and ask again.
+    Check { suspect: Suspect },
 }
+
+/// Tells what the word of `Event.Check` is to be, with tokens, or `.None` to leave it.
+pub fn Parser.answer(mut p: Parser, s: Suspect, word: Option<Vec<u8>>) {
+    p.checked.push(Checked { to: p.fed().len() - s.to_end, word: word.clone() })
+}
+
+/// All of the text that was fed.
+priv fn Parser.fed(p: Parser) -> [u8] { if p.top > 0 { p.levels[0].buf } else { p.buf } }
 
 /// Adds text to the end of `Lines`.
 pub fn Parser.feed(mut p: Parser, text: [u8]) {
@@ -59,6 +69,7 @@ pub fn Parser.event<N: Names>(mut p: Parser, names: N, o: base.Options) -> Event
             p.buf.consume(p.pos)
             p.pos = 0
             p.not_math.clear()
+            p.checked.clear()
         }
     }
     p.back = .None
@@ -70,6 +81,10 @@ pub fn Parser.event<N: Names>(mut p: Parser, names: N, o: base.Options) -> Event
     p.alias_space = false
     let items: Vec<base.ast.Item> = []
     let parsed = try { p.event_items(names, .End, mut items)?; true } catch { Bad { .. } => false }
+    if std.mem.take(mut p.suspect) is .Some(suspect) {
+        p.go_back(move mark)
+        return .Check { suspect }
+    }
     if p.starved {
         let open = std.mem.take(mut p.open_at_end)
         p.go_back(move mark)
@@ -138,6 +153,7 @@ fn Parser.start(mut p: Parser) {
     p.m.in_arith = false
     p.m.raw = 0
     p.m.no_aliases = false
+    p.m.no_correct = false
     p.m.in_time = false
     p.m.newline = 0
     p.m.patterns = 0
@@ -470,8 +486,10 @@ priv fn Parser.for_loop<N: Names>(mut p: Parser, names: N) -> base.ast.Kind fail
     if p.m.tok != .Word || !p.is_ident(names) { fail Bad {} }
     let vars: Vec<Vec<u8>> = []
     let no_aliases = p.m.no_aliases
+    let no_correct = p.m.no_correct
     p.m.cmd_pos = true
     p.m.no_aliases = true
+    p.m.no_correct = true
     while true {
         vars.push(p.text())
         p.lex(names)
@@ -479,6 +497,7 @@ priv fn Parser.for_loop<N: Names>(mut p: Parser, names: N) -> base.ast.Kind fail
         if !p.is_ident(names) { fail Bad {} }
     }
     p.m.no_aliases = no_aliases
+    p.m.no_correct = no_correct
     let on_new_line = p.m.newline != 0
     while p.m.newline != 0 { p.lex(names) }
     let over: base.ast.Over = .Args
@@ -540,8 +559,10 @@ priv fn Parser.case_of<N: Names>(mut p: Parser, names: N) -> base.ast.Kind fails
     p.expect(.Word)?
     let word = p.text()
     let no_aliases = p.m.no_aliases
+    let no_correct = p.m.no_correct
     p.m.cmd_pos = true
     p.m.no_aliases = true
+    p.m.no_correct = true
     p.lex(names)
     p.skip_seps(names)
     let braces = p.m.tok == .InBrace
@@ -549,6 +570,7 @@ priv fn Parser.case_of<N: Names>(mut p: Parser, names: N) -> base.ast.Kind fails
     p.m.case_pat = 1
     p.m.cmd_pos = false
     p.m.no_aliases = no_aliases
+    p.m.no_correct = no_correct
     p.lex(names)
     let arms: Vec<base.ast.Arm> = []
     while true {
@@ -793,6 +815,7 @@ priv fn Parser.function<N: Names>(mut p: Parser, names: N) -> base.ast.Kind fail
     p.open.push(.Function)
     let outer = p.enter_function()
     p.m.cmd_pos = false
+    p.m.no_correct = true
     p.lex(names)
     let traced = p.m.tok == .Word && is_option(p.word, 'T')
     if traced { p.lex(names) }
@@ -806,6 +829,7 @@ priv fn Parser.function<N: Names>(mut p: Parser, names: N) -> base.ast.Kind fail
         called.push(p.text())
         p.lex(names)
     }
+    p.m.no_correct = false
     p.m.cmd_pos = true
     if p.m.tok == .InOutPar { p.lex(names) }
     p.skip_seps(names)
@@ -876,7 +900,7 @@ priv fn Parser.simple<N: Names>(mut p: Parser, names: N, mut redirects: Vec<base
             break
         }
         // `nocorrect` alone is no command.
-        if p.m.tok != .Nocorrect { none = false }
+        if p.m.tok == .Nocorrect { p.m.no_correct = true } else { none = false }
         p.lex(names)
         if alias is .None { alias = p.current_alias() }
     }
@@ -1002,9 +1026,12 @@ priv fn Parser.redirect<N: Names>(mut p: Parser, names: N, move into: Option<Vec
     let cmd_pos = p.m.cmd_pos
     let tok = p.m.tok
     let fd = p.m.fd
+    let no_correct = p.m.no_correct
     p.m.cmd_pos = false
+    if tok != .Less && tok != .LessGreat { p.m.no_correct = true }
     p.lex(names)
     if p.m.tok != .Word && p.m.tok != .Assign { fail Bad {} }
+    p.m.no_correct = no_correct
     p.m.cmd_pos = cmd_pos
     let from_process = starts_with(p.word, base.tok.INANG)
     let to_process = starts_with(p.word, base.tok.OUTANG_PROC)

@@ -204,6 +204,8 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
     let wrong = false
     let spaced = false
     let depth = sh.around.len()
+    let typing = opts.is_on(.Interactive) && opts.is_on(.ShinStdin) && lines.ready is .None
+    parser.checks = if !typing { .Nothing } else if opts.is_on(.CorrectAll) { .Words } else if opts.is_on(.Correct) { .Commands } else { .Nothing }
     loop {
         let (_, _, comment) = sh.hist_chars()
         parser.comment_char = comment
@@ -212,6 +214,24 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
         }
         if parser.alias_space { spaced = true }
         match e {
+            .Check { suspect } => {
+                sh.broken = false
+                let (verdict, word) = check_spelling(mut sh, suspect.word, suspect.is_command, true)
+                parser.answer(suspect, if verdict == .Fix { .Some(word.clone()) } else { .None })
+                if sh.failed {
+                    // Ctrl-C at the question.
+                    if sh.broken { sh.status = 130 }
+                    wrong = true
+                    break
+                }
+                if verdict == .Fix {
+                    let end = typed.text().len()
+                    let (bang, _, _) = sh.hist_chars()
+                    typed.correct(end - suspect.from_end, end - suspect.to_end, base.tok.untokenize(word), bang)
+                    fed = typed.text().len()
+                }
+                if verdict == .Abort || verdict == .Edit { typed.stop(verdict == .Edit); parser.checks = .Nothing }
+            },
             .Program { program } => { programs.push(program.clone()) },
             .Blank => { if programs.len() == 0 { break } },
             .End if programs.len() > 0 => { break },
