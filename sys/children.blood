@@ -105,6 +105,12 @@ pub fn child_max() -> u64 needs { Posix } { Posix.child_max().to_u64() }
 
 /// This process's group.
 pub fn process_group() -> i32 needs { Posix } { Posix.getpgrp() }
+/// Makes this process the leader of a group, and returns that group.
+pub fn lead_group() -> i32 needs { Posix } fails { std.os.Errno } {
+    let me = Posix.getpid()
+    if Posix.getpgrp() != me { let _ = Posix.setpgid(0, me)? }
+    me
+}
 
 /// Stops the group `outer`, which this shell came from, and returns once it is continued. With job
 /// control on `tty`, the shell first goes back to that group, and takes the terminal again afterwards.

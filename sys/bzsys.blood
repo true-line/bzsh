@@ -440,7 +440,10 @@ pub fn set_foreground(tty: i32, pgid: i32) needs { Posix } fails { std.os.Errno 
 /// Makes this process a job-control shell on `tty`: waits until it is in the foreground, leads its
 /// own group and owns the terminal. Keyboard stop signals are ignored and Ctrl-C is caught.
 pub fn take_terminal(tty: i32) -> i32 needs { Posix } fails { std.os.Errno } {
-    while foreground(tty)? != Posix.getpgrp() {
+    // Stops this shell until it is in front. A group that nobody can continue isn't stopped, so give up
+    // after a while, as zsh does.
+    for round in 0..100 {
+        if foreground(tty)? == Posix.getpgrp() { break }
         kill(-Posix.getpgrp(), .Ttin)?
     }
     on_signal(.Int, .Catch)?

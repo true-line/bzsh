@@ -182,6 +182,14 @@ pub fn Table.new(group: i32, tty: Option<i32>) -> Table {
     }
 }
 
+/// The shell took over a terminal. It leads `group` now and came from `outer`.
+pub fn Table.settle(mut t: Table, tty: i32, group: i32, outer: i32) {
+    t.tty = .Some(tty)
+    t.group = group
+    t.outer = outer
+    t.attached = group
+}
+
 pub fn Table.get(t: Table, n: u64) -> Option<view Job> {
     if n > 0 && n < t.jobs.len() && t.jobs[n].used { t.jobs.get_view(n) } else { .None }
 }
