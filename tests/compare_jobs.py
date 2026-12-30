@@ -29,7 +29,7 @@ CASES = {
     "new background jobs": ["sleep 21 &", "sleep 22 &", "sleep 23 &", "jobs", "kill %2", 0.2, "jobs", "kill %3", 0.2,
                             "jobs", "kill %1", 0.2, "jobs"],
     "background after a stop": [("sleep 21", STOP), "sleep 22 &", "sleep 23 &", "jobs", "kill -KILL %1", 0.2, "jobs",
-                                "kill %2", "kill %3", 0.2],
+                                "kill %2", 0.2, "kill %3", 0.2],
     "finished jobs": ["true &", 0.2, "false &", 0.2, "sleep 0.2 | false &", 0.5, "false | sleep 0.2 &", 0.5],
     "signals": [x for name in ("HUP", "INT", "KILL", "USR1", "PIPE", "ALRM", "QUIT", "SEGV", "TRAP")
                 for x in ("sleep 30 &", 0.1, f"kill -{name} %1", 0.2)],
@@ -38,7 +38,7 @@ CASES = {
     "keys": [("sleep 30", INT), ("sleep 30 | cat", INT), "jobs"],
     "mixed states": ["false | sleep 21 | true &", 0.2, "jobs", "jobs -l", "jobs -p", "kill %1", 0.2],
     "names": ["sleep 21 &", "sleep 22 | cat &", "jobs %sl", "jobs %?22", "jobs %?1", "jobs %nope", "jobs %?nope", "jobs %9",
-              "jobs %-", "jobs %+", "jobs %%", "jobs %", "jobs sleep", "kill %nope", "kill %1", "kill %2", 0.2, "jobs %-", "jobs %+"],
+              "jobs %-", "jobs %+", "jobs %%", "jobs %", "jobs sleep", "kill %nope", "kill %1", 0.2, "kill %2", 0.2, "jobs %-", "jobs %+"],
     "no jobs": ["fg", "bg", "disown", "fg %1", "jobs", "jobs %1"],
     "disown": ["sleep 0.5 &", "disown", "jobs", ("sleep 1", STOP), "disown", "jobs"],
     "wait": ["sleep 0.3 &", "wait", "sleep 0.3 &", "sleep 0.2 &", "wait", "jobs"],
