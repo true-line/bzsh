@@ -304,6 +304,12 @@ priv fn run_leave(mut sh: Shell, b: Builtin, name: [u8], args: Vec<Vec<u8>>) nee
     let count: Option<i32> = .None
     if args.len() > 0 { count = .Some((sh.arith_int(args[0]) ?? 0).to_i32()) }
     if b == .Exit {
+        if name == b"logout" && !sh.options.is_on(.Login) {
+            sh.warn_from(name, "not login shell")
+            sh.failed = true
+            sh.status = 1
+            return
+        }
         sh.status = count ?? sh.status
         leave_shell(mut sh)
         return
@@ -312,7 +318,8 @@ priv fn run_leave(mut sh: Shell, b: Builtin, name: [u8], args: Vec<Vec<u8>>) nee
         sh.status = count ?? sh.status
         // Outside a function this ends the script.
         sh.note_return(count is .None)
-        if sh.params.level() > 0 || sh.sourcing > 0 { sh.returning = true } else { leave_shell(mut sh) }
+        let typed = sh.options.is_on(.Interactive) && sh.options.is_on(.ShinStdin)
+        if sh.params.level() > 0 || sh.sourcing > 0 || typed { sh.returning = true } else { leave_shell(mut sh) }
         return
     }
     if count is .Some(n) && n <= 0 {
