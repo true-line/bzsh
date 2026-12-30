@@ -132,16 +132,18 @@ priv fn run_hook(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) -> i32 needs { b
         for f in items { names.push(f.clone()) }
     }
     let result: i32 = 0
-    let status = sh.status
     for f in names {
         if sh.find_function(f) is .Some(i) {
+            // Each of them sees `$?` and `$pipestatus` as they were.
+            let (status, pipe_status) = (sh.status, sh.pipe_status.clone())
             call_function(mut sh, i, f, args.clone())
             // `exit` in a hook ends the shell with its status.
             if sh.exiting { return sh.status }
             if result == 0 { result = sh.status }
+            sh.status = status
+            sh.pipe_status = move pipe_status
         }
     }
-    sh.status = status
     result
 }
 
@@ -295,7 +297,10 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
         }
     }
     if programs.len() > 0 && sh.leave_warned > 0 { sh.leave_warned = sh.leave_warned - 1 }
+    // Hooks and widgets are not part of a command.
+    sh.specials.origin = .Some("toplevel")
     for p in programs { if sh.options.is_on(.Exec) && !sh.stops() { sh.run(p, false) } }
+    sh.specials.origin = .None
     !ended
 }
 

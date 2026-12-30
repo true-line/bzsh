@@ -110,10 +110,19 @@ priv fn answer_prompt(mut sh: Shell, ask: prompt.Ask) -> prompt.Answer needs { b
         },
         .Constructs => .Open(sh.around.clone()),
         .History => .Number(sh.history.current()),
-        // These wait for jobs and spelling correction.
-        .Jobs => .Number(0),
+        .Jobs => .Number(shown_jobs(sh)),
+        // These wait for spelling correction.
         .Suggestion | .Typed => .None,
     }
+}
+
+/// How many jobs `%j` counts.
+priv fn shown_jobs(sh: Shell) -> i64 {
+    let count: i64 = 0
+    for n in 1..=sh.jobs.highest() {
+        if sh.jobs.look(n) is .Some(job) && job.procs.len() > 0 && !job.hidden { count += 1 }
+    }
+    count
 }
 
 priv fn as_level(text: [u8]) -> i64 {

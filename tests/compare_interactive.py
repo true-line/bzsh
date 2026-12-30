@@ -247,6 +247,12 @@ a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=
     "vared hooks": ([b"x=1\r", b"vared -i one -f two x\r", b"b\r", b"print $x $seen\r"], "one() { LBUFFER+=in; }\ntwo() { seen=$BUFFER; }\nzle -N one\nzle -N two\n"),
     "vared in a widget": ([b"x=1\r", b"echo a\x18a", b"b\r"], "f() { vared x; }\nzle -N f\nbindkey '^Xa' f\n"),
     "vared sets a widget's text": ([b"x=1\r", b"vared x\r", b"\x18a", b"\r", b"print -r - $x\r"], "f() { BUFFER='a b'; CURSOR=1; }\nzle -N f\nbindkey '^Xa' f\n"),
+    "resize a prompt of two lines": ([b"ls\r", (24, 60), (24, 100), b"ab", (24, 50)], "setopt promptsubst; PS1=$'top${(l:$((COLUMNS-5))::-:):-x}\\nabc%# '"),
+    "hooks keep the status": ([b"false\r", b"(exit 4) | true\r"], "setopt promptsubst; PS1='<$A> '; n() { true }; a() { A=\"$? $pipestatus\" }; precmd_functions=(n a); preexec_functions=(n)"),
+    "status in a new prompt": ([b"(exit 4)\r", b"ab\x07", b"\r"], "PS1='%? %# '; g() { true; zle reset-prompt }; zle -N g; bindkey '^G' g"),
+    "zle in a prompt": ([b"ab\x07", b"(exit 4)\r", b"a\x07"], "setopt promptsubst; w() { : }; f() { zle; r=$?; zle -N w }; functions -M f 0 0 f; PS1='${$((f()))+}$r %?> '; g() { zle reset-prompt; zle -M \"$r\" }; zle -N g; bindkey '^G' g"),
+    "a prompt that asks for itself": ([b"ab\x07", b"\r"], "setopt promptsubst; n=0; f() { (( n++ < 3 )) && zle && zle reset-prompt; x=$n }; functions -M f 0 0 f; PS1='${$((f()))+}$x> '; g() { n=0; zle reset-prompt }; zle -N g; bindkey '^G' g"),
+    "context of an autoloaded widget": ([b"\x18a", b"\x18a"], "mkdir fn; print 'zle -M \"$zsh_eval_context\"' >fn/ff; fpath=($PWD/fn $fpath); autoload -Uz ff; zle -N ff; bindkey '^Xa' ff"),
 }
 
 def styles(screen):
