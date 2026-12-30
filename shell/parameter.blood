@@ -95,6 +95,7 @@ priv fn reserved_words(sh: Shell, off: bool) -> Vec<Vec<u8>> {
 priv fn live_pairs(mut sh: Shell, name: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out: Vec<(Vec<u8>, Vec<u8>)> = []
     match word_str(name) {
+        "compstate" => { out = compstate_pairs(mut sh) },
         "options" => {
             for opt in all_options() { out.push((std.bytes.of_str(opt.name()), on_off(sh.options.is_on(opt)))) }
             for other in OTHER_OPTIONS {
@@ -272,6 +273,7 @@ priv fn live_key(mut sh: Shell, name: [u8], key: [u8]) -> Option<Vec<u8>> needs 
         "modules" => if sh.modules.table.index_of_slice_opt(key) is .Some(_) { module_state(sh, key) } else { .None },
         "parameters" => param_type(mut sh, key),
         "commands" => { check_hash(mut sh); find_command(sh, key) },
+        "compstate" => compstate_value(mut sh, key),
         "nameddirs" => sh.named_dirs.get_cloned(key.to_vec()),
         "mapfile" => file_text(key),
         "jobstates" | "jobtexts" | "jobdirs" => {
@@ -314,6 +316,7 @@ priv fn live_set(mut sh: Shell, name: [u8], key: [u8], move value: Vec<u8>) need
             if sh.options.is_on(.Restricted) { sh.warn(joined("restricted: ", value)); return }
             sh.commands.insert(key.to_vec(), move value)
         },
+        "compstate" => { set_compstate(mut sh, key, move value) },
         "nameddirs" => { sh.named_dirs.insert(key.to_vec(), move value) },
         // Only its keys are read-only.
         "langinfo" => { sh.fail_with(joined("read-only variable: ", key)) },
@@ -323,6 +326,7 @@ priv fn live_set(mut sh: Shell, name: [u8], key: [u8], move value: Vec<u8>) need
         _ => {
             if alias_kind(name) is .Some((suffix, global, off)) {
                 let a = AliasEntry { text: move value, global, off }
+                if global { sh.names.any_global = true }
                 if suffix { sh.names.suffixes.insert(key.to_vec(), move a) } else { sh.names.aliases.insert(key.to_vec(), move a) }
             }
         },
@@ -358,6 +362,7 @@ priv fn live_set_all(mut sh: Shell, name: [u8], items: Vec<Vec<u8>>, append: boo
 /// `unset 'name[key]'`
 priv fn live_unset(mut sh: Shell, name: [u8], key: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     match word_str(name) {
+        "compstate" => { unset_compstate(mut sh, key) },
         "options" => { set_live_option(mut sh, key, false) },
         "commands" => { let _ = sh.commands.remove(key.to_vec()) },
         "nameddirs" => { let _ = sh.named_dirs.remove(key.to_vec()) },

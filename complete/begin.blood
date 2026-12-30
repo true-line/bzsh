@@ -328,7 +328,7 @@ priv fn set_state(mut c: Completion, w: Word, word: [u8], list_max: i64, o: base
     put_or_unset(mut c, .Parameter, move parameter)
     put_or_unset(mut c, .Redirect, move redirect)
     put_or_unset(mut c, .ExactString, .None)
-    put_or_unset(mut c, .Vared, w.vared.clone())
+    put_key(mut c, .Vared, w.vared.clone() ?? [])
     put_or_unset(mut c, .PatternMatch, if c.use_glob { .Some(b"*".to_vec()) } else { .None })
     put_key(mut c, .PatternInsert, b"menu".to_vec())
     put_or_unset(mut c, .LastPrompt, if o.is_on(.AlwaysLastPrompt) { .Some(b"yes".to_vec()) } else { .None })

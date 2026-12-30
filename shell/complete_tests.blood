@@ -1,0 +1,79 @@
+// Every expected value here is what zsh 5.9 gives. `tests/compare_tab.py` has more.
+namespace shell
+
+/// Runs `script`, then one key for each step, and gives the line after each with `|` for the cursor.
+/// What a completion function wants to show goes into `$seen`, which comes last.
+priv fn keys(script: str, steps: Vec<(Tab, str)>) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { syntax.SyntaxError, std.Malformed } {
+    let p = syntax.parse(std.bytes.of_str(script), NameTable.new(), base.Options.new(.Zsh), 1)?
+    let sh = Shell.new(b"zsh", base.Options.new(.Zsh))
+    sh.run(p, false)
+    let out: Vec<u8> = []
+    let text: Vec<u8> = []
+    let cursor: u64 = 0
+    for (tab, line) in steps {
+        let given = std.bytes.of_str(line)
+        if given.len() > 0 {
+            let bar = std.bytes.find_byte(given, 0, given.len(), '|')
+            text = given[..bar].to_vec()
+            cursor = bar
+            text.push_bytes(given[std.num.min(bar + 1, given.len())..])
+            sh.forget_completion()
+        }
+        let done = sh.complete_line(Completing { tab, text: text.clone(), cursor, function: .Some(b"fn".to_vec()) }) { _ => .None }
+        text = done.text.clone()
+        cursor = done.cursor
+        out.push_bytes(text[..cursor])
+        out.push('|')
+        out.push_bytes(text[cursor..])
+        out.push_str(" ${done.status}\n")
+    }
+    if sh.params.get("seen") is .Some(seen) { out.push_bytes(seen.text()) }
+    let _ = sh.close()
+    std.bytes.to_str(out)?
+}
+
+test "a completion function adds matches" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "fn() { compadd -- alpha alpine beta 'sp ace' }"
+        assert keys(script, [(.Complete, "ls al|"), (.Complete, ""), (.Complete, ""), (.Menu, "")])? == "ls alp| 0\nls alp| 1\nls alpha| 1\nls alpine| 0\n"
+        assert keys(script, [(.ExpandOrComplete, "ls s|"), (.Complete, "x a|x"), (.List, "ls al|")])? == "ls sp\\ ace | 0\nx a|x 1\nls al| 0\n"
+    }
+}
+
+test "function calls get their own $$PREFIX" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "h() { compset -P '?'; PREFIX=zz; compstate[restore]= }; g() { compset -P '?'; seen+=$$IPREFIX/$$PREFIX; h; seen+=,$$IPREFIX/$$PREFIX }; fn() { g; seen+=,$$PREFIX,$$CURRENT,$${(t)words},$${words[1]} }"
+        assert keys(script, [(.Complete, "ls abc|")])? == "ls abc| 1\na/bc,ab/zz,abc,2,array-local-special,ls"
+    }
+}
+
+test "$$compstate" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "fn() { compadd abc abd; seen=$$compstate[nmatches],$$compstate[unambiguous],$$compstate[context]; compstate[list_max]=2+3; seen+=,$$compstate[list_max]; (( compstate[list_max]++ )); compstate[mine]=1; seen+=,$$compstate[list_max],$$compstate[mine],$${+compstate[quote]}; compstate[insert]=menu }"
+        assert keys(script, [(.Complete, "ls a|")])? == "ls abc| 1\n2,ab,command,5,6,1,0"
+    }
+}
+
+test "completion conditions" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "fn() { [[ -prefix a* ]]; seen=$$?; [[ -prefix 'a*' ]]; seen+=$$?; [[ -suffix b ]]; seen+=$$?; [[ -after ls ]]; seen+=$$?; [[ -between ls x ]]; seen+=$$? }"
+        assert keys(script, [(.Complete, "ls ab|")])? == "ls ab| 1\n01100"
+    }
+}
+
+test "outside completion" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("compadd a; print $$?; compset; compset -P x; print $$?; print $${+compstate} $${+PREFIX}")? ==
+            "zsh:compadd:1: can only be called from completion function\n1\nzsh:compset:1: not enough arguments\nzsh:compset:1: can only be called from completion function\n1\n0 0\n=0"
+        assert output("[[ -prefix a ]]")? == "zsh:1: condition can only be used in completion function\n=1"
+        assert output("[[ -prefix a b c ]]")? == "zsh:1: unknown condition: -prefix\n=2"
+    }
+}
+
+test "expanding a word" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "x='a b'; HOME=/h; fn() { compadd -- other }"
+        assert keys(script, [(.Expand, "echo {a,b}c|"), (.Expand, "echo $$x|y"), (.Expand, "echo $$x| y"), (.Expand, "echo z|"), (.ExpandOrComplete, "echo o|"), (.Expand, "echo ~/|")])? ==
+            "echo ac bc | 0\necho $$x|y 1\necho a\\ b| y 0\necho z| 1\necho other | 0\necho /h/| 0\n"
+    }
+}

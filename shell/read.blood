@@ -8,19 +8,19 @@ priv struct Reader { from: Source, delim: Vec<u8>, raw: bool, done: bool, at_end
 priv fn is_sep(c: [u8], space: bool, env: pattern.Env) -> bool { sep_len(base.tok.metafy(c), 0, env, space) > 0 }
 
 /// Reads up to the next separator, or to the end of the line for the `last` word. Real bytes.
-priv fn Reader.word(mut r: Reader, last: bool, env: pattern.Env) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn Reader.word(mut r: Reader, mut sh: Shell, last: bool) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out: Vec<u8> = []
     r.escaped = false
     while !r.done {
-        r.plain_run(last, env, mut out)
-        let c = r.from.character()
+        r.plain_run(last, sh.env, mut out)
+        let c = r.from.character(mut sh)
         if c.len() == 0 { r.done = true; r.at_end = true; break }
         let ends = c == r.delim
         if r.escaped && ends { r.escaped = false; continue }
         // The last word takes in all that is left of the line editor's text.
         if ends && !(last && r.from.typed) { r.done = true; break }
-        if !r.escaped && is_sep(c, false, env) && (!last || out.len() == 0) {
-            let space = is_sep(c, true, env)
+        if !r.escaped && is_sep(c, false, sh.env) && (!last || out.len() == 0) {
+            let space = is_sep(c, true, sh.env)
             if last {
                 if space { continue }
                 if !r.first { r.first = true; continue }
@@ -56,6 +56,7 @@ priv fn Reader.plain_run(mut r: Reader, last: bool, env: pattern.Env, mut out: V
     if !last { r.first = false }
 }
 
+/// The `read` and `getln` builtins.
 priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.status = 1
     for c in b"lc" { if flags.has(c) { sh.unported("read -l and -c"); return } }
@@ -67,14 +68,16 @@ priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<
     }
     let into_array = flags.has('A')
     let target: Vec<u8> = if into_array { b"reply".to_vec() } else { b"REPLY".to_vec() }
+    let asks: Option<Vec<u8>> = .None
     if args.len() > 0 {
         let first = args.remove(0) ?? []
         // `name?prompt`
         let mark = std.bytes.find_byte(first, 0, first.len(), '?')
-        if mark < first.len() && bzsys.is_tty(0) { let _ = try { bzsys.write_all(2, base.tok.unmetafy(first[mark + 1..]))?; true } catch { std.os.Errno { .. } => false } }
+        if mark < first.len() { asks = .Some(base.tok.unmetafy(first[mark + 1..])) }
         if mark > 0 || mark == first.len() { target = first[..mark].to_vec() } else if args.len() > 0 { target = args.remove(0) ?? [] }
     }
     if into_array && args.len() > 0 { sh.warn_from(name, "only one array argument allowed"); return }
+    let keys = (flags.has('k') || flags.has('q')) && !flags.has('u') && !flags.has('p')
     let fd: i32 = 0
     if from_coproc {
         let .Some(c) = sh.coproc else { sh.warn_from(name, "-p: no coprocess"); return }
@@ -82,36 +85,90 @@ priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<
     } else if flags.value('u') is .Some(v) {
         let .Some(n) = plain_int(v) else { sh.warn_from(name, joined("number expected after -u: ", v)); return }
         fd = n.to_i32()
-    } else if flags.has('k') || flags.has('q') { sh.unported("read -k and -q from the terminal"); return }
+    }
+    // Only these need the terminal itself.
+    let own = sh.jobs.tty
+    let tty: Option<i32> = if own is .Some(t) { .Some(t) } else if keys || flags.has('s') || flags.has('d') {
+        try { .Some(bzsys.open_terminal()?) } catch { std.os.Errno { .. } => .None }
+    } else { .None }
+    if keys && tty is .None {
+        let _ = try { bzsys.write_all(2, b"not interactive and can't open terminal\n")?; true } catch { std.os.Errno { .. } => false }
+        return
+    }
+    let mode: Option<bzsys.TtyMode> = .None
+    if tty is .Some(t) {
+        if keys { fd = t }
+        // Emacs' own terminal sends whole lines.
+        let whole_lines = keys && text_of(sh, "TERM") == b"emacs"
+        mode = set_mode(t, (keys && !whole_lines) || flags.has('d'), flags.has('s'))
+        if asks is .Some(text) && (keys || bzsys.is_tty(0)) { put_prompt(if keys || own is .Some(_) { t } else { 2 }, text) }
+        read_from(mut sh, name, flags, move target, move args, count, fd, keys)
+        if mode is .Some(m) { let _ = try { bzsys.restore_mode(t, m)?; true } catch { std.os.Errno { .. } => false } }
+        if own is .None { close_quietly(t) }
+    } else {
+        if asks is .Some(text) && bzsys.is_tty(0) { put_prompt(2, text) }
+        read_from(mut sh, name, flags, move target, move args, count, fd, keys)
+    }
+}
+
+priv fn put_prompt(fd: i32, text: [u8]) needs { bzsys.Posix } {
+    let _ = try { bzsys.write_all(fd, text)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Changes how the terminal takes input. Gives the settings to go back to.
+priv fn set_mode(tty: i32, by_key: bool, quiet: bool) -> Option<bzsys.TtyMode> needs { bzsys.Posix } {
+    if !by_key && !quiet { return .None }
+    try {
+        let old = bzsys.save_mode(tty)?
+        if by_key { bzsys.by_key_mode(tty)? }
+        if quiet { bzsys.quiet_mode(tty)? }
+        .Some(move old)
+    } catch { std.os.Errno { .. } => .None }
+}
+
+/// Reads and assigns, once it is clear where from.
+priv fn read_from(mut sh: Shell, name: [u8], flags: format.Flags, move target: Vec<u8>, move args: Vec<Vec<u8>>, count: i64, fd: i32, keys: bool)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let into_array = flags.has('A')
     if flags.has('t') {
         let ms: i64 = 0
         if flags.value('t') is .Some(v) {
             let .Some(n) = sh.arith(v) else { return }
             ms = (n.to_float() * 1000.0).to_i64()
         }
-        if !bzsys.ready(fd, std.num.max(ms, 0)) { return }
+        ms = std.num.max(ms, 0)
+        let found: Vec<i32> = [0]
+        let ready = if keys { try { bzsys.wait_any([fd], mut found, ms)? > 0 } catch { std.os.Errno { .. } => false } } else { bzsys.ready(fd, ms) }
+        if !ready { sh.status = if flags.has('q') { 2 } else { 1 }; return }
     }
     let utf8 = sh.utf8()
     sh.refresh_env()
     let show = flags.has('e') || flags.has('E')
     let keep = !flags.has('e')
     let shown: Vec<u8> = []
-    if flags.has('k') {
+    if flags.has('k') || flags.has('q') {
         let got: Vec<u8> = []
-        let ended = false
+        let ended = count <= 0
         let from = Source.new(fd, utf8)
-        while count > 0 && !ended {
-            let c = from.character()
+        let left = count
+        while left > 0 && !ended {
+            let c = from.character(mut sh)
             if c.len() == 0 { ended = true }
             got.push_bytes(c)
-            count -= 1
+            left -= 1
         }
         // A pipe can't take back the byte that showed the last character was cut short.
         if !from.regular && from.at < from.held { got.push(from.ahead[from.at]) }
         from.settle()
+        let status: i32 = if ended { 1 } else { 0 }
+        if flags.has('q') {
+            let yes = got == b"y" || got == b"Y"
+            status = if ended { 2 } else if yes { 0 } else { 1 }
+            got = if yes && !ended { b"y".to_vec() } else { b"n".to_vec() }
+        }
         if keep { sh.assign(target, base.tok.metafy(got)) }
         if show { say(mut sh, name, 1, got) }
-        sh.status = if ended || sh.failed { 1 } else { 0 }
+        sh.status = status
         return
     }
     let delim: Vec<u8> = b"\n".to_vec()
@@ -126,7 +183,7 @@ priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<
     if into_array {
         let items: Vec<Vec<u8>> = []
         while !r.done {
-            let w = r.word(false, sh.env)
+            let w = r.word(mut sh, false)
             if show { shown.push_bytes(w); shown.push('\n') }
             if w.len() > 0 || r.first || r.done { items.push(base.tok.metafy(w)) }
         }
@@ -134,12 +191,12 @@ priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<
         if keep { sh.store(target, .Items { items: move items }, false) }
     } else {
         for next in move args {
-            let w = r.word(false, sh.env)
+            let w = r.word(mut sh, false)
             if show { shown.push_bytes(w); shown.push('\n') }
             if keep { sh.assign(target, base.tok.metafy(w)) }
             target = move next
         }
-        let w = r.word(true, sh.env)
+        let w = r.word(mut sh, true)
         r.from.settle()
         // White space at the end goes, and so does one other separator if it was the only one.
         let all = base.tok.metafy(w)

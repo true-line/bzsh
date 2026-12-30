@@ -22,9 +22,11 @@ test "reading ahead leaves a file where the last character ended" {
         let all = front(b"/bin/sh", 3000)?
         assert all.len() == 3000
         let fd = bzsys.private_open(b"/bin/sh", .Read)?
+        let sh = Shell.new("zsh", base.Options.new(.Zsh))
         let from = Source.new(fd, false)
-        for i in 0..1500u64 { assert from.character() == all[i..i + 1] }
+        for i in 0..1500u64 { assert from.character(mut sh) == all[i..i + 1] }
         from.settle()
+        let _ = move sh.close()
         let next: Vec<u8> = [0]
         assert bzsys.read(fd, mut next)? == 1
         assert next[0] == all[1500]
@@ -37,16 +39,38 @@ test "a pipe is read no further than asked" {
         let p = bzsys.pipe()?
         bzsys.write_all(p.w, b"a\xc3b\xc3\xa9z")?
         bzsys.close(p.w)?
+        let sh = Shell.new("zsh", base.Options.new(.Zsh))
         let from = Source.new(p.r, true)
-        assert from.character() == b"a"
+        assert from.character(mut sh) == b"a"
         // Cut short: the `b` is a character of its own.
-        assert from.character() == b"\xc3"
-        assert from.character() == b"b"
-        assert from.character() == b"\xc3\xa9"
+        assert from.character(mut sh) == b"\xc3"
+        assert from.character(mut sh) == b"b"
+        assert from.character(mut sh) == b"\xc3\xa9"
         from.settle()
+        let _ = move sh.close()
         let rest: Vec<u8> = [0, 0]
         assert bzsys.read(p.r, mut rest)? == 1
         assert rest[0] == 'z'
         bzsys.close(p.r)?
+    }
+}
+
+// Every expected value is what zsh 5.9 gives for `read -q -u N x; print $? $x`.
+test "read -q takes only y and Y for yes" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        for (typed, status, answer) in [("y", 0i32, "y"), ("Yes", 0, "y"), ("n", 1, "n"), ("\n", 1, "n"), ("\u{e9}", 1, "n"), ("", 2, "n")] {
+            let p = bzsys.pipe()?
+            bzsys.write_all(p.w, std.bytes.of_str(typed))?
+            bzsys.close(p.w)?
+            let sh = Shell.new("zsh", base.Options.new(.Zsh))
+            let flags = format.Flags.new()
+            flags.set('q')
+            flags.set_value('u', int_text(p.r.to_i64(), 0, .{}))
+            run_read(mut sh, "read", flags, [b"x".to_vec()])
+            assert sh.status == status
+            assert text_of(sh, "x") == std.bytes.of_str(answer)
+            let _ = move sh.close()
+            bzsys.close(p.r)?
+        }
     }
 }
