@@ -22,6 +22,7 @@ ulimit -a; limit; limit -h; ulimit -v 99999999; print $?; limit stack 1m; sh -c 
 disable log; print $?; enable log; TZ=UTC; watch=(all); log; print $?; WATCHFMT='%n|%a|%l|%m|%M|%T|%t|%W|%w|%D{%H}|%(l.%(m.<%m>.-).none)'; log; watch=(notme); log
 zmodload zsh/langinfo; for LC_ALL in C en_US.UTF-8 fr_FR.UTF-8; do print -r -- "${(qqqq@kv)langinfo}"; done
 [[ abc =~ 'b(c)(x)?' ]]; print $? $MATCH $match $mbegin $mend; zmodload | grep regex; [[ abc -regex-match '(' ]]; print $?
+zmodload zsh/zpty; zpty c 'print $LINENO; stty -a | grep -o ".echo "; nosuch; cat'; zpty -r c v '*found*'; print -r -- $? ${(q)v}; zpty -r c v; zpty -w c 'a b' c; zpty -rm c v '*c'; print -r -- $? ${(q)v}; zpty -w c $'\x04'; zpty -r c; print $?; zpty -d c; zpty -t c
 """
 
 # Only macOS's zsh is sure to have this one.

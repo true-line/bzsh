@@ -1,0 +1,324 @@
+// Ported from zsh 5.9 `Src/Modules/zpty.c`. See LICENSE-zsh.
+namespace shell
+
+/// A command that runs on a pseudo terminal. (C: `ptycmd`)
+priv struct PtyCommand {
+    name: Vec<u8>,
+    args: Vec<Vec<u8>>,
+    fd: i32,
+    pid: i32,
+    echo: bool,
+    /// `-b`: reading and writing don't wait.
+    no_wait: bool,
+    /// The command ended, and `fd` is closed.
+    done: bool = false,
+    /// Real bytes that were read, but not yet asked for.
+    held: Vec<u8> = [],
+}
+
+/// As much as `zpty -r` reads at once into a parameter.
+priv const MOST_FROM_PTY: u64 = 1048576
+
+/// What one try to read gave.
+@derive(Copy, Eq)
+priv enum Got { Bytes { n: u64 }, Later, End }
+
+priv fn run_zpty(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let reads = flags.has('r')
+    let writes = flags.has('w')
+    let other = flags.has('d') || flags.has('e') || flags.has('b') || flags.has('L')
+    if (reads && writes) || ((reads || writes) && other) || (writes && (flags.has('t') || flags.has('m')))
+        || (flags.has('n') && (reads || other || flags.has('t') || flags.has('m')))
+        || (flags.has('d') && (flags.has('b') || flags.has('e') || flags.has('L') || flags.has('t') || flags.has('m')))
+        || (flags.has('L') && (flags.has('b') || flags.has('e') || flags.has('m'))) {
+        sh.warn_from(name, "illegal option combination")
+        return
+    }
+    if reads || writes || flags.has('t') {
+        let .Some(i) = pty_named(mut sh, name, args) else { return }
+        if !reads && !writes {
+            look_at_pty(mut sh, i)
+            sh.status = if sh.modules.ptys[i].done { 1 } else { 0 }
+        } else if sh.modules.ptys[i].done { sh.status = 2 }
+        else if reads { sh.status = read_pty(mut sh, name, i, args[1..], flags.has('t'), flags.has('m')) }
+        else { sh.status = write_pty(mut sh, i, args[1..], flags.has('n')) }
+        return
+    }
+    if flags.has('d') {
+        sh.status = 0
+        if args.len() == 0 { sh.end_ptys() }
+        for a in args {
+            if find_pty(sh, a) is .Some(i) { end_pty(mut sh, i) }
+            else { sh.warn_from(name, joined("no such pty command: ", a)); sh.status = 1 }
+        }
+        return
+    }
+    if args.len() == 0 { list_ptys(mut sh, name, flags.has('L')); return }
+    if args.len() == 1 { sh.warn_from(name, "missing command"); return }
+    if find_pty(sh, args[0]) is .Some(_) { sh.warn_from(name, joined("pty command name already used: ", args[0])); return }
+    start_pty(mut sh, name, args, flags.has('e'), flags.has('b'))
+}
+
+/// Newest first.
+priv fn find_pty(sh: Shell, name: [u8]) -> Option<u64> {
+    for i in 0..sh.modules.ptys.len() { if sh.modules.ptys[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn pty_named(mut sh: Shell, command: [u8], args: [Vec<u8>]) -> Option<u64> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if args.len() == 0 { sh.warn_from(command, "missing pty command name"); return .None }
+    let found = find_pty(sh, args[0])
+    if found is .None { sh.warn_from(command, joined("no such pty command: ", args[0])) }
+    found
+}
+
+// ---- starting and ending ----
+
+priv fn start_pty(mut sh: Shell, name: [u8], args: [Vec<u8>], echo: bool, no_wait: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let outer = sh.name.clone()
+    let line = sh.line
+    let keeps_line = sh.keeps_line
+    let renames = sh.options.is_on(.EvalLineno)
+    if renames { sh.name = b"(zpty)".to_vec() }
+    let code = join(args[1..], .Some(b" ".to_vec()), b" ", false)
+    let parsed: Option<base.ast.Program> = try { .Some(syntax.parse(code, sh.names, sh.options, line.to_u64())?) } catch {
+        syntax.SyntaxError { messages } => { sh.bad_syntax(messages); sh.failed = false; .None },
+    }
+    if parsed is .Some(p) {
+        try {
+            let pty = bzsys.open_pty() catch { std.os.Errno { code } => {
+                sh.warn_from(name, joined("can't open pseudo terminal: ", error_text(code)))
+                fail std.os.Errno { code: 0 }
+            } }
+            let side = sh.fork_into(.Same, .None, true) catch { std.os.Errno { code } => {
+                close_quietly(pty.fd)
+                sh.warn_from(name, about("can't create pty command ", args[0], ": ", error_text(code), ""))
+                fail std.os.Errno { code: 0 }
+            } }
+            match side {
+                .Child => {
+                    sh.keeps_line = !renames
+                    be_pty_command(mut sh, name, p, pty, echo)
+                },
+                .Parent { pid } => {
+                    let c = PtyCommand { name: args[0].clone(), args: args[1..].to_vec(), fd: pty.fd, pid, echo, no_wait }
+                    sh.modules.ptys.push(move c)
+                    let i = sh.modules.ptys.len() - 1
+                    while i > 0 { sh.modules.ptys.swap(i, i - 1); i -= 1 }
+                    // The command is on its terminal once it sends a first byte.
+                    let first: Vec<u8> = [0]
+                    while true {
+                        let again = try { let _ = bzsys.read(pty.fd, mut first)?; false } catch { std.os.Errno { code } => code == std.os.EINTR }
+                        if !again { break }
+                    }
+                    if no_wait { bzsys.never_wait(pty.fd)? }
+                    sh.name = outer.clone()
+                    // As text, so that `zpty -r name REPLY` can use it again.
+                    sh.assign("REPLY", int_text(pty.fd.to_i64(), 0, .{}))
+                    sh.status = 0
+                },
+            }
+        } catch { std.os.Errno { .. } => { sh.status = 1 } }
+    }
+    sh.name = move outer
+    sh.line = line
+    sh.keeps_line = keeps_line
+}
+
+/// The rest of the forked shell's life.
+priv fn be_pty_command(mut sh: Shell, name: [u8], p: base.ast.Program, pty: bzsys.Pty, echo: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let size = bzsys.TtySize { rows: 0, cols: 0 }
+    if sh.options.is_on(.Interactive) {
+        size = bzsys.TtySize { rows: (sh.number_of("LINES") ?? 0).to_i32(), cols: (sh.number_of("COLUMNS") ?? 0).to_i32() }
+    }
+    bzsys.enter_pty(pty.name, size, echo) catch { std.os.Errno { .. } => { bzsys.exit_now(1) } }
+    close_quietly(pty.fd)
+    for c in std.mem.take(mut sh.modules.ptys) { if !c.done { close_quietly(c.fd) } }
+    if sh.coproc is .Some(c) { close_quietly(c.r); close_quietly(c.w); sh.coproc = .None }
+    if sh.jobs.tty is .Some(fd) { close_quietly(fd) }
+    sh.jobs.tty = .None
+    sh.held_news = .None
+    // It is a shell of its own, not a subshell.
+    sh.subshell = sh.subshell - 1
+    sh.pid = bzsys.pid()
+    sh.options.set(.Interactive, false)
+    sh.options.set(.Zle, false)
+    sh.assign("TTY", base.tok.metafy(pty.name[..pty.name.len() - 1]))
+    let _ = try { bzsys.write_all(1, [0])?; true } catch { std.os.Errno { .. } => false }
+    sh.loops = 0
+    sh.status = 0
+    sh.enter_context("zpty")
+    sh.run(p, true)
+    sh.leave_child(true)
+}
+
+/// Forgets a command and hangs up on everything on its terminal.
+priv fn end_pty(mut sh: Shell, i: u64) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let c = sh.modules.ptys.remove(i) catch { std.NotFound { .. } => return }
+    if !c.done { close_quietly(c.fd) }
+    let _ = try { bzsys.kill_number(-c.pid, bzsys.signal_number(b"HUP") ?? 1)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// For the end of the shell, too.
+fn Shell.end_ptys(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    while sh.modules.ptys.len() > 0 { end_pty(mut sh, 0) }
+}
+
+priv fn list_ptys(mut sh: Shell, name: [u8], as_code: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<u8> = []
+    for i in 0..sh.modules.ptys.len() {
+        look_at_pty(mut sh, i)
+        let c = sh.modules.ptys[i].clone()
+        if as_code {
+            out.push_bytes(name)
+            out.push_bytes(if c.echo { " -e " } else { " " })
+            if c.no_wait { out.push_bytes("-b ") }
+        } else if c.done { out.push_bytes("(finished) ") } else { out.push_bytes("(${c.pid}) ") }
+        out.push_bytes(base.tok.unmetafy(c.name))
+        out.push_bytes(if as_code { " " } else { ": " })
+        for k in 0..c.args.len() {
+            if k > 0 { out.push(' ') }
+            out.push_bytes(sh.quoted(c.args[k]))
+        }
+        out.push('\n')
+    }
+    sh.status = 0
+    say(mut sh, name, 1, out)
+}
+
+// ---- talking ----
+
+priv fn is_ended(pid: i32) -> bool needs { bzsys.Posix } {
+    try { let _ = bzsys.reap(pid, false)?; true } catch { std.os.Errno { .. } => false }
+    try { bzsys.kill_number(pid, 0)?; false } catch { std.os.Errno { .. } => true }
+}
+
+/// Reads into the command's `held` bytes.
+priv fn read_some(mut sh: Shell, i: u64, most: u64) -> Got needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let buf: Vec<u8> = Vec.filled(most, 0)
+    let fd = sh.modules.ptys[i].fd
+    while true {
+        let n = bzsys.read(fd, mut buf) catch { std.os.Errno { code } => {
+            if code == std.os.EINTR && !sh.is_interrupted() { continue }
+            return if code == std.os.EAGAIN { .Later } else { .End }
+        } }
+        if n == 0 { return .End }
+        sh.modules.ptys[i].held.push_bytes(buf[..n])
+        return .Bytes { n }
+    }
+    .End
+}
+
+/// Finds out whether the command has ended. It hasn't as long as there is something to read, so this
+/// may wait for a byte. (C: `checkptycmd`)
+priv fn check_pty(mut sh: Shell, i: u64) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.modules.ptys[i].done || sh.modules.ptys[i].held.len() > 0 { return }
+    if read_some(mut sh, i, 1) is .Bytes { .. } { return }
+    if is_ended(sh.modules.ptys[i].pid) {
+        close_quietly(sh.modules.ptys[i].fd)
+        sh.modules.ptys[i].done = true
+    }
+}
+
+/// The same without waiting. zsh waits here too, so that `zpty` and `zpty -t` hang on a quiet command.
+priv fn look_at_pty(mut sh: Shell, i: u64) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.modules.ptys[i].done && bzsys.ready(sh.modules.ptys[i].fd, 0) { check_pty(mut sh, i) }
+}
+
+/// `zpty -r`. `args` are what follows the command's name. (C: `ptyread`)
+priv fn read_pty(mut sh: Shell, name: [u8], i: u64, args: [Vec<u8>], polls: bool, must_match: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if args.len() == 0 { return copy_pty(mut sh, i, polls) }
+    let prog: Option<pattern.Prog> = .None
+    if args.len() > 1 {
+        if args.len() > 2 { sh.warn_from(name, "too many arguments"); return 1 }
+        let p = args[1].clone()
+        sh.make_pattern(mut p)
+        prog = quiet_compile(mut sh, p)
+        if prog is .None { sh.warn_from(name, joined("bad pattern: ", args[1])); return 1 }
+    }
+    let fd = sh.modules.ptys[i].fd
+    // What an earlier read left. A single byte is from looking whether the command has ended.
+    let raw = std.mem.take(mut sh.modules.ptys[i].held)
+    let got = base.tok.metafy(raw)
+    let seen = raw.len() == 1
+    let last: Option<Got> = .None
+    let matched = false
+    while true {
+        if prog is .None && raw.len() > 0 && raw[raw.len() - 1] == '\n' { break }
+        if polls && !bzsys.ready(fd, 0) { break }
+        if last is .None { check_pty(mut sh, i); if sh.modules.ptys[i].done { break } }
+        // A byte at a time, as what follows a match has to stay for the next read.
+        last = .Some(if sh.modules.ptys[i].held.len() > 0 { .Bytes { n: 1 } } else { read_some(mut sh, i, 1) })
+        if last is .Some(.Bytes { .. }) {
+            let c = sh.modules.ptys[i].held[0]
+            sh.modules.ptys[i].held.clear()
+            seen = true
+            raw.push(c)
+            got.push_bytes(base.tok.metafy([c]))
+        }
+        if prog is .Some(p) {
+            if last is .Some(.End) { break }
+            matched = sh.matches(p, got)
+            if matched { break }
+            // zsh asks again and again here.
+            if last is .Some(.Later) && !polls && !bzsys.ready(fd, -1) && sh.is_interrupted() { break }
+        } else if !(last is .Some(.Bytes { .. })) { break }
+        if raw.len() >= MOST_FROM_PTY || sh.stops() { break }
+    }
+    if prog is .Some(_) && last is .Some(.Later) { sh.modules.ptys[i].held = move raw; return 1 }
+    sh.assign(args[0], move got)
+    if seen && (prog is .None || matched || !must_match) { return 0 }
+    if sh.modules.ptys[i].done { 2 } else { 1 }
+}
+
+/// Copies what comes to standard output until the command ends or, with `polls`, nothing is there.
+priv fn copy_pty(mut sh: Shell, i: u64, polls: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let fd = sh.modules.ptys[i].fd
+    let seen = false
+    let first = true
+    while !sh.stops() {
+        if sh.modules.ptys[i].held.len() == 0 {
+            if polls && !bzsys.ready(fd, 0) { break }
+            if first { check_pty(mut sh, i); if sh.modules.ptys[i].done { break } }
+            first = false
+            if sh.modules.ptys[i].held.len() == 0 && !(read_some(mut sh, i, 4096) is .Bytes { .. }) { break }
+        }
+        seen = true
+        let text = std.mem.take(mut sh.modules.ptys[i].held)
+        if write_all_of(mut sh, 1, text) < text.len() { break }
+    }
+    if seen { 0 } else if sh.modules.ptys[i].done { 2 } else { 1 }
+}
+
+/// Whether all of it was sent. (C: `ptywritestr`)
+priv fn send_pty(mut sh: Shell, i: u64, bytes: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let fd = sh.modules.ptys[i].fd
+    let at: u64 = 0
+    while at < bytes.len() && !sh.stops() {
+        let problem = try { at += bzsys.write_some(fd, bytes[at..])?; 0 } catch { std.os.Errno { code } => code }
+        if problem == 0 || (problem == std.os.EINTR && !sh.is_interrupted()) { continue }
+        if problem == std.os.EAGAIN && sh.modules.ptys[i].no_wait { break }
+        // zsh would try for ever if there was still something to read.
+        check_pty(mut sh, i)
+        if sh.modules.ptys[i].done || is_ended(sh.modules.ptys[i].pid) { break }
+        bzsys.pause(1)
+    }
+    at == bytes.len()
+}
+
+/// `zpty -w`: the arguments, or else standard input. (C: `ptywrite`)
+priv fn write_pty(mut sh: Shell, i: u64, args: [Vec<u8>], no_newline: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if args.len() > 0 {
+        let line = base.tok.unmetafy(join(args, .Some(b" ".to_vec()), b" ", false))
+        if !no_newline { line.push('\n') }
+        return if line.len() == 0 || send_pty(mut sh, i, line) { 0 } else { 1 }
+    }
+    let buf: Vec<u8> = Vec.filled(8192, 0)
+    while !sh.stops() {
+        let n: u64 = try { bzsys.read(0, mut buf)? } catch { std.os.Errno { code } => { if code == std.os.EINTR && !sh.is_interrupted() { continue }; 0 } }
+        if n == 0 { break }
+        if !send_pty(mut sh, i, buf[..n]) { return 1 }
+    }
+    0
+}

@@ -3,7 +3,7 @@
 namespace shell
 
 /// The modules there are, with their features in zsh's order. `zsh/main` has none that can change.
-priv const MODULES: [(str, str); 20] = [
+priv const MODULES: [(str, str); 21] = [
     ("zsh/main", ""),
     ("zsh/complete", "b:compadd b:compset c:after c:between c:prefix c:suffix"),
     ("zsh/computil", "b:comparguments b:compdescribe b:compfiles b:compgroups b:compquote b:comptags b:comptry b:compvalues"),
@@ -22,6 +22,7 @@ priv const MODULES: [(str, str); 20] = [
     ("zsh/termcap", "b:echotc p:termcap"),
     ("zsh/terminfo", "b:echoti p:terminfo"),
     ("zsh/watch", "b:log p:WATCH p:watch"),
+    ("zsh/zpty", "b:zpty"),
     ("zsh/zselect", "b:zselect"),
     ("zsh/zutil", "b:zformat b:zparseopts b:zregexparse b:zstyle"),
 ]
@@ -65,11 +66,13 @@ pub struct Modules {
     priv events: Vec<Event>,
     /// `ttyctl -f`: programs can't change the terminal's settings for the shell.
     tty_frozen: bool,
+    /// The commands of `zpty`, newest first.
+    priv ptys: Vec<PtyCommand>,
     priv watching: Watching,
 }
 
 pub fn Modules.new() -> Modules {
-    let m = Modules { table: Map.new(), on: Map.new(), stubs: Map.new(), opt_at: 0, locks: [], hashed_path: [], seed: [], styles: Map.new(), events: [], tty_frozen: false, watching: Watching {} }
+    let m = Modules { table: Map.new(), on: Map.new(), stubs: Map.new(), opt_at: 0, locks: [], hashed_path: [], seed: [], styles: Map.new(), events: [], tty_frozen: false, watching: Watching {}, ptys: [] }
     m.table.insert(b"zsh/main".to_vec(), Module { loaded: true })
     for (name, features) in MODULES {
         let loads = false
