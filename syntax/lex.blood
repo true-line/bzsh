@@ -749,7 +749,7 @@ priv fn ident_end(w: [u8], from: u64, o: Flags) -> u64 {
 }
 
 /// The end of the letter or digit beyond ASCII at `at`, or `at` if there is none.
-priv fn letter_end(w: [u8], at: u64) -> u64 {
+pub fn letter_end(w: [u8], at: u64) -> u64 {
     let raw: [u8; 4] = [0; 4]
     let n: u64 = 0
     let want: u64 = 1

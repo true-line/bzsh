@@ -459,7 +459,7 @@ priv fn expand_node(mut sh: Shell, move s: Vec<u8>, at: u64, mode: Mode, mut fou
 priv fn plain_param(sh: Shell, s: [u8], at: u64) -> Option<(Vec<u8>, u64)> {
     let braces = at + 1 < s.len() && s[at + 1] == base.tok.INBRACE
     let from = if braces { at + 2 } else { at + 1 }
-    let to = name_end(s, from)
+    let to = name_end(s, from, sh.wide_names())
     if to == from || is_digit(s[from]) || sh.options.is_on(.GlobSubst) { return .None }
     let end = to
     if braces {

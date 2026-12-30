@@ -13,6 +13,7 @@ fn Shell.store(mut sh: Shell, target: [u8], move new: New, append: bool) needs {
     let name = target[..open]
     let has_index = open < target.len()
     let kind = if new is .Text { .. } { "scalar" } else { "array" }
+    sh.params.wake(name)
     let is_new = !has_index && sh.params.get(name) is .None
     try {
         if !has_index && !append && keeps_type(sh, name, new) {
