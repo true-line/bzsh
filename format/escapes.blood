@@ -1,0 +1,231 @@
+// Ported from `getkeystring` in zsh 5.9 `Src/utils.c`. See LICENSE-zsh.
+namespace format
+
+/// Which backslash escapes count. They differ in small ways that scripts rely on.
+@derive(Copy, Eq, Show)
+pub enum Escapes {
+    /// `echo`, and `print -e`: octal needs a leading 0, and `\c` stops.
+    Echo,
+    /// `print`
+    Print,
+    /// The format of `printf`; an escaped `%` stays literal.
+    Format,
+    /// `%b` in `printf`
+    Argument,
+    /// `print -b`: as `bindkey` reads keys, with `^X`.
+    Bindkey,
+    /// `$'...'`. `posix` is the option POSIX_STRINGS: a NUL ends the text.
+    Dollars { posix: bool },
+    /// Separators in parameter flags.
+    Separator,
+}
+
+/// `\M-x`, `\C-x` and `\E`, and an unknown escape loses its backslash.
+priv fn Escapes.keys(e: Escapes) -> bool {
+    match e {
+        .Print | .Bindkey | .Dollars { .. } | .Separator => true,
+        .Echo | .Format | .Argument => false,
+    }
+}
+
+priv fn Escapes.short_octal(e: Escapes) -> bool { e != .Echo && e != .Argument }
+
+priv fn Escapes.can_stop(e: Escapes) -> bool {
+    match e {
+        .Echo | .Print | .Format | .Argument => true,
+        .Bindkey | .Dollars { .. } | .Separator => false,
+    }
+}
+
+pub struct Unescaped {
+    /// Real bytes, except for `Escapes.Dollars`, which keeps tokens and so stays metafied.
+    pub text: Vec<u8>,
+    /// Met `\c`: print nothing after this.
+    pub stopped: bool,
+    /// How much of the input was read. Only `Escapes.Dollars` ends early, after its closing quote.
+    pub used: u64,
+    /// A `\u` that the locale can't show. The caller reports `OUT_OF_RANGE` and gives up on the line.
+    pub out_of_range: bool,
+}
+
+pub const OUT_OF_RANGE: str = "character not in range"
+
+/// Takes metafied text. `utf8` says whether the locale's encoding is UTF-8.
+pub fn unescape(s: [u8], how: Escapes, utf8: bool) -> Unescaped {
+    let r = Unescaped { text: Vec.with_capacity(s.len()), stopped: false, used: s.len(), out_of_range: false }
+    let dollars = how is .Dollars { .. }
+    let posix = if how is .Dollars { posix: p } { p } else { false }
+    let keys = how.keys()
+    let ended = false
+    // Waiting for the next character: `\M-` (2 if it came after `\C-`) and `\C-`.
+    let meta: u8 = 0
+    let control = false
+    let i: u64 = 0
+    while i < s.len() {
+        let mark = r.text.len()
+        let c = s[i]
+        let next = i + 1
+        if c == '\\' && next < s.len() {
+            let e = s[next]
+            i = next
+            next = i + 1
+            let simple: u8 = match e {
+                'a' => 7,
+                'b' => 8,
+                't' => 9,
+                'n' => 10,
+                'v' => 11,
+                'f' => 12,
+                'r' => 13,
+                'e' => 27,
+                'E' if keys => 27,
+                _ => 0,
+            }
+            if simple != 0 {
+                r.text.push(simple)
+            } else if e == 'M' || e == 'C' || e == 'E' {
+                if !keys {
+                    r.text.push('\\')
+                    continue
+                }
+                if e == 'M' { meta = if control { 2 } else { 1 } } else { control = true }
+                i = if next < s.len() && s[next] == '-' { next + 1 } else { next }
+                continue
+            } else if e == base.tok.META {
+                r.text.push('\\')
+                next = i
+            } else if e == 'c' && how.can_stop() {
+                r.stopped = true
+                return r
+            } else if e == 'u' || e == 'U' {
+                let limit = std.num.min(next + (if e == 'u' { 4u64 } else { 8u64 }), s.len())
+                let code: u32 = 0
+                while next < limit {
+                    let .Some(d) = digit(s[next], 16) else { break }
+                    code = code << 4 | d.to_u32()
+                    next += 1
+                }
+                if code >= 128 && !utf8 {
+                    r.out_of_range = true
+                    if dollars {
+                        while next < s.len() && s[next] != base.tok.SNULL {
+                            r.text.push(s[next])
+                            next += 1
+                        }
+                        r.used = std.num.min(next + 1, s.len())
+                    }
+                    return r
+                }
+                push_utf8(mut r.text, code)
+                if dollars { metafy_from(mut r.text, mark) }
+                // As in zsh, `\M-` and `\C-` skip over this and wait for the next one.
+                i = next
+                continue
+            } else if (e >= '0' && e < '8') || e == 'x' {
+                if !how.short_octal() {
+                    if e == '0' { i = next } else if e != 'x' {
+                        r.text.push('\\')
+                        continue
+                    }
+                }
+                let hex = i < s.len() && s[i] == 'x'
+                let from = if hex { i + 1 } else { i }
+                let n = number(s[from..std.num.min(i + 3, s.len())], if hex { 16 } else { 8 })
+                next = from + n.used
+                r.text.push(n.value.to_u8())
+                if how is .Format && n.value.to_u8() == '%' { r.text.push('%') }
+            } else {
+                if !keys && e != '\\' { r.text.push('\\') }
+                r.text.push(e)
+            }
+        } else if dollars && c == base.tok.SNULL {
+            r.used = next
+            return r
+        } else if c == '^' && !control && how is .Bindkey && next < s.len() {
+            control = true
+            i = next
+            continue
+        } else if c == base.tok.META && next < s.len() {
+            r.text.push(s[next] ^ 32)
+            next += 1
+        } else if base.tok.is_token(c) && (meta != 0 || control) {
+            // The character it stands for is what gets modified, and a backslash token goes.
+            if dollars && c == base.tok.BNULL && next < s.len() {
+                r.text.push(s[next])
+                next += 1
+            } else {
+                r.text.push(base.tok.typed(c))
+            }
+        } else if base.tok.is_token(c) && dollars {
+            r.text.push(c)
+            if c == base.tok.BNULL && next < s.len() {
+                r.text.push(s[next])
+                next += 1
+            }
+            i = next
+            continue
+        } else {
+            r.text.push(c)
+        }
+        let last = r.text.len() - 1
+        let b = r.text[last]
+        if meta == 2 {
+            b = b | 0x80
+            meta = 0
+        }
+        if control { b = if b == '?' { 0x7f } else { b & 0x9f } }
+        if meta != 0 { b = b | 0x80 }
+        r.text[last] = b
+        control = false
+        meta = 0
+        if dollars {
+            if posix && b == 0 { ended = true }
+            if ended { r.text.truncate(mark) } else { metafy_from(mut r.text, mark) }
+        }
+        i = next
+    }
+    r
+}
+
+priv fn metafy_from(mut text: Vec<u8>, mark: u64) {
+    let raw = text.view_of()[mark..].to_vec()
+    text.truncate(mark)
+    for c in raw { base.tok.push_meta(mut text, c) }
+}
+
+/// Like `ucs4toutf8`, which is what zsh uses on macOS: any 32-bit number goes through, valid or not.
+priv fn push_utf8(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 { out.push(c.to_u8()); return }
+    let more: u32 = if c < 0x800 { 1 } else if c < 0x10000 { 2 } else if c < 0x200000 { 3 }
+        else if c < 0x4000000 { 4 } else { 5 }
+    let lead: u32 = 0xfc << (5 - more) & 0xfc
+    out.push((c >> more * 6 | lead).to_u8())
+    for k in 0..more { out.push((c >> (more - 1 - k) * 6 & 0x3f | 0x80).to_u8()) }
+}
+
+priv fn digit(c: u8, radix: u64) -> Option<u64> {
+    let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+        else if (c | 32) >= 'a' && (c | 32) <= 'z' { ((c | 32) - 'a').to_u64() + 10 }
+        else { return .None }
+    if d < radix { .Some(d) } else { .None }
+}
+
+/// A number at the start of some text, and how many bytes it took.
+@derive(Copy)
+priv struct Number { value: i64, used: u64 }
+
+/// `zstrtol`: blanks and a sign may come first. A number that is too large stops growing.
+priv fn number(s: [u8], radix: u64) -> Number {
+    let i: u64 = 0
+    while i < s.len() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n') { i += 1 }
+    let minus = i < s.len() && s[i] == '-'
+    if minus || (i < s.len() && s[i] == '+') { i += 1 }
+    let n: u64 = 0
+    while i < s.len() {
+        let .Some(d) = digit(s[i], radix) else { break }
+        let limit = std.i64.MAX.to_u64()
+        n = if n > (limit - d) / radix { limit } else { n * radix + d }
+        i += 1
+    }
+    Number { value: if minus { -n.to_i64() } else { n.to_i64() }, used: i }
+}
