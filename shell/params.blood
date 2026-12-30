@@ -173,21 +173,137 @@ pub fn Params.set_scalar(mut p: Params, name: [u8], move text: Vec<u8>) fails { 
     q[i].is_set = true
 }
 
-/// Sets a number, keeping the type of a parameter that already has one.
 pub fn Params.set_int(mut p: Params, name: [u8], value: i64) fails { Refused } {
+    p.set_number(name, .Int { value }, 0, 0)?
+}
+
+/// Sets a number, keeping the type of a parameter that holds one value. `radix` and `group` are how
+/// arithmetic asked for its result to look. (C: `setnparam`)
+pub fn Params.set_number(mut p: Params, name: [u8], n: math.Number, radix: i32, group: i32) fails { Refused } {
+    let fresh: Data = match n {
+        .Int { value } => .Int { value },
+        .Float { value } => .Float { value, exp: false },
+    }
     let .Some(i) = p.table.index_of_slice_opt(name) else {
-        p.declare(name, .Int { value }, Attrs {}, true)?
+        p.declare(name, move fresh, Attrs { base: if n is .Int { .. } { radix } else { 0 } }, true)?
         return
     }
     p.check(name, p.table.values_view()[i])?
     let q = p.table.values_view_mut()
     q[i].data = match q[i].data {
-        .Float { exp, .. } => .Float { value: value.to_f64(), exp },
-        .Int { .. } => .Int { value },
-        .Hash { .. } => fail refuse("", name, ": attempt to set associative array to scalar"),
-        _ => .Scalar { text: int_text(value, 10, .{}) },
+        .Float { exp, .. } => .Float { value: n.to_float(), exp },
+        .Int { .. } => .Int { value: n.to_int() },
+        .Scalar { .. } => .Scalar { text: number_text(n, radix, group) },
+        _ => move fresh,
     }
     q[i].is_set = true
+}
+
+/// How a result of arithmetic is written. A `radix` of 0 means it didn't ask for one.
+pub fn number_text(n: math.Number, radix: i32, group: i32) -> Vec<u8> {
+    let style = IntStyle { group: std.num.max(group, 0).to_u32() }
+    match n {
+        .Int { value } => int_text(value, radix, style),
+        .Float { value } => if radix != 0 { int_text(n.to_int(), radix, style) } else {
+            math.group_float(math.float_text(value, .Plain), group)
+        },
+    }
+}
+
+/// One element of an array or associative array.
+pub enum Index {
+    /// Counted from 1, or from the end when negative.
+    At { n: i64 },
+    Key { key: Vec<u8> },
+}
+
+/// `.None` if there is no such element.
+pub fn Param.element(p: Param, at: Index) -> Option<Vec<u8>> {
+    match at {
+        .Key { key } => match p.data {
+            .Hash { map } => map.get_cloned(key),
+            _ => .None,
+        },
+        .At { n } => match p.data {
+            .Array { items } => {
+                let i = if n < 0 { n + items.len().to_i64() } else { n - 1 }
+                if i >= 0 && i < items.len().to_i64() { .Some(items[i.to_u64()].clone()) } else { .None }
+            },
+            _ => {
+                // Of a string: one character. Its bytes are not characters outside ASCII; that comes
+                // with the rest of `getindex`.
+                let s = p.text()
+                let i = if n < 0 { n + s.len().to_i64() } else { n - 1 }
+                if i >= 0 && i < s.len().to_i64() { .Some([s[i.to_u64()]]) } else { .None }
+            },
+        },
+    }
+}
+
+/// `name[at]=text`, creating an array if there is no such parameter.
+pub fn Params.set_element(mut p: Params, name: [u8], at: Index, move text: Vec<u8>) fails { Refused } {
+    if p.table.index_of_slice_opt(name) is .None { p.declare(name, .Array { items: [] }, Attrs {}, true)? }
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return }
+    p.check(name, p.table.values_view()[i])?
+    let q = p.table.values_view_mut()
+    // Taken out while it changes; every way out that keeps the parameter puts it back.
+    match at {
+        .Key { key } => {
+            q[i].data = match move std.mem.replace(mut q[i].data, .Int { value: 0 }) {
+                .Hash { map } => {
+                    map.insert(key.clone(), move text)
+                    .Hash { map: move map }
+                },
+                other => other,
+            }
+        },
+        .At { n } => {
+            if n == 0 { fail refuse("", name, ": assignment to invalid subscript range") }
+            let r = if n < 0 { Range { start: n, end: n } } else { Range { start: n - 1, end: n } }
+            if !(q[i].data is .Array { .. }) {
+                fail refuse("not ported yet: assigning to a character of ", name, "")
+            }
+            let problem: Option<Refused> = .None
+            q[i].data = match move std.mem.replace(mut q[i].data, .Int { value: 0 }) {
+                .Array { items } => {
+                    try { replace_range(mut items, r, [move text])? } catch { Refused { message } => { problem = .Some(Refused { message: message.clone() }) } }
+                    .Array { items: move items }
+                },
+                other => other,
+            }
+            match move problem {
+                .Some(e) => { fail e },
+                .None => {},
+            }
+        },
+    }
+    q[i].is_set = true
+}
+
+/// The whole value as one string; elements are joined with spaces.
+pub fn Param.text(p: Param) -> Vec<u8> {
+    match p.data {
+        .Scalar { text } => text.clone(),
+        .Int { value } => int_text(value, p.attrs.base, .{}),
+        .Float { value, exp } => {
+            let digits = std.num.max(p.attrs.base, 0).to_u32()
+            math.float_text(value, if exp { .Exponent { digits } } else { .Fixed { digits } })
+        },
+        .Array { items } => {
+            let out: Vec<u8> = []
+            for k in 0..items.len() {
+                if k > 0 { out.push(' ') }
+                out.push_bytes(items[k])
+            }
+            out
+        },
+        .Hash { map } => {
+            let out: Vec<u8> = []
+            map.for_each { _, v => { out.push_bytes(v); out.push(' ') } }
+            let _ = out.pop() ?? 0
+            out
+        },
+    }
 }
 
 /// `name=(items)`
@@ -237,11 +353,7 @@ pub fn Params.unset(mut p: Params, name: [u8]) fails { Refused } {
 pub fn Params.for_exported(p: Params, f: |[u8], [u8]| -> ()) {
     p.table.for_each { name, q => {
         if q.attrs.exported && q.is_set {
-            match q.data {
-                .Scalar { text } => f(name, text),
-                .Int { value } => f(name, int_text(value, q.attrs.base, .{})),
-                _ => {},
-            }
+            if !(q.data is .Array { .. } | .Hash { .. }) { f(name, q.text()) }
         }
     } }
 }

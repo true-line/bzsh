@@ -125,6 +125,7 @@ priv const ROWS: [Row; 53] = [
 priv fn row_of(t: Token) -> Row { ROWS[std.arena.Ordinal.index(t)] }
 
 /// Something on the stack.
+@derive(Copy)
 priv struct Slot<P> {
     value: Number,
     /// `value` is still to be read from the parameter `name`. It waits because `=` doesn't want it.
