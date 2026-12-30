@@ -1,0 +1,8 @@
+/// The history list, `!` expansion and the history file.
+Package {
+    name: "history"
+    src: "."
+    caps: []
+    test_caps: [.Fs, .Env]
+    deps: [Dep { name: "base" }, Dep { name: "bzsys", allow_ffi: true }]
+}
