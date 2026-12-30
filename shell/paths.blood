@@ -68,6 +68,6 @@ priv fn named_and_quoted(mut sh: Shell, path: [u8]) -> Vec<u8> needs { bzsys.Pos
         out.push_bytes(name)
         used = n
     }
-    out.push_bytes(text.quote(path[used..], .Backslash, sh.text_env(), sh.options))
+    out.push_bytes(text.quote(path[used..], .Backslash, sh.quote_env(), sh.options))
     out
 }

@@ -261,8 +261,8 @@ priv fn file_line(mut sh: Shell, mut out: Vec<u8>, name: [u8], path: [u8], look:
             at = move next
         }
     } else if flags.has('s') && at_or_0(path, 0) == '/' {
-        let real = try { bzsys.real_path(base.tok.unmetafy(path))? } catch { std.os.Errno { .. } => base.tok.unmetafy(path) }
-        if real != base.tok.unmetafy(path) { out.push_bytes(" -> "); out.push_bytes(real) }
+        let real: Option<Vec<u8>> = try { .Some(bzsys.real_path(base.tok.unmetafy(path))?) } catch { std.os.Errno { .. } => .None }
+        if real is .Some(r) { out.push_bytes(" -> "); out.push_bytes(r) }
     }
     out.push('\n')
 }

@@ -346,12 +346,12 @@ priv fn list_params(mut sh: Shell, name: [u8], arrays: bool, only_names: bool) n
         sh.freshen(var)
         if sh.params.get(var) is .Some(p) {
             if arrays && !(p.data is .Array { .. }) { continue }
-            out.push_bytes(var)
+            out.push_bytes(sh.quoted(var))
             if !only_names && !p.attrs.hide_value { out.push('='); out.push_bytes(value_text(sh, p, false)) }
             out.push('\n')
         } else if computed_param(sh, var) is .Some(p) {
             if arrays && !(p.data is .Array { .. }) { continue }
-            out.push_bytes(var)
+            out.push_bytes(sh.quoted(var))
             if !only_names { out.push('='); out.push_bytes(value_text(sh, p, false)) }
             out.push('\n')
         }
@@ -361,7 +361,7 @@ priv fn list_params(mut sh: Shell, name: [u8], arrays: bool, only_names: bool) n
 
 /// Quotes a word so that reading it back gives the same word, as real bytes. (C: `quotedzputs`)
 fn Shell.quoted(sh: Shell, s: [u8]) -> Vec<u8> {
-    base.tok.unmetafy(text.quote_value(s, sh.text_env(), sh.options))
+    base.tok.unmetafy(text.quote_value(s, sh.quote_env(), sh.options))
 }
 
 /// The right side of `name=value` as `typeset` prints it. `lines` puts each element on its own line.
@@ -501,6 +501,7 @@ priv fn run_unset(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<
             bad = true
             continue
         }
+        if var == b"argv" && !has_index { sh.args = []; continue }
         if sh.params.find(var) is .None { let _ = sh.load_param(var) }
         if sh.params.get(var) is .None { continue }
         if !has_index { if !forget(mut sh, name, var) { bad = true }; continue }

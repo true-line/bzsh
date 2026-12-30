@@ -2,6 +2,17 @@
 // `Src/subst.c`. See LICENSE-zsh.
 namespace shell
 
+/// What quoting needs. In an interactive shell the character for the history is special too.
+/// (C: `inittyptab`)
+fn Shell.quote_env(sh: Shell) -> text.Env {
+    let (bang, _, _) = sh.hist_chars()
+    let ifs = split_ifs(sh)
+    let classes = if sh.options.is_on(.Interactive) && sh.options.is_on(.BangHist) && bang != 0 {
+        base.tok.Classes.new(base.tok.unmetafy(ifs), base.tok.unmetafy(sh.env_chars), .Some(bang))
+    } else { sh.env.classes.clone() }
+    text.Env.new(move classes, ifs, bang, sh.utf8_locale)
+}
+
 fn Shell.text_env(sh: Shell) -> text.Env {
     text.Env.new(sh.env.classes.clone(), split_ifs(sh), '!', sh.utf8_locale)
 }
@@ -17,7 +28,7 @@ priv fn apply_case(sh: Shell, f: Flags, mut w: Work) {
 }
 
 priv fn apply_quotes(sh: Shell, f: Flags, mut w: Work) {
-    let e = sh.text_env()
+    let e = sh.quote_env()
     if f.quote == .Shortest { reshape(mut w, { s => text.quote_value(s, e, sh.options) }); return }
     let how: text.Quote = match f.quote {
         .Single => .Single,
@@ -228,7 +239,7 @@ priv fn modify_text(mut sh: Shell, s: [u8], c: u8, count: u64, all: bool, in_wor
         'e' => .Some(text.extension(s).to_vec()),
         'l' => .Some(text.change_case(s, .Lower, sh.utf8_locale, sh.options)),
         'u' => .Some(text.change_case(s, .Upper, sh.utf8_locale, sh.options)),
-        'q' => .Some(text.quote(s, if in_word { .BackslashShown } else { .Backslash }, sh.text_env(), sh.options)),
+        'q' => .Some(text.quote(s, if in_word { .BackslashShown } else { .Backslash }, sh.quote_env(), sh.options)),
         'Q' => {
             let v = s.to_vec()
             let _ = unquote(mut sh, mut v, false)

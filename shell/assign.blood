@@ -21,6 +21,10 @@ fn Shell.store(mut sh: Shell, target: [u8], move new: New, adds: bool) needs { b
         return
     }
     let is_new = sh.params.get(name) is .None
+    if is_new && !(name == b"*" || name == b"@") && !sh.is_identifier(name) && sh.computed(name) is .None {
+        sh.fail_with(joined("not an identifier: ", target))
+        return
+    }
     if !has_index && new is .Text { text } && (name == b"histchars" || name == b"HISTCHARS" || name == b"KEYBOARD_HACK") && sh.params.find(name) is .Some(p) && p.attrs.special {
         let all = if append { joined(p.text(), text) } else { text.clone() }
         append = false
