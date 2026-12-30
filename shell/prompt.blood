@@ -1,0 +1,122 @@
+// Ported from zsh 5.9 `Src/prompt.c` (`promptexpand`) and `Src/subst.c`. See LICENSE-zsh.
+namespace shell
+
+/// Expands a prompt as `print -P` does. Takes and gives metafied text.
+pub fn Shell.expand_prompt(mut sh: Shell, typed: [u8]) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let text = typed.to_vec()
+    if sh.options.is_on(.PromptSubst) {
+        // Neither an error nor a status gets out of here.
+        let failed = sh.failed
+        let status = sh.status
+        if marked_again(mut sh, text.clone(), true, true) is .Some(marked) {
+            if sh.expand_text(marked) is .Some(t) { text = move t }
+        }
+        sh.failed = failed
+        sh.status = status
+    }
+    let columns = match sh.params.get("COLUMNS") { .Some(p) => as_columns(p.text()), .None => 80 }
+    let term = prompt.Terminal.dumb(columns, sh.utf8())
+    let options = sh.options.clone()
+    let look = sh.look
+    let out = prompt.expand(text, term, options, mut look, { q => answer_prompt(mut sh, q) })
+    sh.look = look
+    out
+}
+
+priv fn as_columns(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in text { if c >= '0' && c <= '9' && n < 100000 { n = n * 10 + (c - '0').to_u64() } }
+    if n == 0 { 80 } else { n }
+}
+
+/// The `(%)` flag, or `(%%)` if `as_set`: then the options count as they are.
+priv fn apply_prompt(mut sh: Shell, as_set: bool, mut w: Work) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let subst = sh.options.is_on(.PromptSubst)
+    let bang = sh.options.is_on(.PromptBang)
+    let percent = sh.options.is_on(.PromptPercent)
+    if !as_set {
+        sh.options.set(.PromptPercent, true)
+        sh.options.set(.PromptSubst, false)
+        sh.options.set(.PromptBang, false)
+    }
+    if w.list != 0 {
+        for k in 0..w.items.len() { w.items[k] = sh.expand_prompt(base.tok.untokenize(w.items[k])) }
+    } else {
+        w.text = sh.expand_prompt(base.tok.untokenize(w.text))
+    }
+    sh.options.set(.PromptSubst, subst)
+    sh.options.set(.PromptBang, bang)
+    sh.options.set(.PromptPercent, percent)
+}
+
+/// A parameter's value as an answer.
+priv fn param_text(sh: Shell, name: str) -> prompt.Answer {
+    match sh.params.get(name) { .Some(p) => .Text(p.text()), .None => .None }
+}
+
+priv fn answer_prompt(mut sh: Shell, ask: prompt.Ask) -> prompt.Answer needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match ask {
+        .Dir => .Text(sh.pwd.clone()),
+        .NamedDir => {
+            // Only home so far; named directories come with `hash -d`.
+            if short_dir(sh, sh.pwd) == sh.pwd { return .None }
+            .Named { name: [], covers: (home_of(sh) ?? []).len() }
+        },
+        .Host => param_text(sh, "HOST"),
+        .User => param_text(sh, "USERNAME"),
+        .Tty => .Text(base.tok.metafy(bzsys.tty_name())),
+        .Script => .Text(sh.name.clone()),
+        .File => .Text(sh.file.clone()),
+        .Level => match sh.params.get("SHLVL") { .Some(p) => .Number(as_level(p.text())), .None => .Number(0) },
+        .Status => .Number(sh.status.to_i64()),
+        .Privileged => .Number(if bzsys.user() == 0 { 1 } else { 0 }),
+        .UserId => .Number(bzsys.user().to_i64()),
+        .GroupId => .Number(bzsys.group().to_i64()),
+        .Elapsed => .Number(seconds_now() - sh.started),
+        .Depth => .Number((sh.params.level() + sh.sourcing + sh.evals).to_i64()),
+        .Line | .FileLine => .Number(sh.line.to_i64()),
+        .Psvar => match sh.params.get("psvar") {
+            .Some(p) => match p.data { .Array { items } => .Words(items.clone()), _ => .None },
+            .None => .None,
+        },
+        .Now => match clock_now() { .Some(c) => .Time(c), .None => .None },
+        .TimeText { conversion, at } => {
+            let format = base.tok.unmetafy(conversion)
+            format.push(0)
+            .Text(base.tok.metafy(bzsys.time_text(at.seconds, format)))
+        },
+        // These wait for history, jobs, spelling correction, `%_` and the terminal's strings.
+        .History | .Jobs => .Number(0),
+        .Suggestion | .Typed | .Constructs | .SetColor { .. } | .NearColor { .. } => .None,
+    }
+}
+
+priv fn as_level(text: [u8]) -> i64 {
+    let n: i64 = 0
+    for c in text {
+        if c < '0' || c > '9' || n > 1000000000 { break }
+        n = n * 10 + (c - '0').to_i64()
+    }
+    n
+}
+
+priv fn seconds_now() -> i64 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match clock_now() { .Some(c) => c.seconds, .None => 0 }
+}
+
+priv fn clock_now() -> Option<prompt.Clock> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let t: Vec<i64> = Vec.filled(9, 0)
+    if !bzsys.local_now(mut t) { return .None }
+    .Some(prompt.Clock {
+        seconds: t[0], nanos: t[1].to_u32(), year: t[2], month: t[3].to_u8(), day: t[4].to_u8(), hour: t[5].to_u8(),
+        minute: t[6].to_u8(), second: t[7].to_u8(), weekday: t[8].to_u8(),
+    })
+}
+
+/// `$HOST`, `$USERNAME` and `$SHLVL`, which prompts and scripts expect.
+priv fn set_identity(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.assign("HOST", base.tok.metafy(bzsys.host_name()))
+    sh.assign("USERNAME", base.tok.metafy(bzsys.user_name()))
+    let level = match sh.params.get("SHLVL") { .Some(p) => as_level(p.text()), .None => 0 }
+    import(mut sh, joined("SHLVL=", int_text(level + 1, 0, .{})))
+}
