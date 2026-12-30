@@ -124,9 +124,49 @@ pub fn Shell.forget_completion(mut sh: Shell) {
     put_system(mut sh, move c)
 }
 
-/// The matches to show after `Completed.show_list`.
-pub fn Shell.completion_list(sh: Shell) -> Option<view complete.Completion> {
-    if sh.assist.system is .Some(c) { .Some(c) } else { .None }
+/// What to print below the text after `Completed.show_list`. If that is a question, call this again with
+/// the answer.
+pub fn Shell.show_matches(mut sh: Shell, columns: u64, rows: u64, answer: Option<bool>) -> listing.Shown needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let s = completion_setting(mut sh)
+    let c = take_system(mut sh)
+    let list_max: i64 = match c.get(.ListMax, view_setting(s)) { .Number(n) => n, _ => 0 }
+    sh.find_terminal()
+    let look = prompt_terminal(sh, columns)
+    let shown = listing.show(mut c, list_max, answer, page_of(sh, columns, rows), listing.Style { caps: sh.screen.caps, look }) { f => file_mark(f) }
+    put_system(mut sh, move c)
+    shown
+}
+
+priv fn page_of(sh: Shell, columns: u64, rows: u64) -> listing.Page {
+    listing.Page { columns, rows, utf8: sh.utf8(), types: sh.options.is_on(.ListTypes) }
+}
+
+/// The letter that a list shows after a file of this type, or 0. (C: `file_type`)
+priv fn file_mark(path: Vec<u8>) -> u8 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let found = stat_with(path, false)
+    if found is .None { found = stat_with(without_backslashes(path), false) }
+    let .Some(f) = found else { return 0 }
+    match f.mode & KIND {
+        0x1000 => '|',
+        0x2000 => '%',
+        0x4000 => '/',
+        0x6000 => '#',
+        0x8000 => if f.mode & 0o111 != 0 { '*' } else { 0 },
+        0xa000 => '@',
+        0xc000 => '=',
+        _ => '?',
+    }
+}
+
+priv fn without_backslashes(path: [u8]) -> Vec<u8> {
+    let plain: Vec<u8> = []
+    let i: u64 = 0
+    while i < path.len() {
+        if path[i] == '\\' && i + 1 < path.len() { i += 1 }
+        plain.push(path[i])
+        i += 1
+    }
+    plain
 }
 
 /// Answers completion. `suffix` answers for the editor. Arrays to set go to `later`, because one may be
@@ -161,16 +201,7 @@ priv fn answer_completion(mut sh: Shell, ask: complete.Ask, mut later: Vec<(Vec<
         },
         .IsDir { path } => {
             let found = stat(path)
-            if found is .None {
-                let plain: Vec<u8> = []
-                let i: u64 = 0
-                while i < path.len() {
-                    if path[i] == '\\' && i + 1 < path.len() { i += 1 }
-                    plain.push(path[i])
-                    i += 1
-                }
-                found = stat(plain)
-            }
+            if found is .None { found = stat(without_backslashes(path)) }
             match found { .Some(f) => if f.mode & KIND == 0x4000 { .Yes } else { .No }, .None => .None }
         },
         .File { path, follow } => match stat_with(if path.len() > 0 { path.clone() } else { sh.pwd.clone() }, follow) {
@@ -311,8 +342,16 @@ fn Shell.end_completion_call(mut sh: Shell, move saved: Option<complete.Saved>) 
 
 // ---- $compstate ----
 
-priv fn state_text(mut sh: Shell, mut c: complete.Completion, key: complete.Key) -> Option<Vec<u8>> {
+priv fn state_text(mut sh: Shell, mut c: complete.Completion, key: complete.Key) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let s = completion_setting(mut sh)
+    if key == .ListLines && c.get(key, view_setting(s)) is .Number(_) {
+        let columns = match sh.params.get("COLUMNS") { .Some(p) => as_columns(p.text()), .None => 80 }
+        // How many rows there are makes no difference.
+        let page = page_of(sh, columns, 24)
+        let only = c.only_explain
+        let list = c.new_list(view_setting(s))
+        return .Some(int_text(listing.Layout.new(c, list, only, false, page) { f => file_mark(f) }.lines.to_i64(), 0, .{}))
+    }
     match c.get(key, view_setting(s)) {
         .Unset => .None,
         .Text(t) => .Some(move t),
@@ -321,7 +360,7 @@ priv fn state_text(mut sh: Shell, mut c: complete.Completion, key: complete.Key)
 }
 
 /// `$compstate[key]`
-priv fn compstate_value(mut sh: Shell, key: [u8]) -> Option<Vec<u8>> {
+priv fn compstate_value(mut sh: Shell, key: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let .Some(known) = complete.Key.from_name(key) else {
         for (k, v) in sh.assist.others { if k == key { return .Some(v.clone()) } }
         return .None
@@ -333,7 +372,7 @@ priv fn compstate_value(mut sh: Shell, key: [u8]) -> Option<Vec<u8>> {
 }
 
 /// Everything in `$compstate`.
-priv fn compstate_pairs(mut sh: Shell) -> Vec<(Vec<u8>, Vec<u8>)> {
+priv fn compstate_pairs(mut sh: Shell) -> Vec<(Vec<u8>, Vec<u8>)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out: Vec<(Vec<u8>, Vec<u8>)> = []
     let .Some(c) = std.mem.replace(mut sh.assist.system, .None) else { return out }
     for i in 0..complete.KEY_COUNT {
