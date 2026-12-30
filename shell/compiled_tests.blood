@@ -1,0 +1,54 @@
+// Every expected value here is what zsh 5.9 prints for the script, except where a comment says
+// otherwise.
+namespace shell
+
+/// `output` in a new empty directory. A subshell goes there, so that the tests stay where they are.
+priv fn in_empty_dir(script: str) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Env, std.sys.Fs }
+    fails { std.os.Errno, std.Malformed, syntax.SyntaxError, std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("bzcompiled")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let dir = t.path().clone()
+    output("(cd $dir; $script)")?
+}
+
+test "zcompile and what it lists" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {
+        assert in_empty_dir("print 'print hi $$1; return 3' >a; zcompile a; print bad >a; touch -t 200101010000 a; . ./a x; print $$?; zcompile -t a; zcompile -t a b; print $$?")? ==
+            "hi x\n3\nzwc file (read) for zsh-5.9\na\n1\n=0"
+        assert in_empty_dir("zcompile no; print $$?; zcompile -kz a; print 'x )' >b; zcompile b; print $$?; print -l *(N)")? ==
+            "zsh:zcompile:1: can't open file: no\n1\nzsh:zcompile:1: illegal combination of options\nzsh:1: parse error near `)'\nzsh:zcompile:1: can't read file: b\n1\nb\n=0"
+        // An older compiled file doesn't count.
+        assert in_empty_dir("print 'print one' >a; zcompile a; print 'print two' >a; touch -t 200101010000 a.zwc; . ./a")? == "two\n=0"
+        assert in_empty_dir("print a long line that is not compiled at all >c.zwc; zcompile -t c; print $$?")? ==
+            "zsh:zcompile:1: invalid zwc file: c.zwc\n1\n=0"
+    }
+}
+
+test "functions from compiled files" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {
+        assert in_empty_dir("f() { print in f $$1 }; zcompile -c dig f; unfunction f; fpath=($$PWD/dig.zwc); autoload -w dig; f 1; autoload -w no; print $$?")? ==
+            "in f 1\nzsh:autoload:1: can't open zwc file: no.zwc\n1\n=0"
+        assert in_empty_dir("print 'k() { print real }; print start' >k; zcompile dig -k k; fpath=($$PWD/dig.zwc); autoload k; k; k")? ==
+            "start\nreal\nreal\n=0"
+        // zsh loses the redirection after the body.
+        assert in_empty_dir("g() { print kept } >log; zcompile -c dig g; unfunction g; fpath=($$PWD/dig.zwc); autoload g; g; cat log")? == "kept\n=0"
+        // A damaged file is passed over for the text.
+        assert in_empty_dir("print 'print text' >h; zcompile h; head -c 60 h.zwc >i; mkdir e; cp h i e; cp i e/h.zwc; fpath=($$PWD/e); autoload h; h")? == "text\n=0"
+    }
+}
+
+test "what a program finds in the last word" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {
+        assert output("/usr/bin/env | grep '^_='")? == "_=/usr/bin/env\n=0"
+        assert output("print $${*:=x}; print no")? == "zsh:1: not an identifier: *\n=1"
+    }
+}
+
+test "emulate -l" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {
+        assert output("emulate -l zsh | head -2; emulate -lL ksh | grep local; emulate -l zsh -c x; print $$?")? ==
+            "aliases\nnoaliasfuncdef\nnolocalloops\nlocaloptions\nlocalpatterns\nlocaltraps\nzsh:emulate:1: too many arguments for -l\n1\n=0"
+        // zsh changes the emulation here, though it only lists.
+        assert output("emulate -l sh >/dev/null; emulate")? == "zsh\n=0"
+    }
+}

@@ -213,3 +213,48 @@ test "text splits as a command line does" {
     assert split("a 'open x", .{}) == "a|'open x"
     assert split("", .{}) == ""
 }
+
+/// One of everything that a tree can hold.
+priv const EVERY_KIND: str = r"a=1 b+=(x y) c[2]= ll x >|f 2>&1 <<<q {fd}>>g &
+typeset -a t=(1 2) u v=w; ! true && false || (sub) &|
+{ x; } always { y; }; for a b in 1 2; do z; done; for ((i=0; i<2; i++)) { w; }; for q; do :; done
+select s in 1; do break; done; while x; do y; done; until x; do y; done; repeat 2 do z; done
+case $x in (a|b) y;; c) z;& d) w;| esac; if a; then b; elif c; then d; else e; fi
+[[ ! -f x && ( a == b* || a != (c|d) ) || a =~ b || 1 -lt 2 || a -nt b || a < b ]]
+((1+1)); time x | y; time; f g() { x; }; function -T h { y |& z; }; () { x; } 1 2; coproc cat
+cat <<X
+here $x
+X
+"
+
+test "a packed program comes back the same" {
+    let p = parse(base.tok.metafy(std.bytes.of_str(EVERY_KIND)), NoNames {}, zsh(), 1)?
+    let bytes = pack_program(p)
+    let back = unpack_program(bytes.clone())?
+    assert text_of(back.body, 0, 0) == text_of(p.body, 0, 0)
+    assert pack_program(back) == bytes
+}
+
+test "damaged packed programs are refused or read, never worse" {
+    let good = pack_program(parse(base.tok.metafy(std.bytes.of_str(EVERY_KIND)), NoNames {}, zsh(), 1)?)
+    for n in 0..good.len() { assert (try unpack_program(good[..n].to_vec())) is .Err(_) }
+    // The same changes on every run.
+    let seed: u64 = 1
+    for _ in 0..20000 {
+        let bad = good.clone()
+        for _ in 0..3 {
+            seed = (seed * 1103515245 + 12345) % 0x80000000
+            let at = seed / 65536 % bad.len()
+            seed = (seed * 1103515245 + 12345) % 0x80000000
+            bad[at] = (seed / 65536 % 256).to_u8()
+        }
+        if (try unpack_program(move bad)) is .Ok(p) { let _ = text_of(p.body, 0, 0) }
+    }
+    // Lists in lists, and `time` before `time`, without an end.
+    let deep: Vec<u8> = [0]
+    for _ in 0..100000 { deep.push_bytes([1, 0, 0, 0, 1, 0, 0, 2]) }
+    assert (try unpack_program(move deep)) is .Err(_)
+    let times: Vec<u8> = [0, 1, 0]
+    for _ in 0..100000 { times.push_bytes([0, 0, 1, 0, 0, 13, 1]) }
+    assert (try unpack_program(move times)) is .Err(_)
+}

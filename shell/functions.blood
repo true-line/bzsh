@@ -319,17 +319,46 @@ priv fn slashed(dir: [u8], name: [u8]) -> Vec<u8> {
 
 // ---- loading ----
 
-/// The directory that has a file for the function `name`. (C: `getfpfunc` with `test_only`)
-priv fn function_dir(name: [u8], dirs: Vec<Vec<u8>>) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+/// Where the function `name` is: the directory, and its compiled form if that is what counts.
+priv struct FoundIn { dir: Vec<u8>, compiled: Option<Compiled> }
+
+/// The first of `dirs` that has the function `name`. (C: `getfpfunc`)
+priv fn find_definition(mut sh: Shell, name: [u8], dirs: Vec<Vec<u8>>, load: bool) -> Option<FoundIn> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     for d in dirs {
         let path = if d.len() == 0 { name.to_vec() } else { slashed(d, name) }
+        if compiled_function(mut sh, d, name, path, load) is .Some(c) { return .Some(FoundIn { dir: d.clone(), compiled: .Some(c) }) }
         if stat(path) is .Some(s) && s.mode & KIND == 0x8000 {
             let raw = base.tok.unmetafy(path)
             raw.push(0)
-            if bzsys.may_access(raw, 4) { return .Some(d.clone()) }
+            if bzsys.may_access(raw, 4) { return .Some(FoundIn { dir: d.clone(), compiled: .None }) }
         }
     }
     .None
+}
+
+/// The directory that has the function `name`.
+priv fn function_dir(mut sh: Shell, name: [u8], dirs: Vec<Vec<u8>>) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if find_definition(mut sh, name, dirs, false) is .Some(p) { .Some(p.dir) } else { .None }
+}
+
+/// A function's definition as it was read. There is no program after a message.
+priv struct Definition { dir: Vec<u8>, program: Option<base.ast.Program>, style: u32 }
+
+/// Reads the definition of `name` from the first of `dirs` that has it. `.None` if none has.
+priv fn read_function(mut sh: Shell, name: [u8], dirs: Vec<Vec<u8>>, unaliased: bool) -> Option<Definition> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(place) = find_definition(mut sh, name, dirs, true) else { return .None }
+    let FoundIn { dir, compiled } = move place
+    if move compiled is .Some(c) { return .Some(Definition { dir: move dir, program: c.program, style: c.style }) }
+    let path = if dir.len() == 0 { name.to_vec() } else { slashed(dir, name) }
+    let text = read_file(path) catch { std.os.Errno { code } => { sh.warn_errno(code, path); return .Some(Definition { dir: move dir, program: .None, style: LOAD_AS_SET }) } }
+    let old = std.mem.replace(mut sh.names.no_aliases, unaliased)
+    let old_name = std.mem.replace(mut sh.name, name.to_vec())
+    let program: Option<base.ast.Program> = try { .Some(syntax.parse(text, sh.names, sh.options, 1)?) } catch {
+        syntax.SyntaxError { messages } => { sh.bad_syntax(messages); .None },
+    }
+    sh.names.no_aliases = old
+    sh.name = move old_name
+    .Some(Definition { dir: move dir, program: move program, style: LOAD_AS_SET })
 }
 
 priv fn fpath(sh: Shell) -> Vec<Vec<u8>> {
@@ -361,25 +390,18 @@ priv fn only_definition(p: base.ast.Program, name: [u8]) -> Option<base.ast.Func
 /// Loads an autoloadable function. `style` is that of `autoload +X`: `.Some(true)` for `-k`,
 /// `.Some(false)` for `-z`. Messages come from the caller. False if it failed. (C: `loadautofn`)
 priv fn load_function(mut sh: Shell, name: [u8], f: FuncEntry, style: Option<bool>, current_fpath: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let dir: Option<Vec<u8>> = .None
+    let read: Option<Definition> = .None
     let own = f.in_dir && at_or_0(f.file, 0) == '/'
-    if own { dir = function_dir(name, [f.file.clone()]) }
-    if dir is .None && (!own || current_fpath || f.cur_fpath) { dir = function_dir(name, fpath(sh)) }
-    let .Some(found) = move dir else {
+    if own { read = read_function(mut sh, name, [f.file.clone()], f.unaliased) }
+    if read is .None && (!own || current_fpath || f.cur_fpath) { read = read_function(mut sh, name, fpath(sh), f.unaliased) }
+    let .Some(definition) = move read else {
         sh.warn_outside(joined(name, ": function definition file not found"))
         return false
     }
-    let path = if found.len() == 0 { name.to_vec() } else { slashed(found, name) }
-    let text = read_file(path) catch { std.os.Errno { code } => { sh.warn_errno(code, path); return false } }
-    let old = std.mem.replace(mut sh.names.no_aliases, f.unaliased)
-    let old_name = std.mem.replace(mut sh.name, name.to_vec())
-    let parsed: Option<base.ast.Program> = try { .Some(syntax.parse(text, sh.names, sh.options, 1)?) } catch {
-        syntax.SyntaxError { messages } => { sh.bad_syntax(messages); .None },
-    }
-    sh.names.no_aliases = old
-    sh.name = move old_name
-    let .Some(p) = move parsed else { return false }
-    let as_ksh = style ?? (if f.ksh_stored { true } else if f.zsh_stored { false } else { sh.options.is_on(.KshAutoload) })
+    let Definition { dir: found, program, style: compiled_style } = move definition
+    let .Some(p) = move program else { return false }
+    // What `zcompile` was told counts more than the options of `autoload`.
+    let as_ksh = if compiled_style != LOAD_AS_SET { compiled_style == LOAD_AS_KSH } else { style ?? (if f.ksh_stored { true } else if f.zsh_stored { false } else { sh.options.is_on(.KshAutoload) }) }
     if at_or_0(found, 0) != '/' { found = tidy(slashed(real_cwd(), found)) }
     let n = sh.calls.len()
     if n > 0 && sh.calls[n - 1].kind == .Function && sh.calls[n - 1].file.len() == 0 { sh.calls[n - 1].file = slashed(found, name) }
@@ -486,13 +508,13 @@ priv fn check_autoload(mut sh: Shell, name: [u8], given: Given) -> bool needs { 
     let must = given_either(given, 'R')
     if !f.undefined || !(must || given_either(given, 'r')) { return true }
     if f.in_dir && f.file.len() > 0 {
-        if function_dir(name, [f.file.clone()]) is .Some(_) { return true }
+        if function_dir(mut sh, name, [f.file.clone()]) is .Some(_) { return true }
         if !given.minus.has('d') {
             if must { sh.fail_with(joined(name, ": function definition file not found")) }
             return !must
         }
     }
-    if function_dir(name, fpath(sh)) is .Some(dir) {
+    if function_dir(mut sh, name, fpath(sh)) is .Some(dir) {
         let full = dir.clone()
         if at_or_0(dir, 0) != '/' { full = tidy(slashed(real_cwd(), dir)) }
         let all = sh.functions.values_view_mut()
@@ -525,7 +547,7 @@ priv fn run_functions(mut sh: Shell, name: [u8], g: Given, args: Vec<Vec<u8>>) n
     for (c, bit, other) in pairs {
         if g.minus.has(c) { on = on | bit; off = off | other } else if g.plus.has(c) { off = off | bit; roff = roff | bit }
     }
-    if off & UNDEFINED != 0 || (given_either(g, 'k') && given_either(g, 'z')) || (g.minus.has('X') && (given_either(g, 'm') || sh.calls.len() == 0)) ||
+    if off & UNDEFINED != 0 || (given_either(g, 'k') && given_either(g, 'z')) || (g.minus.has('X') && (given_either(g, 'm') || (sh.calls.len() == 0 && sh.options.is_on(.ShinStdin)))) ||
         (given_either(g, 'c') && (given_either(g, 'x') || given_either(g, 'X') || given_either(g, 'm'))) {
         sh.warn_from(name, "invalid option(s)")
         sh.status = 1
@@ -553,7 +575,7 @@ priv fn run_functions(mut sh: Shell, name: [u8], g: Given, args: Vec<Vec<u8>>) n
         if args.len() > 1 { sh.warn_from(name, "-X: too many arguments"); sh.status = 1; return }
         let running: Option<Vec<u8>> = .None
         for c in sh.calls { if c.kind == .Function { running = .Some(c.name.clone()) } }
-        let .Some(f) = move running else { sh.fail_with("bad autoload"); sh.status = 1; return }
+        let .Some(f) = move running else { sh.warn_from(name, "bad autoload"); sh.failed = true; sh.status = 1; return }
         let entry = if sh.functions.get_cloned(f) is .Some(e) { e } else { FuncEntry { body: 0, redirects: [], file: [] } }
         entry.set_bits(on)
         entry.off = false
@@ -591,7 +613,7 @@ priv fn run_functions(mut sh: Shell, name: [u8], g: Given, args: Vec<Vec<u8>>) n
         return
     }
     for a in args {
-        if given_either(g, 'w') { sh.unported("autoload -w"); return }
+        if given_either(g, 'w') { bad = !autoload_compiled(mut sh, name, a, on, g); continue }
         if sh.find_function(a) is .Some(i) {
             if on | off == 0 { out.push_bytes(function_text(sh, a, look, false, expand)); continue }
             let all = sh.functions.values_view_mut()

@@ -1,0 +1,502 @@
+// Parsed programs as bytes, for the files that `zcompile` writes. It has the place of the word code
+// in zsh 5.9 `Src/parse.c`, but not its layout: zsh too refuses the files of any other version.
+namespace syntax
+
+/// Goes up whenever a change here or in `base.ast` gives the bytes another meaning. The matches
+/// below name every variant and field, so a change of the tree stops them from compiling.
+pub const PACK_VERSION: u32 = 1
+
+/// Bytes that are no packed program: cut short, damaged, or from another version.
+@derive(Copy)
+pub struct BadPack {}
+
+// Numbers take seven bits a byte, lowest first. Lists and texts start with their length, and
+// variants with a byte.
+
+priv fn put_number(mut out: Vec<u8>, n: u64) {
+    let left = n
+    while left >= 128 {
+        out.push((left % 128 + 128).to_u8())
+        left = left / 128
+    }
+    out.push(left.to_u8())
+}
+
+priv fn put_flag(mut out: Vec<u8>, on: bool) { out.push(if on { 1 } else { 0 }) }
+
+priv fn put_bytes(mut out: Vec<u8>, s: [u8]) {
+    put_number(mut out, s.len())
+    out.push_bytes(s)
+}
+
+priv fn put_words(mut out: Vec<u8>, words: [Vec<u8>]) {
+    put_number(mut out, words.len())
+    for w in words { put_bytes(mut out, w) }
+}
+
+/// A program as bytes, for `unpack_program`.
+pub fn pack_program(p: base.ast.Program) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_number(mut out, p.patterns.to_u64())
+    put_list(mut out, p.body)
+    out
+}
+
+priv fn put_list(mut out: Vec<u8>, l: base.ast.List) {
+    put_number(mut out, l.items.len())
+    for item in l.items {
+        out.push(match item.run { .Wait => 0, .Background => 1, .Disown => 2 })
+        put_pipeline(mut out, item.chain.first)
+        put_number(mut out, item.chain.rest.len())
+        for link in item.chain.rest {
+            out.push(match link.join { .And => 0, .Or => 1 })
+            put_pipeline(mut out, link.pipeline)
+        }
+    }
+}
+
+priv fn put_pipeline(mut out: Vec<u8>, p: base.ast.Pipeline) {
+    put_flag(mut out, p.negate)
+    put_flag(mut out, p.coproc)
+    put_number(mut out, p.commands.len())
+    for c in p.commands { put_command(mut out, c) }
+}
+
+priv fn put_some_list(mut out: Vec<u8>, l: Option<base.ast.List>) {
+    match l {
+        .Some(x) => { out.push(1); put_list(mut out, x) },
+        .None => { out.push(0) },
+    }
+}
+
+priv fn put_some_bytes(mut out: Vec<u8>, s: Option<Vec<u8>>) {
+    match s {
+        .Some(x) => { out.push(1); put_bytes(mut out, x) },
+        .None => { out.push(0) },
+    }
+}
+
+priv fn put_assigns(mut out: Vec<u8>, all: Vec<base.ast.Assign>) {
+    put_number(mut out, all.len())
+    for a in all {
+        put_bytes(mut out, a.name)
+        put_flag(mut out, a.append)
+        match a.value {
+            .Scalar { word } => { out.push(0); put_bytes(mut out, word) },
+            .Array { words } => { out.push(1); put_words(mut out, words) },
+            .Absent => { out.push(2) },
+        }
+    }
+}
+
+priv fn put_over(mut out: Vec<u8>, over: base.ast.Over) {
+    match over {
+        .Args => { out.push(0) },
+        .Words { words } => { out.push(1); put_words(mut out, words) },
+    }
+}
+
+priv fn put_pattern(mut out: Vec<u8>, p: base.ast.Pattern) {
+    put_bytes(mut out, p.text)
+    put_number(mut out, p.id.to_u64())
+}
+
+priv fn put_command(mut out: Vec<u8>, c: base.ast.Command) {
+    put_number(mut out, c.line.to_u64())
+    put_number(mut out, c.redirects.len())
+    for r in c.redirects {
+        out.push(std.arena.Ordinal.index(r.op).to_u8())
+        // The syntax has room for one digit.
+        out.push(r.fd.to_u8())
+        put_some_bytes(mut out, r.into)
+        put_bytes(mut out, r.target)
+        put_some_bytes(mut out, r.marker)
+    }
+    match c.kind {
+        .Simple { assigns, words } => { out.push(0); put_assigns(mut out, assigns); put_words(mut out, words) },
+        .Typeset { assigns, words, args } => {
+            out.push(1)
+            put_assigns(mut out, assigns)
+            put_words(mut out, words)
+            put_assigns(mut out, args)
+        },
+        .Subshell { body } => { out.push(2); put_list(mut out, body) },
+        .Group { body, always } => { out.push(3); put_list(mut out, body); put_some_list(mut out, always) },
+        .For { names, over, body } => { out.push(4); put_words(mut out, names); put_over(mut out, over); put_list(mut out, body) },
+        .ForArith { init, cond, step, body } => {
+            out.push(5)
+            put_bytes(mut out, init)
+            put_bytes(mut out, cond)
+            put_bytes(mut out, step)
+            put_list(mut out, body)
+        },
+        .Select { name, over, body } => { out.push(6); put_bytes(mut out, name); put_over(mut out, over); put_list(mut out, body) },
+        .While { until, cond, body } => { out.push(7); put_flag(mut out, until); put_list(mut out, cond); put_list(mut out, body) },
+        .Repeat { count, body } => { out.push(8); put_bytes(mut out, count); put_list(mut out, body) },
+        .Case { word, arms } => {
+            out.push(9)
+            put_bytes(mut out, word)
+            put_number(mut out, arms.len())
+            for arm in arms {
+                put_number(mut out, arm.patterns.len())
+                for p in arm.patterns { put_pattern(mut out, p) }
+                put_list(mut out, arm.body)
+                out.push(match arm.then { .Stop => 0, .FallThrough => 1, .KeepTesting => 2 })
+            }
+        },
+        .If { arms, otherwise } => {
+            out.push(10)
+            put_number(mut out, arms.len())
+            for arm in arms { put_list(mut out, arm.cond); put_list(mut out, arm.body) }
+            put_some_list(mut out, otherwise)
+        },
+        .Cond { expr } => { out.push(11); put_cond(mut out, expr) },
+        .Arith { expr } => { out.push(12); put_bytes(mut out, expr) },
+        .Time { what } => {
+            out.push(13)
+            match what {
+                .Some(p) => { out.push(1); put_pipeline(mut out, p.view()) },
+                .None => { out.push(0) },
+            }
+        },
+        .Function { def } => {
+            let base.ast.Function { names, body, patterns, args, traced, line } = def
+            out.push(14)
+            put_words(mut out, names)
+            put_number(mut out, patterns.to_u64())
+            put_list(mut out, body)
+            put_words(mut out, args)
+            put_flag(mut out, traced)
+            put_number(mut out, line.to_u64())
+        },
+    }
+}
+
+priv fn put_cond(mut out: Vec<u8>, c: base.ast.Cond) {
+    match c {
+        .Not { of } => { out.push(0); put_cond(mut out, of.view()) },
+        .And { left, right } => { out.push(1); put_cond(mut out, left.view()); put_cond(mut out, right.view()) },
+        .Or { left, right } => { out.push(2); put_cond(mut out, left.view()); put_cond(mut out, right.view()) },
+        .Match { left, pattern, negate, double } => {
+            out.push(3)
+            put_bytes(mut out, left)
+            put_pattern(mut out, pattern)
+            put_flag(mut out, negate)
+            put_flag(mut out, double)
+        },
+        .Regex { left, right } => { out.push(4); put_bytes(mut out, left); put_bytes(mut out, right) },
+        .Binary { op, left, right } => {
+            out.push(5)
+            out.push(match op {
+                .Before => 0, .After => 1, .NewerThan => 2, .OlderThan => 3, .SameFile => 4,
+                .Eq => 5, .Ne => 6, .Lt => 7, .Gt => 8, .Le => 9, .Ge => 10,
+            })
+            put_bytes(mut out, left)
+            put_bytes(mut out, right)
+        },
+        .Unary { op, arg } => { out.push(6); out.push(op); put_bytes(mut out, arg) },
+        .Module { name, args, infix } => { out.push(7); put_bytes(mut out, name); put_words(mut out, args); put_flag(mut out, infix) },
+    }
+}
+
+// ---- back again ----
+
+/// What is left to read. Everything is checked, because anyone may have written the file.
+priv struct Unpacker {
+    from: Vec<u8>,
+    at: u64,
+    /// How deep the lists and conditions around this one go.
+    depth: u32,
+    /// How many patterns the program or function around this has: their numbers are below that.
+    patterns: u32,
+}
+
+/// The program that `pack_program` made `bytes` of.
+pub fn unpack_program(move bytes: Vec<u8>) -> base.ast.Program fails { BadPack } {
+    let u = Unpacker { from: move bytes, at: 0, depth: 0, patterns: 0 }
+    let patterns = take_patterns(mut u)?
+    u.patterns = patterns
+    let body = take_list(mut u)?
+    if u.at != u.from.len() { fail BadPack {} }
+    base.ast.Program { body: move body, patterns }
+}
+
+priv fn take_byte(mut u: Unpacker) -> u8 fails { BadPack } {
+    if u.at >= u.from.len() { fail BadPack {} }
+    u.at += 1
+    u.from[u.at - 1]
+}
+
+priv fn take_flag(mut u: Unpacker) -> bool fails { BadPack } {
+    match take_byte(mut u)? { 0 => false, 1 => true, _ => { fail BadPack {} } }
+}
+
+priv fn take_u32(mut u: Unpacker) -> u32 fails { BadPack } {
+    let n: u64 = 0
+    let unit: u64 = 1
+    while true {
+        let c = take_byte(mut u)?.to_u64()
+        n += c % 128 * unit
+        if n > 0xffffffff { fail BadPack {} }
+        if c < 128 { return n.to_u32() }
+        unit = unit * 128
+        if unit > 0x100000000 { fail BadPack {} }
+    }
+    0
+}
+
+/// How many things follow. Each takes a byte at least, so no more than there are bytes left.
+priv fn take_count(mut u: Unpacker) -> u64 fails { BadPack } {
+    let n = take_u32(mut u)?.to_u64()
+    if n > u.from.len() - u.at { fail BadPack {} }
+    n
+}
+
+/// How many patterns there are. Each takes two bytes at least.
+priv fn take_patterns(mut u: Unpacker) -> u32 fails { BadPack } { take_count(mut u)?.to_u32() }
+
+/// How much space to set aside for `n` things. The number may be a lie, so not much.
+priv fn room_for(n: u64) -> u64 { std.num.min(n, 16) }
+
+priv fn take_bytes(mut u: Unpacker) -> Vec<u8> fails { BadPack } {
+    let n = take_count(mut u)?
+    let from = u.at
+    u.at += n
+    u.from[from..from + n].to_vec()
+}
+
+priv fn take_words(mut u: Unpacker) -> Vec<Vec<u8>> fails { BadPack } {
+    let n = take_count(mut u)?
+    let out = Vec.with_capacity<Vec<u8>>(room_for(n))
+    for _ in 0..n { out.push(take_bytes(mut u)?) }
+    out
+}
+
+/// Goes one level down. The parser lets nothing in that is nested deeper.
+priv fn go_down(mut u: Unpacker) fails { BadPack } {
+    if u.depth > MAX_DEPTH + 1 { fail BadPack {} }
+    u.depth += 1
+}
+
+priv fn take_list(mut u: Unpacker) -> base.ast.List fails { BadPack } {
+    go_down(mut u)?
+    let n = take_count(mut u)?
+    let items = Vec.with_capacity<base.ast.Item>(room_for(n))
+    for _ in 0..n {
+        let run: base.ast.Run = match take_byte(mut u)? { 0 => .Wait, 1 => .Background, 2 => .Disown, _ => { fail BadPack {} } }
+        let first = take_pipeline(mut u)?
+        let m = take_count(mut u)?
+        let rest = Vec.with_capacity<base.ast.Link>(room_for(m))
+        for _ in 0..m {
+            let join: base.ast.Join = match take_byte(mut u)? { 0 => .And, 1 => .Or, _ => { fail BadPack {} } }
+            let pipeline = take_pipeline(mut u)?
+            rest.push(base.ast.Link { join, pipeline: move pipeline })
+        }
+        items.push(base.ast.Item { run, chain: base.ast.Chain { first: move first, rest: move rest } })
+    }
+    u.depth = u.depth - 1
+    base.ast.List { items: move items }
+}
+
+priv fn take_pipeline(mut u: Unpacker) -> base.ast.Pipeline fails { BadPack } {
+    let negate = take_flag(mut u)?
+    let coproc = take_flag(mut u)?
+    let n = take_count(mut u)?
+    let commands = Vec.with_capacity<base.ast.Command>(room_for(n))
+    for _ in 0..n { commands.push(take_command(mut u)?) }
+    base.ast.Pipeline { negate, coproc, commands: move commands }
+}
+
+priv fn take_some_list(mut u: Unpacker) -> Option<base.ast.List> fails { BadPack } {
+    if take_flag(mut u)? { .Some(take_list(mut u)?) } else { .None }
+}
+
+priv fn take_some_bytes(mut u: Unpacker) -> Option<Vec<u8>> fails { BadPack } {
+    if take_flag(mut u)? { .Some(take_bytes(mut u)?) } else { .None }
+}
+
+priv fn take_assigns(mut u: Unpacker) -> Vec<base.ast.Assign> fails { BadPack } {
+    let n = take_count(mut u)?
+    let out = Vec.with_capacity<base.ast.Assign>(room_for(n))
+    for _ in 0..n {
+        let name = take_bytes(mut u)?
+        let append = take_flag(mut u)?
+        let value: base.ast.Value = match take_byte(mut u)? {
+            0 => .Scalar { word: take_bytes(mut u)? },
+            1 => .Array { words: take_words(mut u)? },
+            2 => .Absent,
+            _ => { fail BadPack {} },
+        }
+        out.push(base.ast.Assign { name: move name, append, value: move value })
+    }
+    out
+}
+
+priv fn take_over(mut u: Unpacker) -> base.ast.Over fails { BadPack } {
+    if take_flag(mut u)? { .Words { words: take_words(mut u)? } } else { .Args }
+}
+
+priv fn take_pattern(mut u: Unpacker) -> base.ast.Pattern fails { BadPack } {
+    let text = take_bytes(mut u)?
+    let id = take_u32(mut u)?
+    if id >= u.patterns { fail BadPack {} }
+    base.ast.Pattern { text: move text, id }
+}
+
+priv fn take_redirects(mut u: Unpacker) -> Vec<base.ast.Redirect> fails { BadPack } {
+    let n = take_count(mut u)?
+    let out = Vec.with_capacity<base.ast.Redirect>(room_for(n))
+    for _ in 0..n {
+        let op = take_byte(mut u)?.to_u64()
+        // `OutPipe` is the last one.
+        if op > std.arena.Ordinal.index(base.ast.Op.OutPipe) { fail BadPack {} }
+        let fd = take_byte(mut u)?
+        if fd > 9 { fail BadPack {} }
+        let into = take_some_bytes(mut u)?
+        let target = take_bytes(mut u)?
+        let marker = take_some_bytes(mut u)?
+        out.push(base.ast.Redirect { op: std.arena.Ordinal.of(op), fd: fd.to_i32(), into: move into, target: move target, marker: move marker })
+    }
+    out
+}
+
+priv fn take_command(mut u: Unpacker) -> base.ast.Command fails { BadPack } {
+    let line = take_u32(mut u)?
+    let redirects = take_redirects(mut u)?
+    let kind: base.ast.Kind = match take_byte(mut u)? {
+        0 => {
+            let assigns = take_assigns(mut u)?
+            .Simple { assigns: move assigns, words: take_words(mut u)? }
+        },
+        1 => {
+            let assigns = take_assigns(mut u)?
+            let words = take_words(mut u)?
+            .Typeset { assigns: move assigns, words: move words, args: take_assigns(mut u)? }
+        },
+        2 => .Subshell { body: take_list(mut u)? },
+        3 => {
+            let body = take_list(mut u)?
+            .Group { body: move body, always: take_some_list(mut u)? }
+        },
+        4 => {
+            let names = take_words(mut u)?
+            let over = take_over(mut u)?
+            .For { names: move names, over: move over, body: take_list(mut u)? }
+        },
+        5 => {
+            let init = take_bytes(mut u)?
+            let cond = take_bytes(mut u)?
+            let step = take_bytes(mut u)?
+            .ForArith { init: move init, cond: move cond, step: move step, body: take_list(mut u)? }
+        },
+        6 => {
+            let name = take_bytes(mut u)?
+            let over = take_over(mut u)?
+            .Select { name: move name, over: move over, body: take_list(mut u)? }
+        },
+        7 => {
+            let until = take_flag(mut u)?
+            let cond = take_list(mut u)?
+            .While { until, cond: move cond, body: take_list(mut u)? }
+        },
+        8 => {
+            let count = take_bytes(mut u)?
+            .Repeat { count: move count, body: take_list(mut u)? }
+        },
+        9 => {
+            let word = take_bytes(mut u)?
+            .Case { word: move word, arms: take_arms(mut u)? }
+        },
+        10 => {
+            let n = take_count(mut u)?
+            let arms = Vec.with_capacity<base.ast.Branch>(room_for(n))
+            for _ in 0..n {
+                let cond = take_list(mut u)?
+                arms.push(base.ast.Branch { cond: move cond, body: take_list(mut u)? })
+            }
+            .If { arms: move arms, otherwise: take_some_list(mut u)? }
+        },
+        11 => .Cond { expr: take_cond(mut u)? },
+        12 => .Arith { expr: take_bytes(mut u)? },
+        13 => {
+            // `time time x` nests with no list in between.
+            go_down(mut u)?
+            let what: Option<Box<base.ast.Pipeline>> = .None
+            if take_flag(mut u)? { what = .Some(Box.new(take_pipeline(mut u)?)) }
+            u.depth = u.depth - 1
+            .Time { what: move what }
+        },
+        14 => {
+            let names = take_words(mut u)?
+            let patterns = take_patterns(mut u)?
+            let outer = std.mem.replace(mut u.patterns, patterns)
+            let body = take_list(mut u)?
+            u.patterns = outer
+            let args = take_words(mut u)?
+            let traced = take_flag(mut u)?
+            .Function { def: base.ast.Function { names: move names, body: move body, patterns, args: move args, traced, line: take_u32(mut u)? } }
+        },
+        _ => { fail BadPack {} },
+    }
+    base.ast.Command { line, redirects: move redirects, kind: move kind }
+}
+
+priv fn take_arms(mut u: Unpacker) -> Vec<base.ast.Arm> fails { BadPack } {
+    let n = take_count(mut u)?
+    let arms = Vec.with_capacity<base.ast.Arm>(room_for(n))
+    for _ in 0..n {
+        let m = take_count(mut u)?
+        let patterns = Vec.with_capacity<base.ast.Pattern>(room_for(m))
+        for _ in 0..m { patterns.push(take_pattern(mut u)?) }
+        let body = take_list(mut u)?
+        let then: base.ast.Then = match take_byte(mut u)? { 0 => .Stop, 1 => .FallThrough, 2 => .KeepTesting, _ => { fail BadPack {} } }
+        arms.push(base.ast.Arm { patterns: move patterns, body: move body, then })
+    }
+    arms
+}
+
+priv fn take_cond(mut u: Unpacker) -> base.ast.Cond fails { BadPack } {
+    go_down(mut u)?
+    let c: base.ast.Cond = match take_byte(mut u)? {
+        0 => .Not { of: Box.new(take_cond(mut u)?) },
+        1 => {
+            let left = take_cond(mut u)?
+            .And { left: Box.new(move left), right: Box.new(take_cond(mut u)?) }
+        },
+        2 => {
+            let left = take_cond(mut u)?
+            .Or { left: Box.new(move left), right: Box.new(take_cond(mut u)?) }
+        },
+        3 => {
+            let left = take_bytes(mut u)?
+            let pattern = take_pattern(mut u)?
+            let negate = take_flag(mut u)?
+            .Match { left: move left, pattern: move pattern, negate, double: take_flag(mut u)? }
+        },
+        4 => {
+            let left = take_bytes(mut u)?
+            .Regex { left: move left, right: take_bytes(mut u)? }
+        },
+        5 => {
+            let op: base.ast.Binary = match take_byte(mut u)? {
+                0 => .Before, 1 => .After, 2 => .NewerThan, 3 => .OlderThan, 4 => .SameFile,
+                5 => .Eq, 6 => .Ne, 7 => .Lt, 8 => .Gt, 9 => .Le, 10 => .Ge,
+                _ => { fail BadPack {} },
+            }
+            let left = take_bytes(mut u)?
+            .Binary { op, left: move left, right: take_bytes(mut u)? }
+        },
+        6 => {
+            let op = take_byte(mut u)?
+            .Unary { op, arg: take_bytes(mut u)? }
+        },
+        7 => {
+            let name = take_bytes(mut u)?
+            let args = take_words(mut u)?
+            .Module { name: move name, args: move args, infix: take_flag(mut u)? }
+        },
+        _ => { fail BadPack {} },
+    }
+    u.depth = u.depth - 1
+    c
+}

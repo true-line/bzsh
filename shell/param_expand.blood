@@ -860,9 +860,20 @@ priv fn store_pairs(mut sh: Shell, name: [u8], move items: Vec<Vec<u8>>) -> bool
     !sh.failed
 }
 
+/// Whether something can be assigned to `name`, which may have a subscript. As in zsh, one digit can't
+/// have one. (C: `isident`)
+priv fn may_name(sh: Shell, name: [u8]) -> bool {
+    let open: u64 = 0
+    while open < name.len() && !is_open(name[open]) { open += 1 }
+    if open == 0 || !is_digit(name[0]) { return sh.is_identifier(name[..open]) }
+    for c in name[..open] { if !is_digit(c) { return false } }
+    open == name.len() || open > 1
+}
+
 /// `${x:=word}`, `${x=word}` and `${x::=word}`.
 priv fn assign_default(mut sh: Shell, name: [u8], move word: Vec<u8>, f: Flags, mut split: i32, no_join: i32, quoted: bool,
     count: u32, mut w: Work, mut ss: Found) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !may_name(sh, name) { sh.fail_with(joined("not an identifier: ", name)); return false }
     let plain = f.split is .Some(_) || f.array == 0
     let m = if plain { if split != 0 { Mode { single: true } } else { Mode { no_split_params: true } } } else if split != 0 {
         Mode { split: true, split_params: true }
