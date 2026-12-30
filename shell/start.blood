@@ -59,6 +59,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
         default_prompts(mut sh, start.command is .None && start.script is .None && sh.options.is_on(.Interactive))
         sh.specials.origin = .None
         if bzsys.was_ignored(.Hup) { sh.options.set(.Hup, false) } else { sh.catch_hangup() }
+        sh.modules.last_mail = bzsys.now()
         run_startup_files(mut sh, sh.options.is_on(.Login))
         if restricted { let _ = sh.change_option(base.Setting { opt: .Restricted, on: true }, true) }
         sh.specials.origin = .Some(if start.command is .Some(_) { "cmdarg" } else { "toplevel" })
