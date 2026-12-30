@@ -127,10 +127,12 @@ priv fn is_same_file(a: FileInfo, b: FileInfo) -> bool {
     a.device == b.device && a.inode == b.inode && a.size == b.size && a.modified == b.modified
 }
 
-/// The program called `name` in a compiled file. `.None` if it has none or is damaged.
-/// (C: `check_dump_file`)
-priv fn from_compiled(mut sh: Shell, path: [u8], name: [u8], load: bool) -> Option<Compiled> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+/// The program called `name` in a compiled file. `.None` if it has none or is damaged. With `owner`, of
+/// the text next to it, also if it is from someone we trust less than that. In a folder like /tmp anybody
+/// can put one there. zsh doesn't look. (C: `check_dump_file`)
+priv fn from_compiled(mut sh: Shell, path: [u8], name: [u8], load: bool, owner: Option<u32>) -> Option<Compiled> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let .Some(info) = stat(path) else { return .None }
+    if owner is .Some(o) && !is_trusted_owner(info.user, o, bzsys.effective_user()) { return .None }
     let fd: i32 = -1
     let place: Option<(u64, u64, u32)> = .None
     let known = false
@@ -144,6 +146,7 @@ priv fn from_compiled(mut sh: Shell, path: [u8], name: [u8], load: bool) -> Opti
             if fd >= 0 { close_quietly(fd) }
             return .None
         }
+        if owner is .Some(o) && !is_from(fd, o) { close_quietly(fd); return .None }
         for p in all { if place is .None && last_part(p.name) == name { place = .Some((p.start, p.size, p.style)) } }
         if all.len() > 1 {
             let table = Map.with_capacity<Vec<u8>, (u64, u64, u32)>(all.len())
@@ -159,7 +162,10 @@ priv fn from_compiled(mut sh: Shell, path: [u8], name: [u8], load: bool) -> Opti
     let out: Option<Compiled> = .None
     if place is .Some((start, size, style)) {
         if !load { out = .Some(Compiled { program: .None, style }) } else {
-            if fd < 0 { fd = try { bzsys.open(base.tok.unmetafy(path), .Read)? } catch { std.os.Errno { .. } => return .None } }
+            if fd < 0 {
+                fd = try { bzsys.open(base.tok.unmetafy(path), .Read)? } catch { std.os.Errno { .. } => return .None }
+                if owner is .Some(o) && !is_from(fd, o) { close_quietly(fd); return .None }
+            }
             let bytes: Vec<u8> = []
             let there = try { bzsys.seek(fd, start.to_i64())?; true } catch { std.os.Errno { .. } => false }
             if there && read_up_to(fd, mut bytes, size) {
@@ -178,14 +184,19 @@ priv fn changed(path: [u8]) -> Option<i64> needs { bzsys.Posix, bzsys.Files, bzs
     if stat(path) is .Some(s) { .Some(s.modified) } else { .None }
 }
 
-/// Whether the compiled file next to `text`, a file or directory, is from someone we trust as much: its
-/// owner, this user or root. In a folder like /tmp anybody can put one there. zsh doesn't look.
-priv fn is_trusted(compiled: [u8], text: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let .Some(c) = stat(compiled) else { return false }
-    let .Some(t) = stat(text) else { return true }
-    is_trusted_owner(c.user, t.user, bzsys.effective_user())
+/// Whose a file or directory is, or `.None` if it is not there.
+priv fn owner_of(path: [u8]) -> Option<u32> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if stat(path) is .Some(s) { .Some(s.user) } else { .None }
 }
 
+/// Whether an open file is from someone we trust as much as `other`. The path may lead to another file
+/// than when it was looked at.
+priv fn is_from(fd: i32, other: u32) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let info = bzsys.fd_info(fd) catch { std.os.Errno { .. } => return false }
+    is_trusted_owner(info.uid.to_u32(), other, bzsys.effective_user())
+}
+
+/// The owner of the text, this user and root.
 priv fn is_trusted_owner(owner: u32, other: u32, me: i64) -> bool { owner == 0 || owner == other || owner.to_i64() == me }
 
 /// Whether a file from `a` is no older than one from `b`, or the only one.
@@ -194,17 +205,17 @@ priv fn is_newer(a: i64, b: Option<i64>) -> bool { if b is .Some(t) { a >= t } e
 /// The compiled form of the function `name` of the `$fpath` element `dir`, whose own file would be
 /// `file`: from the digest of the directory, or else its own compiled file. (C: `try_dump_file`)
 priv fn compiled_function(mut sh: Shell, dir: [u8], name: [u8], file: [u8], load: bool) -> Option<Compiled> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    if is_compiled_name(dir) { return from_compiled(mut sh, dir, name, load) }
+    if is_compiled_name(dir) { return from_compiled(mut sh, dir, name, load, .None) }
     let digest = joined(dir, ".zwc")
     let own = joined(file, ".zwc")
     let digest_time = changed(digest)
     let own_time = changed(own)
     if digest_time is .None && own_time is .None { return .None }
     let text_time = changed(file)
-    if digest_time is .Some(t) && is_newer(t, own_time) && is_newer(t, text_time) && is_trusted(digest, dir) {
-        if from_compiled(mut sh, digest, name, load) is .Some(c) { return .Some(c) }
+    if digest_time is .Some(t) && is_newer(t, own_time) && is_newer(t, text_time) {
+        if from_compiled(mut sh, digest, name, load, owner_of(dir)) is .Some(c) { return .Some(c) }
     }
-    if own_time is .Some(t) && is_newer(t, text_time) && is_trusted(own, file) { return from_compiled(mut sh, own, name, load) }
+    if own_time is .Some(t) && is_newer(t, text_time) { return from_compiled(mut sh, own, name, load, owner_of(file)) }
     .None
 }
 
@@ -217,8 +228,8 @@ priv enum Sourced {
 /// A file to source: its compiled form if that is up to date. (C: `try_source_file`)
 priv fn read_source(mut sh: Shell, path: [u8]) -> Sourced needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
     let own = if is_compiled_name(path) { path.to_vec() } else { joined(path, ".zwc") }
-    if changed(own) is .Some(t) && (is_compiled_name(path) || (is_newer(t, changed(path)) && is_trusted(own, path))) {
-        if from_compiled(mut sh, own, last_part(path), true) is .Some(c) && c.program is .Some(p) { return .Compiled { program: p } }
+    if changed(own) is .Some(t) && (is_compiled_name(path) || is_newer(t, changed(path))) {
+        if from_compiled(mut sh, own, last_part(path), true, if is_compiled_name(path) { .None } else { owner_of(path) }) is .Some(c) && c.program is .Some(p) { return .Compiled { program: p } }
     }
     .Text { text: read_file(path)? }
 }
