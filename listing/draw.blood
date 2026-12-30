@@ -1,0 +1,293 @@
+// What to print for a list of matches. Ported from `asklist`, `printlist`, `bld_all_str` and `iprintm` in
+// zsh 5.9 `Src/Zle/compresult.c` and `printfmt` in `Src/Zle/zle_tricky.c`. See LICENSE-zsh.
+namespace listing
+
+/// What the terminal can do.
+@derive(Copy)
+pub struct Style {
+    pub caps: view term.Caps
+    pub look: view prompt.Terminal
+}
+
+pub enum Shown {
+    /// There is nothing to show.
+    Nothing,
+    /// Print this below the text and read a yes or no. Then call `show` again with the answer.
+    Ask { question: Vec<u8>, lines: u64 },
+    /// The user doesn't want to see this list.
+    Refused,
+    /// Real bytes to print from the first column below the text. The cursor ends up in the last of
+    /// `lines` lines.
+    List { text: Vec<u8>, lines: u64 },
+}
+
+/// The list that the last completion says to show. `ilistmatches` in C.
+pub fn show(mut c: complete.Completion, list_max: i64, answer: Option<bool>, page: Page, style: Style, kind: Vec<u8> -> u8) -> Shown {
+    let layout = Layout.new(c, c.list, c.only_explain, false, page, kind)
+    if layout.lines == 0 { return .Nothing }
+    if c.may_ask() && layout.is_long(list_max, page) {
+        let .Some(yes) = answer else {
+            let question = b"zsh: do you wish to see all ".to_vec()
+            if layout.count > 0 {
+                question.push_u64(layout.count)
+                question.push_bytes(" possibilities (")
+                question.push_u64(layout.lines)
+                question.push_bytes(" lines)? ")
+            } else {
+                question.push_u64(layout.lines)
+                question.push_bytes(" lines? ")
+            }
+            let n = (question.len() + page.columns - 1) / page.columns
+            return .Ask { question: move question, lines: n }
+        }
+        c.wanted = .Some(yes)
+    }
+    if c.wanted == .Some(false) { return .Refused }
+    .List { text: layout.draw(c.list, c.only_explain, page, style), lines: layout.lines }
+}
+
+/// Whether the user should be asked first. `list_max` is `$compstate[list_max]`.
+pub fn Layout.is_long(l: Layout, list_max: i64, page: Page) -> bool {
+    if list_max > 0 { return l.count.to_i64() >= list_max }
+    if list_max < 0 { return l.lines.to_i64() <= -list_max }
+    l.lines >= page.rows
+}
+
+pub fn Layout.draw(l: Layout, list: complete.Matches, only: u8, page: Page, style: Style) -> Vec<u8> {
+    let out: Vec<u8> = []
+    style.caps.put(mut out, .ClearEod)
+    // The line has something in it.
+    let used = false
+    for i in 0..list.groups.len() {
+        let g: view complete.Group = list.groups[i]
+        let s: view Shape = l.shapes[i]
+        for x in g.explanations {
+            if !is_shown(x, only) { continue }
+            if used { out.push('\n') }
+            print_format(mut out, x.text, .Some(number_in(x)), page, style)
+            used = true
+        }
+        if only != 0 { continue }
+        for at in s.own {
+            if used { out.push('\n') }
+            print_format(mut out, text_of(list, g.matches[at], page), .None, page, style)
+            used = true
+        }
+        if s.cells.len() == 0 { continue }
+        if used { out.push('\n') }
+        used = true
+        let (left, right): (u64, u64) = if s.across { (s.columns, 1) } else { (1, s.lines) }
+        let todo = s.cells.len()
+        for line in 0..s.lines {
+            if todo == 0 { break }
+            if line > 0 { out.push('\n') }
+            for column in 0..s.columns {
+                let n = line * left + column * right
+                if todo == 0 || n >= s.cells.len() { break }
+                todo -= 1
+                let x = s.cells[n]
+                let m: view complete.Match = g.matches[x.at]
+                let text = text_of(list, m, page)
+                if m.traits.all && m.traits.own_line {
+                    print_format(mut out, text, .None, page, style)
+                    continue
+                }
+                push_nice(mut out, text, page.utf8)
+                let width = nice_width(text, page.utf8)
+                if s.marks && x.mark != 0 && m.shown is .None {
+                    out.push(x.mark)
+                    width += 1
+                }
+                if column + 1 < s.columns { for _ in width..std.num.max(s.widths[column], width) { out.push(' ') } }
+            }
+        }
+    }
+    out
+}
+
+priv fn text_of(list: complete.Matches, m: complete.Match, page: Page) -> Vec<u8> {
+    if m.traits.all && (m.shown.clone() ?? []).len() == 0 { join_all(list, page.columns) } else { shown_text(m) }
+}
+
+/// What `compadd -C` shows: as many of the matches as fit in a line. `bld_all_str` in C.
+priv fn join_all(list: complete.Matches, columns: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let room = columns.to_i64() - 5
+    for g in list.groups {
+        for m in g.matches {
+            if m.traits.all { continue }
+            let gap: i64 = if out.len() > 0 { 1 } else { 0 }
+            let n = m.text.len().to_i64() + gap
+            if room >= n {
+                if gap > 0 { out.push(' ') }
+                out.push_bytes(m.text)
+                room -= n
+                continue
+            }
+            if room > gap + 2 {
+                if gap > 0 { out.push(' ') }
+                let end = std.num.min(room.to_u64(), m.text.len())
+                if end > 0 && m.text[end - 1] == base.tok.META { end -= 1 }
+                out.push_bytes(m.text[..end])
+            }
+            out.push_bytes("...")
+            return out
+        }
+    }
+    out
+}
+
+// ---- text ----
+
+/// Appends metafied text with control characters made visible.
+priv fn push_nice(mut out: Vec<u8>, s: [u8], utf8: bool) {
+    if is_simple(s) { out.push_bytes(s) } else {
+        format.push_nice(mut out, base.tok.unmetafy(base.tok.untokenize(s)), .{ utf8, eight_bit: false })
+    }
+}
+
+priv fn nice_width(s: [u8], utf8: bool) -> u64 {
+    if is_simple(s) { return s.len() }
+    let out: Vec<u8> = []
+    push_nice(mut out, s, utf8)
+    prompt.text_width(base.tok.metafy(out), utf8)
+}
+
+priv fn is_simple(s: [u8]) -> bool {
+    for c in s { if c < 32 || c > 126 { return false } }
+    true
+}
+
+/// The character at `at`, and moves past it. `.None` for a byte that isn't part of one.
+priv fn next_char(s: [u8], mut at: u64, utf8: bool) -> Option<u32> {
+    let d = prompt.Decoder.new(utf8)
+    for i in at..s.len() {
+        match d.feed(s[i]) {
+            .More => {},
+            .Char(c) => { at = i + 1; return .Some(c) },
+            .Bad => break,
+        }
+    }
+    at += 1
+    .None
+}
+
+/// How many lines a text takes after the first one. `n` is as for `print_format`.
+priv fn format_lines(text: [u8], n: Option<i64>, page: Page) -> u64 {
+    walk_format(text, n, page) { _ => {} }
+}
+
+priv enum Part {
+    Text(Vec<u8>),
+    Bold(bool), Standout(bool), Underline(bool),
+    Color { color: Option<prompt.Color>, foreground: bool },
+    /// The rest of the line should be empty. It has this many columns.
+    EndLine(u64),
+}
+
+/// Prints an explanation, in which `%n` is the number `n` and `%B` and the like are allowed. Without
+/// `n`, a `%` is just that.
+priv fn print_format(mut out: Vec<u8>, text: [u8], n: Option<i64>, page: Page, style: Style) {
+    let (bold, standout, underline) = (false, false, false)
+    let _ = walk_format(text, n, page) { part =>
+        let ended = false
+        match part {
+            .Text(t) => { out.push_bytes(t) },
+            .Bold(on) => { bold = on; if on { style.caps.put(mut out, .Bold) } else { style.caps.put(mut out, .AllOff); ended = true } },
+            .Standout(on) => { standout = on; if on { style.caps.put(mut out, .Standout) } else { style.caps.put(mut out, .StandoutEnd); ended = true } },
+            .Underline(on) => { underline = on; if on { style.caps.put(mut out, .Underline) } else { style.caps.put(mut out, .UnderlineEnd); ended = true } },
+            .Color { color, foreground } => {
+                let shown = if color is .Some(.Index(i)) { i < 8 || style.look.has_color(i, foreground) } else { true }
+                if shown { out.push_bytes(style.look.color(color, foreground) { i, fg => style.caps.color(i, fg) }) }
+            },
+            .EndLine(room) => if style.caps.has(.ClearEol) { style.caps.put(mut out, .ClearEol) } else { for _ in 0..room { out.push(' ') } },
+        }
+        // Turning one off may turn off the others.
+        if ended {
+            if bold { style.caps.put(mut out, .Bold) }
+            if standout { style.caps.put(mut out, .Standout) }
+            if underline { style.caps.put(mut out, .Underline) }
+        }
+    }
+}
+
+/// `printfmt` in C.
+priv fn walk_format(text: [u8], n: Option<i64>, page: Page, put: Part -> ()) -> u64 {
+    let s = base.tok.unmetafy(text)
+    let columns = std.num.max(page.columns, 1)
+    let (lines, column): (u64, u64) = (0, 0)
+    // After the last column, this makes the cursor go to the next line.
+    let turn = b" \x08"
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '%' && n is .Some(number) {
+            i += 1
+            let arg: u64 = 0
+            let has_arg = false
+            while i < s.len() && s[i] >= '0' && s[i] <= '9' {
+                arg = std.num.min(arg * 10 + (s[i] - '0').to_u64(), 0xffffff)
+                has_arg = true
+                i += 1
+            }
+            if i >= s.len() { break }
+            match s[i] {
+                '%' => { put(.Text([ '%' ])); column += 1 },
+                'n' => {
+                    let t: Vec<u8> = []
+                    t.push_i64(number)
+                    column += t.len()
+                    put(.Text(move t))
+                },
+                'B' => put(.Bold(true)),
+                'b' => put(.Bold(false)),
+                'S' => put(.Standout(true)),
+                's' => put(.Standout(false)),
+                'U' => put(.Underline(true)),
+                'u' => put(.Underline(false)),
+                'F' | 'K' => {
+                    let foreground = s[i] == 'F'
+                    let paint: prompt.Paint = if arg < 256 { .To(.Index(arg.to_u32())) } else { .Keep }
+                    if i + 1 < s.len() && s[i + 1] == '{' {
+                        i += 2
+                        paint = prompt.read_color(s, mut i)
+                        if i >= s.len() || s[i] != '}' { i -= 1 }
+                    }
+                    match paint {
+                        .Keep => {},
+                        .Default => put(.Color { color: .None, foreground }),
+                        .To(x) => put(.Color { color: .Some(x), foreground }),
+                    }
+                },
+                'f' => put(.Color { color: .None, foreground: true }),
+                'k' => put(.Color { color: .None, foreground: false }),
+                '{' => {
+                    if has_arg { column += arg }
+                    let from = i + 1
+                    i += 1
+                    while i < s.len() && !(s[i] == '%' && i + 1 < s.len() && s[i + 1] == '}') { i += 1 }
+                    put(.Text(s[from..i].to_vec()))
+                    i += 1
+                },
+                _ => {},
+            }
+            i += 1
+        } else if s[i] == '\n' {
+            column += 1
+            put(.EndLine(columns - 1 - column % columns))
+            lines += 1 + (column - 1) / columns
+            column = 0
+            put(.Text([ '\n' ]))
+            i += 1
+        } else {
+            let from = i
+            let c = next_char(s, mut i, page.utf8)
+            put(.Text(s[from..i].to_vec()))
+            column += if c is .Some(x) { prompt.char_width(x) ?? 1 } else { 1 }
+            if column % columns == 0 { put(.Text(turn.to_vec())) }
+        }
+    }
+    if column % columns == 0 { put(.Text(turn.to_vec())) }
+    put(.EndLine(columns - 1 - column % columns))
+    // Text that just fills the last line counts as one more, as in zsh.
+    lines + column / columns
+}

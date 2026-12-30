@@ -446,6 +446,7 @@ pub fn Completion.finish(mut c: Completion, mut line: Line, interrupted: bool, e
             failed = do_ambiguous(mut c, mut line, e, ask)
         } else if count > 0 {
             c.menu.now = .None
+            c.wanted = .None
             if place_in(c.list, 0) is .Some((g, i)) {
                 let m = c.list.groups[g].matches[i].clone()
                 do_single(mut c, m, mut line, e, ask)
