@@ -1,0 +1,7 @@
+/// What the terminal can do, keys from it and control sequences to it.
+Package {
+    name: "term"
+    src: "."
+    caps: []
+    deps: [Dep { name: "bzsys", allow_ffi: true }]
+}

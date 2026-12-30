@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -47,6 +48,9 @@ static _Atomic uint32_t pending;
 static int wake_fds[2] = {-1, -1};
 /* Bit per tag: ignored when the process started, so children must keep ignoring it (POSIX 2.11). */
 static uint32_t ignored_on_entry;
+/* What `trap` asked for. Bit per signal number, not per tag. */
+static _Atomic uint64_t trap_pending;
+static uint64_t trap_caught, trap_ignored;
 
 /* Runs before the Blood runtime touches any disposition. */
 __attribute__((constructor)) static void record_entry_signals(void) {
@@ -60,6 +64,7 @@ __attribute__((constructor)) static void record_entry_signals(void) {
 
 static void on_signal(int signo) {
     int saved = errno;
+    atomic_fetch_or(&trap_pending, UINT64_C(1) << signo);
     for (int i = 0; i < NSIGNALS; ++i) {
         if (SIGNALS[i] == signo) atomic_fetch_or(&pending, 1u << i);
     }
@@ -97,6 +102,30 @@ uint32_t bzsys_signals_take(void) {
     }
     return atomic_exchange(&pending, 0);
 }
+
+/* Any signal by number, for `trap`; the actions are those of bzsys_signal. A signal that came and
+ * whose handler goes away again gets its default action after all. */
+int bzsys_trap_signal(int signo, int action) {
+    if (signo <= 0 || signo > 63) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint64_t bit = UINT64_C(1) << signo;
+    for (int i = 0; i < NSIGNALS; ++i) {
+        if (SIGNALS[i] == signo) ignored_on_entry &= ~(1u << i);
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = action == 0 ? SIG_DFL : action == 1 ? SIG_IGN : on_signal;
+    if (sigaction(signo, &sa, NULL) != 0) return -1;
+    trap_caught = action == 2 ? trap_caught | bit : trap_caught & ~bit;
+    trap_ignored = action == 1 ? trap_ignored | bit : trap_ignored & ~bit;
+    if (action == 0 && (atomic_fetch_and(&trap_pending, ~bit) & bit)) kill(getpid(), signo);
+    return 0;
+}
+
+uint64_t bzsys_traps_take(void) { return atomic_exchange(&trap_pending, 0); }
 
 /* ---- descriptors ---- */
 
@@ -254,13 +283,20 @@ static char **split_nul(const uint8_t *buf, size_t len) {
     return vec;
 }
 
-static void reset_child_signals(void) {
+static void reset_child_signals(int keep_traps) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sigemptyset(&sa.sa_mask);
     for (int i = 0; i < NSIGNALS; ++i) {
         sa.sa_handler = (ignored_on_entry >> i) & 1u ? SIG_IGN : SIG_DFL;
+        uint64_t bit = UINT64_C(1) << SIGNALS[i];
+        if ((trap_ignored & bit) || (keep_traps && (trap_caught & bit))) continue;
         sigaction(SIGNALS[i], &sa, NULL); /* fails for KILL and STOP, which is fine */
+    }
+    if (keep_traps) return;
+    sa.sa_handler = SIG_DFL;
+    for (int signo = 1; signo < 64; ++signo) {
+        if ((trap_caught >> signo) & 1) sigaction(signo, &sa, NULL);
     }
 }
 
@@ -281,7 +317,8 @@ int bzsys_fork(int pgid, int tty) {
     int pid = fork();
     int saved = errno;
     if (pid == 0) {
-        reset_child_signals();
+        reset_child_signals(1);
+        atomic_store(&trap_pending, 0);
         atomic_store(&pending, 0);
         if (wake_fds[0] >= 0) {
             /* Shared with the parent: draining it here would steal the parent's wakeups. */
@@ -344,7 +381,7 @@ int bzsys_spawn(const char *path, const uint8_t *argv, size_t argv_len, const ui
         /* Lift everything above the targets first, so no dup2 clobbers a later source. */
         int ew2 = fcntl(ew, F_DUPFD_CLOEXEC, floor);
         if (ew2 < 0) _exit(126);
-        reset_child_signals();
+        reset_child_signals(0);
         if (enter_job(pgid, tty) != 0) err = errno;
         for (size_t i = 0; err == 0 && i < pairs; ++i) {
             high[i] = fcntl(fds[2 * i], F_DUPFD_CLOEXEC, floor);
@@ -486,6 +523,55 @@ int bzsys_tty_raw(int tty) {
     return set_attrs(tty, &t);
 }
 
+#if defined(TAB3)
+#define EXPAND_TABS TAB3
+#elif defined(OXTABS)
+#define EXPAND_TABS OXTABS
+#else
+#define EXPAND_TABS XTABS
+#endif
+
+/* zsh's `zsetterm`. `out` gets the end-of-file character and whether tabs are expanded. */
+int bzsys_tty_edit(int tty, const uint8_t *buf, size_t len, int flow, int *out, size_t n) {
+    struct termios t;
+    if (len < sizeof t || n < 2) {
+        errno = EINVAL;
+        return -1;
+    }
+    memcpy(&t, buf, sizeof t);
+    out[0] = t.c_cc[VEOF] == _POSIX_VDISABLE ? 0 : t.c_cc[VEOF];
+    out[1] = (t.c_oflag & EXPAND_TABS) == EXPAND_TABS;
+    t.c_iflag |= INLCR | ICRNL;
+    t.c_lflag &= (tcflag_t) ~(ICANON | ECHO);
+#ifdef FLUSHO
+    t.c_lflag &= (tcflag_t)~FLUSHO;
+#endif
+    t.c_oflag &= (tcflag_t)~EXPAND_TABS;
+    t.c_oflag |= ONLCR;
+    t.c_cc[VQUIT] = t.c_cc[VSUSP] = _POSIX_VDISABLE;
+#ifdef VDISCARD
+    t.c_cc[VDISCARD] = _POSIX_VDISABLE;
+#endif
+#ifdef VDSUSP
+    t.c_cc[VDSUSP] = _POSIX_VDISABLE;
+#endif
+#ifdef VLNEXT
+    t.c_cc[VLNEXT] = _POSIX_VDISABLE;
+#endif
+    if (!flow) {
+        t.c_iflag &= (tcflag_t)~IXON;
+        t.c_cc[VSTART] = t.c_cc[VSTOP] = _POSIX_VDISABLE;
+    }
+    t.c_cc[VMIN] = 1;
+    t.c_cc[VTIME] = 0;
+    return set_attrs(tty, &t);
+}
+
+int bzsys_make_blocking(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+}
+
 int bzsys_tty_size(int tty, int *rows, int *cols) {
     struct winsize ws;
     if (ioctl(tty, TIOCGWINSZ, &ws) != 0) return -1;
@@ -551,6 +637,55 @@ int bzsys_umask(int mask) { return (int)umask((mode_t)mask); }
 int bzsys_ready(int fd, int64_t ms) {
     struct pollfd p = {.fd = fd, .events = POLLIN};
     return poll(&p, 1, ms < 0 ? -1 : ms > INT32_MAX ? INT32_MAX : (int)ms);
+}
+
+#ifdef __APPLE__
+/* poll() on macOS may refuse terminal devices that select() takes. */
+static int wait_select(const int *fds, size_t n, int *found, int ms) {
+    fd_set in;
+    int top = -1, count = 0;
+    struct timeval tv = {.tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000};
+    FD_ZERO(&in);
+    for (size_t i = 0; i < n; i++) {
+        found[i] = 0;
+        if (fds[i] < 0 || fds[i] >= FD_SETSIZE) continue;
+        FD_SET(fds[i], &in);
+        if (fds[i] > top) top = fds[i];
+    }
+    if (select(top + 1, &in, NULL, NULL, ms < 0 ? NULL : &tv) < 0) return -1;
+    for (size_t i = 0; i < n; i++)
+        if (fds[i] >= 0 && fds[i] < FD_SETSIZE && FD_ISSET(fds[i], &in)) {
+            found[i] = 1;
+            count++;
+        }
+    return count;
+}
+#endif
+
+int bzsys_wait_any(const int *fds, size_t n, int *found, size_t room, int64_t ms) {
+    struct pollfd few[16], *p = few;
+    int wait = ms < 0 ? -1 : ms > INT32_MAX ? INT32_MAX : (int)ms;
+    if (room < n) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (n > 16 && !(p = calloc(n, sizeof *p))) return -1;
+    for (size_t i = 0; i < n; i++) p[i] = (struct pollfd){.fd = fds[i], .events = POLLIN};
+    int rc = poll(p, (nfds_t)n, wait);
+    int saved = errno, refused = 0;
+    for (size_t i = 0; i < n; i++) {
+        int r = rc > 0 ? p[i].revents : 0;
+        found[i] = (r & POLLIN ? 1 : 0) | (r & POLLERR ? 2 : 0) | (r & POLLHUP ? 4 : 0) | (r & POLLNVAL ? 8 : 0);
+        if ((r & POLLNVAL) && fcntl(fds[i], F_GETFD) >= 0) refused = 1;
+    }
+    if (p != few) free(p);
+#ifdef __APPLE__
+    if (refused) return wait_select(fds, n, found, wait);
+#else
+    (void)refused;
+#endif
+    errno = saved;
+    return rc;
 }
 
 int bzsys_local_now(int64_t *out, size_t n) {
