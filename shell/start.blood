@@ -71,6 +71,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
         sh.hang_up_jobs(gone || sh.hung_up)
         run_logout_files(mut sh)
         sh.run_exit_trap()
+        run_exit_hook(mut sh)
         sh.end_ptys()
         sh.release_terminal()
     }
