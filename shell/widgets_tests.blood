@@ -1,0 +1,13 @@
+// Every expected value here is what zsh 5.9 prints for the script.
+namespace shell
+
+test "zle defines and lists widgets" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("zle -N b bf; zle -N -- -x; zle -C cw complete-word 'g h'; zle -A b a; zle -l; zle -lL; zle -la undo; print $$?; zle -l undo")? ==
+            "-x\na (bf)\nb (bf)\ncw -C complete-word g h\nzle -N -- -x\nzle -N a bf\nzle -N b bf\nzle -C cw complete-word 'g h'\n0\n=1"
+        assert output("zle -N .undo; zle -D no; zle -C x undo f; zle -l -N x; zle -C x")? ==
+            "zsh:zle:1: widget name `.undo' is protected\nzsh:zle:1: no such widget `no'\nzsh:zle:1: invalid widget `undo'\nzsh:zle:1: incompatible operation selection options\nzsh:zle:1: not enough arguments for -C\n=1"
+        assert output("zle; print $$?; zle undo; zle -M hi")? ==
+            "1\nzsh:zle:1: widgets can only be called when ZLE is active\nzsh:zle:1: can only be called from widget function\n=1"
+    }
+}
