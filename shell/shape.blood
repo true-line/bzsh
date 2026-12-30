@@ -237,6 +237,12 @@ priv fn modify_text(mut sh: Shell, s: [u8], c: u8, count: u64, all: bool, in_wor
             let _ = unquote(mut sh, mut v, false)
             .Some(v)
         },
-        _ => .Some(text.replace(s, sh.last_from ?? [], sh.last_to, all) ?? s.to_vec()),
+        _ => {
+            let from = sh.last_from.clone() ?? []
+            let to = sh.last_to.clone()
+            if !sh.options.is_on(.HistSubstPattern) { return .Some(text.replace(s, from, to, all) ?? s.to_vec()) }
+            let new = replace_matches(mut sh, s, from, to, all)
+            if sh.failed { .None } else { .Some(new ?? s.to_vec()) }
+        },
     }
 }

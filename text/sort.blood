@@ -25,6 +25,16 @@ pub struct Order {
 pub fn sort(
     mut words: Vec<Vec<u8>>, how: Order, e: Env, o: base.Options, collate: ([u8], [u8]) -> Ordering,
 ) {
+    let order = sort_order(words, how, e, o, collate)
+    let sorted: Vec<Vec<u8>> = []
+    for i in order { sorted.push(std.mem.take(mut words[i])) }
+    words = move sorted
+}
+
+/// The places of the words in the order that `sort` would put them.
+pub fn sort_order(
+    words: [Vec<u8>], how: Order, e: Env, o: base.Options, collate: ([u8], [u8]) -> Ordering,
+) -> Vec<u64> {
     let m = mode_of(e, o)
     let keys: Vec<Vec<u8>> = [sort_key(w, how, m) for w in words]
     let order: Vec<u64> = [i for i in 0..words.len()]
@@ -37,9 +47,7 @@ pub fn sort(
         let left = Order { ignore_backslashes: false, ..how }
         order.sort_by { a, b => ordered(keys[a], keys[b], left, nul, collate) }
     }
-    let sorted: Vec<Vec<u8>> = []
-    for i in order { sorted.push(std.mem.take(mut words[i])) }
-    words = move sorted
+    order
 }
 
 /// Compares two metafied strings as `sort` would, except that case always counts, as in `zstrcmp`.

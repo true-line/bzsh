@@ -6,6 +6,7 @@ priv enum Builtin {
     True, False, Echo, Print, Pushln, Printf, Exit, Return, Break, Continue, Exec, Eval, Dot, Let, Test,
     Set, Shift, Typeset, Setopt, Unsetopt, Emulate, Unset, Cd, Pushd, Popd, Dirs, Pwd, Read, Umask,
     Fc, Again, Alias, Unalias, Unfunction, Functions, Whence, Trap, Echotc, Echoti,
+    Jobs, Fg, Bg, Disown, Wait, Kill, Suspend,
 }
 
 /// How a builtin takes its options.
@@ -29,7 +30,7 @@ priv struct Style {
     most: u64 = 1000000000,
 }
 
-priv const TABLE: [(str, Builtin, Style); 56] = [
+priv const TABLE: [(str, Builtin, Style); 63] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -86,6 +87,13 @@ priv const TABLE: [(str, Builtin, Style); 56] = [
     ("where", .Whence, Style { letters: "pmsSwx:", always: "ca" }),
     ("which", .Whence, Style { letters: "ampsSwx:", always: "c" }),
     ("type", .Whence, Style { letters: "ampfsSw", always: "v" }),
+    ("jobs", .Jobs, Style { letters: "dlpZrs" }),
+    ("fg", .Fg, Style {}),
+    ("bg", .Bg, Style {}),
+    ("disown", .Disown, Style {}),
+    ("wait", .Wait, Style {}),
+    ("kill", .Kill, Style { own: true }),
+    ("suspend", .Suspend, Style { letters: "f", most: 0 }),
 ]
 
 fn Shell.find_builtin(_sh: Shell, name: [u8]) -> Option<u64> {
@@ -239,6 +247,13 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Setopt | .Unsetopt => { run_setopt(mut sh, name, move args, b == .Setopt) },
         .Emulate => { run_emulate(mut sh, name, flags, move args) },
         .Unset => { run_unset(mut sh, name, flags, args) },
+        .Jobs => { run_jobs(mut sh, .Jobs, name, flags, args) },
+        .Fg => { run_jobs(mut sh, .Fg, name, flags, args) },
+        .Bg => { run_jobs(mut sh, .Bg, name, flags, args) },
+        .Disown => { run_jobs(mut sh, .Disown, name, flags, args) },
+        .Wait => { run_wait(mut sh, name, args) },
+        .Kill => { run_kill(mut sh, name, args) },
+        .Suspend => { run_suspend(mut sh, name, flags) },
         .Exec => {
             if args.len() == 0 { sh.status = 0; return true }
             run_program(mut sh, [], args, true, How {}, 2)

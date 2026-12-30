@@ -1,0 +1,45 @@
+namespace bzsys
+
+/// Where something matched: from `from` up to `to`.
+@derive(Copy, Eq, Show)
+pub struct Place { pub from: u64, pub to: u64 }
+
+@derive(Eq, Show)
+pub enum RegexResult {
+    /// The whole match and then each group, `.None` for one that took no part.
+    Found { places: Vec<Option<Place>> },
+    NotFound,
+    /// The expression is wrong. The text is the system's own.
+    BadRegex { text: Vec<u8> },
+    Failed { text: Vec<u8> },
+}
+
+/// A string for C, which ends at the first NUL.
+priv fn until_nul(s: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len() + 1)
+    for c in s { if c == 0 { break }; out.push(c) }
+    out.push(0)
+    out
+}
+
+/// Looks for the extended regular expression `re` in `text`, as the system's `regexec` does it. Both
+/// end at a NUL, if they have one.
+pub fn find_regex(re: [u8], text: [u8], any_case: bool) -> RegexResult needs { Posix } {
+    // No expression has more groups than parentheses.
+    let pairs: u64 = 1
+    for c in re { if c == '(' { pairs += 1 } }
+    let raw: Vec<i64> = Vec.filled(pairs * 2, 0)
+    let msg: Vec<u8> = Vec.filled(256, 0)
+    let n = Posix.regex(until_nul(re), until_nul(text), if any_case { 1 } else { 0 }, mut raw, mut msg)
+    if n == 0 { return .NotFound }
+    if n < 0 {
+        msg.truncate(std.bytes.find_byte(msg, 0, msg.len(), 0))
+        return if n == -1 { .BadRegex { text: msg } } else { .Failed { text: msg } }
+    }
+    let places: Vec<Option<Place>> = []
+    for i in 0..n.to_u64() {
+        let from = raw[2 * i]
+        places.push(if from < 0 { .None } else { .Some(Place { from: from.to_u64(), to: raw[2 * i + 1].to_u64() }) })
+    }
+    .Found { places }
+}

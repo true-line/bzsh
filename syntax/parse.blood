@@ -962,7 +962,7 @@ priv fn Parser.function_body<N: Names>(mut p: Parser, names: N, move called: Vec
         p.lex(names)
         b
     } else {
-        let .Some(c) = p.cmd(names, 0, anonymous)? else { fail Bad {} }
+        let .Some(c) = p.cmd(names, base.ast.NO_LINE.to_u64(), anonymous)? else { fail Bad {} }
         if anonymous { p.m.cmd_pos = false }
         let first = base.ast.Pipeline { negate: false, coproc: false, commands: [c] }
         base.ast.List { items: [base.ast.Item { run: .Wait, chain: base.ast.Chain { first, rest: [] } }] }

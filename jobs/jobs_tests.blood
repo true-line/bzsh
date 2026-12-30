@@ -1,0 +1,323 @@
+namespace jobs
+
+// How jobs are printed on a terminal is compared with a real zsh by `tests/compare_jobs.py`. These
+// tests cover what that can't reach. They signal only processes that they start.
+
+fn options(on: Vec<base.Opt>) -> base.Options {
+    let o = base.Options.new(.Zsh)
+    for x in on { o.set(x, true) }
+    o
+}
+
+/// Starts `sleep 30`, in a group of its own or in the group `leader`.
+fn sleeper(leader: Option<i32>) -> i32 needs { bzsys.Posix } fails { std.os.Errno } {
+    let group: bzsys.Group = if leader is .Some(pgid) { .Join { pgid } } else { .New }
+    bzsys.spawn(bzsys.Spawn { path: "/bin/sleep", argv: ["sleep", "30"], group })?
+}
+
+fn change(pid: i32, change: bzsys.Change) -> bzsys.Reaped {
+    bzsys.Reaped { pid, change, core: false, at: 5, usage: bzsys.Usage {} }
+}
+
+/// Waits for the next change of `pid` and hands it to the table.
+fn next(mut t: Table, pid: i32, o: base.Options, mut out: Outcome) needs { bzsys.Posix, bzsys.Files } fails { std.os.Errno } {
+    if bzsys.reap(pid, true)? is .Some(c) { t.take(c, o, b"/", mut out) }
+}
+
+fn shown(out: Outcome) -> Vec<u8> {
+    let s: Vec<u8> = []
+    for piece in out.out {
+        match piece {
+            .Text { text } => { s.push_bytes(text) },
+            .Dir { path } => { s.push_bytes(path) },
+            .Ended { job } => { s.push_bytes(std.bytes.of_str("<${job.procs.len()}>")) },
+        }
+    }
+    s
+}
+
+/// A table with one background job per text, whose pids are made up: 1000001 and so on.
+fn listed(texts: Vec<str>, o: base.Options) -> Table needs { bzsys.Posix, bzsys.Files } {
+    let t = Table.new(1, .None)
+    let pid: i32 = 1000000
+    for text in texts {
+        let n = t.begin() ?? 0
+        for part in text.split(" | ") {
+            pid += 1
+            t.add(n, pid, std.bytes.of_str(part), 0, .None)
+        }
+        let out = Outcome {}
+        t.send_back(o, mut out)
+    }
+    t
+}
+
+fn message(t: Table, word: [u8], o: base.Options) -> Vec<u8> {
+    try { let _ = t.find(word, o)?; b"found".to_vec() } catch { NoJob { message } => message.clone() }
+}
+
+test "jobs are found by number, name and text" {
+    provide { bzsys.Posix, bzsys.Files } {
+        let o = options([])
+        let t = listed(["sleep 21", "cat x | wc", "sleep 22"], o)
+        assert t.find(b"%1", o)? == 1
+        assert t.find(b"%%", o)? == 3
+        assert t.find(b"%", o)? == 3
+        assert t.find(b"%-", o)? == 2
+        assert t.find(b"%sleep", o)? == 3
+        assert t.find(b"cat", o)? == 2
+        assert t.find(b"%?21", o)? == 1
+        assert t.find(b"%?wc", o)? == 2
+        assert message(t, b"%7", o) == b"%7: no such job"
+        assert message(t, b"%99999999999999999999999", o) == b"%99999999999999999999999: no such job"
+        assert message(t, b"%no", o) == b"job not found: no"
+        assert message(t, b"%?no", o) == b"job not found: ?no"
+        assert message(Table.new(1, .None), b"%%", o) == b"no current job"
+        assert message(Table.new(1, .None), b"%-", o) == b"no previous job"
+        assert message(t, b"%7", options([.PosixBuiltins])) == b""
+    }
+}
+
+test "the table has a limit and reuses numbers" {
+    provide { bzsys.Posix, bzsys.Files } {
+        let o = options([])
+        let t = Table.new(1, .None)
+        let started: u64 = 0
+        while t.begin() is .Some(_) && started < 5000 { started += 1 }
+        assert started == 999
+        let out = Outcome {}
+        let _ = t.delete(5, false, o, mut out)
+        assert t.begin() == .Some(5)
+        let _ = t.delete(999, false, o, mut out)
+        let _ = t.delete(998, false, o, mut out)
+        assert t.highest() == 997
+    }
+}
+
+test "statuses of background processes are kept until asked for" {
+    provide { bzsys.Posix, bzsys.Files } {
+        let o = options([])
+        let t = listed(["false | true"], o)
+        let out = Outcome {}
+        t.take(change(1000001, .Exited { status: 3 }), o, b"/", mut out)
+        assert out.job == .Some(1)
+        assert out.last == .None
+        t.take(change(1000002, .Killed { signo: 9 }), o, b"/", mut out)
+        assert out.last == .Some(137)
+        assert out.status == .None
+        assert out.pipe is .None
+        assert t.take_status(1000001) == .Some(3)
+        assert t.take_status(1000001) == .None
+        assert t.take_status(1000002) == .Some(137)
+        // A child that no job has, such as a command substitution's.
+        t.take(change(1000009, .Exited { status: 4 }), o, b"/", mut out)
+        assert out.job == .None
+        assert t.take_status(1000009) == .Some(4)
+    }
+}
+
+test "stopping is not the end of a background process" {
+    provide { bzsys.Posix, bzsys.Files } {
+        let o = options([.Monitor])
+        let t = listed(["x"], o)
+        let out = Outcome {}
+        let stop = bzsys.Signal.Stop.number()?
+        t.take(change(1000001, .Stopped { signo: stop }), o, b"/", mut out)
+        assert t.state_text(1) == .Some(b"suspended:+:1000001=suspended (signal)".to_vec())
+        assert t.take_status(1000001) == .None
+        t.take(change(1000001, .Continued), o, b"/", mut out)
+        assert t.state_text(1) == .Some(b"running:+:1000001=running".to_vec())
+    }
+}
+
+test "a foreground pipeline reports its statuses" {
+    provide { bzsys.Posix, bzsys.Files } {
+        let o = options([.PipeFail])
+        let t = Table.new(1, .None)
+        let n = t.begin() ?? 0
+        t.add(n, 1000001, b"a".to_vec(), 0, .None)
+        t.add(n, 1000002, b"b".to_vec(), 0, .None)
+        let out = Outcome {}
+        t.start_wait(n, o, b"/", mut out)
+        t.take(change(1000002, .Exited { status: 0 }), o, b"/", mut out)
+        assert t.is_busy(n, o)
+        t.take(change(1000001, .Exited { status: 2 }), o, b"/", mut out)
+        assert !t.is_busy(n, o)
+        let .Some(p) = out.pipe else { assert false; return }
+        assert p.each == [2, 0]
+        assert out.status == .Some(2)
+        assert out.last == .Some(0)
+        assert t.take_status(1000001) == .None
+        // Without `monitor` nothing is printed, but the shell gets the job for `time`.
+        assert shown(out) == b"<2>"
+        assert t.highest() == 0
+    }
+}
+
+test "a pipeline that ends in this shell" {
+    let p = PipeStatus { each: [1, 0], in_shell: true }
+    assert p.fail_status(0) == 1
+    assert p.fail_status(5) == 5
+    assert PipeStatus { each: [1, 7, 0], in_shell: false }.fail_status(0) == 7
+}
+
+test "helpers keep a job alive without being shown" {
+    provide { bzsys.Posix, bzsys.Files } {
+        let o = options([])
+        let t = Table.new(1, .None)
+        let n = t.begin() ?? 0
+        t.add(n, 1000001, b"a".to_vec(), 0, .None)
+        t.add_helper(n, 1000002, 0)
+        let out = Outcome {}
+        t.start_wait(n, o, b"/", mut out)
+        t.take(change(1000001, .Exited { status: 0 }), o, b"/", mut out)
+        assert t.is_busy(n, o)
+        t.take(change(1000002, .Exited { status: 1 }), o, b"/", mut out)
+        assert !t.is_busy(n, o)
+        assert out.status == .Some(0)
+    }
+}
+
+test "a subshell lists the jobs outside" {
+    provide { bzsys.Posix, bzsys.Files } {
+        let o = options([.Monitor])
+        let t = listed(["sleep 21", "sleep 22"], o)
+        t.enter_subshell(o)
+        o.set(.Monitor, false)
+        assert t.shows_saved()
+        assert t.listed(o) == [1, 2]
+        let out = Outcome {}
+        for n in t.listed(o) { let _ = t.print(n, How { when: .Listing }, o, b"/", mut out) }
+        assert shown(out) == b"[1]  - running    sleep 21\n[2]  + running    sleep 22\n"
+        // The first number is the subshell's own.
+        assert t.begin() == .Some(2)
+        t.forget_saved()
+        assert t.listed(o).len() == 0
+    }
+}
+
+test "leftovers go with the job, but not with a disowned one" {
+    provide { std.sys.Host, bzsys.Posix, bzsys.Files } {
+        let o = options([])
+        let dir = std.r#test.TempDir.with_prefix("jobs")?
+        defer dir.close() ?? {}
+        for disown in [false, true] {
+            let path = "${dir.path()}/x"
+            std.sys.write_text(path, "x")?
+            let ends = bzsys.pipe()?
+            let t = Table.new(1, .None)
+            let n = t.begin() ?? 0
+            t.with_job(n) { mut j =>
+                j.leftovers.push(.File { path: std.bytes.of_str(path) })
+                j.leftovers.push(.Fd { fd: ends.w })
+            }
+            t.close_fds(n)
+            let buf: Vec<u8> = Vec.filled(1, 0)
+            assert bzsys.read(ends.r, mut buf)? == 0
+            bzsys.close(ends.r)?
+            assert std.sys.Fs.exists(path)?
+            let out = Outcome {}
+            let _ = t.delete(n, disown, o, mut out)
+            assert std.sys.Fs.exists(path)? == disown
+        }
+    }
+}
+
+test "signals reach every process of a job" {
+    provide { bzsys.Posix, bzsys.Files } {
+        for monitor in [true, false] {
+            let o = options([])
+            o.set(.Monitor, monitor)
+            let t = Table.new(1, .None)
+            let n = t.begin() ?? 0
+            let a = sleeper(.None)?
+            let b = sleeper(.Some(a))?
+            t.add(n, a, b"sleep 30".to_vec(), 0, .None)
+            t.add(n, b, b"sleep 30".to_vec(), 0, .None)
+            let out = Outcome {}
+            t.send_back(o, mut out)
+            assert t.signal(n, 0, o) == 0
+            assert t.signal(n, bzsys.Signal.Stop.number()?, o) == 0
+            next(mut t, a, o, mut out)?
+            next(mut t, b, o, mut out)?
+            assert t.objection(o) == .Some("you have suspended jobs.")
+            assert t.signal(n, 9, o) == 0
+            next(mut t, a, o, mut out)?
+            next(mut t, b, o, mut out)?
+            t.report(o, b"/", mut out)
+            assert t.objection(o) == .None
+            assert t.signal(n, 9, o) == std.os.ESRCH
+        }
+    }
+}
+
+test "a stopped pipeline whose end ran in the shell" {
+    provide { bzsys.Posix, bzsys.Files } {
+        let o = options([.Monitor])
+        let t = Table.new(1, .None)
+        t.feeding = true
+        let stop = bzsys.Signal.Stop.number()?
+        // `sleep 30 | while read x; do sleep 30; done`, stopped in the loop.
+        let first = t.begin() ?? 0
+        let a = sleeper(.None)?
+        t.add(first, a, b"sleep 30".to_vec(), 0, .None)
+        t.with_job(first) { mut j => j.in_shell = true }
+        let inner = t.begin() ?? 0
+        let b = sleeper(.Some(a))?
+        t.add(inner, b, b"sleep 30".to_vec(), 0, .Some(a))
+        let out = Outcome {}
+        t.start_wait(inner, o, b"/", mut out)
+        assert t.signal(inner, stop, o) == 0
+        next(mut t, b, o, mut out)?
+        next(mut t, a, o, mut out)?
+        // The shell forks, and the fork waits for the job in the loop.
+        let shell = sleeper(.None)?
+        bzsys.kill_number(shell, stop)?
+        let _ = bzsys.reap(shell, true)?
+        t.split(first, inner, shell)
+        t.this = .None
+        t.feeding = false
+        let out = Outcome {}
+        t.adopt(first, shell, b"while read x; do; sleep 30; done".to_vec(), 0, false, o, b"/", mut out)
+        assert t.current_job() == .Some(first)
+        // The user sees one job, and it is suspended.
+        assert t.listed(o) == [first, inner]
+        assert t.look(inner) is .Some(j) && j.hidden
+        assert t.look(first) is .Some(j) && j.stopped
+        // It goes on, and once the loop's job is dead the shell is told.
+        let out = Outcome {}
+        let _ = t.resume(first, false, o, b"/", mut out)?
+        assert t.look(inner) is .Some(j) && !j.stopped
+        assert t.look(first) is .Some(j) && !j.stopped
+        next(mut t, a, o, mut out)?
+        next(mut t, b, o, mut out)?
+        bzsys.kill_number(b, 15)?
+        next(mut t, b, o, mut out)?
+        // The kernel may leave out that it was continued first.
+        let end = bzsys.reap(shell, true)?
+        if end is .Some(c) && c.change is .Continued { end = bzsys.reap(shell, true)? }
+        let .Some(c) = end else { assert false; return }
+        assert c.change == bzsys.Change.Killed { signo: 15 }
+        t.take(c, o, b"/", mut out)
+        next(mut t, a, o, mut out)?
+        t.report(o, b"/", mut out)
+        assert t.highest() == 0
+    }
+}
+
+test "a group that is not known is never signalled" {
+    provide { bzsys.Posix } {
+        assert send(0, 15) == std.os.ESRCH
+        assert send(-1, 15) == std.os.ESRCH
+    }
+}
+
+test "signal messages" {
+    provide { bzsys.Posix } {
+        assert signal_message(1) == b"hangup"
+        assert signal_message(11) == b"segmentation fault"
+        assert signal_message(bzsys.Signal.Tstp.number()?) == b"suspended"
+        assert signal_message(bzsys.Signal.Ttin.number()?) == b"suspended (tty input)"
+        assert signal_message(77) == b"unknown signal"
+    }
+}
