@@ -86,9 +86,12 @@ pub fn Params.level(p: Params) -> u32 { p.locals.len().to_u32() }
 pub fn Params.enter(mut p: Params) { p.locals.push([]) }
 
 /// Ends a function: its locals go, and what they hid comes back.
-pub fn Params.leave(mut p: Params) {
+/// Gives whether the locale may have changed.
+pub fn Params.leave(mut p: Params) -> bool {
     let names = p.locals.pop() ?? []
+    let locale = false
     for name in move names {
+        if names_locale(name) { locale = true }
         if p.table.remove(name) is .Some(old) {
             let Param { hidden, .. } = move old
             match move hidden {
@@ -100,7 +103,11 @@ pub fn Params.leave(mut p: Params) {
             }
         }
     }
+    locale
 }
+
+/// `$LANG`, `$LC_ALL` and the like.
+fn names_locale(name: [u8]) -> bool { name.len() > 3 && (name[..3] == b"LC_" || name == b"LANG") }
 
 /// Brings the other half of a tied pair up to date with `name`, which has just changed. Both halves
 /// keep their own copy of the value.

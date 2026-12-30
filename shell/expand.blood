@@ -323,7 +323,7 @@ priv fn expand_node(mut sh: Shell, move s: Vec<u8>, at: u64, mode: Mode, mut fou
             if next == base.tok.SNULL {
                 let text: Vec<u8> = []
                 let (end, ok) = syntax.dollar_quoted(s, i + 2, sh.options.is_on(.PosixStrings), mut text)
-                if !ok { sh.fail_with("character not in range"); return .None }
+                if !ok || (!sh.utf8_locale && syntax.dollar_needs_utf8(s, i + 2, end)) { sh.fail_with("character not in range"); return .None }
                 if i == 0 && end >= s.len() && text.len() == 0 { text.push(base.tok.NULARG) }
                 let rest = s[end..].to_vec()
                 s.truncate(i)

@@ -32,6 +32,44 @@ static int base_fd(int at) {
 
 /* ---- directories ---- */
 
+/* Makes `path` the current directory if no part of it is a symbolic link. Each part is opened from
+ * the one before, so nothing can be swapped in on the way, and we only move once all of it is fine. */
+int bzsys_chdir_strict(const char *path) {
+#if defined(O_PATH)
+    const int how = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#elif defined(O_SEARCH)
+    const int how = O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#else
+    const int how = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#endif
+    int at = open(*path == '/' ? "/" : ".", how);
+    char part[1024];
+    while (at >= 0) {
+        while (*path == '/') path++;
+        if (!*path) break;
+        size_t n = strcspn(path, "/");
+        int next = -1;
+        if (n >= sizeof part) {
+            errno = ENAMETOOLONG;
+        } else {
+            memcpy(part, path, n);
+            part[n] = 0;
+            next = openat(at, part, how);
+            if (next < 0 && errno == ELOOP) errno = ENOTDIR;
+        }
+        int e = errno;
+        close(at);
+        errno = e;
+        at = next;
+        path += n;
+    }
+    if (at < 0) return -1;
+    int r = fchdir(at), e = errno;
+    close(at);
+    errno = e;
+    return r;
+}
+
 struct bz_dir {
     DIR *dir;
 #ifdef __APPLE__

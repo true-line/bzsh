@@ -1067,6 +1067,7 @@ priv fn undo_assigns(mut sh: Shell, move saved: Vec<Before>) {
     for b in move saved {
         let Before { name, old } = move b
         sh.params.put_back(name, move old)
+        if names_locale(name) { sh.find_locale() }
     }
 }
 

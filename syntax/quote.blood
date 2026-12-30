@@ -12,6 +12,18 @@ pub fn dollar_quoted(s: [u8], at: u64, posix: bool, mut out: Vec<u8>) -> (u64, b
     got
 }
 
+/// Whether `$'...'` from `at` to `end` has a `\u` that only UTF-8 can show.
+pub fn dollar_needs_utf8(s: [u8], at: u64, end: u64) -> bool {
+    let i = at
+    while i + 1 < end {
+        if s[i] != '\\' { i += 1; continue }
+        let c = s[i + 1]
+        i += 2
+        if (c == 'u' || c == 'U') && number(s, i, if c == 'u' { 4 } else { 8 }, 16).0 >= 0x80 { return true }
+    }
+    false
+}
+
 /// The work of `dollar_quoted`. `nul` becomes where in `out` the first NUL went.
 priv fn decode(s: [u8], at: u64, mut nul: Option<u64>, mut out: Vec<u8>) -> (u64, bool) {
     let i = at

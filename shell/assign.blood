@@ -42,7 +42,7 @@ fn Shell.store(mut sh: Shell, target: [u8], move new: New, append: bool) needs {
     }
     if name == b"HISTSIZE" || name == b"SAVEHIST" { take_history_sizes(mut sh) }
     share_name(mut sh, name)
-    if name.len() > 3 && (name[..3] == b"LC_" || name == b"LANG") { sh.find_locale() }
+    if names_locale(name) { sh.find_locale() }
 }
 
 /// Warnings for assignments in a function that reach outside it. (C: `check_warn_pm`)
