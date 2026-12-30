@@ -85,7 +85,9 @@ priv fn run_glob_code(mut sh: Shell, code: [u8], name: [u8]) -> Option<i32> need
 
 /// One operand of a condition. In `[[ ]]` it can be a list of files, if it ends in `(#q...)`.
 priv fn cond_text(mut sh: Shell, word: [u8], from: Option<Vec<u8>>) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    if from is .None && base.tok.has_token(word) && glob.find_qualifiers(word, glob_setup(mut sh), false) is .Some(_) {
+    // Qualifiers end in a parenthesis, and setting up a search for them is slow.
+    let may_qualify = word.len() > 0 && word[word.len() - 1] == base.tok.OUTPAR
+    if from is .None && may_qualify && glob.find_qualifiers(word, glob_setup(mut sh), false) is .Some(_) {
         let files = expand_words(mut sh, [word.to_vec()], false)?
         return .Some(join(files, .Some(b" ".to_vec()), b" ", sh.utf8()))
     }

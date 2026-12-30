@@ -1,0 +1,52 @@
+namespace shell
+
+test "every builtin is found by name" {
+    for i in 0..TABLE.len() { assert builtin_at(std.bytes.of_str(TABLE[i].0)) == .Some(i) }
+    assert builtin_at(b"") is .None
+    assert builtin_at(b"trues") is .None
+}
+
+/// The first `n` bytes of a file, read plainly.
+priv fn front(path: [u8], n: u64) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let fd = bzsys.private_open(path, .Read)?
+    let buf: Vec<u8> = Vec.filled(n, 0)
+    let got = bzsys.read(fd, mut buf)?
+    bzsys.close(fd)?
+    buf.truncate(got)
+    buf
+}
+
+test "reading ahead leaves a file where the last character ended" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        // Longer than one look ahead.
+        let all = front(b"/bin/sh", 3000)?
+        assert all.len() == 3000
+        let fd = bzsys.private_open(b"/bin/sh", .Read)?
+        let from = Source.new(fd, false)
+        for i in 0..1500u64 { assert from.character() == all[i..i + 1] }
+        from.settle()
+        let next: Vec<u8> = [0]
+        assert bzsys.read(fd, mut next)? == 1
+        assert next[0] == all[1500]
+        bzsys.close(fd)?
+    }
+}
+
+test "a pipe is read no further than asked" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let p = bzsys.pipe()?
+        bzsys.write_all(p.w, b"a\xc3b\xc3\xa9z")?
+        bzsys.close(p.w)?
+        let from = Source.new(p.r, true)
+        assert from.character() == b"a"
+        // Cut short: the `b` is a character of its own.
+        assert from.character() == b"\xc3"
+        assert from.character() == b"b"
+        assert from.character() == b"\xc3\xa9"
+        from.settle()
+        let rest: Vec<u8> = [0, 0]
+        assert bzsys.read(p.r, mut rest)? == 1
+        assert rest[0] == 'z'
+        bzsys.close(p.r)?
+    }
+}
