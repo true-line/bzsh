@@ -20,6 +20,7 @@ pub extern service Posix {
     fn setpgid(pid: i32, pgid: i32) -> i32 fails { std.os.Errno } = "setpgid";
     fn kill(pid: i32, signo: i32) -> i32 fails { std.os.Errno } = "kill";
     fn access(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "access";
+    fn regex(@ptr re: [u8], @ptr text: [u8], any_case: i32, mut out: [i64], mut msg: [u8]) -> i64 = "bzsys_regex";
     fn look_at(@ptr path: [u8], follow: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_look_at";
     fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_chdir";
     fn ready(fd: i32, ms: i64) -> i32 = "bzsys_ready";

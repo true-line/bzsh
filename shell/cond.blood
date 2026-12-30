@@ -31,7 +31,7 @@ priv fn check(mut sh: Shell, c: base.ast.Cond, from: Option<Vec<u8>>) -> i32 nee
             sh.keep(exp, move prog)
             if hit != negate { 0 } else { 1 }
         },
-        .Regex { .. } => { sh.unported("=~"); 2 },
+        .Regex { left, right } => match_regex(mut sh, left, right),
         .Module { name, .. } => {
             cond_warn(mut sh, from, joined("unknown condition: ", base.tok.untokenize(name)))
             2
@@ -140,6 +140,17 @@ priv fn stat(path: [u8]) -> Option<FileInfo> needs { bzsys.Posix, bzsys.Files, b
 /// The kinds of file in the high bits of a mode; the same on macOS and Linux.
 priv const KIND: u32 = 0xf000
 
+/// Whether `-v` counts a parameter or a part of it as set. (C: `issetvar`)
+priv fn is_there(sh: Shell, v: Lookup) -> bool {
+    if v.unset || v.empty || v.missed { return false }
+    let whole = v.start == 0 && v.end == -1
+    if v.at { return false }
+    if !is_array(sh, v) { return whole }
+    if whole { return true }
+    let n = if v.args { sh.args.len() } else if sh.params.find(v.name) is .Some(p) && p.data is .Array { items } { items.len() } else { 0 }
+    v.end != 0 && v.end.abs() <= n.to_i64()
+}
+
 priv fn unary(mut sh: Shell, op: u8, a: [u8], from: Option<Vec<u8>>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let kind: u32 = match op {
         'b' => 0x6000,
@@ -164,7 +175,7 @@ priv fn unary(mut sh: Shell, op: u8, a: [u8], from: Option<Vec<u8>>) -> i32 need
         'v' => {
             let at: u64 = 0
             let v = fetch(mut sh, a, mut at, 1, Want {}, false)
-            return truth(match v { .Some(p) => at == a.len() && !p.unset && !p.empty && (!is_array(sh, p) || p.list || has_item(sh, p)), .None => false })
+            return truth(match v { .Some(p) => at == a.len() && is_there(sh, p), .None => false })
         },
         'o' => {
             let s = if a.len() == 1 { base.Setting.from_letter(a[0], sh.options.is_on(.ShOptionLetters)) } else { base.Setting.from_name(a) }
@@ -200,8 +211,10 @@ priv fn run_cond(mut sh: Shell, c: base.ast.Cond) needs { bzsys.Posix, bzsys.Fil
     let r = check(mut sh, c, .None)
     if sh.trace.len() > 0 { sh.trace_text(b" ]]"); sh.trace_end(2) }
     sh.in_cond = false
-    // zsh turns an error in the condition's arithmetic into a failed command, not a lost line.
-    sh.status = if sh.failed { 2 } else { r }
+    // An error in an operand leaves status 1. A condition that makes no sense, such as a bad pattern,
+    // leaves 2, and is an error too.
+    sh.status = if sh.failed { 1 } else { r }
+    if r == 2 { sh.failed = true }
 }
 
 /// `test` and `[`
