@@ -130,3 +130,34 @@ test "here-documents" {
     assert r.marker == .Some(b"E".to_vec())
     assert base.tok.untokenize(r.target) == b"a $b\n"
 }
+
+/// The shape of what `test` was asked, or its complaint.
+priv fn asked(args: [str]) -> str {
+    let words: Vec<Vec<u8>> = []
+    for a in args { words.push(std.bytes.of_str(a)) }
+    try {
+        let t = parse_test(words, zsh())?
+        let not = if t.negate { "not " } else { "" }
+        match t.cond {
+            .Unary { op, .. } => "${not}unary $op",
+            .Match { .. } => "${not}match",
+            .And { .. } => "${not}and",
+            .Not { .. } => "${not}!",
+            _ => "other",
+        }
+    } catch {
+        BadTest { text } => text,
+        SyntaxError { messages } => std.text.from_utf8_lossy(messages[0].text),
+    }
+}
+
+test "arguments of test" {
+    assert asked(["a"]) == "unary 110"
+    assert asked(["-z", "("]) == "unary 122"
+    assert asked(["(", "=", ")"]) == "match"
+    assert asked(["(", "a", ")"]) == "unary 110"
+    assert asked(["!", "-a", "a"]) == "and"
+    assert asked(["!", "a", "=", "a"]) == "not match"
+    assert asked(["a", "b"]) == "parse error: condition expected: a"
+    assert asked(["a", "b", "c"]) == "condition expected: b"
+}
