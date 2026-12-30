@@ -1,0 +1,314 @@
+// Ported from zsh 5.9 `Src/params.c`. See LICENSE-zsh.
+namespace shell
+
+/// zsh's message for something it refuses to do, without the `zsh:1:` in front.
+@derive(Eq, Show)
+pub struct Refused { pub message: Vec<u8> }
+
+priv fn refuse(before: str, name: [u8], after: str) -> Refused {
+    let m: Vec<u8> = []
+    m.push_bytes(before)
+    m.push_bytes(name)
+    m.push_bytes(after)
+    Refused { message: move m }
+}
+
+pub enum Data {
+    Scalar { text: Vec<u8> },
+    Int { value: i64 },
+    /// `exp` prints like `%e` (`typeset -E`), otherwise like `%f` (`typeset -F`).
+    Float { value: f64, exp: bool },
+    Array { items: Vec<Vec<u8>> },
+    /// Kept in the order keys were first set. zsh's own order is arbitrary.
+    Hash { map: std.OrderedMap<Vec<u8>, Vec<u8>> },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Case { Asis, Lower, Upper }
+
+@derive(Copy, Eq, Show)
+pub enum Pad { None, Left, RightBlank, RightZero, LeftNoZero }
+
+/// What `typeset` sets on a parameter besides its type.
+@derive(Copy, Eq, Show)
+pub struct Attrs {
+    pub readonly: bool = false,
+    pub exported: bool = false,
+    pub tagged: bool = false,
+    pub unique: bool = false,
+    pub hide: bool = false,
+    pub hide_value: bool = false,
+    /// May not change in restricted mode.
+    pub restricted: bool = false,
+    /// The shell computes its value or acts when it changes.
+    pub special: bool = false,
+    pub pad: Pad = .None,
+    pub case: Case = .Asis,
+    /// Field width for `pad`; 0 means the length of the first value.
+    pub width: u32 = 0,
+    /// Output base of an integer, or digits of a float; 0 means the default.
+    pub base: i32 = 0,
+}
+
+pub struct Param {
+    pub data: Data,
+    pub attrs: Attrs,
+    pub is_set: bool,
+    /// The function depth it is local to; 0 is global.
+    pub level: u32,
+    /// The other half of a `typeset -T` pair.
+    pub tied: Option<Vec<u8>>,
+    /// The one this hides until its function returns.
+    priv hidden: Option<Box<Param>>,
+}
+
+pub struct Params {
+    priv table: Map<Vec<u8>, Param>,
+    /// Names made local at each depth, so that leaving a function costs only what it declared.
+    /// zsh looks through every parameter instead.
+    priv locals: Vec<Vec<Vec<u8>>>,
+    /// The `restricted` option.
+    pub restricted: bool,
+}
+
+pub fn Params.new() -> Params {
+    Params { table: Map.new(), locals: [], restricted: false }
+}
+
+@inline
+pub fn Params.level(p: Params) -> u32 { p.locals.len().to_u32() }
+
+/// Starts a function.
+pub fn Params.enter(mut p: Params) { p.locals.push([]) }
+
+/// Ends a function: its locals go, and what they hid comes back.
+pub fn Params.leave(mut p: Params) {
+    let names = p.locals.pop() ?? []
+    for name in move names {
+        if p.table.remove(name) is .Some(old) {
+            let Param { hidden, .. } = move old
+            match move hidden {
+                .Some(back) => { p.table.insert(move name, back.take()) },
+                .None => {},
+            }
+        }
+    }
+}
+
+/// The parameter as declared, set or not.
+pub fn Params.find(p: Params, name: [u8]) -> Option<view Param> {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return .None }
+    let all: [Param] = p.table.values_view()
+    .Some(all[i])
+}
+
+/// `find`, but only when it has a value.
+pub fn Params.get(p: Params, name: [u8]) -> Option<view Param> {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return .None }
+    let all: [Param] = p.table.values_view()
+    if all[i].is_set { .Some(all[i]) } else { .None }
+}
+
+priv fn Params.check(p: Params, name: [u8], q: Param) fails { Refused } {
+    if q.attrs.readonly { fail refuse("read-only variable: ", name, "") }
+    if q.attrs.restricted && p.restricted { fail refuse("", name, ": restricted") }
+}
+
+/// Creates or replaces a parameter in the current function, or globally outside one. A parameter of
+/// an outer level is hidden, not changed, even when it is read-only.
+pub fn Params.declare_local(mut p: Params, name: [u8], move data: Data, attrs: Attrs, is_set: bool)
+    fails { Refused } {
+    let level = p.level()
+    let hidden: Option<Box<Param>> = .None
+    if p.table.index_of_slice_opt(name) is .Some(i) {
+        if p.table.values_view()[i].level == level {
+            p.check(name, p.table.values_view()[i])?
+            let q = p.table.values_view_mut()
+            q[i].data = move data
+            q[i].attrs = attrs
+            q[i].is_set = is_set
+            return
+        }
+        if p.table.remove(name.to_vec()) is .Some(old) { hidden = .Some(Box.new(move old)) }
+    }
+    if level > 0 { p.locals[level.to_u64() - 1].push(name.to_vec()) }
+    p.table.insert(name.to_vec(), Param { data: move data, attrs, is_set, level, tied: .None, hidden: move hidden })
+}
+
+/// Gives an existing parameter a new type and attributes where it stands, or creates a global one.
+pub fn Params.declare(mut p: Params, name: [u8], move data: Data, attrs: Attrs, is_set: bool)
+    fails { Refused } {
+    match p.table.index_of_slice_opt(name) {
+        .Some(i) => {
+            p.check(name, p.table.values_view()[i])?
+            let q = p.table.values_view_mut()
+            q[i].data = move data
+            q[i].attrs = attrs
+            q[i].is_set = is_set
+        },
+        .None => {
+            p.table.insert(name.to_vec(), Param {
+                data: move data, attrs, is_set, level: 0, tied: .None, hidden: .None,
+            })
+        },
+    }
+}
+
+/// `name=text`. The caller evaluates `text` first when the parameter is a number, and splits it when
+/// it is one half of a tied pair; see `Params.find`.
+pub fn Params.set_scalar(mut p: Params, name: [u8], move text: Vec<u8>) fails { Refused } {
+    let .Some(i) = p.table.index_of_slice_opt(name) else {
+        p.declare(name, .Scalar { text: move text }, Attrs {}, true)?
+        return
+    }
+    p.check(name, p.table.values_view()[i])?
+    let q = p.table.values_view_mut()
+    match q[i].data {
+        .Hash { .. } => { fail refuse("", name, ": attempt to set associative array to scalar") },
+        // Assigning a scalar to an array turns it into one, as `setsparam` does.
+        _ => {},
+    }
+    if q[i].attrs.pad != .None && q[i].attrs.width == 0 { q[i].attrs.width = text.len().to_u32() }
+    q[i].data = .Scalar { text: move text }
+    q[i].is_set = true
+}
+
+/// Sets a number, keeping the type of a parameter that already has one.
+pub fn Params.set_int(mut p: Params, name: [u8], value: i64) fails { Refused } {
+    let .Some(i) = p.table.index_of_slice_opt(name) else {
+        p.declare(name, .Int { value }, Attrs {}, true)?
+        return
+    }
+    p.check(name, p.table.values_view()[i])?
+    let q = p.table.values_view_mut()
+    q[i].data = match q[i].data {
+        .Float { exp, .. } => .Float { value: value.to_f64(), exp },
+        .Int { .. } => .Int { value },
+        .Hash { .. } => fail refuse("", name, ": attempt to set associative array to scalar"),
+        _ => .Scalar { text: int_text(value, 10, .{}) },
+    }
+    q[i].is_set = true
+}
+
+/// `name=(items)`
+pub fn Params.set_array(mut p: Params, name: [u8], move items: Vec<Vec<u8>>) fails { Refused } {
+    let .Some(i) = p.table.index_of_slice_opt(name) else {
+        p.declare(name, .Array { items: move items }, Attrs {}, true)?
+        return
+    }
+    p.check(name, p.table.values_view()[i])?
+    let q = p.table.values_view_mut()
+    let is_hash = q[i].data is .Hash { .. }
+    if is_hash {
+        if items.len() % 2 != 0 {
+            fail refuse("bad set of key/value pairs for associative array", "", "")
+        }
+        let map = std.OrderedMap.new<Vec<u8>, Vec<u8>>()
+        let key: Option<Vec<u8>> = .None
+        for item in move items {
+            match std.mem.replace(mut key, .None) {
+                .Some(k) => { map.insert(move k, move item) },
+                .None => { key = .Some(move item) },
+            }
+        }
+        q[i].data = .Hash { map: move map }
+    } else {
+        if q[i].attrs.unique { keep_first(mut items) }
+        q[i].data = .Array { items: move items }
+    }
+    q[i].is_set = true
+}
+
+/// Removes a value. A local stays behind as unset, so the outer one does not show through.
+pub fn Params.unset(mut p: Params, name: [u8]) fails { Refused } {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return }
+    let level = p.table.values_view()[i].level
+    p.check(name, p.table.values_view()[i])?
+    if level > 0 || p.table.values_view()[i].attrs.special {
+        let q = p.table.values_view_mut()
+        q[i].is_set = false
+        q[i].data = .Scalar { text: [] }
+        return
+    }
+    let _ = p.table.remove(name.to_vec())
+}
+
+/// `typeset -U`: drops every repeat.
+pub fn keep_first(mut items: Vec<Vec<u8>>) {
+    let seen: Set<Vec<u8>> = Set.new()
+    items.retain { x => seen.insert(x.clone()) }
+}
+
+/// A range as zsh's setters take it: `start` counts from 0, `end` is the last element counted from 1,
+/// and negative numbers count from the end.
+@derive(Copy, Eq, Show)
+pub struct Range { pub start: i64, pub end: i64 }
+
+/// `items[range]=(with)`. A start past the end fills the gap with empty strings.
+pub fn replace_range(mut items: Vec<Vec<u8>>, r: Range, move with: Vec<Vec<u8>>) fails { Refused } {
+    let len = items.len().to_i64()
+    let start = std.num.max(if r.start < 0 { r.start + len } else { r.start }, 0)
+    let end = std.num.max(if r.end < 0 { r.end + len + 1 } else { r.end }, start)
+    // C asks for the memory and dies if there isn't enough.
+    if start > MAX_GAP + len { fail refuse("subscript too big", "", "") }
+    let old = std.mem.replace(mut items, Vec.with_capacity((start.to_u64() + with.len())))
+    let tail: Vec<Vec<u8>> = []
+    let i: i64 = 0
+    for item in move old {
+        if i < start { items.push(move item) } else if i >= end { tail.push(move item) }
+        i = i + 1
+    }
+    while items.len().to_i64() < start { items.push([]) }
+    for item in move with { items.push(move item) }
+    for item in move tail { items.push(move item) }
+}
+
+/// The most empty elements one assignment may add.
+pub const MAX_GAP: i64 = 100000000
+
+/// Options that change how integers print.
+@derive(Copy)
+pub struct IntStyle {
+    /// The `cbases` option: `0x1f` in place of `16#1f`.
+    pub c_bases: bool = false,
+    /// The `octalzeroes` option, which only counts with `cbases`.
+    pub octal_zeroes: bool = false,
+    /// Digits between underscores; 0 for none.
+    pub group: u32 = 0,
+}
+
+/// An integer in any base from 2 to 36. A negative base leaves out the `16#`; -1, 0 and 1 mean 10.
+pub fn int_text(n: i64, base: i32, style: IntStyle) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if n < 0 { out.push('-') }
+    let b = if base >= -1 && base <= 1 { -10 } else { base }
+    if b > 0 && b != 10 {
+        if style.c_bases && b == 16 {
+            out.push_bytes("0x")
+        } else if style.c_bases && b == 8 && style.octal_zeroes {
+            out.push('0')
+        } else {
+            out.push_bytes("$b")
+            out.push('#')
+        }
+    }
+    let radix = (if b < 0 { -b } else { b }).to_u64()
+    // The smallest integer has no positive twin; its bits read as unsigned are right anyway.
+    let x = if n < 0 { (0u64).wrapping_sub(n.to_u64()) } else { n.to_u64() }
+    let digits: Vec<u8> = []
+    let count: u32 = 0
+    while true {
+        if style.group > 0 && count > 0 && count % style.group == 0 { digits.push('_') }
+        let d = (x % radix).to_u8()
+        digits.push(if d < 10 { '0' + d } else { 'A' + d - 10 })
+        count = count + 1
+        x = x / radix
+        if x == 0 { break }
+    }
+    let i = digits.len()
+    while i > 0 {
+        i = i - 1
+        out.push(digits[i])
+    }
+    out
+}

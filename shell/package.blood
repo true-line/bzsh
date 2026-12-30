@@ -1,0 +1,7 @@
+/// The shell itself: parameters, expansion, execution and builtins.
+Package {
+    name: "shell"
+    src: "."
+    caps: []
+    deps: [Dep { name: "base" }]
+}

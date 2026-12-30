@@ -1,0 +1,100 @@
+namespace shell
+
+priv fn text(p: Params, name: [u8]) -> Vec<u8> {
+    match p.get(name) {
+        .Some(q) => match q.data {
+            .Scalar { text } => text.clone(),
+            .Int { value } => int_text(value, q.attrs.base, .{}),
+            .Array { items } => {
+                let out: Vec<u8> = []
+                for x in items { out.push_bytes(x); out.push(',') }
+                out
+            },
+            .Hash { map } => {
+                let out: Vec<u8> = []
+                map.for_each { k, v => { out.push_bytes(k); out.push('='); out.push_bytes(v); out.push(',') } }
+                out
+            },
+            .Float { .. } => b"float".to_vec(),
+        },
+        .None => b"<unset>".to_vec(),
+    }
+}
+
+priv fn refusal(r: Result<(), Refused>) -> Vec<u8> {
+    match r {
+        .Ok(_) => [],
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "locals hide and come back" {
+    let p = Params.new()
+    p.set_scalar("x", b"global".to_vec())?
+    p.enter()
+    p.declare_local("x", .Int { value: 5 }, .{ base: 16 }, true)?
+    assert text(p, "x") == b"16#5"
+    p.enter()
+    // No local here: this changes the caller's.
+    p.set_int("x", 31)?
+    p.declare_local("y", .Scalar { text: [] }, .{}, true)?
+    p.leave()
+    assert text(p, "x") == b"16#1F"
+    assert text(p, "y") == b"<unset>"
+    // Unsetting a local doesn't let the global show through.
+    p.unset("x")?
+    assert text(p, "x") == b"<unset>"
+    p.leave()
+    assert text(p, "x") == b"global"
+}
+
+test "read-only" {
+    let p = Params.new()
+    p.declare("r", .Scalar { text: b"1".to_vec() }, .{ readonly: true }, true)?
+    assert refusal(try p.set_scalar("r", [])) == b"read-only variable: r"
+    assert refusal(try p.unset("r")) == b"read-only variable: r"
+    p.enter()
+    p.declare_local("r", .Scalar { text: b"2".to_vec() }, .{}, true)?
+    p.set_scalar("r", b"3".to_vec())?
+    p.leave()
+    assert text(p, "r") == b"1"
+}
+
+test "arrays and hashes" {
+    let p = Params.new()
+    p.declare("u", .Array { items: [] }, .{ unique: true }, true)?
+    p.set_array("u", [b"a".to_vec(), b"b".to_vec(), b"a".to_vec()])?
+    assert text(p, "u") == b"a,b,"
+    p.declare("h", .Hash { map: std.OrderedMap.new() }, .{}, true)?
+    p.set_array("h", [b"k".to_vec(), b"1".to_vec(), b"k".to_vec(), b"2".to_vec()])?
+    assert text(p, "h") == b"k=2,"
+    assert refusal(try p.set_array("h", [b"k".to_vec()])) == b"bad set of key/value pairs for associative array"
+    assert refusal(try p.set_scalar("h", [])) == b"h: attempt to set associative array to scalar"
+}
+
+priv fn replaced(start: i64, end: i64) -> Vec<u8> {
+    let a: Vec<Vec<u8>> = [b"1".to_vec(), b"2".to_vec(), b"3".to_vec()]
+    if (try replace_range(mut a, Range { start, end }, [b"x".to_vec()])) is .Err(e) { return e.message.clone() }
+    let out: Vec<u8> = []
+    for item in a { out.push_bytes(item); out.push(',') }
+    out
+}
+
+test "replacing part of an array" {
+    assert replaced(1, 2) == b"1,x,3,"
+    assert replaced(0, -1) == b"x,"
+    assert replaced(-1, -1) == b"1,2,x,"
+    assert replaced(1, 0) == b"1,x,2,3,"
+    assert replaced(4, 5) == b"1,2,3,,x,"
+    assert replaced(std.i64.MAX, 5) == b"subscript too big"
+}
+
+test "integers in other bases" {
+    assert int_text(0, 10, .{}) == b"0"
+    assert int_text(-255, 16, .{}) == b"-16#FF"
+    assert int_text(255, -16, .{}) == b"FF"
+    assert int_text(255, 16, .{ c_bases: true }) == b"0xFF"
+    assert int_text(8, 8, .{ c_bases: true, octal_zeroes: true }) == b"010"
+    assert int_text(1234567, 10, .{ group: 3 }) == b"1_234_567"
+    assert int_text(std.i64.MIN, 10, .{}) == b"-9223372036854775808"
+}
