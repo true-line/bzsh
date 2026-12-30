@@ -99,7 +99,7 @@ priv fn next_byte(mut e: Editor, timed: bool, ask: (mut Editor, Ask) -> Answer) 
         match ask(mut e, .Byte { timed }) {
             .Byte(x) => b = x,
             .TimedOut => return .TimedOut,
-            _ => return .End,
+            _ => { e.interrupted = true; return .End },
         }
     }
     if e.vi.recording != .No { e.vi.current.keys.push(b) }
@@ -253,7 +253,11 @@ pub fn Editor.select_keymap(mut e: Editor, name: [u8], ask: (mut Editor, Ask) ->
     select_map(mut e, name, false, ask)
 }
 
-priv fn select_local(mut e: Editor, map: Option<u32>) { e.keymaps.local = map }
+/// `selectlocalmap`. Whoever interrupts something with keys of its own only wants to leave that.
+priv fn select_local(mut e: Editor, map: Option<u32>) {
+    if map is .None && e.keymaps.local is .Some(_) { e.interrupted = false }
+    e.keymaps.local = map
+}
 
 /// ``No such widget `x'``
 priv fn quoted_name(e: Editor, start: str, name: [u8]) -> Vec<u8> {

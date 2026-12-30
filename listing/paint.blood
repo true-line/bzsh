@@ -325,6 +325,16 @@ priv fn paint(l: Layout, list: complete.Matches, only: u8, x: Extras, page: Page
             p.line += format_lines(text, .None, page)
             used = true
         }
+        if s.instead.len() > 0 {
+            if part is .Some(_) { continue }
+            if used { p.new_line() }
+            if p.first is .None { p.first = .Some(p.line) }
+            let text: Vec<u8> = []
+            push_instead(mut text, s, page)
+            p.raw(text)
+            used = true
+            continue
+        }
         if s.cells.len() == 0 { continue }
         if used { p.new_line() }
         used = true
@@ -348,6 +358,23 @@ priv fn paint(l: Layout, list: complete.Matches, only: u8, x: Extras, page: Page
         }
     }
     p
+}
+
+/// Text as it is, with the rest of each line cleared.
+priv fn Painter.raw(mut p: Painter, s: [u8]) {
+    let from: u64 = 0
+    while from <= s.len() {
+        let to = std.bytes.find_byte(s, from, s.len(), '\n')
+        p.out.push_bytes(s[from..to])
+        let w = plain_width(base.tok.metafy(s[from..to]), p.page.utf8)
+        for _ in 0..(std.num.max(w, 1) - 1) / std.num.max(p.page.columns, 1) {
+            p.line += 1
+            p.note_stop(p.line)
+        }
+        if to >= s.len() { return }
+        p.new_line()
+        from = to + 1
+    }
 }
 
 /// `clprintm` in C, for a match in the columns.

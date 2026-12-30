@@ -50,8 +50,10 @@ priv struct Desk {
 
 /// `signals` tells when a signal has come.
 fn Desk.new(tty: i32, signals: i32, utf8: bool) -> Desk {
+    let keys = term.Keys.new(tty, utf8)
+    keys.signals = signals
     Desk {
-        tty, keys: term.Keys.new(tty, utf8), signals, screen: screen.Screen.new(), size: bzsys.TtySize { rows: 24, cols: 80 },
+        tty, keys, signals, screen: screen.Screen.new(), size: bzsys.TtySize { rows: 24, cols: 80 },
         in_use: false, lost_mode: false, looks: [], expands_tabs: false, edits: Map.new(), left: "PS1", right: ["RPROMPT", "RPS1"], before: [],
         near: .None, next_event: .None, next_cursor: .None, inserted: [], inserted_at: 0, inserted_from: 0, took_back: false, vared: .None, own_prompts: .None, status: 0, prompting: 0, gone: false,
     }
@@ -175,6 +177,8 @@ priv fn run_editing(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs 
 
 /// What happens before the prompt of a new command. (C: `preprompt`)
 priv fn before_prompt(mut sh: Shell, after_end: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    // The last command may have left this off, and the next one gets the same input. (C: `setblock_stdin`)
+    let _ = try { bzsys.make_blocking(0)?; true } catch { std.os.Errno { .. } => false }
     let .Some(d) = std.mem.replace(mut sh.desk, .None) else { return }
     measure_window(mut sh, mut d)
     // After the end-of-file key this would hide the message about it.
@@ -397,8 +401,9 @@ priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, how: Typing) ->
     while turn == .Go {
         turn = e.step { x, q => answer_editor(mut sh, mut d, mut x, q) }
         if sh.exiting { turn = .Broken }
-        // An error message needs the line again below it, even if this was the last key.
-        if turn != .Go && d.screen.needs_prompt() { draw(mut sh, mut d, mut e, false) }
+        // An error message needs the line again below it, and another message above it, even if this was
+        // the last key. What `ignoreeof` says stays.
+        if turn != .Go && (d.screen.needs_prompt() || (d.screen.keep_below && turn != .Eof)) { draw(mut sh, mut d, mut e, false) }
         if turn == .Go && !e.input.has_pushed() { draw(mut sh, mut d, mut e, false) }
     }
     send(d, paste.1)
@@ -721,7 +726,7 @@ priv fn complete_typed(mut sh: Shell, mut d: Desk, mut e: zle.Editor, c: zle.Com
     let request = Completing {
         tab: tab_of(c), text: t.text.clone(), cursor: t.cursor, before: d.before.clone(), vared: d.vared.clone(), function: function.clone(), args: args.to_vec(),
         count: e.modifier.count, is_plain_tab: e.input.keys == b"\t" && only_blanks_before(e), prefix_only: c == .ExpandOrCompletePrefix,
-        list_on_screen: d.screen.list_place != .None,
+        list_on_screen: d.screen.list_place != .None, widgets: e.widget_names(),
         in_editor: true, counted: e.modifier.counted,
     }
     let had_menu = sh.assist.system is .Some(s) && s.in_menu && s.current() is .Some(_)

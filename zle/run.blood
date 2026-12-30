@@ -184,6 +184,7 @@ pub fn Editor.begin(mut e: Editor, event: i64, text: Option<Vec<u8>>, cursor: Op
     e.newest = event
     e.done = false
     e.broken = false
+    e.interrupted = false
     e.eof_sent = false
     e.last = 0
     e.pasted_from = 0
@@ -244,7 +245,7 @@ pub fn Editor.step(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> Turn {
     select_local(mut e, local)
     let key = read_command(mut e, ask)
     select_local(mut e, .None)
-    let .Some(t) = key else { e.broken = true; return .Broken }
+    let .Some(t) = key else { e.broken = true; e.interrupted = false; return .Broken }
     e.running = .Some(t)
     if at_eof(e) && !e.ignore_eof && e.input.byte is .Some(b) && e.eof == .Some(b) {
         e.eof_sent = true
@@ -267,6 +268,7 @@ pub fn Editor.step(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> Turn {
     if e.is_command_mode() && e.cursor > bol(e) && (e.cursor >= len(e) || here(e) == '\n') { left(mut e) }
     e.end_change()
     redraw_hook(mut e, ask)
+    if std.mem.replace(mut e.interrupted, false) { e.broken = true }
     if e.broken { .Broken } else if e.done { .Done } else { .Go }
 }
 

@@ -202,6 +202,8 @@ pub struct Explanation {
     /// Show it even without matches.
     pub always: bool = false
     pub count: i64 = 0
+    /// The same for matches that `$fignore` leaves out. `fcount`
+    priv spare_count: i64 = 0
 }
 
 /// `CGF_*` in C: how a group is sorted, and which repeated matches it keeps.
@@ -225,7 +227,13 @@ pub struct Group {
     /// How many are listed, and how many of those on a line of their own.
     pub listed: u64 = 0
     pub lines: u64 = 0
+    /// Lines to show instead of the matches. `ylist`
+    pub instead: Option<Vec<Vec<u8>>> = .None
     priv is_new: bool = false
+    /// No name finds it again.
+    priv nameless: bool = false
+    /// Matches that only count if there are no others. `lfmatches`
+    priv spare: Vec<Match> = []
     /// The matches to keep, sorted.
     priv picked: Option<Vec<u64>> = .None
 }
@@ -366,6 +374,14 @@ pub struct Completion {
     /// Counts every match that was added. `mnum`
     priv added: u64 = 0
     priv shared: Shared = Shared {}
+    /// The same for those that `$fignore` leaves out. `fainfo`
+    priv spare: Shared = Shared {}
+    /// The next match is one of those.
+    priv adds_spare: bool = false
+    /// The groups have those in `matches` now, as there are no others.
+    priv on_spare: bool = false
+    /// `compctl -U` asked for menu completion.
+    priv forces_menu: bool = false
     /// Matches that `-F` left out. `compignored`
     priv ignored_count: i64 = 0
     priv shortest: u64 = 0

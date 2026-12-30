@@ -75,7 +75,7 @@ def install_nodes(home):
         for name, said in (("node", version), ("npm", "10.2.4")):
             with open(f"{path}/{name}", "w") as f:
                 f.write(f"#!/bin/sh\necho {said}\n")
-            os.chmod(f"{path}/{name}", 0o755)
+            os.chmod(f"{path}/{name}", 0o700)
 
 
 def picture(screen):
