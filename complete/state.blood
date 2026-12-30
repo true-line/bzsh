@@ -447,6 +447,9 @@ pub fn Completion.is_choice(c: Completion, list: Matches, m: Match) -> bool {
 /// The group of the match that menu completion has chosen, and its place in it.
 pub fn Completion.current(c: Completion) -> Option<(u64, u64)> { c.menu.now }
 
+/// Whether `$compstate[last_prompt]` lets a list go below the text. Without that zsh selects from none.
+pub fn Completion.goes_below(c: Completion) -> bool { c.texts[std.arena.Ordinal.index<Key>(.LastPrompt)].len() > 0 }
+
 /// Whether the current match can't be chosen in a menu, or fits no brace.
 pub fn Completion.is_unfit(c: Completion) -> bool {
     let .Some((g, i)) = c.menu.now else { return false }

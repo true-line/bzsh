@@ -24,6 +24,9 @@ priv struct Specials {
     called_as: Option<Vec<u8>>,
     /// The process that started the shell. It stays the same in subshells, and when that process ends.
     parent: i32,
+    /// The shell was started to read commands as they are typed, whatever its options are now.
+    /// (C: `ZTF_INTERACT`)
+    is_typed: bool = false,
 }
 
 priv struct HiddenValue { name: Vec<u8>, level: u32, value: (i64, i64) }

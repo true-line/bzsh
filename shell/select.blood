@@ -113,7 +113,12 @@ priv fn select_match(mut sh: Shell, mut d: Desk, mut e: zle.Editor, request: Com
         step = std.num.max(step, 1)
     }
     sh.assist.menu_step = step
-    if !new_menu(mut sh, d) { return .Not }
+    if !new_menu(mut sh, d) {
+        // zsh notices this only after it has asked for the list, and taken the match off the line.
+        if text_if_set(sh, "MENUMODE") is .Some(t) && t == b"interactive" { let _ = begin_typing(mut sh, mut e, d.size.cols.to_u64()) }
+        d.screen.list = .Wanted
+        return .Not
+    }
     let mode = MenuMode.No
     if text_if_set(sh, "MENUMODE") is .Some(t) {
         if t == b"interactive" { mode = .Typed } else if std.bytes.starts_with(t, b"search") {
@@ -333,6 +338,7 @@ priv fn earlier_now(mut sh: Shell, e: zle.Editor, mode: MenuMode, status: Vec<u8
 priv fn new_menu(mut sh: Shell, d: Desk) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let (columns, rows) = (d.size.cols.to_u64(), d.size.rows.to_u64())
     let old = std.mem.replace(mut sh.assist.menu, .None)
+    if !(sh.assist.system is .Some(s) && s.goes_below()) { return false }
     let .Some(x) = list_extras(mut sh) else { return false }
     let prompt = text_if_set(sh, "MENUPROMPT")
     let status: u64 = if prompt is .Some(_) { 1 } else { 0 }

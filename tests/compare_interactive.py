@@ -58,6 +58,9 @@ CASES = {
     "select with fewer matches": ([b"ls \t\t", DOWN, b"\r"], FILES + MENU + "MENUSELECT=9\n"),
     "widget menu-select": ([b"ls \x18m", DOWN, b"\x07", b"\x18m", b"\r", b"\r"], FILES + MENU + "unset MENUSELECT; bindkey '^Xm' menu-select\n"),
     "select below long text": ([(12, 40), b"echo " + b"abc " * 18 + b"\t\t", DOWN, DOWN, DOWN, b"\r"], MANY + MENU),
+    "select without last prompt": ([b"ls \t\t", DOWN, b"\r"], FILES + MENU + "unsetopt alwayslastprompt\n"),
+    "select a long list": ([b"tst \x18l", DOWN, b"\r", C, b"tst \x18l", b"x", C], COMPINIT + "zmodload zsh/complist; _tst() { local d=({a..z}); compadd -ld d $d }; compdef _tst tst; zstyle ':completion:*' menu select=long-list; bindkey '^Xl' list-choices\n"),
+    "select a long list without last prompt": ([b"tst \x18l", b"\r"], COMPINIT + "zmodload zsh/complist; unsetopt alwayslastprompt; _tst() { local d=({a..z}); compadd -ld d $d }; compdef _tst tst; zstyle ':completion:*' menu select=long-list; bindkey '^Xl' list-choices\n"),
     "select, clear and resize": ([b"ls \t\t", DOWN, L, DOWN, (24, 50), RIGHT, b"\r"], MANY + MENU),
     "one command": ([b"echo hi\r", b"\r", b"false\r", b"echo $?\r", D], ""),
     "history": ([b"echo one\r", b"echo two\r", UP, UP, DOWN, DOWN, DOWN, UP + b"X", UP, DOWN, b"\r", UP + UP], ""),
@@ -85,6 +88,7 @@ CASES = {
     "clear": ([b"echo a\r", b"echo b", L, b"c\r", L], ""),
     "resize": ([LONG, (24, 60), b"x", (24, 100), b"\r", b"echo $COLUMNS $LINES\r"], ""),
     "small window": ([(5, 30), b"for i in 1; do\r", b"echo a b c d e f g h i j k l m n o p q\r", b"done\r", UP, b"\x01"], ""),
+    "history character in quotes": ([b"x='a!b'; typeset x; print -r - ${(q)x} ${(qqq)x}; alias f=$x; alias f; printf '%q\\n' $x\r", b"histchars='%^#'; typeset x; y=a%b; typeset y\r", b"setopt nobanghist; typeset y\r"], ""),
     "history characters": ([b"echo a\r", b"histchars='@%='\r", b"echo @@ !!\r", b"%a%b\r", b"echo a = b\r", b"unset histchars\r", b"echo !!\r"], "setopt interactivecomments"),
     "keyboard hack": ([b"echo a\\\r", b"KEYBOARD_HACK=\"'\"\r", b"echo 'b'\r", b"echo c'\r", UP], "KEYBOARD_HACK='\\'"),
     "local prompt": ([b"f() { local PROMPT=x; }; f\r", b"PROMPT='b> '\r", b"unset PS1\r", b"echo a\r"], ""),
@@ -325,6 +329,7 @@ def menu_case(seed):
     if r.random() < .3: rc += "ZLS_COLORS='di=34:ma=41;33:*x=32:lc=\\e[:rc=m'\n"
     for o in ("listpacked", "listrowsfirst", "completeinword", "menucomplete"):
         if r.random() < .2: rc += f"setopt {o}\n"
+    if seed % 10 == 7: rc += "unsetopt alwayslastprompt\n"
     if r.random() < .3: rc = COMPINIT + rc + "zstyle ':completion:*' menu select; zstyle ':completion:*' group-name ''; zstyle ':completion:*:descriptions' format '%B%d%b'; zstyle ':completion:*' file-patterns '%p(-/):dirs:directories' '%p(^-/):files:files'\n"
     keys = [UP, DOWN, LEFT, RIGHT] * 4 + [b"\t", b"\x1b[Z", b"\x06", b"\x02", b"\x01", b"\x05", b"\x14", b"\x0e", b"\x19", b"\x11", b"\x18", b"\x18", b"\x0f", b"\x10", b"\x13", b"\x12", b"\x16", b"a", b"b", b"x", b"\x7f", b"\x7f"]
     steps = [(r.choice([6, 9, 12, 24]), r.choice([30, 50, 80])), r.choice([b"echo ", b"echo a", b"echo b", b"echo {a,", b"echo x a z\x02\x02"]) + b"\t", b"\t"]
