@@ -346,7 +346,9 @@ priv fn value_text(sh: Shell, p: Param, lines: bool) -> Vec<u8> {
             let out = b"(".to_vec()
             if !lines { out.push(' ') }
             let any = false
-            map.for_each { k, v => {
+            let pairs = map.entries()
+            pairs.sort()
+            for (k, v) in pairs {
                 any = true
                 if lines { out.push_bytes("\n  ") }
                 out.push('[')
@@ -354,7 +356,7 @@ priv fn value_text(sh: Shell, p: Param, lines: bool) -> Vec<u8> {
                 out.push_bytes("]=")
                 out.push_bytes(sh.quoted(v))
                 if !lines { out.push(' ') }
-            } }
+            }
             if any && lines { out.push('\n') }
             out.push(')')
             out

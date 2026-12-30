@@ -246,7 +246,10 @@ priv fn typeset_one(mut sh: Shell, job: Job, move item: Item) -> bool needs { bz
     } catch { Refused { message } => .Some(message.clone()) }
     if r is .Some(m) { sh.fail_with(m); return false }
     if fresh_special && old is .Some(p) && p.tied is .Some(other) { sh.params.tie_one(name, other, p.join) }
-    if move value is .Some(v) { sh.store(name, move v, false) } else { sh.params.follow(name) }
+    if move value is .Some(v) { sh.store(name, move v, false) } else if fresh_special && old is .Some(p) && p.tied is .Some(other) {
+        // If its other half is local already, their value stays.
+        if sh.params.find(other) is .Some(q) && q.level == level { sh.params.follow(other) } else { sh.params.follow_value(name, true) }
+    } else { sh.params.follow(name) }
     if sh.failed { return false }
     if on & READONLY != 0 && sh.params.find(name) is .Some(p) {
         let ro = p.attrs
@@ -311,7 +314,7 @@ priv fn typeset_all(mut sh: Shell, cname: [u8], given: Given, args: Vec<Vec<u8>>
         }
         look.only = on | roff
         if look.posix != 0 { look.but = (ARRAY | HASHED) & ~(on | roff) }
-        show_params(mut sh, cname, sh.params.names(), look)
+        show_params(mut sh, cname, if look.posix != 0 { sh.params.all_names() } else { sh.params.names() }, look)
         return
     }
     if !(g.minus.has('g') || g.plus.has('g') || g.minus.has('x') || g.plus.has('x') || g.minus.has('m') || g.plus.has('m')) ||
@@ -398,7 +401,9 @@ priv fn run_tie(mut sh: Shell, job: Job, move all: Vec<Item>) -> bool needs { bz
     let pair: [(Vec<u8>, Vec<u8>)] = [(scalar.name.clone(), array.name.clone()), (array.name.clone(), scalar.name.clone())]
     for (name, other) in pair {
         if sh.params.find(name) is .Some(p) && p.attrs.special && p.tied is .Some(peer) {
-            if peer != other {
+            // The array may not be tied again once its scalar is an ordinary one, nor the reverse.
+            let peer_special = if sh.params.find(other) is .Some(q) { q.attrs.special } else { false }
+            if peer != other || !peer_special {
                 let m = joined(name, " special parameter can only be tied to special parameter ")
                 m.push_bytes(peer)
                 sh.warn_from(job.cname, m)
@@ -425,9 +430,11 @@ priv fn run_tie(mut sh: Shell, job: Job, move all: Vec<Item>) -> bool needs { bz
     k.on = (k.on | ARRAY) & ~EXPORTED
     k.off = k.off & ~ARRAY
     if again {
+        let name = scalar.name.clone()
+        let keeps = scalar.value is .None
         if !typeset_one(mut sh, j, move scalar) { return false }
-        if !typeset_one(mut sh, k, move array) { return false }
-        return true
+        if keeps { sh.params.rejoin(name, array.name, join) }
+        return typeset_one(mut sh, k, move array)
     }
     j.on = j.on & ~TIED
     k.on = k.on & ~TIED
@@ -498,7 +505,7 @@ priv fn show_one(sh: Shell, mut out: Vec<u8>, name: [u8], p: Param, how: Listing
     }
     let shown = name.to_vec()
     let peer: Option<Vec<u8>> = .None
-    if how.kind || how.command {
+    if how.kind || (how.command && how.posix == 0) {
         let dash = false
         for (bit, word, letter) in WORDS {
             if bit == LOCAL { if p.level == 0 { continue } }
@@ -528,7 +535,7 @@ priv fn show_one(sh: Shell, mut out: Vec<u8>, name: [u8], p: Param, how: Listing
         if !names && !(q.attrs.hide_value && !how.value) { out.push('='); out.push_bytes(value_text(sh, q, how.lines)) }
         if peer is .Some(_) && how.command && !q.attrs.special && q.join != ':' {
             out.push(' ')
-            out.push_bytes(sh.quoted(base.tok.metafy([q.join])))
+            out.push_bytes(sh.quoted(if q.join == 0 { Vec.new<u8>() } else { base.tok.metafy([q.join]) }))
         }
     }
     out.push('\n')
