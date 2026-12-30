@@ -1,6 +1,9 @@
 /// `tabcheck SCRIPT STEPS`: runs a script that sets up completion, and then one key for each line of
 /// STEPS. A line is the letter of the key, and the text to start with, where `|` stands for the cursor;
 /// without text the line stays as it was. The keys whose letters are small call the function `fn`.
+///
+/// `tabcheck SCRIPT STEPS COLUMNS ROWS` prints the lists of matches instead, for `tests/compare_list.py`:
+/// the number of lines, what to print, and a byte 30.
 namespace tabcheck
 
 /// What the next key may remove, as the line editor keeps it.
@@ -84,6 +87,17 @@ pub fn main() fails { std.sys.IoError, syntax.SyntaxError } {
             let key = step[0]
             let function: Option<Vec<u8>> = if key >= 'a' { .Some(b"fn".to_vec()) } else { .None }
             let done = sh.complete_line(shell.Completing { tab: tab_of(key), text: text.clone(), cursor, function, prefix_only: (key | 32) == 'p' }) { a => suffix.answer(a) }
+            if args.len() > 3 {
+                if done.show_list {
+                    match sh.show_matches(number_in(args[2]), number_in(args[3]), .None) {
+                        .List { text: list, lines } => { out.push_str("${lines}\n"); out.push_bytes(list) },
+                        .Ask { question, .. } => { out.push_bytes(question) },
+                        .Nothing | .Refused => {},
+                    }
+                }
+                out.push(30)
+                continue
+            }
             text = done.text.clone()
             cursor = done.cursor
             out.push_bytes(base.tok.unmetafy(text[..cursor]))
@@ -94,4 +108,10 @@ pub fn main() fails { std.sys.IoError, syntax.SyntaxError } {
         let _ = sh.close()
         std.sys.Stdio.write_out(out)?
     }
+}
+
+priv fn number_in(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in text { if c >= '0' && c <= '9' && n < 10000 { n = n * 10 + (c - '0').to_u64() } }
+    n
 }

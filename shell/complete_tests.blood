@@ -77,3 +77,54 @@ test "expanding a word" {
             "echo ac bc | 0\necho $$x|y 1\necho a\\ b| y 0\necho z| 1\necho other | 0\necho /h/| 0\n"
     }
 }
+
+/// The list that `script` gives for a word, in a window of this size, with `^` for the escape character.
+priv fn list_of(script: str, columns: u64, rows: u64, answer: Option<bool>) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { syntax.SyntaxError, std.Malformed } {
+    let p = syntax.parse(base.tok.metafy(std.bytes.of_str(script)), NameTable.new(), base.Options.new(.Zsh), 1)?
+    let sh = Shell.new(b"zsh", base.Options.new(.Zsh))
+    sh.assign(b"TERM", b"xterm".to_vec())
+    sh.assign(b"COLUMNS", int_text(columns.to_i64(), 0, .{}))
+    sh.run(p, false)
+    let done = sh.complete_line(Completing { tab: .List, text: b"ls ".to_vec(), cursor: 3, function: .Some(b"fn".to_vec()) }) { _ => .None }
+    let out: Vec<u8> = []
+    if done.show_list {
+        match sh.show_matches(columns, rows, answer) {
+            .List { text, lines } => { out.push_str("${lines}:"); out.push_bytes(text) },
+            .Ask { question, lines } => { out.push_str("${lines}?"); out.push_bytes(question) },
+            .Refused => { out.push_str("refused") },
+            .Nothing => { out.push_str("nothing") },
+        }
+    }
+    if sh.params.get("seen") is .Some(seen) { out.push('|'); out.push_bytes(seen.text()) }
+    let _ = sh.close()
+    for i in 0..out.len() { if out[i] == 27 { out[i] = '^' } }
+    std.bytes.to_str(out)?
+}
+
+test "a list of matches in columns" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert list_of("fn() { compadd -- a bb ccc dddd eeeee; seen=$$compstate[list_lines] }", 20, 24, .None)? ==
+            "3:^[Ja      dddd\nbb     eeeee\nccc    |3"
+        assert list_of("fn() { compstate[list]='list rows'; compadd -- a bb ccc dddd eeeee }", 20, 24, .None)? ==
+            "3:^[Ja      bb\nccc    dddd\neeeee  "
+        assert list_of("fn() { compstate[list]='list packed'; compadd -- a b c d e f g h i a-long-one }", 30, 24, .None)? ==
+            "2:^[Ja           b  d  f  h\na-long-one  c  e  g  i"
+    }
+}
+
+test "a list with explanations, descriptions and files" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "fn() { local -a d; d=('one  -- first' 'two  -- 日本'); compadd -V x -X '%B%n%b of them' -l -d d one two; compadd -J y -f -W / -X more usr nothing; seen=$$compstate[list_lines] }"
+        assert list_of(script, 40, 24, .None)? ==
+            "5:^[J^[1m2^[0m of them^[K\none  -- first^[K\ntwo  -- 日本^[K\nmore^[K\nnothing  usr/|5"
+    }
+}
+
+test "asking before a long list" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "fn() { compadd -- {a..z}{a..j} }"
+        assert list_of(script, 30, 10, .None)? == "2?zsh: do you wish to see all 260 possibilities (38 lines)? "
+        assert list_of(script, 30, 10, .Some(false))? == "refused"
+        assert list_of("fn() { compstate[list_max]=2; compadd -- a b }", 80, 24, .None)? == "1?zsh: do you wish to see all 2 possibilities (1 lines)? "
+    }
+}

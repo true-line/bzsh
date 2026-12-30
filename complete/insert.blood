@@ -658,6 +658,7 @@ priv fn do_ambiguous(mut c: Completion, mut l: Line, e: Env, ask: Ask -> Answer)
     } else {
         let was_end = l.cursor == c.to
         c.menu.now = .None
+        c.wanted = .None
         let _ = ask(.KeepSuffix)
         let cursor = l.cursor
         l.cursor = c.from
@@ -733,6 +734,7 @@ priv fn start_menu(mut c: Completion, mut l: Line, e: Env, ask: Ask -> Answer) {
     }
     let .Some(place) = place_in(c.list, nth_match(c.chosen, c.list.count)) else {
         c.menu.now = .None
+        c.wanted = .None
         return
     }
     let m = c.list.groups[place.0].matches[place.1].clone()
@@ -826,6 +828,7 @@ pub fn Completion.invalidate(mut c: Completion) {
     c.from_last = false
     c.moved_in = false
     c.menu.now = .None
+    c.wanted = .None
     c.menu.pre = .None
     c.menu.post = .None
 }
