@@ -1,0 +1,490 @@
+namespace math
+
+priv enum Var {
+    Scalar { text: Vec<u8> },
+    Int { value: i64 },
+    Float { value: f64 },
+    Array { items: Vec<i64> },
+}
+
+/// Just enough of a shell: typed parameters, integer arrays with subscripts, and a few functions.
+priv struct Fake {
+    options: base.Options,
+    st: State,
+    vars: Map<str, Var>,
+    /// The bodies of functions that evaluate, by name.
+    bodies: Map<str, str>,
+    warned: str,
+}
+
+/// A parameter, and an element of it if it is an array.
+priv struct Spot { name: str, index: u64 }
+
+impl Shell for Fake {
+    fn options(sh: Self) -> view base.Options { sh.options }
+    fn state(sh: Self) -> State { sh.st }
+    fn set_state(mut sh: Self, s: State) { sh.st = s }
+    fn pid(sh: Self) -> i64 { 4711 }
+    fn status(sh: Self) -> i64 { 3 }
+    fn arg_count(sh: Self) -> i64 { 6 }
+}
+
+priv fn fake() -> Fake {
+    Fake {
+        options: base.Options.new(.Zsh),
+        st: State.new(),
+        vars: Map.new(),
+        bodies: Map.new(),
+        warned: "",
+    }
+}
+
+priv fn text_of(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+priv fn number_text(n: Number) -> str {
+    match n {
+        .Int(i) => "$i",
+        .Float(x) => text_of(float_text(x, .Plain)),
+    }
+}
+
+priv fn calc(mut f: Fake, src: [u8]) -> Number fails { Error } {
+    eval<Spot, Fake>(mut f, src, { mut f, move ask, name => answer(mut f, move ask, name)? })?
+}
+
+priv fn calc_arg(mut f: Fake, src: [u8]) -> (i64, u64) fails { Error } {
+    eval_arg<Spot, Fake>(mut f, src, { mut f, move ask, name => answer(mut f, move ask, name)? })?
+}
+
+/// The name without its subscript, and the subscript worked out.
+priv fn resolve(mut f: Fake, name: [u8]) -> Spot fails { Error } {
+    let open: u64 = 0
+    while open < name.len() && name[open] != '[' { open += 1 }
+    let index: u64 = 0
+    if open < name.len() {
+        let (i, _) = calc_arg(mut f, name[open + 1..])?
+        if i < 1 {
+            fail error_with(name[..open], b": assignment to invalid subscript range")
+        }
+        index = i.to_u64()
+    }
+    Spot { name: text_of(name[..open]), index }
+}
+
+priv fn read(mut f: Fake, s: Spot) -> Option<Number> fails { Error } {
+    let text: Vec<u8> = match f.vars.get_view(s.name) {
+        .Some(.Int(i)) => return .Some(.Int(i)),
+        .Some(.Float(x)) => return .Some(.Float(x)),
+        .Some(.Array(items)) => {
+            return if s.index >= 1 && s.index <= items.len() { .Some(.Int(items[s.index - 1])) } else { .None }
+        }
+        .Some(.Scalar(t)) => t.clone(),
+        .None => return .None,
+    }
+    .Some(calc(mut f, text)?)
+}
+
+priv fn write(mut f: Fake, s: Spot, n: Number) -> Kind {
+    let old: Option<Var> = f.vars.lookup(s.name)
+    let (kind, new): (Kind, Var) = match old {
+        .Some(.Int(_)) => (.Integer, .Int(n.to_int())),
+        .Some(.Float(_)) => (.Float, .Float(n.to_float())),
+        .Some(.Scalar(_)) => (.Other, .Scalar(std.bytes.of_str(number_text(n)))),
+        .Some(.Array(items)) if s.index > 0 => {
+            let more = items.clone()
+            while more.len() < s.index { more.push(0) }
+            more[s.index - 1] = n.to_int()
+            (.Other, .Array(more))
+        }
+        _ => {
+            if s.index > 0 {
+                let more: Vec<i64> = Vec.filled(s.index, 0)
+                more[s.index - 1] = n.to_int()
+                (.Other, .Array(more))
+            } else {
+                match n {
+                    .Int(i) => (.Integer, .Int(i)),
+                    .Float(x) => (.Float, .Float(x)),
+                }
+            }
+        }
+    }
+    f.vars.insert(s.name.clone(), move new)
+    kind
+}
+
+priv fn answer(mut f: Fake, move ask: Ask<Spot>, name: [u8]) -> Answer<Spot> fails { Error } {
+    match move ask {
+        .Read => {
+            let s = resolve(mut f, name)?
+            match read(mut f, s)? {
+                .Some(value) => .Found { place: move s, value },
+                .None => if s.index > 0 && f.vars.contains(s.name) {
+                    .Found { place: move s, value: .Int(0) }
+                } else {
+                    .Missing
+                },
+            }
+        }
+        .Write { place, value } => {
+            if !f.vars.contains(place.name) { return .Missing }
+            let _ = write(mut f, place, value)
+            .Done
+        }
+        .Assign { value } => {
+            let s = resolve(mut f, name)?
+            .Assigned(write(mut f, s, value))
+        }
+        .Text => match f.vars.get_view(text_of(name)) {
+            .Some(.Scalar(t)) => .Text(t.clone()),
+            .Some(.Int(i)) => .Text(std.bytes.of_str("$i")),
+            _ => .Missing,
+        },
+        .Function => match text_of(name) {
+            "sum" => .Takes(Function { min: 1, max: .Some(3), text: false }),
+            "none" => .Takes(Function { min: 0, max: .None, text: false }),
+            "length" => .Takes(Function { min: 0, max: .None, text: true }),
+            _ => if f.bodies.contains(text_of(name)) {
+                .Takes(Function { min: 0, max: .None, text: false })
+            } else {
+                .Missing
+            },
+        },
+        .Call { args } => {
+            if f.bodies.lookup(text_of(name)) is .Some(body) {
+                let _ = calc(mut f, body)?
+                return .Value(f.st.last)
+            }
+            let total = 0.0f64
+            for a in args { total += a.to_float() }
+            .Value(.Float(total))
+        }
+        .CallText { arg } => .Value(.Int(arg.len().to_i64())),
+        .Warn => {
+            f.warned.push(text_of(name))
+            .Done
+        }
+    }
+}
+
+/// The result as text, or the message after `!`.
+priv fn show(mut f: Fake, src: str) -> str {
+    match try calc(mut f, src) {
+        .Ok(n) => number_text(n),
+        .Err(e) => "!${text_of(e.message)}",
+    }
+}
+
+priv fn once(src: str) -> str {
+    let f = fake()
+    show(mut f, src)
+}
+
+priv fn with(opt: base.Opt, src: str) -> str {
+    let f = fake()
+    f.options.set(opt, true)
+    show(mut f, src)
+}
+
+test "constants and bases" {
+    assert once(" 0x10 + 0X01 + 2#1010 ") == "27"
+    assert once(" 0b0 + 0b1 + 0b11 + 0b110 ") == "10"
+    assert once(" 0b2 ") == "!bad math expression: operator expected at `2 '"
+    assert once(" 36#z ") == "35"
+    assert once(" 37#z ") == "!invalid base (must be 2 to 36 inclusive): 37"
+    assert once(" -2#101-16#f ") == "-20"
+    assert once("[16]1f") == "31"
+    assert once("[16]ff") == "!bad base syntax"
+    assert once("16# -f") == "-15"
+    assert once(" 07.5 ") == "7.5"
+    assert once(" 077 + 0.5 ") == "77.5"
+    assert with(.OctalZeroes, " 077 + 0.5 ") == "63.5"
+    assert with(.OctalZeroes, " 09.5 ") == "9.5"
+    assert with(.OctalZeroes, " 09 ") == "!bad math expression: operator expected at `9 '"
+    assert with(.OctalZeroes, " 08#77 ") == "63"
+    assert once(".") == "!bad floating point constant"
+    assert once("1.2.3") == "!bad floating point constant"
+    assert once("1e") == "!bad math expression: operator expected at `e'"
+}
+
+test "underscores in constants" {
+    assert once(" 1_0.000_000e0_1 ") == "100."
+    assert once(" 0x_ff_ff_ ") == "65535"
+    assert once(" 3_000_+4_000_/2 ") == "5000"
+    assert once(" 1_6_#f_f_ ") == "255"
+    let f = fake()
+    f.vars.insert("__myvar__", .Int(42))
+    assert show(mut f, " __myvar__ + 42 ") == "84"
+}
+
+test "constants that don't fit" {
+    let f = fake()
+    assert show(mut f, "9223372036854775807") == "9223372036854775807"
+    assert f.warned == ""
+    assert show(mut f, "0xffffffffffffffff ") == "1152921504606846975"
+    assert f.warned == "number truncated after 15 digits: ffffffffffffffff "
+    f.warned = ""
+    // C wraps around on this one without noticing.
+    assert show(mut f, "30000000000000000000") == "3000000000000000000"
+    assert f.warned == "number truncated after 19 digits: 30000000000000000000"
+}
+
+test "assignment and types" {
+    let f = fake()
+    f.vars.insert("light", .Int(0))
+    f.vars.insert("real", .Float(0.0))
+    f.vars.insert("text", .Scalar(b"/bar"))
+    assert show(mut f, " light = 42 ") == "42"
+    assert show(mut f, "real = light") == "42."
+    assert show(mut f, "real = 3.1415") == "3.1415000000000002"
+    assert show(mut f, "light = real * 10000") == "31415"
+    assert show(mut f, " light = 5.5 / 2.0 ") == "2"
+    assert show(mut f, "light = ((29.1 % 13.0 * 10) + 0.5)") == "31"
+    assert show(mut f, "text = 3.5") == "3.5"
+    assert show(mut f, "text + 1") == "4.5"
+    assert show(mut f, "text = 32") == "32"
+    assert show(mut f, "new = 3, new") == "3"
+    assert show(mut f, "a = b = 2, a + b") == "4"
+    assert show(mut f, "a += 1.5, a") == "3"
+    assert show(mut f, "a <<= 2, a **= 2, a") == "144"
+    assert show(mut f, "a = 0, a ||= 5, a") == "1"
+    assert show(mut f, "a ^^= 1, a") == "0"
+    assert show(mut f, "a &&= (b = 9), b") == "2"
+    assert once(" 13 = 42 ") == "!bad math expression: lvalue required"
+    assert once(" NaN = 1 ") == "!bad math expression: lvalue required"
+}
+
+test "increments" {
+    let f = fake()
+    f.vars.insert("a", .Int(1))
+    assert show(mut f, " ++a * 2 ") == "4"
+    assert show(mut f, " ++a ") == "3"
+    assert show(mut f, " a++ * 2 ") == "6"
+    assert show(mut f, " a ") == "4"
+    assert show(mut f, "a-- - --a") == "2"
+    assert show(mut f, " ++a++ * 2 ") == "!bad math expression: lvalue required"
+}
+
+test "precedence" {
+    let e = " 4 - - 3 * 7 << 1 & 7 ^ 1 | 16 ** 2 "
+    assert once(e) == "1591"
+    assert with(.CPrecedences, e) == "259"
+    assert once(" 1 < 2 || 2 < 2 && 3 > 4 ") == "1"
+    assert once("-3**2") == "9"
+    assert once("2**3**2") == "512"
+    assert once("7 - 2 - 1") == "4"
+}
+
+test "ternary" {
+    assert once(" 1 + 4 ? 3 + 2 ? 4 + 3 ? 5 + 6 ? 4 * 8 : 0 : 0 : 0 : 0 ") == "32"
+    assert once(" 3 ? 2 ") == "!bad math expression: ':' expected"
+    assert once(" 3 ? 2 : 1 : 4 ") == "!bad math expression: ':' without '?'"
+    assert once(" 0, 4 ? 3 : 1, 5 ") == "5"
+    let f = fake()
+    assert show(mut f, "1 ? (a = 5) : (b = 6), a") == "5"
+    assert !f.vars.contains("b")
+}
+
+test "what isn't needed isn't evaluated" {
+    let f = fake()
+    assert show(mut f, "0 && (a = 1)") == "0"
+    assert show(mut f, "1 || (a = 1)") == "1"
+    // C looks at the low 32 bits only and would skip the assignment.
+    assert show(mut f, "4294967296 && (b = 1)") == "1"
+    assert !f.vars.contains("a") && f.vars.contains("b")
+    assert once("0 && 1 / 0") == "0"
+    assert once("0 && nosuch(1)") == "0"
+}
+
+test "characters and special values" {
+    let f = fake()
+    f.vars.insert("foo", .Scalar(b"000"))
+    f.vars.insert("e", .Scalar(tok_text("é")))
+    assert show(mut f, " ##A + ##\\C-a + #foo + 3 ") == "117"
+    assert show(mut f, "#e") == "233"
+    f.options.set(.Multibyte, false)
+    assert show(mut f, "#e") == "195"
+    assert once("##") == "!bad math expression: character missing after ##"
+    assert once("## ") == "32"
+    assert once("##^") == "94"
+    assert once("##^A + #\\\\n") == "11"
+    assert once("##\\M-a") == "225"
+    assert once("##\\u20ac") == "8364"
+    assert once("##\\101 + ##\\x41") == "130"
+    assert once("# + ? + $") == "4720"
+}
+
+priv fn tok_text(s: str) -> Vec<u8> { base.tok.metafy(s) }
+
+test "names beyond ASCII" {
+    let f = fake()
+    f.vars.insert("é", .Int(7))
+    assert show(mut f, text_of(tok_text("é + 1"))) == "8"
+    f.options.set(.PosixIdentifiers, true)
+    assert show(mut f, "é") == "!bad math expression: illegal character: é"
+}
+
+test "syntax errors" {
+    assert once("  ") == "0"
+    assert once("") == "0"
+    assert once(" a = ") == "!bad math expression: operand expected at end of string"
+    assert once(" 3, ") == "!bad math expression: operand expected at end of string"
+    assert once(" 3,,4 ") == "!bad math expression: operand expected at `,4 '"
+    assert once("1 2345678901234") == "!bad math expression: operator expected at `2345678901...'"
+    assert once("3)") == "!bad math expression: unexpected ')'"
+    assert once("((1)") == "!bad math expression: ')' expected"
+    assert once("1 @") == "!bad math expression: illegal character: @"
+    assert once(" (3 + 7, 4), 5 ") == "5"
+    assert once(" 5, (3 + 7, 4) ") == "4"
+    // Double quotes are skipped and don't group.
+    assert once(" \"6+2\" / \"1+3\" ") == "11"
+}
+
+test "nested evaluation" {
+    let f = fake()
+    f.vars.insert("foo", .Scalar(b"(1)"))
+    assert show(mut f, "foo") == "1"
+    f.vars.insert("foo", .Scalar(b"3)"))
+    assert show(mut f, "foo") == "!bad math expression: unexpected ')'"
+    f.vars.insert("foo", .Scalar(b"foo + 1"))
+    assert show(mut f, "foo") == "!math recursion limit exceeded: foo + 1"
+    // Failures unwind the count of levels.
+    assert show(mut f, "2 + 2") == "4"
+}
+
+test "subscripts are evaluated once" {
+    let f = fake()
+    f.vars.insert("array", .Array([1]))
+    f.vars.insert("x", .Int(0))
+    assert show(mut f, " array[++x]++ ") == "1"
+    assert show(mut f, "x") == "1"
+    assert show(mut f, "array[1]") == "2"
+    f.vars.insert("array", .Array([1, 2]))
+    assert show(mut f, "x = 0, array[++x] = array[++x] + 1, x") == "2"
+    assert show(mut f, "fresh[x]++, fresh[x]++, fresh[2]") == "2"
+    assert show(mut f, " newarray[unset] = 1 ") == "!newarray: assignment to invalid subscript range"
+}
+
+test "arguments for subscripts" {
+    let f = fake()
+    let (i, end) = calc_arg(mut f, b" 2 + 3 , 4]")?
+    assert i == 5 && end == 7
+    let (i, end) = calc_arg(mut f, b"\xa12]")?
+    assert i == 2 && end == 2
+}
+
+test "output format" {
+    let f = fake()
+    assert show(mut f, " [#16] 255 ") == "255" && f.st.radix == 16 && f.st.group == 0
+    assert show(mut f, " [##16_4] 255 ") == "255" && f.st.radix == -16 && f.st.group == 4
+    assert show(mut f, " [#_] 1000000 ") == "1000000" && f.st.radix == 0 && f.st.group == 3
+    // A nested evaluation keeps the format, and the next one starts afresh.
+    f.vars.insert("a", .Scalar(b"1 + 1"))
+    assert show(mut f, "[#8] a") == "2" && f.st.radix == 8
+    assert show(mut f, "1") == "1" && f.st.radix == 0
+    assert once("[#37] 1") == "!invalid base (must be 2 to 36 inclusive): 37"
+    assert once("[#x] 1") == "!bad output format specification"
+    assert text_of(group_float(float_text(610351.5625, .Plain), 3)) == "610_351.562_5"
+}
+
+test "infinity and NaN" {
+    let f = fake()
+    f.vars.insert("in", .Int(1))
+    f.vars.insert("info", .Int(2))
+    f.vars.insert("Infinity", .Int(3))
+    assert show(mut f, " in + info + Infinity ") == "6"
+    for name in ["inf", "INF", "Inf", "iNF", "1e500", "3.0 / 0", "0 ** -1"] {
+        assert show(mut f, name) == "Inf"
+    }
+    assert show(mut f, " Inf[0] ") == "!bad base syntax"
+    for name in ["1e500/1e500", "-1e500/1e500", "24. % 0"] { assert show(mut f, name) == "NaN" }
+    f.options.emulate(.Sh, true)
+    assert show(mut f, "inf") == "0"
+}
+
+test "integer limits" {
+    assert once("3 / 0") == "!division by zero"
+    assert once("3 % 0") == "!division by zero"
+    let least = "(-9223372036854775807 - 1)"
+    assert once("$least / -1") == "-9223372036854775808"
+    assert once("$least % -1") == "0"
+    assert once("$least - 1") == "9223372036854775807"
+    assert once("1 << 65") == "2"
+    // C would still be multiplying.
+    assert once("3 ** 9223372036854775807") == "-6148914691236517205"
+    assert once("(-8) ** 0.5") == "!bad math expression: imaginary power"
+    assert once("(-8) ** 3.0") == "-512."
+}
+
+test "forced floats" {
+    for (e, plain, forced) in [("3/4", "0", "0.75"), ("0x100/0x200", "0", "0.5"), ("0x30/0x10", "3", "3.")] {
+        assert once(e) == plain
+        assert with(.ForceFloat, e) == forced
+    }
+    let f = fake()
+    f.vars.insert("a", .Int(3))
+    f.options.set(.ForceFloat, true)
+    assert show(mut f, "a / 4") == "0.75"
+}
+
+test "unset parameters" {
+    assert once("nothing + 1") == "1"
+    let f = fake()
+    f.options.set(.Unset, false)
+    assert show(mut f, " noexist + 1 ") == "!noexist: parameter not set"
+    assert show(mut f, " noexist++ ") == "!noexist: parameter not set"
+    assert show(mut f, "noexist = 1") == "1"
+}
+
+test "functions" {
+    let f = fake()
+    assert show(mut f, "sum(1, 2 + 3, sum(4)) * 2") == "20."
+    assert show(mut f, "none( )") == "0."
+    assert show(mut f, "length(a b, c)") == "6"
+    assert show(mut f, "sum()") == "!wrong number of arguments: sum()"
+    assert show(mut f, "sum(1,2,3,4)") == "!wrong number of arguments: sum(1,2,3,4)"
+    assert show(mut f, "sum(1 @)") == "!bad math expression: illegal character: @"
+    assert show(mut f, "sin(1)") == "!unknown function: sin"
+    // The result of a shell function is the last thing it computed.
+    f.bodies.insert("twice", "21 * 2")
+    assert show(mut f, "twice() + 1") == "43"
+}
+
+test "deep nesting fails instead of crashing" {
+    let f = fake()
+    let src = ""
+    for _ in 0..100_000u64 { src.push("(") }
+    let r = show(mut f, src)
+    assert r.starts_with("!math recursion limit exceeded: ((")
+    // Each level is only so deep, but they add up.
+    let body = ""
+    for _ in 0..600u64 { body.push("(") }
+    body.push("again()")
+    for _ in 0..600u64 { body.push(")") }
+    f.bodies.insert("again", body)
+    assert show(mut f, "again()").starts_with("!math recursion limit exceeded: ")
+    assert show(mut f, "1") == "1"
+    let sum = ""
+    for _ in 0..101u64 { sum.push("1**") }
+    assert show(mut f, "${sum}1") == "!stack overflow"
+}
+
+test "float formats" {
+    assert text_of(float_text(4.0, .Exponent(0))) == "4.000000000e+00"
+    assert text_of(float_text(4.0, .Fixed(0))) == "4.0000000000"
+    assert text_of(float_text(-1234.5678, .Exponent(3))) == "-1.23e+03"
+    assert text_of(float_text(9.996, .Fixed(2))) == "10.00"
+    // Exact ties go to the even digit.
+    assert text_of(float_text(0.125, .Fixed(2))) == "0.12"
+    assert text_of(float_text(0.375, .Fixed(2))) == "0.38"
+    assert text_of(float_text(0.004, .Fixed(2))) == "0.00"
+    assert text_of(float_text(0.006, .Fixed(2))) == "0.01"
+    assert text_of(float_text(0.0, .Fixed(3))) == "0.000"
+    assert text_of(float_text(-0.0, .Plain)) == "-0."
+    assert text_of(float_text(1e16, .Plain)) == "10000000000000000."
+    assert text_of(float_text(1e17, .Plain)) == "1e+17"
+    assert text_of(float_text(1e-5, .Plain)) == "1.0000000000000001e-05"
+    assert text_of(float_text(0.0001, .Plain)) == "0.0001"
+    assert text_of(float_text(5e-324, .Plain)) == "4.9406564584124654e-324"
+    assert text_of(float_text(1.7976931348623157e308, .Plain)) == "1.7976931348623157e+308"
+}
