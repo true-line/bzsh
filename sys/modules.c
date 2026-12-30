@@ -15,14 +15,17 @@
 #include <poll.h>
 #include <pwd.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
+#include <utmpx.h>
 
 #ifdef __APPLE__
 #define NSEC(sb, which) ((sb).st_##which##timespec.tv_nsec)
@@ -483,4 +486,142 @@ int64_t bzsys_fact(int which, char *out, size_t n) {
 #else
     return give(which == 2 ? "linux-gnu" : which == 3 ? "pc" : u.machine, out, n);
 #endif
+}
+
+/* ---- resource limits ---- */
+
+/* What `limits.blood` calls these, by place. macOS has one number for resident size and address space. */
+static const int limit_kinds[] = {
+    RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_DATA, RLIMIT_STACK, RLIMIT_CORE, RLIMIT_NOFILE, RLIMIT_AS,
+#ifdef __APPLE__
+    -1,
+#else
+    RLIMIT_RSS,
+#endif
+    RLIMIT_NPROC, RLIMIT_MEMLOCK,
+#ifdef __linux__
+    RLIMIT_LOCKS, RLIMIT_SIGPENDING, RLIMIT_MSGQUEUE, RLIMIT_NICE, RLIMIT_RTPRIO, RLIMIT_RTTIME,
+#endif
+};
+
+#ifdef __APPLE__
+#define LIMIT_COUNT RLIM_NLIMITS
+#else
+#define LIMIT_COUNT 16
+#endif
+
+/* Limits for the processes to come. `limit_waits` marks those that differ from this process's own. */
+static struct rlimit limit_wanted[LIMIT_COUNT];
+static unsigned char limit_waits[LIMIT_COUNT];
+static int any_limit_waits;
+
+/* In a new process, or just before another program takes over. Async-signal-safe. */
+void bzsys_apply_limits(void) {
+    if (!any_limit_waits) return;
+    for (int i = 0; i < LIMIT_COUNT; ++i) {
+        if (limit_waits[i]) setrlimit(i, &limit_wanted[i]);
+        limit_waits[i] = 0;
+    }
+    any_limit_waits = 0;
+}
+
+int bzsys_limits_wait(void) { return any_limit_waits; }
+
+int bzsys_limit_count(void) { return LIMIT_COUNT; }
+
+int bzsys_limit_kind(int which) {
+    for (size_t i = 0; i < sizeof limit_kinds / sizeof *limit_kinds; ++i) {
+        if (limit_kinds[i] == which) return (int)i;
+    }
+    return -1;
+}
+
+static uint64_t limit_out(rlim_t v) { return v == RLIM_INFINITY ? UINT64_MAX : (uint64_t)v; }
+static rlim_t limit_in(uint64_t v) { return v == UINT64_MAX ? RLIM_INFINITY : (rlim_t)v; }
+
+int bzsys_limit_get(int which, int wanted, uint64_t *out, size_t n) {
+    struct rlimit l;
+    if (n < 2) return invalid();
+    if (wanted && which >= 0 && which < LIMIT_COUNT && limit_waits[which]) {
+        l = limit_wanted[which];
+    } else if (getrlimit(which, &l) != 0) {
+        return -1;
+    }
+    out[0] = limit_out(l.rlim_cur);
+    out[1] = limit_out(l.rlim_max);
+    return 0;
+}
+
+void bzsys_limit_want(int which, uint64_t soft, uint64_t hard) {
+    if (which < 0 || which >= LIMIT_COUNT) return;
+    limit_wanted[which].rlim_cur = limit_in(soft);
+    limit_wanted[which].rlim_max = limit_in(hard);
+    limit_waits[which] = 1;
+    any_limit_waits = 1;
+}
+
+/* Sets a limit at once. Whether or not that works, nothing waits for new processes then. */
+int bzsys_limit_set(int which, uint64_t soft, uint64_t hard) {
+    struct rlimit l = {.rlim_cur = limit_in(soft), .rlim_max = limit_in(hard)};
+    if (which >= 0 && which < LIMIT_COUNT) limit_waits[which] = 0;
+    return setrlimit(which, &l);
+}
+
+/* ---- who is logged in ---- */
+
+#ifndef _PATH_UTMPX
+#define _PATH_UTMPX "/var/run/utmpx"
+#endif
+
+int64_t bzsys_logins_changed(void) {
+    struct stat st;
+    return stat(_PATH_UTMPX, &st) != 0 ? -1 : (int64_t)st.st_mtime;
+}
+
+/* Time, name, line and host of everyone, each with a NUL. Gives the size of it all, even if `out` is
+ * too small and has only some. */
+int64_t bzsys_logins(char *out, size_t n) {
+    const struct utmpx *u;
+    size_t used = 0;
+    setutxent();
+    while ((u = getutxent()) != NULL) {
+        if (u->ut_type != USER_PROCESS) continue;
+        char one[sizeof *u + 32];
+        int len = snprintf(one, sizeof one, "%lld%c%.*s%c%.*s%c%.*s", (long long)u->ut_tv.tv_sec, 0,
+                           (int)sizeof u->ut_user, u->ut_user, 0, (int)sizeof u->ut_line, u->ut_line, 0,
+                           (int)sizeof u->ut_host, u->ut_host);
+        if (len < 0 || (size_t)len >= sizeof one) continue;
+        size_t size = (size_t)len + 1;
+        if (used <= n && size <= n - used) memcpy(out + used, one, size);
+        used += size;
+    }
+    endutxent();
+    return (int64_t)used;
+}
+
+/* When the login at `at` ended, from the system's log if it keeps one, or else now. */
+int64_t bzsys_logout_time(const char *name, const char *line, int64_t at, int64_t since) {
+    int64_t found = (int64_t)time(NULL);
+#ifdef _PATH_WTMPX
+    struct utmpx u;
+    const off_t size = (off_t)sizeof u;
+    int fd = open(_PATH_WTMPX, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return found;
+    off_t where = lseek(fd, 0, SEEK_END) / size * size;
+    int seen = 0;
+    for (int tries = 0; !seen && tries < 50 && where >= size; ++tries) {
+        where -= size;
+        if (pread(fd, &u, sizeof u, where) != (ssize_t)size || u.ut_tv.tv_sec < since) break;
+        seen = u.ut_tv.tv_sec == at && !strncmp(u.ut_user, name, sizeof u.ut_user) && !strncmp(u.ut_line, line, sizeof u.ut_line);
+    }
+    while (seen && pread(fd, &u, sizeof u, where += size) == (ssize_t)size) {
+        if (strncmp(u.ut_line, line, sizeof u.ut_line)) continue;
+        found = (int64_t)u.ut_tv.tv_sec;
+        break;
+    }
+    close(fd);
+#else
+    (void)name, (void)line, (void)at, (void)since;
+#endif
+    return found;
 }

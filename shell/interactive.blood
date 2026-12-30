@@ -125,6 +125,7 @@ priv fn before_prompt(mut sh: Shell, after_end: bool) needs { bzsys.Posix, bzsys
     sh.check_jobs()
     if sh.failed { return }
     let _ = run_hook(mut sh, "precmd", [])
+    sh.run_events()
 }
 
 /// Output that doesn't end in a newline would be overwritten by the prompt. This prints a mark and
