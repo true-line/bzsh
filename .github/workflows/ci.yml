@@ -70,6 +70,9 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install -q pyte==0.8.2
           "$RUNNER_TEMP/venv/bin/python" tests/compare_interactive.py "$RUNNER_TEMP/bzsh" /bin/zsh
+      - name: Compare what a full-screen program gets
+        if: ${{ !cancelled() }}
+        run: python3 tests/compare_programs.py "$RUNNER_TEMP/bzsh" /bin/zsh
       - name: Compare sessions with plugins
         if: ${{ !cancelled() }}
         run: |
