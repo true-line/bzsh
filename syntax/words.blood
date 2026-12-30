@@ -72,6 +72,29 @@ pub fn words_of<N: Names>(text: [u8], rules: WordRules, names: N, o: base.Option
     out
 }
 
+/// Where the word at `cursor` of a metafied line ends, and where the word `count - 1` words before it
+/// starts, with the blanks in front. The loop of `selectargument` in `Src/Zle/textobjects.c`.
+pub fn argument_at<N: Names>(text: [u8], cursor: u64, count: u64, names: N, o: base.Options) -> (u64, u64) {
+    let line = text.to_vec()
+    line.push(' ')
+    let p = Parser.new(move line, .Text, 1)
+    p.opts = Flags.of(o, .Text)
+    p.no_comments = !o.is_on(.InteractiveComments)
+    p.m.no_aliases = true
+    p.m.lex_flags = LEX_ACTIVE
+    let last = if cursor > 0 { cursor - 1 } else { 0 }
+    let starts: Vec<u64> = []
+    let end: u64 = 0
+    loop {
+        starts.push(end)
+        p.lex_alone(names)
+        if p.m.tok == .End || p.m.tok == .Bad { break }
+        end = std.num.min(p.offset(), text.len())
+        if end > last { break }
+    }
+    (if starts.len() >= count { starts[starts.len() - count] } else { 0 }, end)
+}
+
 /// Unfinished text runs to the very end and so takes in the space that `words_of` added.
 priv fn drop_added_space(mut w: Vec<u8>) {
     let n = w.len()

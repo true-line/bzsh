@@ -107,6 +107,42 @@ priv fn select_word(mut e: Editor, all: bool, blank: bool) -> bool {
     true
 }
 
+/// `selectargument`. `inner` leaves out the blanks in front and a pair of quotes.
+priv fn select_argument(mut e: Editor, inner: bool, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let n = e.modifier.count
+    if n < 1 || 2 * n > len(e) + 1 { return false }
+    if !e.is_command_mode() {
+        e.selection = .Chars
+        e.mark = e.cursor
+    }
+    let now = e.text()
+    // The lines before this one, which it goes on from.
+    let whole = encode(e.before)
+    let before = whole.len()
+    whole.push_bytes(now.text)
+    let .Range { from, to } = ask(mut e, .Argument { text: move whole, cursor: before + now.cursor, count: n.to_u64() }) else { return false }
+    let utf8 = e.rules.utf8
+    e.mark = decode_at(now.text, if from > before { from - before } else { 0 }, utf8).1.to_i64()
+    e.cursor = decode_at(now.text, if to > before { to - before } else { 0 }, utf8).1.to_i64()
+    if inner {
+        while e.mark < e.cursor && is_blank(e, char(e, e.mark)) { e.mark = next(e, e.mark) }
+        let start = e.mark
+        let first = char(e, start)
+        let close: u32 = if first == '$' {
+            start = next(e, start)
+            match char(e, start) { '\'' => '\'', '(' => ')', '{' => '}', _ => 0 }
+        } else if first == '`' || first == '\'' || first == '"' { first } else { 0 }
+        let end = prev(e, e.cursor)
+        if close != 0 && char(e, end) == close {
+            e.cursor = end
+            e.mark = next(e, start)
+        }
+    }
+    // vi's operators don't count the character under the cursor.
+    if e.vi.operator is .None && e.is_command_mode() && e.cursor > 0 { left(mut e) }
+    true
+}
+
 /// Goes on at least one character, up to a newline or another kind.
 priv fn over_kind(mut e: Editor, kind: Kind, blank: bool) {
     while e.cursor < len(e) {

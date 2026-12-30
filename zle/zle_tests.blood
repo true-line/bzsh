@@ -340,6 +340,37 @@ test "bindkey" {
     assert bound(mut e, "lL", [b"main".to_vec()]).0 == "bindkey -A viins main\n"
 }
 
+test "a shell argument is what the caller says" {
+    // Keys, the range that the caller answers, then the text and cursor.
+    let cases: [(str, u64, u64, str, i64)] = [
+        ("a 'b c'\x1bdaa", 1, 7, "a", 0),
+        ("a 'b c'\x1bdia", 1, 7, "a ''", 3),
+        ("a $${b}\x1bdia", 1, 6, "a $${}", 4),
+        ("a $$bc\x1bciax", 1, 5, "a x", 3),
+        // Nothing but blanks: there is no word, and the cursor stays in the text.
+        ("  \x1bvaaiw\x1b", 2, 2, "  ", 0),
+    ]
+    for (keys, from, to, want, cursor) in cases {
+        let e = editor(true)
+        let log: Vec<Vec<u8>> = []
+        e.begin(1, .None, .None) { x, q => reply(mut x, q, mut log) }
+        e.input = Input.new()
+        e.input.push_back(std.bytes.of_str(keys))
+        while e.input.has_pushed() {
+            let _ = e.step { x, q => if q is .Argument { .. } { .Range { from, to } } else { reply(mut x, q, mut log) } }
+        }
+        assert line(e) == want
+        assert e.cursor == cursor
+    }
+}
+
+test "a # put in before where insert mode began" {
+    let e = editor(true)
+    let _ = bound(mut e, "", [b"^Oh".to_vec(), b"vi-pound-insert".to_vec()])
+    let _ = typing(mut e, b" 23\x1ba\x0fh\x15")
+    assert line(e) == ""
+}
+
 // zsh says `bindkey -A emacs main` here, which would undo the point of `-N`.
 test "a new map under an old name" {
     let e = editor(false)

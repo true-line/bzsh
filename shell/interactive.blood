@@ -469,6 +469,10 @@ priv fn answer_editor(mut sh: Shell, mut d: Desk, mut e: zle.Editor, q: zle.Ask)
             let at = if words.len() > 0 { words.len() - 1 } else { 0 }
             .Words { words: [text.text.view_of()[w.from.to_u64()..w.to.to_u64()].to_vec() for w in words], at }
         },
+        .Argument { text, cursor, count } => {
+            let (from, to) = syntax.argument_at(text, cursor, count, sh.names, sh.options)
+            .Range { from, to }
+        },
         .Function { name, args, kind } => call_widget(mut sh, mut d, mut e, name, args, kind),
         .Complete { like, function, args } => .Status(complete_typed(mut sh, mut d, mut e, like, .Some(function.clone()), args)),
         .ForgetList => { sh.forget_completion(); .Done },

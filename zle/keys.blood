@@ -28,6 +28,9 @@ pub enum Ask {
     SetParam { name: Vec<u8>, value: Vec<u8> },
     /// The shell words of the text up to the cursor. Answer `Words`.
     Words,
+    /// Where the shell word at the cursor of this text ends, and where the one `count - 1` words before
+    /// it starts. Answer `Range`.
+    Argument { text: Vec<u8>, cursor: u64, count: u64 },
     /// `cs` on the kill ring's text while something else shows.
     Hold { text: Vec<u8>, cursor: u64 },
     /// Show these names in columns.
@@ -46,6 +49,7 @@ pub enum Answer {
     Past { number: i64, text: Vec<u8>, repeated: bool },
     /// The words, and which one the cursor is on.
     Words { words: Vec<Vec<u8>>, at: u64 },
+    Range { from: u64, to: u64 },
     Status(i32),
     /// The function stopped on an error, and the line should be given up.
     Failed,
