@@ -1,0 +1,1100 @@
+// Ported from zsh 5.9 `Src/lex.c`. See LICENSE-zsh.
+namespace syntax
+
+/// Bytes that need no thought in an unquoted word: they are copied in runs.
+priv const PLAIN: [bool; 256] = plain_except(b"\\\n;&|(){}[]<> \t$$~=\'\"`,-!*?#^")
+/// The same inside double quotes, `$((...))` and the like.
+priv const QUOTED_PLAIN: [bool; 256] = plain_except(b"\\\n$$}`'()[]\";")
+
+priv fn plain_except(special: [u8]) -> [bool; 256] {
+    let t: [bool; 256] = [true; 256]
+    t[0] = false
+    for i in 0x83..0xa3u64 { t[i] = false }
+    for c in special { t[c.to_u64()] = false }
+    t
+}
+
+@inline
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+@inline
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' }
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Copies characters to `word` up to the next that is not in `plain`, and says how many.
+@inline
+priv fn Parser.copy_run(mut p: Parser, plain: [bool; 256]) -> u64 {
+    if p.m.stop { return 0 }
+    let from = p.pos
+    let at = from
+    let n = p.buf.len()
+    while at < n && plain[p.buf[at].to_u64()] { at += 1 }
+    if at == from { return 0 }
+    p.word.push_bytes(p.buf.view_of()[from..at])
+    if p.m.raw > 0 { p.raw.push_bytes(p.buf.view_of()[from..at]) }
+    p.pos = at
+    at - from
+}
+
+/// Gets the next token, with aliases and reserved words resolved and here-documents read (`zshlex`).
+fn Parser.lex<N: Names>(mut p: Parser, names: N) {
+    if p.m.tok == .Bad { return }
+    while true {
+        if p.m.repeat > 0 { p.m.repeat += 1 }
+        if p.m.repeat == 3 && (p.opts.short_loops || p.opts.short_repeat) { p.m.cmd_pos = true }
+        p.m.tok = p.token(names)
+        if p.m.tok == .End || !p.expand_alias(names) { break }
+    }
+    if (p.m.tok == .Newline || p.m.tok == .End) && p.pending.len() > 0 {
+        for d in move std.mem.take(mut p.pending) { p.read_here_doc(names, move d) }
+    }
+    if p.m.tok != .Newline {
+        p.m.newline = 0
+    } else {
+        p.m.newline = if p.has_more() { -1 } else { 1 }
+    }
+    if p.m.tok == .Semi || (p.m.tok == .Newline && p.m.lex_flags & LEX_NEWLINE == 0) { p.m.tok = .Sep }
+}
+
+/// `lex` for callers that don't parse: works out by itself where commands start (`ctxtlex`).
+priv fn Parser.lex_alone<N: Names>(mut p: Parser, names: N) {
+    p.lex(names)
+    let t = p.m.tok
+    match t {
+        .Sep | .Newline | .Semi | .DoubleSemi | .SemiAmp | .SemiBar | .Amp | .AmpBar | .InPar | .InBrace | .OrOr
+        | .AndAnd | .Bar | .BarAmp | .InOutPar | .Do | .Then | .Elif | .Else | .DoubleOutBrack => { p.m.cmd_pos = true },
+        .Word | .Typeset | .AssignArray | .OutPar | .Case | .DoubleInBrack => { p.m.cmd_pos = false },
+        _ => {},
+    }
+    if t != .DoubleInPar { p.m.in_for = if t == .For { 2 } else { 0 } }
+    if t.is_redirect() || t == .For || t == .Foreach || t == .Select {
+        p.m.after_redirect = true
+        p.m.old_cmd_pos = p.m.cmd_pos
+        p.m.cmd_pos = false
+    } else if p.m.after_redirect {
+        p.m.cmd_pos = p.m.old_cmd_pos
+        p.m.after_redirect = false
+    }
+}
+
+priv fn Parser.start_word(mut p: Parser) {
+    p.word.clear()
+    p.m.has_word = true
+}
+
+/// Consumes the next character if it is `c`.
+@inline
+priv fn Parser.eat(mut p: Parser, c: u8) -> bool {
+    let d = p.get()
+    if d == c && !p.m.stop { return true }
+    p.unget(d)
+    p.m.stop = false
+    false
+}
+
+/// Consumes the `|` or `!` that makes a redirection overwrite.
+priv fn Parser.eat_force(mut p: Parser) -> bool { p.eat('|') || p.eat('!') }
+
+/// One token as typed (`gettok`).
+priv fn Parser.token<N: Names>(mut p: Parser, names: N) -> Tok {
+    let c: u8 = ' '
+    while true {
+        p.m.has_word = false
+        c = p.get()
+        while is_blank(c) && !p.m.stop { c = p.get() }
+        p.m.tok_line = p.line
+        if p.m.stop { return if p.failed { .Bad } else { .End } }
+        if p.m.in_arith { return p.arith_part(names, c) }
+        if c != '\\' { break }
+        if !p.eat('\n') { return p.word_from(names, c, false) }
+    }
+    let fd: i32 = -1
+    if is_digit(c) {
+        // 1> foo
+        let d = p.get()
+        if d == '&' {
+            if p.eat('>') {
+                fd = (c - '0').to_i32()
+                p.unget('>')
+                c = '&'
+            } else {
+                p.unget('&')
+            }
+        } else if d == '>' || d == '<' {
+            fd = (c - '0').to_i32()
+            c = d
+        } else {
+            p.unget(d)
+            p.m.stop = false
+        }
+    }
+    let lx = p.m.lex_flags
+    if c == p.comment_char && !p.no_comments && p.opts.comments
+        && (lx == 0 || lx & (LEX_KEEP_COMMENTS | LEX_STRIP_COMMENTS) != 0) {
+        return p.comment(c)
+    }
+    match c {
+        '\n' => { return .Newline },
+        ';' => {
+            if p.eat(';') { return .DoubleSemi }
+            if p.eat('&') { return .SemiAmp }
+            if p.eat('|') { return .SemiBar }
+            return .Semi
+        },
+        '&' => {
+            if p.eat('&') { return .AndAnd }
+            if p.eat_force() { return .AmpBar }
+            if p.eat('>') {
+                p.m.fd = fd
+                if p.eat_force() { return .AmpGreatBar }
+                if p.eat('>') { return if p.eat_force() { .AmpDoubleGreatBar } else { .AmpDoubleGreat } }
+                return .AmpGreat
+            }
+            return .Amp
+        },
+        '|' => {
+            if p.m.case_pat == 0 && p.eat('|') { return .OrOr }
+            if p.eat('&') { return .BarAmp }
+            return .Bar
+        },
+        '(' => {
+            if p.eat('(') {
+                if p.m.in_for > 0 {
+                    p.m.in_arith = true
+                    return .DoubleInPar
+                }
+                if p.m.cmd_pos || (p.opts.sh_glob && !p.opts.ksh_glob) {
+                    p.start_word()
+                    match p.math_or_command(names, .Math) {
+                        .Math => { return .DoubleInPar },
+                        .Command => {
+                            p.m.has_word = false
+                            return .InPar
+                        },
+                        .Bad => {
+                            if p.m.lex_flags & LEX_ACTIVE != 0 {
+                                let rest = std.mem.replace(mut p.word, b"((".to_vec())
+                                p.word.push_bytes(rest)
+                            }
+                            return .Bad
+                        },
+                    }
+                }
+                p.unget('(')
+            } else if p.eat(')') {
+                return .InOutPar
+            }
+            if p.opts.sh_glob || p.m.cond == 1 || p.m.cmd_pos { return .InPar }
+        },
+        ')' => { return .OutPar },
+        '<' => {
+            let d = p.get()
+            let t: Option<Tok> = .None
+            if d == '(' {
+                p.unget(d)
+                p.m.stop = false
+            } else if d == '>' {
+                t = .Some(.LessGreat)
+            } else if d == '<' {
+                if p.eat('(') {
+                    p.unget('(')
+                    p.unget(d)
+                    t = .Some(.Less)
+                } else if p.eat('<') {
+                    t = .Some(.HereString)
+                } else {
+                    t = .Some(if p.eat('-') { .HereDocDash } else { .HereDoc })
+                }
+            } else if d == '&' {
+                t = .Some(.LessAmp)
+            } else {
+                p.unget(d)
+                p.m.stop = false
+                if !p.is_number_range() { t = .Some(.Less) }
+            }
+            if t is .Some(t) {
+                p.m.fd = fd
+                return t
+            }
+            if fd >= 0 {
+                p.unget(c)
+                c = '0' + fd.to_u8()
+            }
+        },
+        '>' => {
+            let d = p.get()
+            if d == '(' {
+                p.unget(d)
+                if fd >= 0 {
+                    p.unget(c)
+                    c = '0' + fd.to_u8()
+                }
+            } else {
+                p.m.fd = fd
+                if d == '&' { return if p.eat_force() { .AmpGreatBar } else { .GreatAmp } }
+                if d == '!' || d == '|' { return .GreatBar }
+                if d == '>' {
+                    if p.eat('&') { return if p.eat_force() { .AmpDoubleGreatBar } else { .AmpDoubleGreat } }
+                    if p.eat_force() { return .DoubleGreatBar }
+                    if p.eat('(') {
+                        p.unget('(')
+                        p.unget('>')
+                        return .Great
+                    }
+                    return .DoubleGreat
+                }
+                p.unget(d)
+                p.m.stop = false
+                return .Great
+            }
+        },
+        _ => {},
+    }
+    p.word_from(names, c, false)
+}
+
+/// One of the three expressions of `for ((`.
+priv fn Parser.arith_part<N: Names>(mut p: Parser, names: N, c: u8) -> Tok {
+    p.start_word()
+    p.unget(c)
+    p.open.push(.Math)
+    let bad = p.quoted(names, if p.m.in_for > 0 { ';' } else { ')' }, false)
+    p.close()
+    if bad == 0 && p.m.in_for > 0 {
+        p.m.in_for -= 1
+        return .DoubleInPar
+    }
+    if bad != 0 {
+        p.unget(bad)
+        return .Bad
+    }
+    let d = p.get()
+    if d != ')' {
+        p.unget(d)
+        return .Bad
+    }
+    p.m.in_arith = false
+    .DoubleOutPar
+}
+
+priv fn Parser.comment(mut p: Parser, first: u8) -> Tok {
+    let keep = p.m.lex_flags & LEX_KEEP_COMMENTS != 0
+    if keep {
+        p.start_word()
+        p.word.push(first)
+    }
+    let c = p.get()
+    while c != '\n' && !p.m.stop {
+        if keep { p.word.push(c) }
+        c = p.get()
+    }
+    if p.failed { return .Bad }
+    if keep {
+        p.unget(c)
+        return .Word
+    }
+    // The newline of a comment that is dropped from a split line must not count as a word.
+    if p.m.lex_flags & LEX_STRIP_COMMENTS != 0 && p.m.stop { .End } else { .Newline }
+}
+
+fn Parser.close(mut p: Parser) { let _ = p.open.try_pop() }
+
+@derive(Copy, Eq)
+priv enum Paren { Command, Math, Bad }
+
+/// After `((`: reads an expression up to `))`, or puts everything after the first `(` back
+/// (`cmd_or_math`).
+priv fn Parser.math_or_command<N: Names>(mut p: Parser, names: N, open: Open) -> Paren {
+    let at = p.pos
+    // Without this, nested `$((` that are not expressions take exponential time.
+    if p.top == 0 && p.not_math.contains(at) {
+        p.unget('(')
+        return .Command
+    }
+    let from = p.word.len()
+    let line = p.line
+    let raw = p.raw.len()
+    let bottom = p.top == 0
+    p.open.push(open)
+    let c = p.quoted(names, ')', false)
+    p.close()
+    if c == 0 {
+        let d = p.get()
+        if d == ')' && !p.m.stop { return .Math }
+        p.unget(d)
+        c = ')'
+    } else if p.m.stop {
+        return .Bad
+    }
+    p.m.stop = false
+    if p.failed { return .Bad }
+    if bottom && p.top == 0 {
+        // zsh counts characters back, which goes wrong if there was a backslash and newline.
+        p.pos = at
+        p.line = line
+        p.raw.truncate(raw)
+        p.word.truncate(from)
+        p.not_math.push(at)
+    } else {
+        p.unget(c)
+        while p.word.len() > from {
+            let i = p.word.len() - 1
+            p.unget(base.tok.typed(p.word[i]))
+            p.word.truncate(i)
+        }
+    }
+    p.unget('(')
+    .Command
+}
+
+/// After `$(`: reads `$((...))` or `$(...)` up to the last parenthesis (`cmd_or_math_sub`).
+priv fn Parser.subst<N: Names>(mut p: Parser, names: N) -> Paren {
+    let c = p.get()
+    if c == '\\' {
+        if !p.eat('\n') {
+            p.unget('\\')
+            return p.command(names)
+        }
+        c = p.get()
+    }
+    if c == '(' {
+        let at = p.word.len()
+        p.word.push(base.tok.INPAR)
+        p.word.push('(')
+        match p.math_or_command(names, .MathSubst) {
+            .Math => {
+                p.word[at] = base.tok.INPARMATH
+                p.word.push(')')
+                return .Math
+            },
+            .Bad => { return .Bad },
+            .Command => { p.word.truncate(at) },
+        }
+    } else {
+        p.unget(c)
+        p.m.stop = false
+    }
+    p.command(names)
+}
+
+priv fn Parser.command<N: Names>(mut p: Parser, names: N) -> Paren {
+    if p.skip_command(names) { .Command } else { .Bad }
+}
+
+/// Whether `[0-9]*-[0-9]*>` comes next, as in the pattern `<1-9>`. Reads nothing.
+priv fn Parser.is_number_range(mut p: Parser) -> bool {
+    let seen: Vec<u8> = []
+    let want: u8 = '-'
+    let found = false
+    while true {
+        let c = p.get()
+        if p.m.stop {
+            p.m.stop = false
+            break
+        }
+        seen.push(c)
+        if is_digit(c) { continue }
+        if c != want { break }
+        if want == '>' {
+            found = true
+            break
+        }
+        want = '>'
+    }
+    while seen.try_pop() is .Some(c) { p.unget(c) }
+    found
+}
+
+/// Reads the rest of a word that starts with `first`, marking what is special (`gettokstr`). With
+/// `sub` it only marks: nothing but the end of the text ends the word.
+fn Parser.word_from<N: Names>(mut p: Parser, names: N, first: u8, sub: bool) -> Tok {
+    p.start_word()
+    let c = first
+    let kind: Tok = .Word
+    // Open braces, parentheses and brackets.
+    let braces: i64 = 0
+    let parens: i64 = 0
+    let bracks: i64 = 0
+    let seen_brack = false
+    // `braces` where the outermost `${` started, or 0.
+    let in_param: i64 = 0
+    // Nothing but blanks since `(` at the start: this may be the `( )` of a function.
+    let only_blanks = false
+    // Counts down from the start of the word or value.
+    let start: u64 = 1
+    let unmatched: u8 = 0
+    while true {
+        let blank = is_space(c)
+        if only_blanks && !blank && c != ')' { only_blanks = false }
+        if c == ';' || c == '&' || (blank && in_param == 0 && parens == 0) {
+            if in_param == 0 && !sub { break }
+        } else {
+            match c {
+                '*' => { c = base.tok.STAR },
+                '?' => { c = base.tok.QUEST },
+                '~' => { c = base.tok.TILDE },
+                '#' => { c = base.tok.POUND },
+                '^' => { c = base.tok.HAT },
+                base.tok.META => {
+                    p.word.push(c)
+                    c = p.get()
+                },
+                ')' => {
+                    if only_blanks {
+                        p.word.push(c)
+                        return .InOutPar
+                    }
+                    if !((sub || in_param > 0) && p.opts.sh_glob) {
+                        if in_param == 0 {
+                            if parens == 0 {
+                                if !sub { break }
+                            } else {
+                                parens -= 1
+                                c = base.tok.OUTPAR
+                            }
+                        } else {
+                            c = base.tok.OUTPAR
+                        }
+                    }
+                },
+                '|' => {
+                    if parens == 0 && in_param == 0 {
+                        if !sub { break }
+                    } else if !p.opts.sh_glob || (!sub && in_param == 0) {
+                        c = base.tok.BAR
+                    }
+                },
+                '$' => {
+                    c = base.tok.STRING
+                    let e = p.get()
+                    let special = true
+                    if e == '\\' {
+                        if p.eat('\n') {
+                            e = p.get()
+                        } else {
+                            p.unget('\\')
+                            special = false
+                        }
+                    }
+                    if special {
+                        if e == '[' {
+                            p.word.push(base.tok.STRING)
+                            p.word.push(base.tok.INBRACK)
+                            p.open.push(.MathSubst)
+                            c = p.quoted(names, ']', sub)
+                            p.close()
+                            if c != 0 {
+                                kind = .Bad
+                                break
+                            }
+                            c = base.tok.OUTBRACK
+                        } else if e == '(' {
+                            p.word.push(base.tok.STRING)
+                            match p.subst(names) {
+                                .Command => { c = base.tok.OUTPAR },
+                                .Math => { c = base.tok.OUTPARMATH },
+                                .Bad => { kind = .Bad },
+                            }
+                            if kind == .Bad { break }
+                        } else if e == '{' {
+                            p.word.push(c)
+                            c = base.tok.INBRACE
+                            braces += 1
+                            p.open.push(.BraceParam)
+                            if in_param == 0 {
+                                in_param = braces
+                                seen_brack = false
+                            }
+                        } else {
+                            p.unget(e)
+                            p.m.stop = false
+                        }
+                    }
+                },
+                '[' => {
+                    if in_param == 0 {
+                        bracks += 1
+                        seen_brack = true
+                    }
+                    c = base.tok.INBRACK
+                },
+                ']' => {
+                    if in_param == 0 && bracks > 0 { bracks -= 1 }
+                    c = base.tok.OUTBRACK
+                },
+                '(' => {
+                    let plain = false
+                    if p.opts.sh_glob {
+                        if sub || in_param > 0 {
+                            plain = true
+                        } else {
+                            if p.m.case_pat > 0 && p.word.len() == 0 { return .InPar }
+                            if !p.opts.ksh_glob && p.word.len() > 0 { break }
+                        }
+                    }
+                    if !plain {
+                        if in_param == 0 {
+                            if !sub {
+                                let e = p.get()
+                                p.unget(e)
+                                p.m.stop = false
+                                // `name()`, or `name( )` where sh and ksh allow it.
+                                if e == ')' || (p.opts.sh_glob && is_space(e) && braces == 0 && bracks == 0
+                                    && start == 0 && p.m.cmd_pos) { break }
+                            }
+                            if parens == 0 && p.opts.sh_glob && start > 0 && braces == 0 && bracks == 0 {
+                                only_blanks = true
+                            }
+                            parens += 1
+                        }
+                        c = base.tok.INPAR
+                    }
+                },
+                '{' => {
+                    if !p.opts.ignore_braces && !sub {
+                        if p.word.len() == 0 && p.m.cmd_pos {
+                            p.word.push(c)
+                            return .Word
+                        }
+                        if in_param > 0 { p.open.push(.Brace) }
+                        braces += 1
+                        c = base.tok.INBRACE
+                    }
+                },
+                '}' => {
+                    if !((p.opts.ignore_braces || sub) && in_param == 0) && braces > 0 {
+                        if in_param > 0 { p.close() }
+                        if braces == in_param { in_param = 0 }
+                        braces -= 1
+                        c = base.tok.OUTBRACE
+                    }
+                },
+                ',' => { if !p.opts.ignore_braces && !sub && braces > in_param { c = base.tok.COMMA } },
+                '>' => {
+                    if in_param == 0 && !sub {
+                        if !p.eat('(') { break }
+                        p.word.push(base.tok.OUTANG_PROC)
+                        if !p.skip_command(names) {
+                            kind = .Bad
+                            break
+                        }
+                        c = base.tok.OUTPAR
+                    }
+                },
+                '<' => {
+                    if !(p.opts.sh_glob && sub) {
+                        if in_param == 0 && !sub && p.eat('(') {
+                            p.word.push(base.tok.INANG)
+                            if !p.skip_command(names) {
+                                kind = .Bad
+                                break
+                            }
+                            c = base.tok.OUTPAR
+                        } else if p.is_number_range() {
+                            p.word.push(base.tok.INANG)
+                            c = p.get()
+                            while c != '>' {
+                                p.word.push(c)
+                                c = p.get()
+                            }
+                            c = base.tok.OUTANG
+                        } else if in_param == 0 && !sub {
+                            break
+                        }
+                    }
+                },
+                '=' => {
+                    if !sub {
+                        if start > 0 {
+                            if p.eat('(') {
+                                p.word.push(base.tok.EQUALS)
+                                if !p.skip_command(names) {
+                                    kind = .Bad
+                                    break
+                                }
+                                c = base.tok.OUTPAR
+                            } else {
+                                c = base.tok.EQUALS
+                            }
+                        } else if kind != .Assign && (p.m.cmd_pos || p.m.typeset) && braces == 0 && bracks == 0
+                            && p.is_assignable() {
+                            if p.eat('(') { return .AssignArray }
+                            kind = .Assign
+                            start = 2
+                        } else {
+                            c = base.tok.EQUALS
+                        }
+                    }
+                },
+                '\\' => {
+                    c = p.get()
+                    if c == '\n' {
+                        c = p.get()
+                        if !p.m.stop { continue }
+                    } else {
+                        p.word.push(base.tok.BNULL)
+                        if c == base.tok.META {
+                            p.word.push(c)
+                            c = p.get()
+                        }
+                    }
+                    if p.m.stop { break }
+                },
+                '\'' => {
+                    c = p.single_quoted(sub)
+                    if c != base.tok.SNULL {
+                        unmatched = '\''
+                        break
+                    }
+                },
+                '"' => {
+                    p.word.push(base.tok.DNULL)
+                    p.open.push(.DoubleQuote)
+                    c = p.quoted(names, '"', sub)
+                    p.close()
+                    if c != 0 {
+                        unmatched = '"'
+                        break
+                    }
+                    c = base.tok.DNULL
+                },
+                '`' => {
+                    c = p.backquoted(sub)
+                    if c != base.tok.TICK {
+                        unmatched = '`'
+                        break
+                    }
+                },
+                '-' => { c = base.tok.DASH },
+                '!' => { if seen_brack { c = base.tok.BANG } },
+                _ => {},
+            }
+        }
+        p.word.push(c)
+        if start > 0 { start -= 1 }
+        let n = p.copy_run(PLAIN)
+        if n > 0 {
+            only_blanks = false
+            start = if start > n { start - n } else { 0 }
+        }
+        c = p.get()
+        if p.m.stop { break }
+    }
+    if unmatched != 0 && p.m.lex_flags & LEX_ACTIVE == 0 { kind = .Bad }
+    if p.failed { return .Bad }
+    p.unget(c)
+    if unmatched != 0 && p.m.lex_flags & LEX_ACTIVE == 0 {
+        let text: Vec<u8> = b"unmatched ".to_vec()
+        text.push(unmatched)
+        p.error(move text)
+    }
+    let n = p.word.len()
+    if in_param > 0 {
+        while braces >= in_param {
+            p.close()
+            braces -= 1
+        }
+        p.error(b"closing brace expected".to_vec())
+    } else if !p.opts.ignore_braces && !sub && n > 1 && kind == .Word && p.word[n - 1] == '}'
+        && p.word[n - 2] != base.tok.BNULL {
+        // `{foo}`
+        p.word.truncate(n - 1)
+        p.m.stop = false
+        p.unget('}')
+    }
+    kind
+}
+
+/// Whether `word` can stand to the left of `=` or `+=`.
+priv fn Parser.is_assignable(p: Parser) -> bool {
+    let w: [u8] = p.word
+    let at: u64 = 0
+    if is_digit(w[0]) {
+        while at < w.len() && is_digit(w[at]) { at += 1 }
+    } else {
+        at = skip_brackets(w, ident_end(w, 0, p.opts))
+    }
+    if at < w.len() && w[at] == '+' { at += 1 }
+    at == w.len()
+}
+
+/// Past the `[...]` at `at`, if there is one.
+priv fn skip_brackets(w: [u8], at: u64) -> u64 {
+    if at >= w.len() || w[at] != base.tok.INBRACK { return at }
+    let depth: u64 = 1
+    let i = at + 1
+    while i < w.len() && depth > 0 {
+        if w[i] == base.tok.INBRACK { depth += 1 } else if w[i] == base.tok.OUTBRACK { depth -= 1 }
+        i += 1
+    }
+    i
+}
+
+/// The end of the identifier that starts at `from` (`itype_end`).
+priv fn ident_end(w: [u8], from: u64, o: Flags) -> u64 {
+    let i = from
+    while i < w.len() {
+        let c = w[i]
+        if is_digit(c) || (c | 32) >= 'a' && (c | 32) <= 'z' || c == '_' {
+            i += 1
+            continue
+        }
+        if c < 128 || !o.multibyte || o.posix_ident || (base.tok.is_token(c)) { break }
+        let end = letter_end(w, i)
+        if end == i { break }
+        i = end
+    }
+    i
+}
+
+/// The end of the letter or digit beyond ASCII at `at`, or `at` if there is none.
+priv fn letter_end(w: [u8], at: u64) -> u64 {
+    let raw: [u8; 4] = [0; 4]
+    let n: u64 = 0
+    let want: u64 = 1
+    let i = at
+    while n < want && i < w.len() {
+        let c = w[i]
+        i += 1
+        if c == base.tok.META && i < w.len() {
+            c = w[i] ^ 32
+            i += 1
+        }
+        if n == 0 { want = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else { 2 } }
+        raw[n] = c
+        n += 1
+    }
+    if n < want { return at }
+    let s = std.text.from_utf8_slice(raw[0..n]) ?? ""
+    if s.len() > 0 && std.text.is_alphanumeric(std.text.decode_char(s, 0).c) { i } else { at }
+}
+
+/// After an opening quote. The closing one comes back as `SNULL`, anything else is an error.
+priv fn Parser.single_quoted(mut p: Parser, sub: bool) -> u8 {
+    let n = p.word.len()
+    let dollar = n > 0 && p.word[n - 1] == base.tok.STRING
+    p.word.push(base.tok.SNULL)
+    p.open.push(.Quote)
+    while true {
+        let _ = p.copy_run(QUOTED_PLAIN)
+        let c = p.get()
+        while c != '\'' && !p.m.stop {
+            if dollar && c == '\\' {
+                c = p.get()
+                if p.m.stop { break }
+                p.word.push(if c == '\\' || c == '\'' { base.tok.BNULL } else { '\\' })
+            } else if !sub && p.opts.csh_quotes && c == '\n' {
+                let last = p.word.len() - 1
+                if p.word[last] != '\\' { break }
+                p.word.truncate(last)
+            }
+            p.word.push(c)
+            let _ = p.copy_run(QUOTED_PLAIN)
+            c = p.get()
+        }
+        if c != '\'' || p.m.stop {
+            p.close()
+            return c
+        }
+        if !p.opts.rc_quotes || dollar || !p.eat('\'') { break }
+        p.word.push(c)
+    }
+    p.close()
+    base.tok.SNULL
+}
+
+/// After an opening backquote. The closing one comes back as `TICK`, anything else is an error.
+priv fn Parser.backquoted(mut p: Parser, sub: bool) -> u8 {
+    p.word.push(base.tok.TICK)
+    p.open.push(.Backquote)
+    let c = p.get()
+    while c != '`' && !p.m.stop {
+        if c == '\\' {
+            c = p.get()
+            if c != '\n' {
+                p.word.push(if c == '`' || c == '\\' || c == '$' { base.tok.BNULL } else { '\\' })
+                p.word.push(c)
+            } else if !sub && p.opts.csh_quotes {
+                p.word.push(c)
+            }
+        } else {
+            if !sub && p.opts.csh_quotes && c == '\n' { break }
+            p.word.push(c)
+        }
+        let _ = p.copy_run(QUOTED_PLAIN)
+        c = p.get()
+    }
+    p.close()
+    if c == '`' && !p.m.stop { base.tok.TICK } else { c }
+}
+
+/// Reads as inside double quotes, up to `end` (`dquote_parse`). `sub` is for text that has been read
+/// once already. Gives 0 if all is well, else the character to put back.
+fn Parser.quoted<N: Names>(mut p: Parser, names: N, end: u8, sub: bool) -> u8 {
+    if !p.enter() { return end }
+    let bad = p.quoted_inner(names, end, sub)
+    p.m.depth -= 1
+    bad
+}
+
+priv fn Parser.quoted_inner<N: Names>(mut p: Parser, names: N, end: u8, sub: bool) -> u8 {
+    let parens: i64 = 0
+    let bracks: i64 = 0
+    let braces: i64 = 0
+    // 1 inside backquotes, 2 inside single quotes there.
+    let tick: u8 = 0
+    let bad: u8 = 0
+    let math = end == ')' || end == ']' || p.m.in_for > 0
+    let depth = p.open.len()
+    let _ = p.copy_run(QUOTED_PLAIN)
+    let c = p.get()
+    while (c != end || braces > 0 || (math && (parens > 0 || bracks > 0)) || tick > 0) && !p.m.stop {
+        let counts = !math || braces == 0
+        match c {
+            '\\' => {
+                c = p.get()
+                if c != '\n' {
+                    let brack_end = end == ']' && (c == '[' || c == ']' || c == '(' || c == ')' || c == '{'
+                        || c == '}' || (c == '"' && sub))
+                    if c == '$' || c == '\\' || (c == '}' && tick == 0 && braces > 0) || (c == end && end != 0)
+                        || c == '`' || brack_end {
+                        p.word.push(base.tok.BNULL)
+                    } else {
+                        p.word.push('\\')
+                        // `c` still has its own meaning.
+                        if p.m.stop { break }
+                        continue
+                    }
+                } else if sub || !p.opts.csh_quotes || end != '"' {
+                    let _ = p.copy_run(QUOTED_PLAIN)
+                    c = p.get()
+                    continue
+                }
+            },
+            '\n' => { if !sub && p.opts.csh_quotes && end == '"' { bad = 1 } },
+            '$' => {
+                if tick == 0 {
+                    c = p.get()
+                    if c == '(' {
+                        p.word.push(base.tok.QSTRING)
+                        match p.subst(names) {
+                            .Command => { c = base.tok.OUTPAR },
+                            .Math => { c = base.tok.OUTPARMATH },
+                            .Bad => { bad = 1 },
+                        }
+                    } else if c == '[' {
+                        p.word.push(base.tok.STRING)
+                        p.word.push(base.tok.INBRACK)
+                        p.open.push(.MathSubst)
+                        bad = p.quoted(names, ']', sub)
+                        p.close()
+                        c = base.tok.OUTBRACK
+                    } else if c == '{' {
+                        p.word.push(base.tok.QSTRING)
+                        c = base.tok.INBRACE
+                        p.open.push(.BraceParam)
+                        braces += 1
+                    } else if c == '$' {
+                        p.word.push(base.tok.QSTRING)
+                    } else {
+                        p.unget(c)
+                        p.m.stop = false
+                        c = base.tok.QSTRING
+                    }
+                }
+            },
+            '}' => {
+                if tick == 0 && braces > 0 {
+                    c = base.tok.OUTBRACE
+                    braces -= 1
+                    p.close()
+                }
+            },
+            '`' => {
+                c = base.tok.QTICK
+                if tick == 0 {
+                    tick = 1
+                    p.open.push(.Backquote)
+                } else {
+                    tick = 0
+                    p.close()
+                }
+            },
+            '\'' => { if tick > 0 { tick = 3 - tick } },
+            '(' => { if counts { parens += 1 } },
+            ')' => {
+                if counts {
+                    if parens == 0 && math { bad = 1 }
+                    parens -= 1
+                }
+            },
+            '[' => { if counts { bracks += 1 } },
+            ']' => {
+                if counts {
+                    if bracks == 0 && math { bad = 1 }
+                    bracks -= 1
+                }
+            },
+            '"' => {
+                if tick == 0 && (end == '"' || braces > 0) {
+                    if braces > 0 {
+                        p.word.push(base.tok.DNULL)
+                        p.open.push(.DoubleQuote)
+                        bad = p.quoted(names, '"', sub)
+                        p.close()
+                        c = base.tok.DNULL
+                    } else {
+                        bad = 1
+                    }
+                }
+            },
+            _ => {},
+        }
+        if bad != 0 || p.m.stop { break }
+        p.word.push(c)
+        let _ = p.copy_run(QUOTED_PLAIN)
+        c = p.get()
+    }
+    p.open.truncate(depth)
+    if p.m.stop { return if tick > 0 || end != 0 || bad != 0 { 1 } else { 0 } }
+    if bad == 1 { c } else { bad }
+}
+
+/// Counts one more level of nesting. False, with an error, if that is too many.
+fn Parser.enter(mut p: Parser) -> bool {
+    if p.m.depth >= MAX_DEPTH {
+        // One message, however many levels then fail.
+        p.error(b"parse error: nested too deeply".to_vec())
+        p.too_deep = true
+        p.m.stop = true
+        return false
+    }
+    p.m.depth += 1
+    true
+}
+
+/// After `$(`, `<(`, `>(` or `=(`: parses commands to find the `)` that ends them, and adds the text
+/// as typed to `word`, up to but not including that `)` (`skipcomm`). False if there is none.
+priv fn Parser.skip_command<N: Names>(mut p: Parser, names: N) -> bool {
+    p.word.push(base.tok.INPAR)
+    if !p.enter() { return false }
+    let saved = p.m
+    let pending = std.mem.take(mut p.pending)
+    let docs = p.docs.len()
+    let depth = p.open.len()
+    let word: Vec<u8> = []
+    if saved.raw == 0 {
+        // From here on the text is wanted as it was typed.
+        p.raw = std.mem.take(mut p.word)
+        if p.flags & IN_ALIAS != 0 { p.flags = p.flags | IN_KEEP_RAW }
+    } else {
+        word = std.mem.take(mut p.word)
+    }
+    p.m.in_for = 0
+    p.m.raw += 1
+    p.m.lex_flags = p.m.lex_flags & ~LEX_NEWLINE
+    p.m.in_arith = false
+    p.open.push(.CommandSubst)
+    if !p.parse_nested(names) {
+        // In a string there is no telling where the word ends, so take all of it.
+        if p.whole { while !p.m.stop { let _ = p.get() } }
+        p.m.stop = true
+    }
+    // An error two or more levels down stops only that level, as in zsh.
+    let stop = p.m.stop && saved.raw == 0
+    p.open.truncate(depth)
+    p.docs.truncate(docs)
+    p.pending = move pending
+    p.m = saved
+    p.m.depth -= 1
+    p.failed = false
+    if saved.raw == 0 {
+        if !stop { let _ = p.raw.try_pop() }
+        p.word = std.mem.take(mut p.raw)
+    } else {
+        p.word = move word
+    }
+    p.m.stop = stop
+    !stop
+}
+
+/// If the current token is an alias, puts its text in front of the input (`checkalias`).
+priv fn Parser.push_alias<N: Names>(mut p: Parser, names: N, name: [u8]) -> bool {
+    if p.m.no_aliases || !p.opts.aliases { return false }
+    if p.opts.posix_aliases && !(p.m.tok == .Word && !is_reserved(names, name)) { return false }
+    if names.alias(name) is .Some(a) {
+        if (a.global || (p.m.cmd_pos && p.m.tok == .Word) || p.more_aliases) && !p.is_in_use(name, false) {
+            if !p.m.stop {
+                // What needs no space after it gets one, so that the alias ends a word.
+                let c = p.get()
+                p.unget(c)
+                if !is_blank(c) { p.push_input([' '], IN_ALIAS, .None) }
+            }
+            let n = a.text.len()
+            let use = InUse { name: name.to_vec(), suffix: false, ends_in_space: n > 0 && a.text[n - 1] == ' ' }
+            if n > 0 && a.text[0] == ' ' && !a.global { p.alias_space = true }
+            p.push_input(a.text.clone(), IN_ALIAS, .Some(move use))
+            p.m.stop = false
+            return true
+        }
+    }
+    if !p.m.cmd_pos { return false }
+    let dot = name.len()
+    while dot > 0 && name[dot - 1] != '.' { dot -= 1 }
+    if dot < 2 || dot == name.len() || name[dot - 2] == base.tok.META { return false }
+    if names.suffix_alias(name[dot..]) is .Some(text) {
+        if !p.is_in_use(name[dot..], true) {
+            let use = InUse { name: name[dot..].to_vec(), suffix: true, ends_in_space: text.len() > 0 && text[text.len() - 1] == ' ' }
+            p.push_input(name.to_vec(), IN_ALIAS, .Some(move use))
+            p.push_input([' '], IN_ALIAS, .None)
+            p.push_input(move text, IN_ALIAS, .None)
+            p.m.stop = false
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_reserved<N: Names>(names: N, word: [u8]) -> bool { reserved(word).is_some() && !names.is_disabled(word) }
+
+/// Replaces aliases, which gives true, and names reserved words (`exalias`).
+priv fn Parser.expand_alias<N: Names>(mut p: Parser, names: N) -> bool {
+    let tok = p.m.tok
+    if !p.m.has_word {
+        p.m.shown = .Symbol { tok }
+        if tok == .Newline || tok == .Bad { return false }
+        let text = tok.text()
+        return p.push_alias(names, std.bytes.of_str(text))
+    }
+    p.m.shown = .Word
+    if tok == .Word {
+        let plain = std.mem.take(mut p.scratch)
+        plain.clear()
+        let has_tokens = base.tok.has_token(p.word)
+        if has_tokens {
+            for c in p.word { plain.push(base.tok.typed(c)) }
+        } else {
+            plain.push_bytes(p.word)
+        }
+        let replaced = (!has_tokens || !p.opts.posix_aliases) && p.push_alias(names, plain)
+        if !replaced {
+            let close = !p.opts.ignore_braces && !p.opts.ignore_close && plain == b"}"
+            let word: Option<Tok> = if p.m.cmd_pos || close { reserved(plain) } else { .None }
+            if word is .Some(_) { if names.is_disabled(plain) { word = .None } }
+            if word is .Some(t) {
+                p.m.tok = t
+                p.m.repeat = if t == .Repeat { 1 } else { 0 }
+                if t == .DoubleInBrack { p.m.cond = 1 }
+            } else if p.m.cond > 0 && plain == b"]]" {
+                p.m.tok = .DoubleOutBrack
+                p.m.cond = 0
+            } else if p.m.cond == 1 && plain == b"!" {
+                p.m.tok = .Bang
+            }
+        }
+        p.scratch = move plain
+        if replaced { return true }
+    }
+    p.more_aliases = false
+    false
+}
