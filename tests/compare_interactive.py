@@ -33,6 +33,12 @@ MENU = "unsetopt flowcontrol; zmodload zsh/complist; MENUSELECT=0; bindkey -M me
 RIGHT = b"\x1b[C"
 MANY = "touch {apple,banana,cherry,date,elder,fig,grape}{1..9}\n"
 
+
+def completing(body, more=""):
+    """A `zle -C` widget on ^Xc whose function is this."""
+    return FILES + "zmodload zsh/complete; cc() { " + body + " }; zle -C cw complete-word cc; bindkey '^Xc' cw; " + more
+
+
 # Name: (steps, .zshrc, more settings)
 CASES = {
     "pages": ([(8, 40), b"ls \t", b"\t", b"\r", b"\r", b" ", b"\x15ls \t", DOWN, b"x", b"\r"], MANY + MENU + "LISTPROMPT=\n"),
@@ -120,7 +126,7 @@ preexec() { print pre $HISTCMD }; zshaddhistory() { print add $HISTCMD }"""),
     "correct with zle off": ([b"ehco a\r", b"y", b"ehco a\r", b"e", b"\r"], "setopt correct; unsetopt zle"),
     "correct and history": ([b"echo a\r", b"ehco !$ \\!x b\r", b"y", UP, b"\r", b"ehco !#:0\r", b"n"], "setopt correct"),
     "correct in Dvorak": ([b"echi a\r", b"n", b"ecjo b\r", b"n", b"ECHO c\r", b"n"], "setopt correct dvorak"),
-    "spell-word": ([b"ehco\x1bs", b" tow1\x1bs", b" dri/a\x1bs", b" 'dri'/b\x1bs", b" $HOEM\x1b$", b" ~/tow2\x1bs", b" nosuchatall\x1bs", b"\r", b"; gti\x1bs", b"\x15echo tow1 x\x02\x02\x1bs", b"\x15echo a > tow2\x1bs", b"\x15echo $(ehco\x1bs", b" {tow1,dri\x1bs", b"\x15echo =sl\x1bs", b"\x15one\\ fiel\x1bs"], FILES + "gito() :"),
+    "spell-word": ([b"ehco\x1bs", b" tow1\x1bs", b" dri/a\x1bs", b" 'dri'/b\x1bs", b" $HOEM\x1b$", b" ~/tow2\x1bs", b" nosuchatall\x1bs", b" >/dev/null\r", b"; gti\x1bs", b"\x15echo tow1 x\x02\x02\x1bs", b"\x15echo a > tow2\x1bs", b"\x15echo $(ehco\x1bs", b" {tow1,dri\x1bs", b"\x15echo =sl\x1bs", b"\x15one\\ fiel\x1bs"], FILES + "gito() :"),
     "ignored commands": ([b"echo a\r", b" echo b\r", UP, DOWN, b"echo c\r", UP, UP], "setopt histignorespace"),
     "input for a command": ([b"cat\r", b"line\r", b"mo\x7fre\r", D, b"echo a\r"], ""),
     "settings for a command": ([b"stty -a | grep -o ' -*icanon\\| -*echo\\b\\|-*icrnl\\|susp = [^;]*'\r"], ""),
@@ -143,6 +149,20 @@ preexec() { print pre $HISTCMD }; zshaddhistory() { print add $HISTCMD }"""),
     "list on a prompt with two lines": ([b"ls \t", b"\t", b"\x15", b"\r"], FILES + "PS1=$'%~\\n> '; RPS1=right\n"),
     "list and resize": ([b"ls \t", (24, 50), b"\t", b"x\r"], FILES),
     "list and clear": ([b"ls \t", L, b"\t", b"\r"], FILES),
+    "message from completion": ([b"ls t\x18c", b"x", b"\x18c", b"\r"], completing("zle -M hello; zle -M $'two\\nlines'; compadd two three")),
+    "message above a list": ([b"ls t\x18c", b"\x18c", b"x", b"\r"], completing("zle -M top; compadd two three; compstate[list]=list")),
+    "status from completion": ([b"ls t\x18c", b"x", b"\x18c", b"\r"], completing("zle -R status a b c; sleep 1; compadd two")),
+    "completion clears the list": ([b"ls t\x18c", b"\x18c", b"\x18c", b"\r"], completing("compadd two three; zle -R -c")),
+    "keys from completion": ([b"ls t\x18c", b"x", b"\x18c", b"\r"], completing("zle -U yz; compadd two")),
+    "keymap from completion": ([b"ls t\x18c", b"0iX", b"\r"], completing("zle -K vicmd; compadd two")),
+    "no widgets in completion": ([b"ls t\x18c", b"\x15cat ~/st\r"], completing("zle beep 2>~/st; echo $? >>~/st; zle; echo $? >>~/st; zle -f kill 2>>~/st; echo $? >>~/st; compadd two")),
+    "output from completion": ([b"ls t\x18c", b"x", b"\x18c", b"\r"], completing("zle -I; echo out; compadd two")),
+    "errors in completion": ([b"ls t\x18c", b"x", b"\x18c", b"\r"], completing("cd /nosuch; compadd -Z; BUFFER=x")),
+    "new widget in completion": ([b"ls t\x18c", b"\x18n", b"\r"], completing("zle -N nn; bindkey '^Xn' nn; compadd two", "nn() { BUFFER+=n }; ")),
+    "editor parameters in completion": ([b"ab\x01\x1b3ls t\x18c", b"\x15cat ~/st\r"], completing("for i in CONTEXT CURSOR HISTNO KEYMAP LASTWIDGET LBUFFER MARK NUMERIC PENDING RBUFFER WIDGET WIDGETFUNC WIDGETSTYLE ZLE_STATE killring registers; do print -r - $i ${(Pt)i} ${(qqqP)i}; done >~/st; compadd two")),
+    "trap in completion": ([b"ls t\x18c", b"\r"], completing("kill -USR1 $$; compadd two", "TRAPUSR1() { zle -M trapped }; ")),
+    "completion from a widget": ([b"ls t\x18w", b"\r"], completing("zle -M in; compadd two", "ww() { zle cw; zle -M \"$? $BUFFER\" }; zle -N ww; bindkey '^Xw' ww")),
+    "bytes waiting": ([b"\x18pabc", b"\r"], "pp() { zle -M \"$PENDING $KEYS_QUEUED_COUNT\" }; zle -N pp; bindkey '^Xp' pp"),
     "packed list": ([b"ls \t", b"\r"], "touch a{1..20} " + "b" * 40 + "; setopt listpacked\n"),
     "list with rows first": ([b"ls \t", b"\r"], "touch a{1..40}; setopt listrowsfirst\n"),
     "list of an expansion": ([b"echo *\x18g", b"x", b"\x18g", b"\r"], FILES),
@@ -225,7 +245,7 @@ zle-line-pre-redraw() { POSTDISPLAY=" ${#BUFFER}" }; zle -N zle-line-pre-redraw;
 a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=(k1 k2 k3) }; w b '^Xb'; c() { registers[a]=reg; zle vi-set-buffer a; zle vi-put-after; zle -M "$registers[a] ${#registers}" }; w c '^Xc'; d() { registers[AA]=1 }; w d '^Xd'"""),
     "undo from a widget": ([b"ab\x18a", b"\x18b", b"\r"], WIDGETS + "a() { n=$UNDO_CHANGE_NO; BUFFER+=x; zle split-undo; BUFFER+=y }; w a '^Xa'; b() { zle undo $n; zle -M \"$UNDO_CHANGE_NO\" }; w b '^Xb'"),
     "incremental widget": ([b"abc\x18a", b"x", b"y", b"\r", b"z\r"], WIDGETS + "a() { local k; while read -k k; [[ $k != $'\\n' && $k != $'\\r' ]]; do LBUFFER+=\"<$k>\"; zle -R \"got $k\"; done }; w a '^Xa'"),
-    "run-help": ([b"ls -l foo; echo a b\x1bh", b"\r", b"ls -l foo\x01\x1b?", b"x=1 'l s' a | cat -n\x1bh", b"\r", b"\x15echo \x1bh", b"\x15\x1bh", b"ho", b"\x15", b"if tr\x1b?", b"\r", C, b"ls # cat; du\x1bh", b"a() { b ; }; c\x01\x1b?", b"\x15$(ls)x \x1bh", b"\r", b"ls >a cat | \x1bh"], "run-help() { print -rl HELP \"$@\" }; alias ls='ls -F'"),
+    "run-help": ([b"ls -l foo; echo a b\x1bh", b"\r", b"ls -l foo\x01\x1b?", b"x=1 'l s' a | cat -n\x1bh", b"\r", b"\x15echo \x1bh", b"\x15\x1bh", b"ho", b"\x15", b"if tr\x1b?", b"\r", C, b"ls # cat; du\x1bh", b"a() { b ; }; c\x01\x1b?", b"\x15$(ls)x \x1bh", b"\r", b"ls >a cat | \x1bh"], "unalias run-help 2>/dev/null\nrun-help() { print -rl HELP \"$@\" }; alias ls='ls -F'"),
     "which-command": ([b"echo a\x1b?", b"\r", b"x"], "alias which-command=whence"),
     "describe-key-briefly": ([b"abc\x18d", b"\x01", b"\x18d\x18u", b"\x18d\x1bz", b"\x18dq", b"\x18d\x18s", b"\x18d\xc3\xa9", b"\x18d\x18\x18", b"\x18d", C, b"\r"], "bindkey '^Xd' describe-key-briefly; bindkey -s '^Xs' 'a^Bc'; bindkey -s '^X^X' '\"$x\\\\'"),
     "interrupt at a question": ([b"abc\x1bx", b"un" + C, b"echo $?\r", b"abc\x18wun" + C, b"\x1bxundo\x07", b"\r"], "bindkey '^Xw' where-is"),
@@ -390,8 +410,8 @@ def run(shell, case, quiet):
             if isinstance(step, tuple): screen.resize(*step); size(*step)
             else: os.write(fd, step)
         except OSError: break
-        # Escape may be the start of a longer key, so both shells wait after it.
-        alive = read(quiet * 2 if step[-1:] == b"\x1b" else quiet)
+        # Escape and Ctrl-X may be the start of a longer key, so both shells wait after them.
+        alive = read(quiet * 2 if step[-1:] in (b"\x1b", b"\x18") else quiet)
         look()
     if alive:
         os.close(fd)

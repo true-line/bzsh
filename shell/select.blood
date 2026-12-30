@@ -53,7 +53,7 @@ priv enum Pick {
     Accept,
 }
 
-priv fn change_match(mut sh: Shell, how: Pick, mut line: complete.Line, suffix: complete.Ask -> complete.Answer)
+priv fn change_match(mut sh: Shell, how: Pick, mut line: complete.Line, suffix: (mut Shell, complete.Ask) -> complete.Answer)
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let later: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
     let c = take_system(mut sh)
@@ -76,7 +76,7 @@ priv fn pick(mut sh: Shell, mut e: zle.Editor, how: Pick) needs { bzsys.Posix, b
     let t = e.text()
     let line = complete.Line { text: t.text.clone(), cursor: t.cursor }
     let (remove, space) = (text_if_set(sh, "ZLE_REMOVE_SUFFIX_CHARS"), text_if_set(sh, "ZLE_SPACE_SUFFIX_CHARS"))
-    change_match(mut sh, how, mut line) { a => answer_suffix(mut e, a, remove, space) }
+    change_match(mut sh, how, mut line) { _sh, a => answer_suffix(mut e, a, remove, space) }
     if line.text != t.text || line.cursor != t.cursor { e.set_text(line.text, line.cursor) }
 }
 
@@ -96,7 +96,7 @@ priv fn count_at_start(s: [u8]) -> i64 {
 
 /// Starts a selection after completion has started a menu, if `$MENUSELECT` says so, or in any case
 /// for the widget `menu-select`.
-priv fn select_match(mut sh: Shell, mut d: Desk, mut e: zle.Editor, request: Completing, like: zle.Command, by_widget: bool) -> Selected
+priv fn select_match(mut sh: Shell, mut d: Desk, mut e: zle.Editor, request: Completing, by_widget: bool) -> Selected
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !sh.modules.is_loaded(b"zsh/complist") || !sh.screen.caps.usable || !sh.screen.caps.has(.Up) || !sh.screen.caps.has(.ClearEod) { return .Not }
     if !by_widget {
@@ -220,10 +220,9 @@ priv fn select_match(mut sh: Shell, mut d: Desk, mut e: zle.Editor, request: Com
             let again = Completing {
                 tab: .Menu, text: saved.text.clone(), cursor: saved.cursor, before: request.before.clone(), function: request.function.clone(), args: request.args.clone(),
                 list_on_screen: d.screen.list_place != .None,
-                shown: if request.function is .Some(f) { shown_values(e, d, saved, f, like.name()) } else { [] },
+                in_editor: true, counted: e.modifier.counted,
             }
-            let (remove, space) = (text_if_set(sh, "ZLE_REMOVE_SUFFIX_CHARS"), text_if_set(sh, "ZLE_SPACE_SUFFIX_CHARS"))
-            let done = sh.complete_line(again) { a => answer_suffix(mut e, a, remove, space) }
+            let done = complete_here(mut sh, mut d, mut e, again)
             with_system(mut sh) { mut s => { s.force_menu = .No } }
             if is_typed {
                 common = complete.Line { text: done.text.clone(), cursor: done.cursor }

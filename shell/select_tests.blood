@@ -11,7 +11,7 @@ priv fn walk(steps: str, space: u64) -> str needs { bzsys.Posix, bzsys.Files, bz
     let sh = Shell.new(b"zsh", base.Options.new(.Zsh))
     sh.assign(b"TERM", b"xterm".to_vec())
     sh.run(p, false)
-    let _ = sh.complete_line(Completing { tab: .Menu, text: b"ls ".to_vec(), cursor: 3, function: .Some(b"fn".to_vec()) }) { _ => .None }
+    let _ = sh.complete_line(Completing { tab: .Menu, text: b"ls ".to_vec(), cursor: 3, function: .Some(b"fn".to_vec()) }) { _sh, _ask => .None }
     sh.find_terminal()
     let out: Vec<u8> = []
     let extras = list_extras(mut sh)
