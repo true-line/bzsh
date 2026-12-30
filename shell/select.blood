@@ -137,7 +137,6 @@ priv fn select_match(mut sh: Shell, mut d: Desk, mut e: zle.Editor, request: Com
     let empty = false
     let drawn = false
     let end = Selected.Dropped
-    let shell_status = sh.status
     // As in zsh, a page stays as long as it is now if the text gets longer.
     let space = d.size.rows.to_u64() - std.num.min(d.screen.lines, d.size.rows.to_u64())
     loop {
@@ -154,7 +153,6 @@ priv fn select_match(mut sh: Shell, mut d: Desk, mut e: zle.Editor, request: Com
         e.modifier = .{}
         let key = e.read_for_list(.Select) { x, q => answer_editor(mut sh, mut d, mut x, q) }
         if d.gone || sh.exiting { break }
-        if key == .End { sh.status = shell_status }
         if key == .End || key == .Command(.SendBreak) {
             let _ = answer_editor(mut sh, mut d, mut e, .Beep)
             break
