@@ -362,7 +362,7 @@ priv fn run_file(mut sh: Shell, move text: Vec<u8>) -> Option<bool> needs { bzsy
         match e {
             .Program { program } => { ran = true; if sh.options.is_on(.Exec) { sh.run_owned(move program, false) } },
             .Blank => {},
-            .End | .More { .. } => { break },
+            .End | .More { .. } | .Check { .. } => { break },
         }
     }
     .Some(ran)
@@ -381,7 +381,7 @@ priv fn run_input(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } 
         match e {
             .Program { program } => { if sh.options.is_on(.Exec) { sh.run(program, false) }; if sh.failed && sh.options.is_on(.ContinueOnError) { sh.failed = false } },
             .Blank => {},
-            .End | .More { .. } => {
+            .End | .More { .. } | .Check { .. } => {
                 if ended { return }
                 let line = read_line(0)
                 if line.len() == 0 { ended = true; parser.close_input() } else { parser.feed(line) }

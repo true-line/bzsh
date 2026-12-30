@@ -87,14 +87,14 @@ pub fn History.enter(mut h: History, move t: Typed, keep: Keep, spaced: bool, op
     for i in 0..words.len() { words[i].to = std.num.min(words[i].to, text.len().to_u32()) }
     let leading_space = !text.is_empty() && text[0] == ' '
     let brief = keep == .Briefly || (opts.is_on(.HistIgnoreSpace) && (leading_space || spaced))
-    let edit = t.only_show && opts.is_on(.HistVerify)
+    let edit = t.again || (t.only_show && opts.is_on(.HistVerify))
     if edit { save = false }
     if save || leading_space { drop_brief(mut h.list) }
     let result = Entered {
         text: text.clone(),
         show: t.expanded && !edit,
         edit,
-        run: !t.only_show && !failed,
+        run: !t.only_show && !t.stopped && !failed,
         stored: save,
     }
     if !save { return result }

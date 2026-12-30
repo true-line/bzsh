@@ -39,6 +39,8 @@ pub enum Tab {
     ExpandOrComplete,
     /// `menu-expand-or-complete`
     MenuExpandOrComplete,
+    /// `spell-word`
+    Spell,
 }
 
 /// One request of the line editor. Text is metafied.
@@ -616,6 +618,18 @@ priv fn complete_once(mut sh: Shell, ask: Completing, takes_tab: bool, move same
     let original = line.clone()
     let .Some(found) = complete.find_word(line, ask.before, ask.prefix_only, sh.names, e) else {
         return completed(mut sh, move c, move out, move line, 1)
+    }
+    if tab == .Spell {
+        put_system(mut sh, move c)
+        let plain = [x for x in found.typed if x < base.tok.SNULL || x > base.tok.NULARG]
+        let (verdict, word) = check_spelling(mut sh, plain, found.word.is_command, false)
+        if verdict != .Fix { out.status = 1; return out }
+        let new = found.line.text[..found.word.from].to_vec()
+        new.push_bytes(base.tok.untokenize(word))
+        out.cursor = new.len()
+        new.push_bytes(found.line.text[found.word.to..])
+        out.text = move new
+        return out
     }
     found.word.vared = ask.vared.clone()
     let expand = expands || (task == .Expand && c.should_expand(found, e, { a => answer_either(mut sh, a, mut later, suffix) }))
