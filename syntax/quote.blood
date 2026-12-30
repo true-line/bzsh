@@ -4,8 +4,16 @@ namespace syntax
 
 /// Decodes the inside of `$'...'`, from `at` to the closing mark, onto `out`. Gives where the text
 /// after it starts and whether every `\u` was a character. The result is metafied and keeps the
-/// marks for backslashes.
-pub fn dollar_quoted(s: [u8], at: u64, mut out: Vec<u8>) -> (u64, bool) {
+/// marks for backslashes. With `posix` (`POSIX_STRINGS`), the first NUL ends the result.
+pub fn dollar_quoted(s: [u8], at: u64, posix: bool, mut out: Vec<u8>) -> (u64, bool) {
+    let cut: Option<u64> = .None
+    let got = decode(s, at, mut cut, mut out)
+    if posix && cut is .Some(n) { out.truncate(n) }
+    got
+}
+
+/// The work of `dollar_quoted`. `nul` becomes where in `out` the first NUL went.
+priv fn decode(s: [u8], at: u64, mut nul: Option<u64>, mut out: Vec<u8>) -> (u64, bool) {
     let i = at
     let meta = false
     let control = false
@@ -54,6 +62,7 @@ pub fn dollar_quoted(s: [u8], at: u64, mut out: Vec<u8>) -> (u64, bool) {
                     }
                     let utf8: Vec<u8> = []
                     let _ = utf8.push_scalar(code)
+                    if code == 0 && nul is .None { nul = .Some(out.len()) }
                     for x in utf8 { base.tok.push_meta(mut out, x) }
                     continue
                 },
@@ -98,6 +107,7 @@ pub fn dollar_quoted(s: [u8], at: u64, mut out: Vec<u8>) -> (u64, bool) {
         if meta { b = b | 0x80 }
         meta = false
         control = false
+        if b == 0 && nul is .None { nul = .Some(out.len()) }
         base.tok.push_meta(mut out, b)
     }
     (i, ok)
@@ -120,12 +130,12 @@ priv fn number(s: [u8], at: u64, most: u64, radix: u32) -> (u32, u64) {
 
 /// Does quoting and nothing else, for words that aren't expanded, such as the end marker of a
 /// here-document. False if a `\u` was no character.
-pub fn remove_quotes(word: [u8], mut out: Vec<u8>) -> bool {
+pub fn remove_quotes(word: [u8], posix: bool, mut out: Vec<u8>) -> bool {
     let ok = true
     let i: u64 = 0
     while i < word.len() {
         if word[i] == base.tok.STRING && i + 1 < word.len() && word[i + 1] == base.tok.SNULL {
-            let (end, fine) = dollar_quoted(word, i + 2, mut out)
+            let (end, fine) = dollar_quoted(word, i + 2, posix, mut out)
             i = end
             ok = ok && fine
         } else {
@@ -138,9 +148,9 @@ pub fn remove_quotes(word: [u8], mut out: Vec<u8>) -> bool {
 }
 
 /// The word that ends a here-document, from how it was typed.
-priv fn marker_line(marker: [u8]) -> (Vec<u8>, bool) {
+priv fn marker_line(marker: [u8], posix: bool) -> (Vec<u8>, bool) {
     let out: Vec<u8> = []
-    let ok = remove_quotes(marker, mut out)
+    let ok = remove_quotes(marker, posix, mut out)
     (base.tok.untokenize(out), ok)
 }
 
@@ -148,7 +158,7 @@ priv fn marker_line(marker: [u8]) -> (Vec<u8>, bool) {
 fn Parser.read_here_doc<N: Names>(mut p: Parser, names: N, move d: Pending) {
     let quoted = false
     for c in d.marker { if base.tok.is_null(c) { quoted = true } }
-    let (end, ok) = marker_line(d.marker)
+    let (end, ok) = marker_line(d.marker, p.opts.posix_strings)
     if !ok { p.error(b"character not in range".to_vec()) }
     if d.dash {
         let tabs: u64 = 0
@@ -281,7 +291,7 @@ pub fn mark_word<N: Names>(text: [u8], names: N, o: base.Options, line: u64) -> 
     let i: u64 = 0
     while i < p.word.len() {
         if p.word[i] == base.tok.STRING && i + 1 < p.word.len() && p.word[i + 1] == base.tok.SNULL {
-            let (end, ok) = dollar_quoted(p.word, i + 2, mut out)
+            let (end, ok) = dollar_quoted(p.word, i + 2, p.opts.posix_strings, mut out)
             if !ok { fail SyntaxError { messages: [Message { text: b"character not in range".to_vec(), line }] } }
             i = end
         } else {

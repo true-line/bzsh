@@ -466,7 +466,7 @@ priv fn Printer.here_doc(mut t: Printer, marker: [u8], text: [u8]) {
     if !t.job {
         t.str("<<")
         t.word(marker)
-        let (end, _) = marker_line(marker)
+        let (end, _) = marker_line(marker, false)
         if t.pending.len() > 0 { t.pending.push('\n') }
         t.pending.push_bytes(base.tok.untokenize(text))
         t.pending.push_bytes(end)

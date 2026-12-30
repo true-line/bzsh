@@ -176,3 +176,18 @@ test "a subscript may end at any character" {
     assert before("a[1]]", ']') == "a[1]"
     assert before("123", ':') == "-"
 }
+
+/// `$'...'` decoded, from after its first quote, and unmetafied.
+priv fn decoded(s: str, posix: bool) -> str {
+    let out: Vec<u8> = []
+    let _ = dollar_quoted(std.bytes.of_str(s), 0, posix, mut out)
+    std.text.from_utf8_lossy(base.tok.unmetafy(out))
+}
+
+test "a NUL ends a posix string" {
+    assert decoded(r"a\0b", false) == "a\0b"
+    assert decoded(r"a\0b", true) == "a"
+    assert decoded(r"a\x00b\0c", true) == "a"
+    assert decoded(r"a\u0000b", true) == "a"
+    assert decoded(r"ab", true) == "ab"
+}
