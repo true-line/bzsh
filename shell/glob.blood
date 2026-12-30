@@ -73,7 +73,7 @@ priv fn reply_or(sh: Shell, name: [u8]) -> Vec<u8> {
 
 /// Runs code with `$REPLY` set to `name`. The status, or `.None` if it failed with an error.
 priv fn run_glob_code(mut sh: Shell, code: [u8], name: [u8]) -> Option<i32> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let p = syntax.parse(code, sh.names, sh.options, std.num.max(sh.line, 1).to_u64()) catch {
+    let p = sh.parse_code(code, std.num.max(sh.line, 1).to_u64()) catch {
         syntax.SyntaxError { messages } => { sh.bad_syntax(messages); sh.failed = false; return .None },
     }
     sh.assign(b"REPLY", name.to_vec())

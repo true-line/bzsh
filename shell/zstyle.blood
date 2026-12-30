@@ -119,7 +119,7 @@ priv fn add_style(mut sh: Shell, name: [u8], args: [Vec<u8>], eval: bool) -> i32
     if eval {
         let source = join(values, .Some(b" ".to_vec()), b" ", false)
         let before = sh.failed
-        code = try { .Some(syntax.parse(source, sh.names, sh.options, std.num.max(sh.line, 1).to_u64())?) } catch {
+        code = try { .Some(sh.parse_code(source, std.num.max(sh.line, 1).to_u64())?) } catch {
             syntax.SyntaxError { messages } => { sh.bad_syntax(messages); good = false; .None },
         }
         sh.failed = before

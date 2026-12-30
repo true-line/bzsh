@@ -93,8 +93,7 @@ priv struct Setting {
 priv fn completion_setting(mut sh: Shell) -> Setting {
     sh.refresh_env()
     let ifs = if sh.params.get(b"IFS") is .None { base.tok.metafy(base.tok.DEFAULT_IFS) } else { sh.ifs() }
-    let chars = sh.params.get(b"HISTCHARS")
-    let bang: u8 = if chars is .Some(p) { at_or_0(p.text(), 0) } else { '!' }
+    let (bang, _, _) = sh.hist_chars()
     let is_on = sh.options.is_on(.BangHist) && bang != 0
     let word_chars = base.tok.unmetafy(sh.env_chars)
     let raw_ifs = base.tok.unmetafy(ifs)
@@ -538,8 +537,10 @@ pub fn Shell.expand_typed(mut sh: Shell, line: [u8], cursor: u64) -> Option<(Vec
     let opts = sh.options.clone()
     let list = std.mem.replace(mut sh.history, history.History.new(1, 0))
     let typed = list.edited()
+    let (first, second, _) = sh.hist_chars()
+    let bang = history.Bang { bang: first, hat: second }
     let worked = try {
-        !list.read_line(mut typed, line, .{}, opts) { ask => answer_history(mut sh, ask) }?
+        !list.read_line(mut typed, line, bang, opts) { ask => answer_history(mut sh, ask) }?
     } catch { history.Refused { .. } => false }
     sh.history = move list
     let new = typed.text().to_vec()

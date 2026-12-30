@@ -257,6 +257,7 @@ priv fn typeset_one(mut sh: Shell, job: Job, move item: Item) -> bool needs { bz
         if has_value && bits & READONLY != 0 { sh.fail_with(joined("read-only variable: ", name)); return false }
         start.special = true
         start.live = old_attrs.live
+        start.shared = old_attrs.shared
         start.restricted = old_attrs.restricted
         start.unique = old_attrs.unique
         start.base = old_attrs.base
@@ -468,6 +469,9 @@ priv fn run_tie(mut sh: Shell, job: Job, move all: Vec<Item>) -> bool needs { bz
     let kept: Option<Vec<u8>> = .None
     let again = false
     let remakes = false
+    if job.on & HIDE == 0 && sh.params.find(scalar.name) is .Some(p) && p.attrs.special && !p.attrs.hide && p.tied is .None {
+        return typeset_error(mut sh, job, scalar.name, ": can't change type of a special parameter")
+    }
     let pair: [(Vec<u8>, Vec<u8>)] = [(scalar.name.clone(), array.name.clone()), (array.name.clone(), scalar.name.clone())]
     for (name, other) in pair {
         if sh.params.find(name) is .Some(p) && p.attrs.special && p.tied is .Some(peer) {

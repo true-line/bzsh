@@ -61,6 +61,28 @@ priv fn add_numbers(mut params: Params) {
     } catch { Refused { .. } => false }
 }
 
+/// Strings with a fixed place in the table. Most have no value yet. (C: `IPDEF2`, `IPDEF7`)
+priv fn add_strings(mut params: Params, o: base.Options) {
+    let zsh = o.emulation == .Zsh || o.emulation == .Csh
+    for name in [
+        "HOME", "TERM", "TERMINFO", "TERMINFO_DIRS", "LANG", "LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_NUMERIC",
+        "LC_TIME", "POSTEDIT", "NULLCMD", "READNULLCMD", "SPROMPT",
+    ] { declare_text(mut params, name, "", Attrs { special: true }, false) }
+    for name in ["PS1", "PS2", "PS3", "PS4", "RPS1", "RPS2", "RPROMPT", "RPROMPT2"] { declare_text(mut params, name, "", Attrs { special: true, shared: true }, false) }
+    if zsh { for name in ["PROMPT", "prompt", "PROMPT2", "PROMPT3", "PROMPT4"] { declare_text(mut params, name, "", Attrs { special: true, shared: true }, false) } }
+    declare_text(mut params, "histchars", "!^#", Attrs { special: true, shared: true }, true)
+    if zsh { declare_text(mut params, "HISTCHARS", "!^#", Attrs { special: true, shared: true }, true) }
+    declare_text(mut params, "KEYBOARD_HACK", "", Attrs { special: true }, true)
+    declare_text(mut params, "WORDCHARS", base.tok.DEFAULT_WORDCHARS, Attrs { special: true }, true)
+    let ifs = b" \t\n".to_vec()
+    if zsh { ifs = base.tok.metafy(base.tok.DEFAULT_IFS) }
+    let _ = try { params.declare("IFS", .Scalar { text: move ifs }, Attrs { special: true, restricted: true }, true)?; true } catch { Refused { .. } => false }
+}
+
+priv fn declare_text(mut params: Params, name: str, value: str, attrs: Attrs, is_set: bool) {
+    let _ = try { params.declare(std.bytes.of_str(name), .Scalar { text: std.bytes.of_str(value) }, attrs, is_set)?; true } catch { Refused { .. } => false }
+}
+
 priv fn declare_quietly(mut params: Params, name: str, value: i64, attrs: Attrs, is_set: bool) {
     let _ = try { params.declare(std.bytes.of_str(name), .Int { value }, attrs, is_set)?; true } catch { Refused { .. } => false }
 }
