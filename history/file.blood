@@ -358,6 +358,9 @@ pub struct Writing {
     /// This is `$HISTFILE`: the options decide how to write it, and how far it was written is
     /// remembered.
     pub own_file: bool = false,
+    /// A line is being typed. zsh counts it as an event to write, so it makes the file and keeps it
+    /// short even if nothing else is new.
+    pub typing: bool = false,
 }
 
 priv fn appends(o: base.Options) -> bool {
@@ -375,12 +378,13 @@ pub fn History.write_file(
     skip: [u8] -> bool,
 ) -> Vec<Trouble> needs { bzsys.Files, bzsys.Posix } {
     let told: Vec<Trouble> = []
-    if !opts.is_on(.Interactive) || h.list.save == 0 || h.list.count == 0 { return told }
+    if !opts.is_on(.Interactive) || h.list.save == 0 || (h.list.count == 0 && !how.typing) { return told }
     let flags = how
     let from = h.list.oldest
     if how.fast {
-        let .Some(first) = h.list.first_unwritten() else { return told }
-        from = first
+        let first = h.list.first_unwritten()
+        if first is .None && !how.typing { return told }
+        from = first ?? NONE
         if lock(mut h, f, false, opts) != .Yes { return told }
         if h.list.file.lines > h.list.save + h.list.save / 5 { flags.fast = false }
     } else {
@@ -554,7 +558,7 @@ priv fn History.trim_file(
 /// Before a line is read: `INC_APPEND_HISTORY_TIME` writes the last command now that its time is known.
 pub fn History.before_line(mut h: History, f: File, opts: base.Options, skip: [u8] -> bool) needs { bzsys.Files, bzsys.Posix } {
     if !opts.is_on(.IncAppendHistoryTime) || opts.is_on(.ShareHistory) || opts.is_on(.IncAppendHistory) { return }
-    if h.aside.is_empty() { let _ = h.write_file(f, .{ fast: true, own_file: true }, false, opts, skip) }
+    if h.aside.is_empty() { let _ = h.write_file(f, .{ fast: true, own_file: true, typing: true }, false, opts, skip) }
 }
 
 /// `enter`, with the reading and writing of the history file that the options ask for around it. The

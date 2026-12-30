@@ -84,6 +84,8 @@ fn Shell.wait_for_job(mut sh: Shell, n: u64, by_wait: bool) -> Option<i32> needs
     // After an error elsewhere the job still has to end.
     let failed = sh.failed
     while sh.jobs.is_busy(n, sh.options) && (failed || !sh.failed) {
+        sh.note_hangup()
+        if sh.hung_up { break }
         if by_wait && take_signal(mut sh) is .Some(s) { return .Some(s) }
         if !sh.reap_child(true) { break }
         let next = jobs.Outcome {}
@@ -97,6 +99,8 @@ fn Shell.wait_for_job(mut sh: Shell, n: u64, by_wait: bool) -> Option<i32> needs
 /// Runs the traps of signals that came. Returns the status for the last one, unless that was only about
 /// a child.
 priv fn take_signal(mut sh: Shell) -> Option<i32> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.note_hangup()
+    if sh.hung_up { return .Some(1) }
     let set = bzsys.take_traps()
     let status: Option<i32> = .None
     let child = bzsys.signal_number(b"CHLD") ?? 0

@@ -58,6 +58,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
         if start.script is .Some(path) { sh.assign("ZSH_SCRIPT", path.clone()); sh.assign("ZSH_ARGZERO", path.clone()) }
         default_prompts(mut sh, start.command is .None && start.script is .None && sh.options.is_on(.Interactive))
         sh.specials.origin = .None
+        if bzsys.was_ignored(.Hup) { sh.options.set(.Hup, false) } else { sh.catch_hangup() }
         run_startup_files(mut sh, sh.options.is_on(.Login))
         if restricted { let _ = sh.change_option(base.Setting { opt: .Restricted, on: true }, true) }
         sh.specials.origin = .Some(if start.command is .Some(_) { "cmdarg" } else { "toplevel" })
@@ -65,9 +66,12 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
         // The command of `-c` counts as running until the shell is gone.
         if start.command is .None { sh.specials.origin = .None }
         let gone = sh.desk is .Some(d) && d.gone
-        sh.hang_up_jobs(gone)
+        sh.note_hangup()
+        if sh.hung_up { sh.status = 1 }
+        sh.hang_up_jobs(gone || sh.hung_up)
         run_logout_files(mut sh)
         sh.run_exit_trap()
+        run_exit_hook(mut sh)
         sh.release_terminal()
     }
     // The system frees memory faster than we would.
@@ -366,7 +370,11 @@ priv fn read_line(fd: i32) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Di
     let one: Vec<u8> = [0]
     while true {
         let n = try { bzsys.read(fd, mut one)? } catch {
-            std.os.Errno { code } => { if code == std.os.EINTR { continue } else { break } },
+            std.os.Errno { code } => {
+                if code != std.os.EINTR { break }
+                if bzsys.hangup_due() { break }
+                continue
+            },
         }
         if n == 0 { break }
         base.tok.push_meta(mut line, one[0])
@@ -565,6 +573,16 @@ priv fn run_startup_files(mut sh: Shell, login: bool) needs { bzsys.Posix, bzsys
     }
     sh.quiet = quiet
     sh.quiet_return = quiet_return
+}
+
+/// `zshexit` and `$zshexit_functions`.
+priv fn run_exit_hook(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.no_exit_hook || sh.subshell > 0 { return }
+    let status = sh.status
+    sh.exiting = false
+    sh.failed = false
+    let last = run_hook(mut sh, "zshexit", [])
+    sh.status = if sh.exiting { last } else { status }
 }
 
 /// What an interactive login shell runs when it ends.

@@ -123,13 +123,16 @@ priv fn tell_system(at: u64, action: bzsys.Action) needs { bzsys.Posix } {
 /// What a signal does without a trap. Some of them an interactive shell needs itself.
 priv fn untrap_signal(sh: Shell, at: u64) needs { bzsys.Posix } {
     tell_system(at, .Default)
+    if bzsys.signal_number("HUP") is .Some(n) && n.to_u64() == at {
+        let _ = try { bzsys.on_signal(.Hup, .Catch)?; true } catch { std.os.Errno { .. } => false }
+        return
+    }
     if sh.tty_mode is .None || sh.fork_level > 0 || at == EXIT || at >= signal_places() { return }
     let own: Option<(bzsys.Signal, bzsys.Action)> = match trap_name(at) {
         b if b == b"INT" => .Some((.Int, .Catch)),
         b if b == b"WINCH" => .Some((.Winch, .Catch)),
         b if b == b"QUIT" => .Some((.Quit, .Ignore)),
         b if b == b"CHLD" && sh.editing => .Some((.Chld, .Catch)),
-        b if b == b"HUP" && sh.editing => .Some((.Hup, .Catch)),
         _ => .None,
     }
     if own is .Some((s, a)) { let _ = try { bzsys.on_signal(s, a)?; true } catch { std.os.Errno { .. } => false } }
@@ -172,6 +175,25 @@ priv fn remove_trap_at(mut sh: Shell, at: u64, level: u32) needs { bzsys.Posix, 
     let kind = sh.traps.all[at].kind
     if local && level > 0 && (kind == .None || level > sh.traps.all[at].level) { save_trap(mut sh, at, level) }
     drop_trap(mut sh, at)
+}
+
+/// From here on `HUP` ends the shell in good order: its `EXIT` trap runs and its history is saved.
+fn Shell.catch_hangup(mut sh: Shell) needs { bzsys.Posix } {
+    if bzsys.was_ignored(.Hup) || sh.trapped((bzsys.signal_number("HUP") ?? 1).to_u64()) { return }
+    let _ = try { bzsys.on_signal(.Hup, .Catch)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Ends the shell if `HUP` came and has no trap. (C: `zhandler`)
+@inline
+fn Shell.note_hangup(mut sh: Shell) needs { bzsys.Posix } {
+    if bzsys.take_signal(.Hup) { hang_up(mut sh) }
+}
+
+priv fn hang_up(mut sh: Shell) needs { bzsys.Posix } {
+    if sh.trapped((bzsys.signal_number("HUP") ?? 1).to_u64()) { return }
+    sh.hung_up = true
+    sh.exiting = true
+    sh.status = 1
 }
 
 /// The same without saving anything.
@@ -364,6 +386,7 @@ fn Shell.note_return(mut sh: Shell, implicit: bool) {
 /// Runs the traps of signals that came since the last call.
 @inline
 fn Shell.poll_traps(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.note_hangup()
     if sh.traps.count > 0 { run_pending_traps(mut sh) }
 }
 

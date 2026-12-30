@@ -72,7 +72,7 @@ priv fn write_history(mut sh: Shell, path: Option<Vec<u8>>, how: history.Writing
 priv fn leave_history(mut sh: Shell, through: i64) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let n = sh.history.how_many_back(through, sh.params.level().to_i32())
     for _ in 0..n {
-        write_history(mut sh, .None, .{ own_file: true })
+        write_history(mut sh, .None, .{ own_file: true, no_rewrite: sh.hung_up, typing: sh.hung_up })
         let .Some(file) = sh.history.bring_back() else { return false }
         set_history_file(mut sh, move file)
         show_history_sizes(mut sh)
@@ -300,8 +300,9 @@ priv fn run_interactive(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.D
 priv fn save_history(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !sh.options.is_on(.Rcs) { return }
     sh.failed = false
+    sh.note_hangup()
     let _ = leave_history(mut sh, 1)
-    write_history(mut sh, .None, .{ own_file: true })
+    write_history(mut sh, .None, .{ own_file: true, no_rewrite: sh.hung_up, typing: sh.hung_up })
 }
 
 // ---- builtins ----

@@ -42,4 +42,5 @@ python3 tests/demo_jobs.py ./bzdemo   # Python 3.11 or later
 blood build jobcheck.main -o ./jobcheck
 python3 tests/compare_jobs.py ./jobcheck /bin/zsh
 python3 tests/compare_interactive.py ./bzsh /bin/zsh   # needs `pyte`
+python3 tests/compare_sessions.py ./bzsh /bin/zsh      # history files
 ```

@@ -135,6 +135,8 @@ fn Shell.run_front(mut sh: Shell, n: u64, pid: i32, began: i64, place: Post) nee
     // Inside a loop at the end of a pipeline, what feeds the loop still shares the terminal.
     if sh.depth <= 1 { sh.jobs.feeding = false }
     while sh.jobs.is_alive(pid) && sh.jobs.is_busy(n, sh.options) {
+        sh.note_hangup()
+        if sh.hung_up { break }
         if !sh.reap_child(true) { break }
         if sh.options.is_on(.TrapsAsync) { sh.poll_traps() }
     }

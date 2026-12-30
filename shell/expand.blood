@@ -594,7 +594,11 @@ priv fn read_all(fd: i32) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dir
     let buf: Vec<u8> = Vec.filled(4096, 0)
     while true {
         let n = try { bzsys.read(fd, mut buf)? } catch {
-            std.os.Errno { code } => { if code == std.os.EINTR { continue } else { break } },
+            std.os.Errno { code } => {
+                if code != std.os.EINTR { break }
+                if bzsys.hangup_due() { break }
+                continue
+            },
         }
         if n == 0 { break }
         raw.push_bytes(buf[..n])
