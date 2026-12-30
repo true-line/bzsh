@@ -100,6 +100,7 @@ INTERACTIVE = {
     "Y01completion", "Y02compmatch", "Y03arguments",
 }
 INNER = re.compile(r"\b(zpty\w*|zletest|comptest\w*)\b")
+STARTS_INNER = re.compile(r"^  if [^\n]*zmodload zsh/zpty.*?^  fi$", re.M | re.S)
 
 # Reads config.modules from a compiled C zsh, so no other shell can run it.
 NEEDS_C_BUILD = {"V01zmodload"}
@@ -275,7 +276,7 @@ def run_file(path, args):
             run_inner(args.driver or args.reference, inner)
             own = [n for n in every if n not in inner]
             if own and not (work / "io/skip").exists():
-                run(work / "Src/zsh", [], [], own)
+                run(work / "Src/zsh", [STARTS_INNER.sub("", p) for p in prep], [], own)
         else:
             run(work / "Src/zsh", prep, clean, every)
         io = work / "io"
