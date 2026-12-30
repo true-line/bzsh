@@ -1,0 +1,640 @@
+// What several candidates have in common. Ported from zsh 5.9 `Src/Zle/compmatch.c` (`join_clines`
+// and what it calls). See LICENSE-zsh.
+//
+// Where the cursor is inside the word, C joins suffixes wrongly: four times it reads past the end of a
+// string or from its wrong end, and `comp_match` drops what the prefix has after its last anchor. That
+// can lose letters that were typed. This doesn't, and `tests/zsh-completion-dump.patch` has the fixes.
+//
+// C also looks for parts with `CLF_SKIP`, but it can never set that flag, so this leaves it out.
+namespace complete
+
+/// A line that `build_line` made: its characters, and how many bytes of the word it used.
+priv struct Made { line: Vec<u32>, used: u64 }
+
+/// Builds a line that the word `mword` matches by `m`, and that `word` matches too. Character classes
+/// on the line only restrict what can be there. `bld_line` in C.
+priv fn build_line(ms: [Matcher], joining: [u64], m: Matcher, t: [u8], mword: Range, word: Range, suffix: bool, e: Env) -> Option<Made> {
+    let chars: Vec<text.Char> = []
+    let i = word.from
+    while i < word.to {
+        let c = text.read_char(t, i, e.text, e.options)
+        chars.push(c)
+        i += c.len
+    }
+    // The characters that are certain already.
+    let fixed: Vec<Option<u32>> = []
+    let j = mword.from
+    let nth: u64 = 0
+    for el in m.line {
+        let here: Option<u32> = if el is .Char { code } { .Some(code) } else { .None }
+        if el is .Pair { set } && nth < m.word.len() && j < mword.to {
+            let c = text.read_char(t, j, e.text, e.options)
+            j += c.len
+            if place_of(m.word[nth], c.code, e) is .Some(p) {
+                let .Some(code) = partner(set, p, c.code) else { return .None }
+                here = .Some(code)
+            }
+            nth += 1
+        }
+        fixed.push(here)
+    }
+    let size = m.line.len()
+    let line: Vec<u32> = Vec.filled(size, 0)
+    let used: u64 = 0
+    // How much of the line and the word is left, and where the next character of each is.
+    let open = size
+    let left = chars.len()
+    while open > 0 && left > 0 {
+        let at = if suffix { open - 1 } else { size - open }
+        let from = if suffix { left - 1 } else { chars.len() - left }
+        let c = chars[from]
+        if allows(fixed[at], m.line[at], c.code, e) {
+            line[at] = fixed[at] ?? c.code
+            open -= 1
+            left -= 1
+            used += c.len
+            continue
+        }
+        let done = for u in joining {
+            let n: view Matcher = ms[u]
+            if !is_free(n) || n.star != .No || n.word.len() > left || n.line.len() > open { continue }
+            let to = if suffix { open - n.line.len() } else { at }
+            let first = if suffix { left - n.word.len() } else { from }
+            // zsh takes off what is before `first` twice.
+            if !fill(n, chars, first, left.to_i64() - first.to_i64(), fixed, m.line, to, mut line, e) { continue }
+            for x in first..first + n.word.len() { used += chars[x].len }
+            open -= n.line.len()
+            left -= n.word.len()
+            break true
+        } else { false }
+        if !done { return .None }
+    }
+    if open == 0 && used > 0 { .Some(Made { line: move line, used }) } else { .None }
+}
+
+priv fn allows(fixed: Option<u32>, el: Element, code: u32, e: Env) -> bool {
+    if fixed is .Some(want) { want == code } else { place_of(el, code, e) is .Some(_) }
+}
+
+/// Puts what `n` gives for the word into the rest of the line, within what is allowed there.
+/// `pattern_match_restrict` in C.
+priv fn fill(
+    n: Matcher, chars: [text.Char], first: u64, limit: i64, fixed: [Option<u32>], els: [Element], at: u64,
+    mut line: Vec<u32>, e: Env,
+) -> bool {
+    let i: u64 = 0
+    let left = limit
+    while i < n.line.len() && i < n.word.len() && left != 0 && at + i < els.len() {
+        if first + i >= chars.len() { return false }
+        let w = chars[first + i].code
+        let .Some(there) = place_of(n.word[i], w, e) else { return false }
+        let code = w
+        if fixed[at + i] is .Some(c) {
+            code = c
+        } else {
+            if n.line[i] is .Char { code: c } {
+                code = c
+            } else if n.line[i] is .Pair { set } {
+                let .Some(c) = partner(set, there, w) else { return false }
+                code = c
+            }
+            if place_of(els[at + i], code, e) is .None { return false }
+        }
+        if !places_agree(n.line[i], code, n.word[i], w, e) { return false }
+        line[at + i] = code
+        left -= 1
+        i += 1
+    }
+    let j = i
+    while j < n.line.len() && at + j < els.len() {
+        let code: u32 = 0
+        if fixed[at + j] is .Some(c) {
+            code = c
+        } else if n.line[j] is .Char { code: c } {
+            if place_of(els[at + j], c, e) is .None { return false }
+            code = c
+        } else {
+            return false
+        }
+        if place_of(n.line[j], code, e) is .None { return false }
+        line[at + j] = code
+        j += 1
+    }
+    if at + j < els.len() { return false }
+    while i < n.word.len() && left != 0 && first + i < chars.len() {
+        if place_of(n.word[i], chars[first + i].code, e) is .None { return false }
+        i += 1
+        left -= 1
+    }
+    true
+}
+
+priv fn push_codes(mut out: Vec<u8>, codes: [u32]) {
+    for c in codes {
+        if c < 128 {
+            base.tok.push_meta(mut out, c.to_u8())
+        } else if c >= 0xdc00 && c < 0xdd00 {
+            base.tok.push_meta(mut out, (c - 0xdc00).to_u8())
+        } else {
+            let raw = Vec.with_capacity<u8>(4)
+            let _ = raw.push_scalar(c)
+            for b in raw { base.tok.push_meta(mut out, b) }
+        }
+    }
+}
+
+/// A string for the line that both words match. `join_strs` in C.
+priv fn join_strings(k: Work, ms: [Matcher], e: Env, a: Piece, b: Piece) -> Option<Vec<u8>> {
+    let t = k.parts.text.view_of()
+    let x = range_of(a)
+    let y = range_of(b)
+    let out: Vec<u8> = []
+    while x.from < x.to && y.from < y.to {
+        if t[x.from] == t[y.from] {
+            out.push(t[x.from])
+            x.from += 1
+            y.from += 1
+            continue
+        }
+        let done = for u in k.joining {
+            let m: view Matcher = ms[u]
+            if !is_free(m) || m.star != .No || m.word.len() == 0 || m.line.len() == 0 { continue }
+            let .Some(xe) = forward(t, x.from, m.word.len(), x.to, e) else { continue }
+            let .Some(ye) = forward(t, y.from, m.word.len(), y.to, e) else { continue }
+            if fits(m.word, t, x.from, x.to, e) {
+                let .Some(made) = build_line(ms, k.joining, m, t, x, y, false, e) else { continue }
+                push_codes(mut out, made.line)
+                x.from = xe
+                y.from += made.used
+            } else if fits(m.word, t, y.from, y.to, e) {
+                let .Some(made) = build_line(ms, k.joining, m, t, y, x, false, e) else { continue }
+                push_codes(mut out, made.line)
+                y.from = ye
+                x.from += made.used
+            } else {
+                continue
+            }
+            break true
+        } else { false }
+        if !done { return .None }
+    }
+    if x.from < x.to || y.from < y.to { .None } else { .Some(move out) }
+}
+
+priv fn same_text(k: Work, a: Piece, b: Piece) -> bool {
+    let x = range_of(a)
+    let y = range_of(b)
+    k.parts.text.view_of()[x.from..x.to] == k.parts.text.view_of()[y.from..y.to]
+}
+
+/// Whether two parts have the same anchor. With `join`, one that suits both is made if it can be.
+/// `cmp_anchors` in C.
+priv fn same_anchors(mut k: Work, ms: [Matcher], e: Env, o: u64, n: u64, join: bool) -> bool {
+    let a: view Part = k.parts.nodes[o]
+    let b: view Part = k.parts.nodes[n]
+    let (aw, bw, al, bl) = (a.word, b.word, a.line, b.line)
+    if a.flags & LINE == 0 && aw.len == bw.len && (aw.at == 0 || same_text(k, aw, bw)) { return true }
+    if (al.at == 0 && bl.at == 0 && aw.len == 0 && bw.len == 0)
+        || (al.at != 0 && bl.at != 0 && al.len == bl.len && same_text(k, al, bl)) {
+        k.parts.nodes[o].flags = k.parts.nodes[o].flags | LINE
+        k.parts.nodes[o].word = NO_PIECE
+        return true
+    }
+    if !join || k.parts.nodes[o].flags & JOIN != 0 || aw.at == 0 || bw.at == 0 { return false }
+    let .Some(s) = join_strings(k, ms, e, aw, bw) else { return false }
+    let to = add_text(mut k.parts, s)
+    k.parts.nodes[o].flags = k.parts.nodes[o].flags | JOIN
+    k.parts.nodes[o].word = to
+    true
+}
+
+/// Walks through the strings of a list. `struct cmdata` in C.
+@derive(Copy)
+priv struct Reader {
+    /// The next node, and the one that the text is from.
+    next: u64
+    now: u64 = 0
+    /// Where the next byte is, or for a suffix the end of the last one. 0 for no text.
+    at: u64 = 0
+    len: i64 = 0
+    /// How long the word was, and the text from the line to use instead of it.
+    whole: i64 = 0
+    other: Piece = NO_PIECE
+    from_line: bool = false
+}
+
+/// `by` can be below 0.
+priv fn moved(at: u64, by: i64) -> u64 { (at.to_i64() + by).to_u64() }
+
+/// `check_cmdata` in C. False at the end.
+priv fn Reader.fill(mut r: Reader, p: Parts, suffix: bool) -> bool {
+    if r.len != 0 { return true }
+    if r.next == 0 { return false }
+    let n: view Part = p.nodes[r.next]
+    r.from_line = n.flags & LINE != 0
+    let s = if r.from_line { n.line } else { n.word }
+    r.len = s.len
+    r.at = if suffix && s.at != 0 { moved(s.at, s.len) } else { s.at }
+    if !r.from_line {
+        r.whole = s.len
+        r.other = n.line
+    }
+    r.now = r.next
+    r.next = n.next
+    true
+}
+
+priv fn Reader.take(mut r: Reader, n: i64, suffix: bool) {
+    if suffix { r.at -= n.to_u64() } else { r.at += n.to_u64() }
+    r.len -= n
+}
+
+/// Puts what is left back into the last node, and returns that. `undo_cmdata` in C.
+priv fn Reader.put_back(r: Reader, mut p: Parts, suffix: bool) -> u64 {
+    if r.now == 0 { return 0 }
+    let s = Piece { at: if suffix && r.at != 0 { moved(r.at, -r.len) } else { r.at }, len: r.len }
+    if r.from_line {
+        p.nodes[r.now].word = NO_PIECE
+        p.nodes[r.now].flags = p.nodes[r.now].flags | LINE
+        p.nodes[r.now].line = s
+    } else if r.len != r.whole {
+        p.nodes[r.now].word = s
+    }
+    r.now
+}
+
+@derive(Copy)
+priv struct Joined { node: u64, len: i64 }
+
+/// Tries to find a string that goes with both, by a specification. `s` is what is left of the old
+/// one. `join_sub` in C.
+priv fn join_sub(mut k: Work, ms: [Matcher], e: Env, mut r: Reader, s: Range, suffix: bool, join: bool) -> Option<Joined> {
+    if !r.fill(k.parts, suffix) { return .None }
+    if r.len < 0 { return .None }
+    let t = k.parts.text.view_of()
+    let new = if suffix { Range { from: r.at - r.len.to_u64(), to: r.at } } else { Range { from: r.at, to: r.at + r.len.to_u64() } }
+    let old = s
+    for u in k.joining {
+        let m: view Matcher = ms[u]
+        if !is_free(m) || m.star != .No || m.word.len() == 0 || m.line.len() == 0 { continue }
+        let .Some(n) = one_end(t, new, m.word.len(), suffix, e) else { continue }
+        // Perhaps the old string matches the new one already.
+        if one_end(t, old, m.line.len(), suffix, e) is .Some(o) && both_fit(m, t, o.from, old.to, n.from, new.to, e) {
+            r.take((n.to - n.from).to_i64(), suffix)
+            let node = add_node(mut k.parts, Part { word: piece_of(o) })
+            return .Some(Joined { node, len: piece_of(o).len })
+        }
+        if !join { continue }
+        let .Some(o) = one_end(t, old, m.word.len(), suffix, e) else { continue }
+        let by_old = fits(m.word, t, o.from, old.to, e)
+        if !by_old && !fits(m.word, t, n.from, new.to, e) { continue }
+        let (known, word) = if by_old { (Range { from: o.from, to: old.to }, new) } else { (Range { from: n.from, to: new.to }, old) }
+        let .Some(made) = build_line(ms, k.joining, m, t, known, word, suffix, e) else { continue }
+        let bytes: Vec<u8> = []
+        push_codes(mut bytes, made.line)
+        let used = made.used.to_i64()
+        r.take(if by_old { used } else { piece_of(n).len }, suffix)
+        let text_at = add_text(mut k.parts, bytes)
+        let node = add_node(mut k.parts, Part { word: text_at, flags: JOIN })
+        return .Some(Joined { node, len: if by_old { piece_of(o).len } else { used } })
+    }
+    .None
+}
+
+/// The first or the last `n` characters.
+priv fn one_end(t: [u8], s: Range, n: u64, suffix: bool, e: Env) -> Option<Range> {
+    if suffix {
+        let .Some(from) = back(t, s.to, n, s.from, e) else { return .None }
+        return .Some(Range { from, to: s.to })
+    }
+    let .Some(to) = forward(t, s.from, n, s.to, e) else { return .None }
+    .Some(Range { from: s.from, to })
+}
+
+/// How much of `s` is the same as what comes next. `sub_match` in C.
+priv fn same_len(p: Parts, mut r: Reader, s: Piece, suffix: bool, e: Env) -> i64 {
+    let t = p.text.view_of()
+    let from = s.at
+    let to = s.at + std.num.max(s.len, 0).to_u64()
+    let done: i64 = 0
+    while from < to {
+        if !r.fill(p, suffix) { return done }
+        let n: u64 = 0
+        let most = std.num.min(to - from, std.num.max(r.len, 0).to_u64())
+        if suffix {
+            while n < most && t[to - 1 - n] == t[r.at - 1 - n] { n += 1 }
+        } else {
+            while n < most && t[from + n] == t[r.at + n] { n += 1 }
+        }
+        // Don't stop inside a character.
+        let whole = Range { from, to }
+        n = settle(t, whole, n, suffix, e)
+        if n > 0 {
+            let len = n.to_i64()
+            r.take(len, suffix)
+            if suffix { to -= n } else { from += n }
+            done += len
+        } else if r.from_line || r.len != r.whole || r.other.at == 0 {
+            return done
+        } else {
+            // There is still what the line has for it.
+            r.from_line = true
+            r.len = r.other.len
+            r.at = if suffix { moved(r.other.at, r.other.len) } else { r.other.at }
+        }
+    }
+    done
+}
+
+priv fn settle(t: [u8], s: Range, n: u64, suffix: bool, e: Env) -> u64 {
+    if n == 0 || n == s.to - s.from { return n }
+    let cut = if suffix { s.to - n } else { s.from + n }
+    if t[cut] < 128 && t[cut - 1] < 128 && t[cut - 1] != base.tok.META && (cut < s.from + 2 || t[cut - 2] != base.tok.META) { return n }
+    let i = s.from
+    while i < cut {
+        let c = text.read_char(t, i, e.text, e.options)
+        if i + c.len > cut { return if suffix { s.to - (i + c.len) } else { i - s.from } }
+        i += c.len
+    }
+    n
+}
+
+@derive(Copy)
+priv struct Rests { old: u64, new: u64 }
+
+/// Reduces the prefix or the suffix of `o` to what it shares with that of `n`. What isn't shared is
+/// returned if it is wanted. `join_psfx` in C.
+priv fn join_strings_of(
+    mut k: Work, ms: [Matcher], e: Env, o: u64, n: u64, suffix: bool, keep_old: bool, keep_new: bool,
+) -> Rests {
+    let old = if suffix { k.parts.nodes[o].suffix } else { k.parts.nodes[o].prefix }
+    let new = if suffix { k.parts.nodes[n].suffix } else { k.parts.nodes[n].prefix }
+    if old == 0 {
+        if new != 0 && k.parts.nodes[new].word.len != 0 { set_flag(mut k, o, MISS) }
+        return Rests { old: 0, new }
+    }
+    if new == 0 {
+        set_strings(mut k, o, suffix, 0)
+        return Rests { old, new: 0 }
+    }
+    let r = Reader { next: new }
+    let last: u64 = 0
+    let i = old
+    while i != 0 {
+        let saved = r
+        let line = has(k.parts, i, LINE)
+        let s = if line { k.parts.nodes[i].line } else { k.parts.nodes[i].word }
+        let len = same_len(k.parts, mut r, s, suffix, e)
+        if len == s.len {
+            last = i
+            i = k.parts.nodes[i].next
+            continue
+        }
+        if !line {
+            if k.parts.nodes[i].line.at != 0 {
+                r = saved
+                set_flag(mut k, i, LINE | DIFF)
+                continue
+            }
+            k.parts.nodes[i].line.len -= k.parts.nodes[o].from_suffix
+        }
+        // Something here differs. Try to make a node that goes with both.
+        let left = s.len - len
+        let rest = if suffix { Piece { at: s.at, len: left } } else { Piece { at: s.at + len.to_u64(), len: left } }
+        let same = if suffix { Piece { at: s.at + left.to_u64(), len } } else { Piece { at: s.at, len } }
+        let next = k.parts.nodes[i].next
+        let can_join = !has(k.parts, i, JOIN)
+        if join_sub(mut k, ms, e, mut r, range_of(rest), suffix, can_join) is .Some(j) {
+            set_flag(mut k, j.node, DIFF)
+            if len + j.len != s.len {
+                let more = left - j.len
+                let at = if suffix { s.at } else { rest.at + j.len.to_u64() }
+                k.parts.nodes[j.node].next = add_node(mut k.parts, Part { word: Piece { at, len: more }, next })
+            } else {
+                k.parts.nodes[j.node].next = next
+            }
+            if len != 0 {
+                set_shown(mut k, i, line, same)
+                k.parts.nodes[i].next = j.node
+            } else if last != 0 {
+                k.parts.nodes[last].next = j.node
+            } else {
+                set_strings(mut k, o, suffix, j.node)
+            }
+            // As in C, the new node counts as the one before from here on.
+            last = j.node
+            i = k.parts.nodes[j.node].next
+            continue
+        }
+        // It can't be done, so the list ends here.
+        let old_rest: u64 = 0
+        if len != 0 {
+            if keep_old {
+                let flags = k.parts.nodes[i].flags
+                // C takes the start of the text for a suffix too.
+                let tail = Piece { at: s.at + len.to_u64(), len: left }
+                let node = if line { Part { line: tail, flags, next } } else { Part { word: tail, flags, next } }
+                old_rest = add_node(mut k.parts, move node)
+                set_shown(mut k, i, line, Piece { at: s.at, len })
+            } else {
+                set_shown(mut k, i, line, same)
+            }
+            k.parts.nodes[i].next = 0
+        } else {
+            if last != 0 { k.parts.nodes[last].next = 0 } else { set_strings(mut k, o, suffix, 0) }
+            old_rest = i
+        }
+        if !keep_old || !keep_new { set_flag(mut k, o, MISS) }
+        return Rests { old: old_rest, new: if keep_new { r.put_back(mut k.parts, suffix) } else { 0 } }
+    }
+    if r.len != 0 || r.next != 0 { set_flag(mut k, o, MISS) }
+    Rests { old: 0, new: if keep_new { r.put_back(mut k.parts, suffix) } else { 0 } }
+}
+
+@inline
+priv fn set_flag(mut k: Work, i: u64, flag: u32) { k.parts.nodes[i].flags = k.parts.nodes[i].flags | flag }
+
+priv fn set_strings(mut k: Work, i: u64, suffix: bool, to: u64) {
+    if suffix { k.parts.nodes[i].suffix = to } else { k.parts.nodes[i].prefix = to }
+}
+
+priv fn set_shown(mut k: Work, i: u64, line: bool, s: Piece) {
+    if line { k.parts.nodes[i].line = s } else { k.parts.nodes[i].word = s }
+}
+
+/// The part where the prefix and the suffix meet. `join_mid` in C.
+priv fn join_middle(mut k: Work, ms: [Matcher], e: Env, o: u64, n: u64) {
+    if has(k.parts, o, JOIN) {
+        let r = join_strings_of(mut k, ms, e, o, n, false, false, true)
+        k.parts.nodes[n].suffix = reverse_list(mut k.parts, r.new)
+    } else {
+        set_flag(mut k, o, JOIN)
+        // What isn't in both prefixes becomes the suffixes.
+        let r = join_strings_of(mut k, ms, e, o, n, false, true, true)
+        if r.old != 0 {
+            let most = k.parts.nodes[r.old].word.len
+            k.parts.nodes[r.old].line.len = std.num.min(k.parts.nodes[o].from_suffix, most)
+        }
+        k.parts.nodes[o].suffix = reverse_list(mut k.parts, r.old)
+        k.parts.nodes[n].suffix = reverse_list(mut k.parts, r.new)
+    }
+    let _ = join_strings_of(mut k, ms, e, o, n, true, false, false)
+    k.parts.nodes[n].suffix = 0
+}
+
+/// Makes the anchors from `b` up to `end` part of the prefix of `end`, and joins that with the
+/// prefix of `a`. For when a specification with an anchor was used for only some candidates.
+/// `sub_join` in C.
+priv fn absorb(mut k: Work, ms: [Matcher], e: Env, a: u64, b: u64, end: u64, a_is_new: bool) -> i64 {
+    if k.parts.nodes[end].suffix != 0 || k.parts.nodes[a].prefix == 0 { return 0 }
+    let own = k.parts.nodes[end].prefix
+    let first: u64 = 0
+    let last: u64 = 0
+    let min: i64 = 0
+    let max: i64 = 0
+    let i = b
+    while i != end {
+        let next = k.parts.nodes[i].next
+        let strings = k.parts.nodes[i].prefix
+        if strings != 0 {
+            if last == 0 { first = strings } else { k.parts.nodes[last].next = strings }
+            last = last_of(k.parts, strings)
+        }
+        k.parts.nodes[i].prefix = 0
+        k.parts.nodes[i].suffix = 0
+        k.parts.nodes[i].flags = k.parts.nodes[i].flags & ~SUF
+        min += k.parts.nodes[i].min
+        max += k.parts.nodes[i].max
+        if last == 0 { first = i } else { k.parts.nodes[last].next = i }
+        last = i
+        i = next
+    }
+    if last == 0 { first = own } else { k.parts.nodes[last].next = own }
+    let strings_of_a = k.parts.nodes[a].prefix
+    let n = first
+    while n != 0 {
+        k.parts.nodes[end].prefix = copy_list(mut k.parts, n, true)
+        k.parts.nodes[a].prefix = copy_list(mut k.parts, strings_of_a, true)
+        let flags = k.parts.nodes[end].flags
+        let kept = if a_is_new { end } else { a }
+        let _ = join_strings_of(mut k, ms, e, kept, if a_is_new { a } else { end }, false, false, false)
+        k.parts.nodes[end].flags = flags
+        if k.parts.nodes[kept].prefix != 0 { return max - min }
+        min -= k.parts.nodes[n].min
+        if n == own { break }
+        n = k.parts.nodes[n].next
+    }
+    max - min
+}
+
+/// Reduces the list `old` to what it shares with `new`. `join_clines` in C.
+priv fn join_lists(mut k: Work, ms: [Matcher], e: Env, old: u64, new: u64) -> u64 {
+    set_lengths(mut k.parts, new, true)
+    if old == 0 { return new }
+    let head = old
+    let o = old
+    let n = new
+    // The nodes before those two.
+    let po: u64 = 0
+    let pn: u64 = 0
+    while o != 0 && n != 0 {
+        let kinds = SUF | MID
+        if has(k.parts, o, NEW) && !has(k.parts, n, NEW) {
+            let t = k.parts.nodes[o].next
+            while t != 0 && (has(k.parts, t, NEW) || !same_anchors(mut k, ms, e, t, n, false)) { t = k.parts.nodes[t].next }
+            if t != 0 {
+                let diff = absorb(mut k, ms, e, n, o, t, true)
+                if po != 0 { k.parts.nodes[po].next = t } else { head = t }
+                let gone = o
+                o = t
+                let before = po != 0 && k.parts.nodes[po].prefix != 0 && same_anchors(mut k, ms, e, gone, po, false)
+                miss(mut k, if before { po } else { o }, diff)
+                continue
+            }
+        }
+        if !has(k.parts, o, NEW) && has(k.parts, n, NEW) {
+            let t = k.parts.nodes[n].next
+            while t != 0 && (has(k.parts, t, NEW) || !same_anchors(mut k, ms, e, o, t, false)) { t = k.parts.nodes[t].next }
+            if t != 0 {
+                let missed = k.parts.nodes[o].flags & MISS
+                let diff = absorb(mut k, ms, e, o, n, t, false)
+                k.parts.nodes[o].flags = (k.parts.nodes[o].flags & ~MISS) | missed
+                let before = po != 0 && k.parts.nodes[po].prefix != 0 && same_anchors(mut k, ms, e, n, pn, false)
+                miss(mut k, if before { po } else { o }, diff)
+                n = t
+                continue
+            }
+        }
+        // They can also be different kinds of parts.
+        let (a, b) = (k.parts.nodes[o].flags & kinds, k.parts.nodes[n].flags & kinds)
+        if a != b {
+            let t = k.parts.nodes[n].next
+            while t != 0 && k.parts.nodes[t].flags & kinds != a { t = k.parts.nodes[t].next }
+            if t != 0 && same_anchors(mut k, ms, e, o, t, true) {
+                let _ = absorb(mut k, ms, e, o, n, t, false)
+                n = t
+                continue
+            }
+            t = k.parts.nodes[o].next
+            while t != 0 && k.parts.nodes[t].flags & kinds != b { t = k.parts.nodes[t].next }
+            if t != 0 && same_anchors(mut k, ms, e, t, n, true) {
+                let _ = absorb(mut k, ms, e, n, o, t, true)
+                if po != 0 { k.parts.nodes[po].next = t } else { head = t }
+                o = t
+                continue
+            }
+            if a & MID != 0 {
+                k.parts.nodes[o].flags = (k.parts.nodes[o].flags & ~MID) | (b & SUF)
+                if b & SUF != 0 { k.parts.nodes[o].prefix = 0 } else { k.parts.nodes[o].suffix = 0 }
+            }
+            break
+        }
+        if a & MID == 0 && !same_anchors(mut k, ms, e, o, n, true) {
+            let t = n
+            while t != 0 && (has(k.parts, t, NEW) != has(k.parts, o, NEW) || !same_anchors(mut k, ms, e, t, o, true)) {
+                t = k.parts.nodes[t].next
+            }
+            if t != 0 {
+                let missed = k.parts.nodes[o].flags & MISS
+                let diff = absorb(mut k, ms, e, o, n, t, false)
+                if diff != 0 {
+                    k.parts.nodes[o].flags = (k.parts.nodes[o].flags & ~MISS) | missed
+                    miss(mut k, if po != 0 && k.parts.nodes[po].prefix != 0 { po } else { o }, diff)
+                }
+                po = o
+                o = k.parts.nodes[o].next
+                pn = t
+                n = k.parts.nodes[t].next
+                continue
+            }
+            if a & SUF != 0 { break }
+            k.parts.nodes[o].word = NO_PIECE
+            k.parts.nodes[o].line.at = 0
+            k.parts.nodes[o].orig.at = 0
+            k.parts.nodes[o].next = 0
+            set_flag(mut k, o, MISS)
+        }
+        // They are the same, so join what is inside them.
+        if k.parts.nodes[o].orig == NO_PIECE { k.parts.nodes[o].orig = k.parts.nodes[n].orig }
+        k.parts.nodes[o].min = std.num.min(k.parts.nodes[o].min, k.parts.nodes[n].min)
+        k.parts.nodes[o].max = std.num.max(k.parts.nodes[o].max, k.parts.nodes[n].max)
+        if a & MID != 0 {
+            join_middle(mut k, ms, e, o, n)
+        } else {
+            let _ = join_strings_of(mut k, ms, e, o, n, a & SUF != 0, false, false)
+        }
+        po = o
+        o = k.parts.nodes[o].next
+        pn = n
+        n = k.parts.nodes[n].next
+    }
+    if o != 0 {
+        if po != 0 { k.parts.nodes[po].next = 0 } else { head = 0 }
+    }
+    head
+}
+
+priv fn miss(mut k: Work, i: u64, diff: i64) {
+    set_flag(mut k, i, MISS)
+    k.parts.nodes[i].max += diff
+}

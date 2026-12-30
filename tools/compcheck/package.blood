@@ -1,0 +1,7 @@
+/// Runs completions that were recorded from zsh, for `tests/compare_completion.py`.
+Package {
+    name: "compcheck"
+    version: "0.1.0"
+    entry: "compcheck.main"
+    deps: [Dep { name: "base" }, Dep { name: "text" }, Dep { name: "pattern" }, Dep { name: "complete" }]
+}

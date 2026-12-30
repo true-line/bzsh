@@ -504,7 +504,11 @@ priv fn run_pipeline(mut sh: Shell, p: base.ast.Pipeline, last: bool) needs { bz
 priv fn run_command(mut sh: Shell, c: base.ast.Command, ends: Ends, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     // A short function body has no line of its own.
     if c.line != base.ast.NO_LINE && !sh.keeps_line && !sh.in_code_trap() { sh.line = c.line }
-    if !sh.options.is_on(.Exec) { return }
+    if !sh.options.is_on(.Exec) {
+        // The words still expand, which finds bad syntax in them.
+        if c.kind is .Simple { words, .. } && words.len() > 0 && expand_words(mut sh, words, false) is .None { sh.status = 1 }
+        return
+    }
     if sh.quiet_until_command {
         sh.quiet = false
         sh.quiet_return = false

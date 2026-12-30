@@ -311,7 +311,7 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
                 if !assign_default(mut sh, ident, move word, f, mut split, no_join, quoted, count, mut w, mut ss) { return .None }
             }
         } else if op == '?' {
-            if unset != 0 {
+            if unset != 0 && sh.options.is_on(.Exec) {
                 let m = joined(ident, ": ")
                 m.push_bytes(if body.len() > 1 { base.tok.untokenize(body[1..]) } else { b"parameter not set".to_vec() })
                 sh.fail_with(m)
