@@ -101,14 +101,15 @@ pub fn count_chars(s: [u8], utf8: bool) -> u64 {
     n
 }
 
+/// As on macOS, only letters have a case, so not titlecase ones or Roman numerals.
 priv fn lower(c: u32) -> u32 {
     if c < 128 { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
-    if std.text.Char.check(c) is .Some(w) { std.text.lower_char(w) } else { c }
+    if std.text.Char.check(c) is .Some(w) && kind_of(c) == 0 { std.text.lower_char(w) } else { c }
 }
 
 priv fn upper(c: u32) -> u32 {
     if c < 128 { return if c >= 'a' && c <= 'z' { c - 32 } else { c } }
-    if std.text.Char.check(c) is .Some(w) { std.text.upper_char(w) } else { c }
+    if std.text.Char.check(c) is .Some(w) && kind_of(c) == 0 { std.text.upper_char(w) } else { c }
 }
 
 /// What `[:name:]` in a bracket expression can name, in zsh's order.

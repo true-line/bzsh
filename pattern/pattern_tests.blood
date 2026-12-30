@@ -165,6 +165,7 @@ test "multibyte" {
     assert !matches("²", "[[:alnum:]]", o) && !matches("\u{a0}", "[[:blank:]]", o) && matches("\u{a0}", "[[:space:]]", o)
     assert matches("ǅ", "[[:alpha:]]", o) && !matches("ǅ", "[[:upper:][:lower:]]", o) && matches("\u{301}", "[[:WORD:]]", o)
     assert matches("\u{ad}", "[[:cntrl:]]", o) && !matches("€", "[[:punct:]]", o) && matches("٣", "[[:alnum:]]", o)
+    assert !matches("Ⅳ", "(#i)ⅳ", o) && matches("Ж", "(#i)ж", o)
 }
 
 test "parts of a file name" {
