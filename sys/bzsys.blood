@@ -42,6 +42,7 @@ pub extern service Posix {
     fn signal(tag: i32, action: i32) -> i32 fails { std.os.Errno } = "bzsys_signal";
     fn signal_take(tag: i32) -> i32 = "bzsys_signal_take";
     fn signals_take() -> u32 = "bzsys_signals_take";
+    fn hangup_due() -> i32 = "bzsys_hangup_due";
     fn signal_ignored(tag: i32) -> i32 = "bzsys_signal_ignored";
     fn trap_signal(signo: i32, action: i32) -> i32 fails { std.os.Errno } = "bzsys_trap_signal";
     fn traps_take() -> u64 = "bzsys_traps_take";
@@ -342,6 +343,9 @@ pub fn SignalSet.has(set: SignalSet, s: Signal) -> bool {
 
 /// Whether this caught signal arrived since the last call. The others stay for `take_signals`.
 pub fn take_signal(s: Signal) -> bool needs { Posix } { Posix.signal_take(s.tag()) != 0 }
+
+/// Whether `HUP` came, has no trap and hasn't been taken yet: what blocks should give up.
+pub fn hangup_due() -> bool needs { Posix } { Posix.hangup_due() != 0 }
 
 /// Whether the signal was ignored when this process started, as by `nohup`.
 pub fn was_ignored(s: Signal) -> bool needs { Posix } { Posix.signal_ignored(s.tag()) != 0 }

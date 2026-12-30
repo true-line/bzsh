@@ -547,9 +547,9 @@ priv fn output_of(mut sh: Shell, cmd: [u8]) -> Option<Vec<u8>> needs { bzsys.Pos
             },
             .Parent { pid } => {
                 bzsys.close(pipe.w)?
-                let text = read_all(mut sh, pipe.r)
+                let text = read_all(pipe.r)
                 close_quietly(pipe.r)
-                sh.status = wait_for(mut sh, pid)
+                sh.status = wait_for(pid)
                 sh.output_status = sh.status
                 trim(mut text)
                 .Some(text)
@@ -580,15 +580,14 @@ priv fn file_only(p: base.ast.Program) -> Option<Vec<u8>> {
 }
 
 /// Everything `fd` gives, metafied.
-priv fn read_all(mut sh: Shell, fd: i32) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn read_all(fd: i32) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let raw: Vec<u8> = []
     let buf: Vec<u8> = Vec.filled(65536, 0)
     while true {
         let n = try { bzsys.read(fd, mut buf)? } catch {
             std.os.Errno { code } => {
                 if code != std.os.EINTR { break }
-                sh.note_hangup()
-                if sh.hung_up { break }
+                if bzsys.hangup_due() { break }
                 continue
             },
         }

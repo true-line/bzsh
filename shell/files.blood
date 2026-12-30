@@ -13,7 +13,7 @@ priv fn confirm(mut sh: Shell, name: [u8], what: str, path: [u8], rest: str) -> 
     format.push_nice(mut out, base.tok.unmetafy(path), nice)
     out.push_bytes(rest)
     let _ = try { bzsys.write_all(2, out)?; true } catch { std.os.Errno { .. } => false }
-    let line = read_line(mut sh, 0)
+    let line = read_line(0)
     at_or_0(line, 0) | 32 == 'y'
 }
 

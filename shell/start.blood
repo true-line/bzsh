@@ -60,6 +60,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
         // The command of `-c` counts as running until the shell is gone.
         if start.command is .None { sh.specials.origin = .None }
         let gone = sh.desk is .Some(d) && d.gone
+        sh.note_hangup()
         if sh.hung_up { sh.status = 1 }
         sh.hang_up_jobs(gone || sh.hung_up)
         run_logout_files(mut sh)
@@ -337,7 +338,7 @@ priv fn run_input(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } 
             .Blank => {},
             .End | .More { .. } => {
                 if ended { return }
-                let line = read_line(mut sh, 0)
+                let line = read_line(0)
                 if line.len() == 0 { ended = true; parser.close_input() } else { parser.feed(line) }
             },
         }
@@ -345,15 +346,14 @@ priv fn run_input(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } 
 }
 
 /// One line with its newline, byte by byte. Empty at the end of the input.
-priv fn read_line(mut sh: Shell, fd: i32) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn read_line(fd: i32) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let line: Vec<u8> = []
     let one: Vec<u8> = [0]
     while true {
         let n = try { bzsys.read(fd, mut one)? } catch {
             std.os.Errno { code } => {
                 if code != std.os.EINTR { break }
-                sh.note_hangup()
-                if sh.hung_up { break }
+                if bzsys.hangup_due() { break }
                 continue
             },
         }

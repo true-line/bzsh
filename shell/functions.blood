@@ -256,7 +256,7 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
                 let entry = sh.functions.values_view()[i].clone()
                 let outer_file = std.mem.replace(mut sh.file, if entry.in_dir { slashed(entry.file, name) } else { entry.file.clone() })
                 if own.len() == 0 || redirect(mut sh, .{}, own, mut io) { loaded.with { b => run_list(mut sh, b.body, false) } } else { sh.status = 1 }
-                restore_fds(mut sh, move io)
+                restore_fds(move io)
                 sh.file = move outer_file
                 loaded.release()
             }

@@ -431,10 +431,9 @@ fn Shell.leave_child(mut sh: Shell, is_list: bool) needs { bzsys.Posix, bzsys.Fi
 }
 
 /// The status of a child once it ends. A stopped child is waited for further.
-priv fn wait_for(mut sh: Shell, pid: i32) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn wait_for(pid: i32) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     while true {
-        sh.note_hangup()
-        if sh.hung_up { return sh.status }
+        if bzsys.hangup_due() { return 1 }
         let got: Option<bzsys.Waited> = try { .Some(bzsys.wait(pid)?) } catch {
             std.os.Errno { code } => if code == std.os.EINTR { .None } else { return 127 },
         }
@@ -567,7 +566,7 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, ends: Ends, last: bool) 
     let ok = if named { redirect(mut sh, ends, [], mut io) } else if c.kind is .Simple { .. } { true } else { redirect(mut sh, ends, c.redirects, mut io) }
     if !ok {
         sh.status = 1
-        restore_fds(mut sh, move io)
+        restore_fds(move io)
         end_substs(mut sh, first_subst)
         return
     }
@@ -617,7 +616,7 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, ends: Ends, last: bool) 
         .Select { name, over, body } => { run_select(mut sh, name, over, body) },
     }
     sh.around.truncate(depth)
-    if keep { forget_fds(move io) } else { restore_fds(mut sh, move io) }
+    if keep { forget_fds(move io) } else { restore_fds(move io) }
     if sh.substs.len() > first_subst { end_substs(mut sh, first_subst) }
     // Refusing to exit is not a failure of the command.
     if sh.failed && sh.status == 0 && sh.leave_warned < 2 { sh.status = 1 }
@@ -1069,7 +1068,7 @@ priv fn run_words(mut sh: Shell, assigns: Vec<base.ast.Assign>, move argv: Vec<V
         let own = sh.functions.values_view()[i].redirects.clone()
         let own_io = Io.new()
         if own.len() == 0 || redirect(mut sh, .{}, own, mut own_io) { call_function(mut sh, i, name, move argv) } else { sh.status = 1 }
-        restore_fds(mut sh, move own_io)
+        restore_fds(move own_io)
         undo_assigns(mut sh, move saved_params)
         if sh.options.is_on(.PrintExitValue) && sh.options.is_on(.ShinStdin) && sh.status != 0 && sh.subshell == 0 { say_status(mut sh) }
         if how.exec { leave_shell(mut sh) }
@@ -1386,7 +1385,7 @@ priv fn not_found(mut sh: Shell, at: u64, argv: Vec<Vec<u8>>) needs { bzsys.Posi
             call_function(mut sh, at, b"command_not_found_handler", argv.clone())
             sh.leave_child(true)
         },
-        .Parent { pid } => { sh.status = wait_for(mut sh, pid) },
+        .Parent { pid } => { sh.status = wait_for(pid) },
     }
 }
 

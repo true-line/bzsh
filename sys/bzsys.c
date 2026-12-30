@@ -98,6 +98,9 @@ int bzsys_signal(int tag, int action) {
     return sigaction(signo, &sa, NULL);
 }
 
+/* HUP is tag 0. */
+int bzsys_hangup_due(void) { return (atomic_load(&pending) & 1u) != 0 && !((trap_caught >> SIGHUP) & 1); }
+
 /* Cheap enough to ask after every command: no system call. */
 int bzsys_signal_take(int tag) {
     if (tag < 0 || tag >= NSIGNALS) return 0;

@@ -58,7 +58,7 @@ priv fn save_fd(mut io: Io, fd: i32) needs { bzsys.Posix, bzsys.Files, bzsys.Dir
 }
 
 /// Puts everything back after a command.
-priv fn restore_fds(mut sh: Shell, move io: Io) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn restore_fds(move io: Io) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let Io { saved, copiers, takers, many } = move io
     drop_many(many)
     for s in move saved {
@@ -71,8 +71,8 @@ priv fn restore_fds(mut sh: Shell, move io: Io) needs { bzsys.Posix, bzsys.Files
         }
     }
     // Only now do they see the end of what they read.
-    for pid in copiers { let _ = wait_for(mut sh, pid) }
-    for pid in takers { let _ = wait_for(mut sh, pid) }
+    for pid in copiers { let _ = wait_for(pid) }
+    for pid in takers { let _ = wait_for(pid) }
 }
 
 /// `exec >file`: the change stays.
@@ -442,7 +442,7 @@ priv fn output_file(mut sh: Shell, p: base.ast.Program) -> Vec<u8> needs { bzsys
         },
         .Parent { pid } => {
             close_quietly(fd)
-            let _ = wait_for(mut sh, pid)
+            let _ = wait_for(pid)
         },
     }
     base.tok.metafy(name)
@@ -457,5 +457,5 @@ priv fn end_substs(mut sh: Shell, from: u64) needs { bzsys.Posix, bzsys.Files, b
         if s.file is .Some(name) { let _ = try { bzsys.unlink(name)?; true } catch { std.os.Errno { .. } => false } }
         if s.pid is .Some(pid) { pids.push(pid) }
     }
-    for pid in pids { let _ = wait_for(mut sh, pid) }
+    for pid in pids { let _ = wait_for(pid) }
 }
