@@ -198,18 +198,34 @@ pub fn tty_idle() -> i64 needs { Files } { Files.tty_idle() }
 
 // ---- descriptors ----
 
-/// In the order of the bits that `bzsys_sys_open` in `modules.c` takes.
-@derive(Copy, Eq, Show, std.arena.Ordinal)
+@derive(Copy, Eq, Show)
 pub enum OpenBit { Write, ReadWrite, Append, CloseOnExec, NoFollow, Sync, NoAtime, NonBlock, Exclusive, Create, Truncate }
 
 /// macOS has no such flag.
-pub fn has_noatime() -> bool needs { Files } { Files.has_noatime() == 1 }
+pub fn has_noatime() -> bool { std.os.linux() }
 
 /// `open` with exactly these flags, on the lowest free descriptor.
 pub fn sys_open(path: [u8], bits: [OpenBit], mode: i32) -> i32 needs { Files } fails { std.os.Errno } {
-    let all: i32 = 0
-    for b in bits { all = all | (1 << std.arena.Ordinal.index(b).to_i32()) }
-    Files.sys_open(c_bytes(path)?, all, mode)?
+    let all = O_NOCTTY
+    for b in bits {
+        all = all | match b {
+            .Write => std.os.O_WRONLY,
+            .ReadWrite => std.os.O_RDWR,
+            .Append => std.os.O_APPEND,
+            .CloseOnExec => std.os.O_CLOEXEC,
+            .NoFollow => std.os.o_nofollow(),
+            .Sync => if std.os.linux() { 0x101000 } else { 0x80 },
+            .NoAtime => {
+                if !has_noatime() { fail std.os.Errno { code: std.os.EINVAL } }
+                0x40000
+            },
+            .NonBlock => std.os.O_NONBLOCK,
+            .Exclusive => std.os.O_EXCL,
+            .Create => std.os.O_CREAT,
+            .Truncate => std.os.O_TRUNC,
+        }
+    }
+    Files.open(c_bytes(path)?, all, c_mode(mode.to_i64()))?
 }
 
 /// Moves to `to` from the start (0), the current place (1) or the end (2). Returns the new place.
@@ -228,8 +244,18 @@ pub enum Lock { Shared, Exclusive }
 
 /// Locks a whole file. Without `wait` it fails with `EAGAIN` or `EACCES` if another process has it.
 pub fn lock_file(fd: i32, how: Lock, wait: bool) needs { Files } fails { std.os.Errno } {
-    let _ = Files.lock_file(fd, if how == .Shared { 1 } else { 0 }, if wait { 1 } else { 0 })?
+    let kind = (if how == .Shared { std.os.F_RDLCK } else { std.os.F_WRLCK }).to_i64()
+    let lock = if std.os.linux() { LockWords { words: [kind, 0, 0, 0] } } else { LockWords { words: [0, 0, kind << 32, 0] } }
+    // `F_SETLK` and `F_SETLKW`.
+    let cmd = (if std.os.linux() { 6 } else { 8 }) + if wait { 1 } else { 0 }
+    let _ = Files.fcntl_lock(fd, cmd, mut lock)?
 }
+
+/// C's `struct flock`. Linux has the kind and `whence`, the start, the length and the process; macOS
+/// has the start, the length, and then the process, the kind and `whence` in one word.
+@repr(C)
+@derive(Copy)
+priv struct LockWords { words: [i64; 4] }
 
 /// One `write(2)`: how much of `bytes` went out.
 pub fn write_some(fd: i32, bytes: [u8]) -> u64 needs { Posix } fails { std.os.Errno } { Posix.write(fd, bytes)?.to_u64() }

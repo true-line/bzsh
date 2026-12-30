@@ -21,74 +21,10 @@
 #include <xlocale.h>
 #endif
 
-#if defined(O_PATH)
-#define O_WALK O_PATH
-#elif defined(O_SEARCH)
-#define O_WALK O_SEARCH
-#else
-#define O_WALK O_RDONLY
-#endif
-
-static int from(int at) { return at < 0 ? AT_FDCWD : at; }
-
-/* Opens a directory to start paths from, unless it is a symbolic link. With `strict` no part of the
- * path may be one: each is opened from the one before, so nothing can be swapped in on the way. */
-int bzsys_enter_real(int at, const char *path, int strict) {
-    const int how = O_WALK | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-    int fd;
-    if (!strict) {
-        fd = openat(from(at), path, how);
-        if (fd < 0 && errno == ELOOP) errno = ENOTDIR;
-        return fd;
-    }
-    fd = openat(from(at), *path == '/' ? "/" : ".", how);
-    char part[1024];
-    while (fd >= 0) {
-        while (*path == '/') path++;
-        if (!*path) break;
-        size_t n = strcspn(path, "/");
-        int next = -1;
-        if (n >= sizeof part) {
-            errno = ENAMETOOLONG;
-        } else {
-            memcpy(part, path, n);
-            part[n] = 0;
-            next = openat(fd, part, how);
-            if (next < 0 && errno == ELOOP) errno = ENOTDIR;
-        }
-        int e = errno;
-        close(fd);
-        errno = e;
-        fd = next;
-        path += n;
-    }
-    return fd;
-}
-
 /* The main group of a user, or -1. */
 int64_t bzsys_main_group(int64_t uid) {
     const struct passwd *p = getpwuid((uid_t)uid);
     return p ? (int64_t)p->pw_gid : -1;
-}
-
-/* ---- regular files as a whole ---- */
-
-/* A descriptor and the size, but only for a regular file. FIFOs and terminals don't hold it up. */
-int bzsys_open_regular(const char *path, int write, int64_t *size, size_t n) {
-    struct stat st;
-    if (n < 1) {
-        errno = EINVAL;
-        return -1;
-    }
-    int fd = open(path, (write ? O_RDWR | O_CREAT : O_RDONLY) | O_NOCTTY | O_NONBLOCK | O_CLOEXEC, 0666);
-    if (fd < 0) return -1;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        close(fd);
-        errno = EINVAL;
-        return -1;
-    }
-    size[0] = (int64_t)st.st_size;
-    return fd;
 }
 
 /* ---- langinfo ---- */

@@ -166,37 +166,6 @@ int64_t bzsys_login_name(char *out, size_t n) {
     return (int64_t)len;
 }
 
-/* ---- descriptors ---- */
-
-/* The bits of `bzsys.sys_open`, or -1 if this system lacks one. */
-int bzsys_sys_open(const char *path, int bits, int mode) {
-    static const int flags[] = {
-        O_WRONLY, O_RDWR, O_APPEND, O_CLOEXEC, O_NOFOLLOW, O_SYNC,
-#ifdef O_NOATIME
-        O_NOATIME,
-#else
-        -1,
-#endif
-        O_NONBLOCK, O_EXCL, O_CREAT, O_TRUNC,
-    };
-    int how = O_NOCTTY;
-    for (size_t i = 0; i < sizeof flags / sizeof flags[0]; i++) {
-        if (!(bits & (1 << i))) continue;
-        if (flags[i] == -1) return invalid();
-        how |= flags[i];
-    }
-    return open(path, how, (mode_t)mode);
-}
-
-/* Locks the whole file. */
-int bzsys_lock_file(int fd, int shared, int wait) {
-    struct flock l;
-    memset(&l, 0, sizeof l);
-    l.l_type = shared ? F_RDLCK : F_WRLCK;
-    l.l_whence = SEEK_SET;
-    return fcntl(fd, wait ? F_SETLKW : F_SETLK, &l) < 0 ? -1 : 0;
-}
-
 /* ---- error names ---- */
 
 #define N(name) {#name, name},
@@ -294,14 +263,6 @@ void bzsys_fresh_seed(int64_t *seed, size_t n) {
         memcpy(s, &now.tv_nsec, sizeof s);
     }
     for (size_t i = 0; i < n && i < 3; i++) seed[i] = s[i];
-}
-
-int bzsys_has_noatime(void) {
-#ifdef O_NOATIME
-    return 1;
-#else
-    return 0;
-#endif
 }
 
 /* ---- who runs the shell ---- */

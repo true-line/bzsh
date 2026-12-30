@@ -6,8 +6,8 @@ pub extern service Dirs {
     priv fn dir_open(at: i32, @ptr path: [u8]) -> i64 fails { std.os.Errno } = "bzsys_dir_open";
     priv fn dir_read(dir: i64, mut buf: [u8]) -> i64 fails { std.os.Errno } = "bzsys_dir_read";
     priv fn dir_close(dir: i64) -> i32 = "bzsys_dir_close";
-    priv fn dir_enter(at: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_dir_enter";
-    priv fn chdir_strict(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_chdir_strict";
+    priv fn openat(at: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
+    priv fn fchdir(fd: i32) -> i32 fails { std.os.Errno } = "fchdir";
     priv fn dir_leave(fd: i32) -> i32 = "close";
     priv fn fstatat(at: i32, @ptr path: [u8], mut out: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
     priv fn time(out: u64) -> i64 = "time";
@@ -22,7 +22,11 @@ pub extern service Dirs {
 }
 
 /// Changes the current directory, unless a part of `path` is a symbolic link.
-pub fn chdir_strict(path: [u8]) needs { Dirs } fails { std.os.Errno } { let _ = Dirs.chdir_strict(c_bytes(path)?)? }
+pub fn chdir_strict(path: [u8]) needs { Dirs, Files } fails { std.os.Errno } {
+    let at = At.here().enter_real(path, true)?
+    defer at.leave()
+    let _ = Dirs.fchdir(at.fd)?
+}
 
 /// Where relative paths start: the current directory, or one from `enter`.
 @derive(Copy, Eq, Show)
@@ -30,11 +34,17 @@ pub struct At { priv fd: i32 = -1 }
 
 pub fn At.here() -> At { At {} }
 
+/// For a folder that paths start from. It needs permission to search the folder, not to read it.
+priv fn walk_flags() -> i32 {
+    let search = if std.os.linux() { 0x200000 } else { 0x40000000 } // `O_PATH` and `O_EXEC`
+    search | std.os.o_directory() | std.os.O_CLOEXEC
+}
+
 priv fn base_of(at: At) -> i32 { if at.fd < 0 { std.os.AT_FDCWD } else { at.fd } }
 
 /// Opens a directory to start paths from. The caller must `leave` it.
 pub fn At.enter(at: At, path: [u8]) -> At needs { Dirs } fails { std.os.Errno } {
-    At { fd: Dirs.dir_enter(at.fd, c_bytes(path)?)? }
+    At { fd: Dirs.openat(base_of(at), c_bytes(path)?, walk_flags(), 0)? }
 }
 
 pub fn At.leave(at: At) needs { Dirs } {
