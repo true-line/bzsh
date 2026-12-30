@@ -71,6 +71,24 @@ int bzsys_try_lock(int fd) {
     return fcntl(fd, F_SETLK, &l) < 0 ? -1 : 0;
 }
 
+/* Reads what comes next in a regular file without moving in it. Fails with ESPIPE on anything else. */
+int64_t bzsys_look_ahead(int fd, uint8_t *out, size_t n) {
+    struct stat sb;
+    if (fstat(fd, &sb) != 0) return -1;
+    off_t at = S_ISREG(sb.st_mode) ? lseek(fd, 0, SEEK_CUR) : -1;
+    if (at < 0) {
+        errno = ESPIPE;
+        return -1;
+    }
+    ssize_t got;
+    do {
+        got = pread(fd, out, n, at);
+    } while (got < 0 && errno == EINTR);
+    return got;
+}
+
+int bzsys_skip(int fd, int64_t n) { return lseek(fd, (off_t)n, SEEK_CUR) < 0 ? -1 : 0; }
+
 int bzsys_seek(int fd, int64_t to) { return lseek(fd, (off_t)to, SEEK_SET) < 0 ? -1 : 0; }
 
 int64_t bzsys_now(void) { return (int64_t)time(NULL); }
