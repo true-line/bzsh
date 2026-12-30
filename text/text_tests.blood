@@ -1,0 +1,299 @@
+namespace text
+
+// Expected values are from zsh 5.9 with Apple's patches, unless a test says otherwise.
+
+priv fn env(ifs: str) -> Env { Env.new(base.tok.Classes.new(ifs, "", .None), base.tok.metafy(ifs), '!', true) }
+
+priv fn plain() -> Env { env(base.tok.DEFAULT_IFS) }
+
+priv fn zsh() -> base.Options { base.Options.new(.Zsh) }
+
+priv fn with(opt: base.Opt, on: bool) -> base.Options {
+    let o = zsh()
+    o.set(opt, on)
+    o
+}
+
+/// Real text again, with words apart by `|`.
+priv fn show(words: [Vec<u8>]) -> str {
+    let shown: Vec<Vec<u8>> = [base.tok.unmetafy(base.tok.untokenize(w)) for w in words]
+    std.text.from_utf8_lossy(join(shown, "|"))
+}
+
+priv fn one(s: [u8]) -> str { std.text.from_utf8_lossy(base.tok.unmetafy(s)) }
+
+priv fn quoted(s: str, how: Quote) -> str { one(quote_whole(base.tok.metafy(s), how, plain(), zsh())) }
+
+test "quoting" {
+    assert quoted("a b'c\n=d", .BackslashShown) == "a\\ b\\'c$$'\\n'=d"
+    assert quoted("=x ~y", .BackslashShown) == "\\=x\\ ~y"
+    assert quoted("", .BackslashShown) == "''"
+    assert quoted("it's\n!", .Single) == "'it'\\''s\n!'"
+    assert quoted("a$$b`c\"d\\e'", .Double) == "\"a\\$$b\\`c\\\"d\\\\e'\""
+    assert quoted("a$$'b", .Double) == "\"a$$'b\""
+    assert quoted("é\t'\u{0}1!", .Dollars) == "$$'é\\t\\'\\0001\\!'"
+    assert quoted("a[b]*c d", .Pattern) == "a\\[b\\]\\*c d"
+}
+
+test "minimal quoting" {
+    assert quoted("plain", .Minimal) == "plain"
+    assert quoted("", .Minimal) == "''"
+    assert quoted("a b", .Minimal) == "'a b'"
+    assert quoted("it's a dog's", .Minimal) == "it\\''s a dog'\\'s"
+    assert one(quote("it's a dog's", .Minimal, plain(), with(.RcQuotes, true))) == "it\\''s a dog''s'"
+}
+
+test "options change quoting" {
+    assert one(quote("a=~b", .Backslash, plain(), with(.MagicEqualSubst, true))) == "a=\\~b"
+    assert one(quote("a~b", .Backslash, plain(), with(.ExtendedGlob, true))) == "a\\~b"
+    assert one(quote("a'b", .Single, plain(), with(.RcQuotes, true))) == "a''b"
+    assert one(quote("a!b", .Dollars, plain(), with(.BangHist, false))) == "a!b"
+    assert one(quote("é", .Backslash, plain(), with(.Multibyte, false))) == "$$'\\303'$$'\\251'"
+}
+
+test "substitutions inside a quoted word stay as they are" {
+    let s: Vec<u8> = [base.tok.QSTRING, base.tok.INBRACE, 'a', ' ', 'b', base.tok.OUTBRACE, ' ', base.tok.TICK, 'c', '"', base.tok.TICK]
+    assert show([quote(s, .Backslash, plain(), zsh())]) == "$${a b}\\ `c\"`"
+}
+
+priv fn value(s: str) -> str { one(quote_value(base.tok.metafy(s), plain(), zsh())) }
+
+test "quoting a value" {
+    assert value("") == "''"
+    assert value("a-b=") == "'a-b='"
+    assert value("a.b") == "a.b"
+    assert value("don't do") == "'don'\\''t do'"
+    assert value("'") == "\\'"
+    assert value("a\u{1}'\\é") == "$$'a\\C-A\\'\\\\é'"
+    assert one(quote_value("don't", plain(), with(.RcQuotes, true))) == "'don''t'"
+}
+
+priv fn seen(s: str) -> str { one(visible(base.tok.metafy(s), plain(), zsh())) }
+
+test "making characters visible" {
+    assert seen("a\tb\n\u{1}\u{7f}\u{0}") == "a\\tb\\n^A^?^@"
+    assert seen("é\u{200b}\u{85}中") == "é\\u200b\\M-^E中"
+    assert one(visible(base.tok.metafy([0xc3, 'a', 0xe4, 0xb8]), plain(), zsh())) == "\\M-Ca\\M-d\\M-8"
+}
+
+priv fn cased(s: str, to: Case) -> str { one(change_case(base.tok.metafy(s), to, plain(), zsh())) }
+
+test "case" {
+    assert cased("straße Élan", .Upper) == "STRAßE ÉLAN"
+    assert cased("ÀB1", .Lower) == "àb1"
+    assert cased("the qUICK-brown été e\u{301}A", .Capital) == "The Quick-Brown Été E\u{301}a"
+}
+
+test "path modifiers" {
+    for (s, dir, last) in [
+        ("/usr/lib/x.c", "/usr/lib", "x.c"), ("x.c", ".", "x.c"), ("/x", "/", "x"), ("//x", "//", "x"),
+        ("///x", "/", "x"), ("a//b//", "a", "b"), ("/", "/", ""), ("", ".", ""), ("a/", ".", "a"),
+    ] {
+        assert one(head(s, 0)) == dir
+        assert one(tail(s, 0)) == last
+    }
+    let p = "/a//b/c/"
+    assert [one(head(p, n)) for n in 1..5u64] == ["/", "/a", "/a//b", "/a//b/c/"]
+    assert [one(tail(p, n)) for n in 1..5u64] == ["c", "b/c", "a//b/c", "/a//b/c"]
+    assert one(head("", 2)) == ""
+    assert one(root("a.b/c.tar.gz")) == "a.b/c.tar" && one(root("a.b/c")) == "a.b/c"
+    assert one(extension("a.b/c.tar.gz")) == "gz" && one(extension("a.b/c")) == ""
+}
+
+priv fn replaced(s: str, from: str, to: str, all: bool) -> str {
+    one(replace(s, from, to, all) ?? b"none".to_vec())
+}
+
+test "replacing" {
+    assert replaced("abcabc", "b", "[&\\&\\\\]", false) == "a[b&\\]cabc"
+    assert replaced("abcabc", "b", "bb", true) == "abbcabbc"
+    assert replaced("abc", "x", "y", true) == "none"
+    assert replaced("abc", "", "<&>", true) == "<abc>"
+    // zsh takes the second half of a NUL for a space here.
+    assert replace(base.tok.metafy("a\u{0}"), " ", "x", true) is .None
+}
+
+priv fn side(n: u64, fill: str, once: Option<str>) -> Side {
+    Side { width: n, fill: std.bytes.of_str(fill), once: if once is .Some(t) { .Some(std.bytes.of_str(t)) } else { .None } }
+}
+
+test "padding" {
+    let e = plain()
+    let o = zsh()
+    let none = Side {}
+    assert one(pad("ab", side(6, "xy", .None), none, .Char, e, o)) == "xyxyab"
+    assert one(pad("ab", side(7, "xy", .Some("<>")), none, .Char, e, o)) == "yxy<>ab"
+    assert one(pad("abcdef", side(3, "", .None), none, .Char, e, o)) == "def"
+    assert one(pad("ab", none, side(7, "xy", .Some("")), .Char, e, o)) == "ab xyxy"
+    assert one(pad("abcdef", none, side(3, "", .None), .Char, e, o)) == "abc"
+    assert one(pad("abc", side(4, "<", .None), side(4, ">", .None), .Char, e, o)) == "<<<abc>>"
+    assert one(pad("abcdef", side(2, "", .None), side(2, "", .None), .Char, e, o)) == "bcde"
+    assert one(pad("中", side(4, "-", .None), none, .Char, e, o)) == "---中"
+    assert one(pad("中", side(4, "-", .None), none, .Column, e, o)) == "--中"
+    assert one(pad("ab", side(4, "", .None), none, .Char, env(":"), o)) == "::ab"
+    // zsh reads past the end of a fill that has no width. Here it just runs out.
+    assert one(pad("a", side(3, "\u{1}", .None), none, .Column, e, o)) == "\u{1}\u{1}a"
+}
+
+priv fn measured(s: [u8], u: Unit) -> u64 { length(base.tok.metafy(s), u, plain(), zsh()) }
+
+test "measuring" {
+    assert measured("ae\u{301}中", .Char) == 4 && measured("ae\u{301}中", .Column) == 4 && measured("ae\u{301}中", .Shown) == 3
+    assert measured([0xff, 0xff, 'a', 0xe4, 0xb8], .Char) == 4
+    assert length("é", .Char, plain(), with(.Multibyte, false)) == 2
+}
+
+priv fn sorted(words: [str], how: Order) -> str {
+    let v: Vec<Vec<u8>> = [base.tok.metafy(w) for w in words]
+    sort(mut v, how, plain(), zsh()) { a, b => std.bytes.cmp(a, b) }
+    show(v)
+}
+
+test "sorting" {
+    assert sorted(["b", "B", "a10", "a9", "", "é"], Order {}) == "|B|a10|a9|b|é"
+    assert sorted(["b", "a", "c"], Order { backwards: true }) == "c|b|a"
+    assert sorted(["b", "C", "a", "É", "é"], Order { ignore_case: true }) == "a|b|C|É|é"
+    assert sorted(["a10", "a9", "a09", "a1b", "-2", "-10"], Order { numeric: .Unsigned }) == "-2|-10|a1b|a09|a9|a10"
+    assert sorted(["3", "-2", "-10", "1", "-0"], Order { numeric: .Signed }) == "-10|-2|-0|1|3"
+    assert sorted(["a\\z", "ab", "\\aa"], Order { ignore_backslashes: true }) == "\\aa|ab|a\\z"
+    assert sorted(["a\u{0}b", "a", "a\u{0}a"], Order {}) == "a|a\u{0}a|a\u{0}b"
+}
+
+priv fn words(s: str, ifs: str) -> str { show(split_words(base.tok.metafy(s), .Mark, env(ifs), zsh())) }
+
+test "splitting by IFS" {
+    let d = base.tok.DEFAULT_IFS
+    assert words("  a b\n\tc ", d) == "|a|b|c|"
+    assert words(" ", d) == "|"
+    assert words("", d) == ""
+    assert words("a::b:", ":") == "a||b|"
+    assert words(":a : b", " :") == "|a|b"
+    // White space written twice in `$IFS` separates like any other character.
+    assert words("a  b", "  ") == "a||b"
+    assert words("a中béc", "é中") == "a|b|c"
+    let marked = split_words("a::b", .Mark, env(":"), zsh())
+    assert marked[1].len() == 1 && marked[1][0] == base.tok.NULARG
+}
+
+test "backslashes that quote separators" {
+    // From reading the C source: only the line editor uses this.
+    assert show(split_words("a\\ b c\\\\d\\e", .KeepQuoted, plain(), zsh())) == "a b|c\\d\\e"
+}
+
+priv fn parts(s: str, sep: str) -> str { show(split_on(s, sep, plain(), zsh())) }
+
+test "splitting by a separator" {
+    assert parts("a:b::c:", ":") == "a|b||c|"
+    assert parts("a, b, c", ", ") == "a|b|c"
+    assert parts("aé中", "") == "a|é|中"
+    assert parts("abc", "x") == "abc"
+    assert split_on("", ":", plain(), zsh()).len() == 1
+    assert split_on([base.tok.NULARG], ":", plain(), zsh())[0].len() == 0
+}
+
+test "counting words" {
+    let e = plain()
+    let o = zsh()
+    assert count_words(" a b  c ", false, e, o) == 3
+    assert count_words("", false, e, o) == 0
+    assert count_words("a::b:", false, env(":"), o) == 4 && count_words("a  b", true, e, o) == 3
+    assert count_on("a::b:", ":", false, e, o) == 3 && count_on("a::b:", ":", true, e, o) == 4
+    assert count_on("abc", "", false, e, o) == 3
+}
+
+test "finding words one at a time" {
+    let e = plain()
+    let o = zsh()
+    let at: u64 = 0
+    assert next_word("  ab c", mut at, e, o) == .Some(Span { from: 2, to: 4 })
+    assert next_word("  ab c", mut at, e, o) == .Some(Span { from: 5, to: 6 })
+    assert next_word("  ab c", mut at, e, o) is .None
+    at = 0
+    assert next_word_on("::ab:c", mut at, ":", e, o) == .Some(Span { from: 2, to: 4 })
+    assert next_word_on("::ab:c", mut at, ":", e, o) == .Some(Span { from: 5, to: 6 })
+}
+
+/// As the lexer does it: braces, and the commas inside them, become tokens.
+priv fn typed_word(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let level: u64 = 0
+    for c in std.bytes.of_str(s) {
+        if c == '{' {
+            level += 1
+            out.push(base.tok.INBRACE)
+        } else if c == '}' && level > 0 {
+            level -= 1
+            out.push(base.tok.OUTBRACE)
+        } else {
+            out.push(if c == ',' && level > 0 { base.tok.COMMA } else { c })
+        }
+    }
+    out
+}
+
+priv fn braces(s: str) -> str {
+    let warnings: Vec<Vec<u8>> = []
+    let out = show(expand_braces(typed_word(s), plain(), zsh(), mut warnings))
+    assert warnings.len() == 0
+    out
+}
+
+test "brace expansion from D09brace" {
+    assert braces("X{1,2,{3..6},7,8}Y") == "X1Y|X2Y|X3Y|X4Y|X5Y|X6Y|X7Y|X8Y"
+    assert braces("X{01..4}Y") == "X01Y|X02Y|X03Y|X04Y"
+    assert braces("X{1..04}Y") == "X01Y|X02Y|X03Y|X04Y"
+    assert braces("X{7..12}Y") == "X7Y|X8Y|X9Y|X10Y|X11Y|X12Y"
+    assert braces("X{7..012}Y") == "X007Y|X008Y|X009Y|X010Y|X011Y|X012Y"
+    assert braces("X{4..1}Y") == "X4Y|X3Y|X2Y|X1Y"
+    assert braces("X{1..2}{3..4}Y") == "X13Y|X14Y|X23Y|X24Y"
+    assert braces("X{2..-2}Y") == "X2Y|X1Y|X0Y|X-1Y|X-2Y"
+    assert braces("X{004..-4..2}Y") == "X004Y|X002Y|X000Y|X-02Y|X-04Y"
+    assert braces("X{4..-4..02}Y") == "X04Y|X02Y|X00Y|X-2Y|X-4Y"
+    assert braces("X{1..12..3}Y") == "X1Y|X4Y|X7Y|X10Y"
+    assert braces("X{1..12..-3}Y") == "X10Y|X7Y|X4Y|X1Y"
+    assert braces("X{12..1..3}Y") == "X12Y|X9Y|X6Y|X3Y"
+    assert braces("X{12..1..-3}Y") == "X3Y|X6Y|X9Y|X12Y"
+    assert braces("X{za-q521}Y") == "X{za-q521}Y"
+    assert braces("hey{a..e}there") == "heyathere|heybthere|heycthere|heydthere|heyethere"
+    assert braces("gosh{1,{Z..a},2}cripes") == "gosh1cripes|goshZcripes|gosh[cripes|gosh\\cripes|gosh]cripes|gosh^cripes|gosh_cripes|gosh`cripes|goshacripes|gosh2cripes"
+    assert braces("crumbs{t..p}ooh") == "crumbstooh|crumbssooh|crumbsrooh|crumbsqooh|crumbspooh"
+    // zsh reads past the end of the word here, and can print `0..1}{`.
+    assert braces("{-1..1}{") == "-1{|0{|1{"
+    assert braces("{1..3}{..") == "1{..|2{..|3{.."
+}
+
+test "braces that are not ones" {
+    for s in ["{}", "{a}", "{a..}", "{1..bb}", "a{b", "{x{y{a,b}", "a,b"] { assert braces(s) == s }
+    // This one passes the check for a range, then turns out not to be one.
+    assert braces("{1..2..}") == "1..2.."
+    assert braces("{a}{b,c}") == "{a}b|{a}c"
+    assert braces("{a{b,c}d}") == "{abd}|{acd}"
+    assert braces("{,a}{b,}") == "b||ab|a"
+    assert braces("{é..ê}{中..丫}") == "é中|é丬|é丫|ê中|ê丬|ê丫"
+}
+
+priv fn sets(s: str) -> str {
+    let warnings: Vec<Vec<u8>> = []
+    show(expand_braces(typed_word(s), plain(), with(.BraceCcl, true), mut warnings))
+}
+
+test "BRACE_CCL" {
+    assert sets("X{za-e521}Y") == "X1Y|X2Y|X5Y|XaY|XbY|XcY|XdY|XeY|XzY"
+    assert sets("{}{a-}") == "{}-|{}a"
+    assert sets("{a,cb}") == "a|cb"
+}
+
+test "numbers at the edge of what fits" {
+    let warnings: Vec<Vec<u8>> = []
+    let e = plain()
+    let o = zsh()
+    // zsh never stops on this one.
+    let low = expand_braces(typed_word("{-9223372036854775808..-9223372036854775806}"), e, o, mut warnings)
+    assert show(low) == "-9223372036854775808|-9223372036854775807|-9223372036854775806"
+    let far = expand_braces(typed_word("{-9223372036854775808..9223372036854775807..9223372036854775807}"), e, o, mut warnings)
+    assert show(far) == "-9223372036854775808|-1|9223372036854775806"
+    assert warnings.len() == 0
+    let big = expand_braces(typed_word("{9999999999999999998..9999999999999999999}"), e, o, mut warnings)
+    assert show(big) == "999999999999999999"
+    assert show(warnings) == "number truncated after 18 digits: 9999999999999999998..9999999999999999999}|number truncated after 18 digits: 9999999999999999999}"
+}

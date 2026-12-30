@@ -1,0 +1,144 @@
+// Ported from zsh 5.9 `Src/hist.c` (`remtpath`, `remlpaths`, `remtext`, `rembutext`, `casemodify`,
+// `subst`, `convamps`). See LICENSE-zsh.
+namespace text
+
+/// `:h`: the directory part. With a `count`, the first `count` parts, where a leading `/` is one.
+pub fn head(s: [u8], count: u64) -> [u8] {
+    if s.len() == 0 && count > 0 { return s }
+    let end = s.len()
+    while end > 0 && s[end - 1] == '/' { end -= 1 }
+    if count == 0 { while end > 0 && s[end - 1] != '/' { end -= 1 } }
+    if end == 0 { return if s.len() > 0 && s[0] == '/' { s[..1] } else { b"." } }
+    if count > 0 {
+        let left = count
+        let i: u64 = 0
+        while i + 1 < end {
+            if s[i] == '/' {
+                left -= 1
+                if left == 0 { return s[..if i == 0 { 1 } else { i }] }
+                while i + 1 < s.len() && s[i + 1] == '/' { i += 1 }
+            }
+            i += 1
+        }
+        return s
+    }
+    while end > 1 && s[end - 1] == '/' && s[end - 2] == '/' { end -= 1 }
+    if end > 1 { return s[..end - 1] }
+    // `//name` keeps both slashes, which mean something on some systems. More are squeezed.
+    if s.len() > 1 && s[1] == '/' && !(s.len() > 2 && s[2] == '/') { s[..2] } else { s[..1] }
+}
+
+/// `:t`: the last part. With a `count`, the last `count` parts.
+pub fn tail(s: [u8], count: u64) -> [u8] {
+    let end = s.len()
+    while end > 0 && s[end - 1] == '/' { end -= 1 }
+    let left = count
+    let i = end
+    while i > 0 {
+        if s[i - 1] != '/' { i -= 1; continue }
+        if left <= 1 { return s[i..end] }
+        left -= 1
+        while i > 0 && s[i - 1] == '/' { i -= 1 }
+    }
+    s[..end]
+}
+
+/// Where the last `.` of the last part is.
+priv fn dot(s: [u8]) -> Option<u64> {
+    let i = s.len()
+    while i > 0 && s[i - 1] != '/' {
+        i -= 1
+        if s[i] == '.' { return .Some(i) }
+    }
+    .None
+}
+
+/// `:r`: without the extension.
+pub fn root(s: [u8]) -> [u8] { if dot(s) is .Some(i) { s[..i] } else { s } }
+
+/// `:e`: only the extension, or nothing.
+pub fn extension(s: [u8]) -> [u8] { if dot(s) is .Some(i) { s[i + 1..] } else { s[..0] } }
+
+/// `:s/from/to/`, or `:gs` if `all`. An empty `from` stands for the whole string. In `to`, `&` is
+/// `from` and a backslash makes the next character literal. `.None` if `from` isn't there. With
+/// `histsubstpattern` on, `from` is a pattern and this is not the function to call.
+pub fn replace(s: [u8], from: [u8], to: [u8], all: bool) -> Option<Vec<u8>> {
+    let old = if from.len() == 0 { s } else { from }
+    let new = Vec.with_capacity<u8>(to.len())
+    let i: u64 = 0
+    while i < to.len() {
+        if to[i] == '\\' {
+            i += 1
+            if i < to.len() { new.push(to[i]) }
+        } else if to[i] == '&' {
+            new.push_bytes(old)
+        } else {
+            new.push(to[i])
+        }
+        i += 1
+    }
+    if from.len() == 0 { return .Some(new) }
+    let out = Vec.with_capacity<u8>(s.len() + new.len())
+    let found = false
+    let at: u64 = 0
+    while at < s.len() {
+        if !(found && !all) && starts_with(s[at..], old) {
+            found = true
+            out.push_bytes(new)
+            at += old.len()
+            continue
+        }
+        // Step over whole bytes, so that half of a metafied one is never taken for a match.
+        out.push(s[at])
+        if s[at] == base.tok.META && at + 1 < s.len() {
+            at += 1
+            out.push(s[at])
+        }
+        at += 1
+    }
+    if found { .Some(out) } else { .None }
+}
+
+priv fn starts_with(s: [u8], start: [u8]) -> bool {
+    s.len() >= start.len() && std.bytes.cmp(s[..start.len()], start) is .Equal
+}
+
+@derive(Copy, Eq, Show)
+pub enum Case {
+    Upper,
+    Lower,
+    /// Upper case at the start of each word, lower case after it.
+    Capital,
+}
+
+/// `:u`, `:l`, and the `(U)`, `(L)` and `(C)` flags.
+pub fn change_case(s: [u8], to: Case, e: Env, o: base.Options) -> Vec<u8> {
+    let m = mode_of(e, o)
+    let out = Vec.with_capacity<u8>(s.len())
+    let start = true
+    let i: u64 = 0
+    while i < s.len() {
+        let c = char_at(s, i, m)
+        let code = match to {
+            .Upper => upper(c.code),
+            .Lower => lower(c.code),
+            .Capital => {
+                // An accent on its own belongs to the letter before it.
+                if c.code >= 128 && char_width(c.code) == .Some(0) {
+                    c.code
+                } else if !is_alnum(c.code) {
+                    start = true
+                    c.code
+                } else if start {
+                    start = false
+                    upper(c.code)
+                } else {
+                    lower(c.code)
+                }
+            },
+        }
+        if code == c.code { out.push_bytes(s[i..i + c.len]) } else { push_char(mut out, code) }
+        i += c.len
+    }
+    out
+}

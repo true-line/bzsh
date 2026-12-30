@@ -1,0 +1,140 @@
+// Ported from zsh 5.9 `Src/sort.c`. See LICENSE-zsh.
+namespace text
+
+@derive(Copy, Eq, Show)
+pub enum Numeric {
+    No,
+    /// `(n)`: runs of digits compare as numbers.
+    Unsigned,
+    /// `(-)`: so does a minus sign before them.
+    Signed,
+}
+
+@derive(Copy)
+pub struct Order {
+    /// `(O)`.
+    pub backwards: bool = false
+    /// `(i)`.
+    pub ignore_case: bool = false
+    pub ignore_backslashes: bool = false
+    pub numeric: Numeric = .No
+}
+
+/// Sorts metafied strings. `collate` is the locale's order for real bytes, `strcoll` in C;
+/// `std.bytes.cmp` is the order of the `C` locale. Strings that compare equal keep their order.
+pub fn sort(
+    mut words: Vec<Vec<u8>>, how: Order, e: Env, o: base.Options, collate: ([u8], [u8]) -> Ordering,
+) {
+    let m = mode_of(e, o)
+    let keys: Vec<Vec<u8>> = [sort_key(w, how, m) for w in words]
+    let order: Vec<u64> = [i for i in 0..words.len()]
+    let nul = false
+    for k in keys { nul = nul || std.bytes.find_byte(k, 0, k.len(), 0) < k.len() }
+    if how.numeric is .No && !nul {
+        order.sort_by { a, b => flip(collate(keys[a], keys[b]), how.backwards) }
+    } else {
+        // The backslashes are gone from the keys already.
+        let left = Order { ignore_backslashes: false, ..how }
+        order.sort_by { a, b => ordered(keys[a], keys[b], left, nul, collate) }
+    }
+    let sorted: Vec<Vec<u8>> = []
+    for i in order { sorted.push(std.mem.take(mut words[i])) }
+    words = move sorted
+}
+
+/// Compares two metafied strings as `sort` would, except that case always counts, as in `zstrcmp`.
+pub fn compare(a: [u8], b: [u8], how: Order, collate: ([u8], [u8]) -> Ordering) -> Ordering {
+    ordered(base.tok.unmetafy(a), base.tok.unmetafy(b), how, true, collate)
+}
+
+priv fn sort_key(word: [u8], how: Order, m: Mode) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(word.len())
+    let i: u64 = 0
+    // After a bad byte, zsh takes the rest a byte at a time.
+    let mode = m
+    while i < word.len() {
+        let from = i
+        if how.ignore_backslashes && word[i] == '\\' {
+            i += 1
+            if i >= word.len() { break }
+            from = i
+        }
+        let c = char_at(word, i, mode)
+        i += c.len
+        if is_stray(c.code) { mode = .Bytes }
+        let code = if how.ignore_case { lower(c.code) } else { c.code }
+        if code != c.code && code >= 128 {
+            let _ = out.push_scalar(code)
+        } else if code != c.code {
+            out.push(code.to_u8())
+        } else {
+            while from < i { out.push(next_real(word, mut from)) }
+        }
+    }
+    out
+}
+
+/// The byte at `i`, or 0 at the end, as C sees it.
+@inline
+priv fn byte_at(s: [u8], i: u64) -> u8 { if i < s.len() { s[i] } else { 0 } }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// `s` from `at` up to the next NUL.
+priv fn segment(s: [u8], at: u64) -> [u8] { s[at..std.bytes.find_byte(s, at, s.len(), 0)] }
+
+priv fn flip(r: Ordering, on: bool) -> Ordering {
+    if !on { return r }
+    match r { .Less => .Greater, .Equal => .Equal, .Greater => .Less }
+}
+
+/// `eltpcmp` in C, on real bytes. `nul` says that there may be a NUL in them.
+priv fn ordered(x: [u8], y: [u8], how: Order, nul: bool, collate: ([u8], [u8]) -> Ordering) -> Ordering {
+    let back = how.backwards
+    // Compare from after the last NUL that both share, since `strcoll` stops at one.
+    let from: u64 = 0
+    let i: u64 = 0
+    while nul && i < x.len() && i < y.len() && x[i] == y[i] {
+        i += 1
+        if x[i - 1] == 0 { from = i }
+    }
+    if nul && x.len() != y.len() && byte_at(x, i) == byte_at(y, i) {
+        return flip(if x.len() < y.len() { .Less } else { .Greater }, back)
+    }
+    let a = from
+    let b = from
+    if how.ignore_backslashes {
+        while byte_at(x, a) != 0 && byte_at(y, b) != 0 {
+            if x[a] == '\\' { a += 1 }
+            if y[b] == '\\' { b += 1 }
+            if byte_at(x, a) != byte_at(y, b) || byte_at(x, a) == 0 { break }
+            a += 1
+            b += 1
+        }
+    }
+    // Where the locale's order looks, if the numbers don't settle it.
+    let (a0, b0) = (a, b)
+    if how.numeric is .No { return flip(collate(segment(x, a0), segment(y, b0)), back) }
+    while byte_at(x, a) != 0 && byte_at(x, a) == byte_at(y, b) { a += 1; b += 1 }
+    let signed = how.numeric is .Signed
+    if signed && byte_at(x, a) == '-' && is_digit(byte_at(x, a + 1)) && is_digit(byte_at(y, b)) {
+        return flip(.Less, back)
+    }
+    if signed && byte_at(y, b) == '-' && is_digit(byte_at(y, b + 1)) && is_digit(byte_at(x, a)) {
+        return flip(.Greater, back)
+    }
+    if !is_digit(byte_at(x, a)) && !is_digit(byte_at(y, b)) { return flip(collate(segment(x, a0), segment(y, b0)), back) }
+    while a > from && b > from && is_digit(x[a - 1]) { a -= 1; b -= 1 }
+    if !is_digit(byte_at(x, a)) || !is_digit(byte_at(y, b)) { return flip(collate(segment(x, a0), segment(y, b0)), back) }
+    let negative = signed && a > from && x[a - 1] == '-'
+    while byte_at(x, a) == '0' { a += 1 }
+    while byte_at(y, b) == '0' { b += 1 }
+    while is_digit(byte_at(x, a)) && byte_at(x, a) == byte_at(y, b) { a += 1; b += 1 }
+    if !is_digit(byte_at(x, a)) && !is_digit(byte_at(y, b)) { return flip(collate(segment(x, a0), segment(y, b0)), back) }
+    let first: Ordering = if byte_at(x, a) < byte_at(y, b) { .Less } else { .Greater }
+    while is_digit(byte_at(x, a)) && is_digit(byte_at(y, b)) { a += 1; b += 1 }
+    // The number with more digits is the larger one.
+    if is_digit(byte_at(x, a)) { first = .Greater }
+    if is_digit(byte_at(y, b)) { first = .Less }
+    flip(first, back != negative)
+}

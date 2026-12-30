@@ -1,0 +1,351 @@
+// Ported from zsh 5.9 `Src/utils.c` (`quotestring`, `addunprintable`, `quotedzputs`, `mb_niceformat`,
+// `wcs_nicechar_sel`, `nicechar_sel`). See LICENSE-zsh.
+namespace text
+
+@derive(Copy, Eq, Show)
+pub enum Quote {
+    /// `(q)` inside a larger word, `:q`: a backslash before what needs one.
+    Backslash,
+    /// The same, but an empty string becomes `''`.
+    BackslashShown,
+    /// `(qq)`: what goes between `'` and `'`.
+    Single,
+    /// `(qqq)`: what goes between `"` and `"`.
+    Double,
+    /// `(qqqq)`: what goes between `$'` and `'`.
+    Dollars,
+    /// `(q-)`: single quotes around only the parts that need them. The quotes are in the result.
+    Minimal,
+    /// `(b)`: a backslash before what is special in a pattern.
+    Pattern,
+}
+
+/// Quotes a string that may still hold tokens. Substitutions in it are left as they are.
+pub fn quote(s: [u8], how: Quote, e: Env, o: base.Options) -> Vec<u8> {
+    match how {
+        .Dollars => quote_dollars(s, e, o),
+        .Pattern => {
+            let out = Vec.with_capacity<u8>(s.len() + 8)
+            for c in s {
+                if e.classes.is(c, .Pattern) { out.push('\\') }
+                out.push(c)
+            }
+            out
+        },
+        .Backslash | .BackslashShown | .Single | .Double | .Minimal => quote_word(s, how, e, o),
+    }
+}
+
+/// The same with the quote marks around it, as `(q)` to `(qqqq)`, `(q-)` and `(b)` give it.
+pub fn quote_whole(s: [u8], how: Quote, e: Env, o: base.Options) -> Vec<u8> {
+    let mark: [u8] = match how {
+        .Single => b"'",
+        .Double => b"\"",
+        .Dollars => b"$'",
+        .Backslash | .BackslashShown | .Minimal | .Pattern => return quote(s, how, e, o),
+    }
+    let out = mark.to_vec()
+    out.push_bytes(quote(s, how, e, o))
+    out.push(mark[mark.len() - 1])
+    out
+}
+
+priv fn quote_dollars(s: [u8], e: Env, o: base.Options) -> Vec<u8> {
+    let m = mode_of(e, o)
+    let out = Vec.with_capacity<u8>(s.len() + 8)
+    // A null here only holds the place of an empty string.
+    let i: u64 = if s.len() > 0 && base.tok.is_null(s[0]) { 1 } else { 0 }
+    while i < s.len() {
+        let c = char_at(s, i, m)
+        let end = i + c.len
+        if is_printable(c.code) {
+            if c.code == '\\' || c.code == '\'' || (o.is_on(.BangHist) && c.code == e.bang.to_u32()) { out.push('\\') }
+            out.push_bytes(s[i..end])
+        } else {
+            push_escaped(mut out, s, i, end)
+        }
+        i = end
+    }
+    out
+}
+
+/// Whether the character at `i` must be quoted in this style.
+priv fn needs_quote(s: [u8], i: u64, how: Quote, e: Env, o: base.Options) -> bool {
+    let c = s[i]
+    if !e.classes.is(c, .Special) { return false }
+    // These two only matter where they could start an expansion.
+    if (c == '=' || c == '~') && i > 0 {
+        let assigned = o.is_on(.MagicEqualSubst) && (s[i - 1] == '=' || s[i - 1] == ':')
+        if !assigned && !(c == '~' && o.is_on(.ExtendedGlob)) { return false }
+    }
+    if how is .Backslash | .BackslashShown | .Minimal { return true }
+    if how is .Single { return c == '\'' }
+    if o.is_on(.BangHist) && c == e.bang { return true }
+    how is .Double && (c == '$' || c == '`' || c == '"' || c == '\\')
+}
+
+priv fn quote_word(s: [u8], how: Quote, e: Env, o: base.Options) -> Vec<u8> {
+    let m = mode_of(e, o)
+    let out = Vec.with_capacity<u8>(s.len() + 8)
+    if s.len() == 0 && how is .BackslashShown | .Minimal { out.push_bytes(b"''") }
+    let rc = o.is_on(.RcQuotes)
+    // For `Minimal`: whether a quote is open, and if not, where one would start.
+    let open = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        let next: u8 = if i + 1 < s.len() { s[i + 1] } else { 0 }
+        if skip_substitution(mut out, s, mut i, next) { continue }
+        if how is .Double && (c == base.tok.QSTRING || c == '$') && next == '\'' {
+            // No need to quote `$'` in double quotes.
+            out.push(c)
+            out.push(next)
+            i += 2
+            continue
+        }
+        let nul = c == base.tok.META && next == ' '
+        let special = needs_quote(s, i, how, e, o) || (nul && how is .Minimal)
+        if special && how is .Minimal {
+            if c == '\'' {
+                if open && rc {
+                    out.push_bytes(b"''")
+                } else {
+                    if open { out.push('\'') }
+                    out.push_bytes(b"\\'")
+                    open = false
+                    start = out.len()
+                }
+                i += 1
+                continue
+            }
+            if !open {
+                insert(mut out, start, '\'')
+                open = true
+            }
+            copy_real(mut out, s, mut i)
+            continue
+        }
+        if special && c == '\n' {
+            out.push_bytes(b"$'\\n'")
+            i += 1
+            continue
+        }
+        if special && how is .Single {
+            if rc { out.push_bytes(b"''") } else { out.push_bytes(b"'\\''") }
+            i += 1
+            continue
+        }
+        if base.tok.is_token(c) || !(how is .Backslash | .BackslashShown) {
+            if special { out.push('\\') }
+            if c == base.tok.INPARMATH { copy_math(mut out, s, mut i) } else { copy_real(mut out, s, mut i) }
+            continue
+        }
+        let ch = char_at(s, i, m)
+        let end = i + ch.len
+        if is_printable(ch.code) {
+            if special { out.push('\\') }
+            out.push_bytes(s[i..end])
+        } else {
+            out.push_bytes(b"$'")
+            push_escaped(mut out, s, i, end)
+            out.push('\'')
+        }
+        i = end
+    }
+    if open { out.push('\'') }
+    out
+}
+
+/// Copies a whole command or parameter substitution, if one starts at `i`.
+priv fn skip_substitution(mut out: Vec<u8>, s: [u8], mut i: u64, next: u8) -> bool {
+    let c = s[i]
+    if c == base.tok.TICK || c == base.tok.QTICK {
+        out.push(c)
+        i += 1
+        while i < s.len() && s[i] != c { out.push(s[i]); i += 1 }
+        out.push(c)
+        i += 1
+        return true
+    }
+    if c != base.tok.STRING && c != base.tok.QSTRING { return false }
+    let close = if next == base.tok.INPAR { base.tok.OUTPAR }
+        else if next == base.tok.INBRACE { base.tok.OUTBRACE }
+        else if next == base.tok.INBRACK { base.tok.OUTBRACK }
+        else { return false }
+    out.push(c)
+    out.push(next)
+    i += 2
+    let level: u64 = 0
+    while i < s.len() && (s[i] != close || level > 0) {
+        if s[i] == c { level += 1 } else if s[i] == close { level -= 1 }
+        out.push(s[i])
+        i += 1
+    }
+    if i < s.len() { out.push(close); i += 1 }
+    true
+}
+
+/// Copies `((...))`, which is quoted by its syntax already.
+priv fn copy_math(mut out: Vec<u8>, s: [u8], mut i: u64) {
+    let level: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        out.push(c)
+        i += 1
+        if c == base.tok.INPARMATH { level += 1 }
+        if c == base.tok.OUTPARMATH {
+            level -= 1
+            if level == 0 { return }
+        }
+    }
+}
+
+priv fn copy_real(mut out: Vec<u8>, s: [u8], mut i: u64) {
+    let from = i
+    let _ = next_real(s, mut i)
+    out.push_bytes(s[from..i])
+}
+
+priv fn insert(mut v: Vec<u8>, at: u64, c: u8) {
+    v.push(c)
+    let i = v.len() - 1
+    while i > at { v[i] = v[i - 1]; i -= 1 }
+    v[at] = c
+}
+
+/// Appends each byte as an escape for `$'...'`.
+priv fn push_escaped(mut out: Vec<u8>, s: [u8], from: u64, to: u64) {
+    let i = from
+    while i < to {
+        let c = next_real(s, mut i)
+        out.push('\\')
+        match c {
+            0 => {
+                out.push('0')
+                // So that a digit after it is not taken as part of the number.
+                if i < s.len() && s[i] >= '0' && s[i] <= '7' { out.push_bytes(b"00") }
+            },
+            7 => out.push('a'),
+            8 => out.push('b'),
+            9 => out.push('t'),
+            10 => out.push('n'),
+            11 => out.push('v'),
+            12 => out.push('f'),
+            13 => out.push('r'),
+            _ => {
+                out.push('0' + (c >> 6))
+                out.push('0' + (c >> 3 & 7))
+                out.push('0' + (c & 7))
+            },
+        }
+    }
+}
+
+/// `(q+)`, and how `set`, `typeset` and `xtrace` print a value: quoted only if it has to be.
+pub fn quote_value(s: [u8], e: Env, o: base.Options) -> Vec<u8> {
+    if s.len() == 0 { return b"''".to_vec() }
+    let plain = base.tok.untokenize(s)
+    let eight_bit = o.is_on(.PrintEightBit)
+    if has_hidden(plain, e.utf8, eight_bit) {
+        let out = b"$'".to_vec()
+        push_visible(mut out, plain, e.utf8, eight_bit, true)
+        out.push('\'')
+        return out
+    }
+    let special = false
+    for c in s { special = special || e.classes.is(c, .Special) }
+    if !special { return s.to_vec() }
+    let rc = o.is_on(.RcQuotes)
+    let out = Vec.with_capacity<u8>(s.len() + 8)
+    let open = rc
+    if rc { out.push('\'') }
+    let i: u64 = 0
+    while i < s.len() {
+        let token = base.tok.is_token(s[i])
+        let c = next_real(s, mut i)
+        if token && c == base.tok.DASH { c = '-' }
+        if c == '\'' {
+            if rc {
+                out.push_bytes(b"''")
+            } else {
+                if open { out.push('\'') }
+                out.push_bytes(b"\\'")
+                open = false
+            }
+        } else {
+            if !open { out.push('\''); open = true }
+            base.tok.push_meta(mut out, c)
+        }
+    }
+    if open { out.push('\'') }
+    out
+}
+
+/// `(V)`, and text in error messages: control characters become `^A`, `\n`, `\M-x` or `\u200b`.
+pub fn visible(s: [u8], e: Env, o: base.Options) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len() + 8)
+    push_visible(mut out, base.tok.untokenize(s), e.utf8, o.is_on(.PrintEightBit), false)
+    out
+}
+
+/// Whether `push_visible` would change anything.
+priv fn has_hidden(s: [u8], utf8: bool, eight_bit: bool) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = char_at(s, i, if utf8 { .Utf8 } else { .Ascii })
+        if !is_printable(c.code) && (c.code < 128 || !eight_bit) { return true }
+        i += c.len
+    }
+    false
+}
+
+/// `quoted` is for text that goes between `$'` and `'`.
+priv fn push_visible(mut out: Vec<u8>, s: [u8], utf8: bool, eight_bit: bool, quoted: bool) {
+    let m: Mode = if utf8 { .Utf8 } else { .Ascii }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = char_at(s, i, m)
+        if quoted && (c.code == '\'' || c.code == '\\') { out.push('\\') }
+        push_visible_char(mut out, c.code, eight_bit, quoted)
+        i += c.len
+    }
+}
+
+priv fn push_visible_char(mut out: Vec<u8>, code: u32, eight_bit: bool, quoted: bool) {
+    if is_stray(code) { push_visible_byte(mut out, (code - STRAY).to_u8(), eight_bit, quoted) }
+    else { push_visible_wide(mut out, code, eight_bit, quoted) }
+}
+
+priv fn push_visible_wide(mut out: Vec<u8>, code: u32, eight_bit: bool, quoted: bool) {
+    if is_printable(code) || (eight_bit && code >= 128) {
+        push_char(mut out, code)
+    } else if code >= 0x10000 {
+        out.push_bytes(b"\\U")
+        out.push_hex(code.to_u64(), 8, .Lower)
+    } else if code >= 0x100 {
+        out.push_bytes(b"\\u")
+        out.push_hex(code.to_u64(), 4, .Lower)
+    } else {
+        push_visible_byte(mut out, code.to_u8(), eight_bit, quoted)
+    }
+}
+
+priv fn push_visible_byte(mut out: Vec<u8>, byte: u8, eight_bit: bool, quoted: bool) {
+    let c = byte
+    if c >= 128 {
+        if eight_bit { base.tok.push_meta(mut out, c); return }
+        out.push_bytes(b"\\M-")
+        c = c & 0x7f
+    }
+    if c == '\n' {
+        out.push_bytes(b"\\n")
+    } else if c == '\t' {
+        out.push_bytes(b"\\t")
+    } else if c < 32 || c == 127 {
+        if quoted { out.push_bytes(b"\\C-") } else { out.push('^') }
+        out.push(c ^ 64)
+    } else {
+        out.push(c)
+    }
+}
