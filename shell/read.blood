@@ -1,0 +1,146 @@
+// Ported from `bin_read` in zsh 5.9 `Src/builtin.c`. See LICENSE-zsh.
+namespace shell
+
+/// One character from a descriptor, as real bytes; none at the end of the file. Nothing is read
+/// ahead, because the next command may read the same file.
+priv fn read_char(fd: i32, utf8: bool) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<u8> = []
+    let one: Vec<u8> = [0]
+    let want: u64 = 1
+    while out.len() < want {
+        let n: u64 = try { bzsys.read(fd, mut one)? } catch { std.os.Errno { .. } => 0 }
+        if n == 0 { break }
+        let c = one[0]
+        if out.len() == 0 && utf8 { want = if c < 0xc2 || c > 0xf4 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 } }
+        out.push(c)
+        if out.len() > 1 && c & 0xc0 != 0x80 { break }
+    }
+    out
+}
+
+/// Words come off the input one after the other.
+priv struct Reader { fd: i32, utf8: bool, delim: Vec<u8>, raw: bool, done: bool, at_end: bool, escaped: bool, first: bool }
+
+/// Whether a separator is at the start of `c`, a character in real bytes.
+priv fn is_sep(c: [u8], space: bool, env: pattern.Env) -> bool { sep_len(base.tok.metafy(c), 0, env, space) > 0 }
+
+/// Reads up to the next separator, or to the end of the line for the `last` word. Real bytes.
+priv fn Reader.word(mut r: Reader, last: bool, env: pattern.Env) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<u8> = []
+    r.escaped = false
+    while !r.done {
+        let c = read_char(r.fd, r.utf8)
+        if c.len() == 0 { r.done = true; r.at_end = true; break }
+        let ends = c == r.delim
+        if r.escaped && ends { r.escaped = false; continue }
+        if ends { r.done = true; break }
+        if !r.escaped && is_sep(c, false, env) && (!last || out.len() == 0) {
+            let space = is_sep(c, true, env)
+            if last {
+                if space { continue }
+                if !r.first { r.first = true; continue }
+            } else {
+                let stop = out.len() > 0 || (!space && r.first)
+                if !space { r.first = true }
+                if stop { break }
+                continue
+            }
+        }
+        r.escaped = !r.raw && !r.escaped && c == b"\\"
+        if r.escaped { continue }
+        if !last { r.first = false }
+        out.push_bytes(c)
+    }
+    out
+}
+
+priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    for c in b"lcz" { if flags.has(c) { sh.unported("read -l, -c and -z"); return } }
+    if flags.has('p') { sh.warn_from(name, "-p: no coprocess"); return }
+    let count: i64 = 1
+    if flags.value('k') is .Some(v) {
+        let .Some(n) = plain_int(v) else { sh.warn_from(name, joined("number expected after -k: ", v)); return }
+        count = n
+    }
+    let into_array = flags.has('A')
+    let target: Vec<u8> = if into_array { b"reply".to_vec() } else { b"REPLY".to_vec() }
+    if args.len() > 0 {
+        let first = args.remove(0) ?? []
+        // `name?prompt`
+        let mark = std.bytes.find_byte(first, 0, first.len(), '?')
+        if mark < first.len() && bzsys.is_tty(0) { let _ = try { bzsys.write_all(2, base.tok.unmetafy(first[mark + 1..]))?; true } catch { std.os.Errno { .. } => false } }
+        if mark > 0 || mark == first.len() { target = first[..mark].to_vec() } else if args.len() > 0 { target = args.remove(0) ?? [] }
+    }
+    if into_array && args.len() > 0 { sh.warn_from(name, "only one array argument allowed"); return }
+    let fd: i32 = 0
+    if flags.value('u') is .Some(v) {
+        if v == b"p" { sh.warn_from(name, "-p: no coprocess"); return }
+        let .Some(n) = plain_int(v) else { sh.warn_from(name, joined("number expected after -u: ", v)); return }
+        fd = n.to_i32()
+    } else if flags.has('k') || flags.has('q') { sh.unported("read -k and -q from the terminal"); return }
+    if flags.has('t') {
+        let ms: i64 = 0
+        if flags.value('t') is .Some(v) {
+            let .Some(n) = sh.arith(v) else { return }
+            ms = (n.to_float() * 1000.0).to_i64()
+        }
+        if !bzsys.ready(fd, std.num.max(ms, 0)) { return }
+    }
+    let utf8 = sh.utf8()
+    sh.refresh_env()
+    let show = flags.has('e') || flags.has('E')
+    let keep = !flags.has('e')
+    let shown: Vec<u8> = []
+    if flags.has('k') {
+        let got: Vec<u8> = []
+        let ended = false
+        while count > 0 && !ended {
+            let c = read_char(fd, utf8)
+            if c.len() == 0 { ended = true }
+            got.push_bytes(c)
+            count -= 1
+        }
+        if keep { sh.assign(target, base.tok.metafy(got)) }
+        if show { say(mut sh, name, 1, got) }
+        sh.status = if ended || sh.failed { 1 } else { 0 }
+        return
+    }
+    let delim: Vec<u8> = b"\n".to_vec()
+    if flags.value('d') is .Some(v) {
+        delim = if v.len() == 0 { [0u8] } else { base.tok.unmetafy(v[..char_len(v, 0, utf8)]) }
+    }
+    let r = Reader { fd, utf8, delim: move delim, raw: flags.has('r'), done: false, at_end: false, escaped: false, first: true }
+    if into_array {
+        let items: Vec<Vec<u8>> = []
+        while !r.done {
+            let w = r.word(false, sh.env)
+            if show { shown.push_bytes(w); shown.push('\n') }
+            if w.len() > 0 || r.first || r.done { items.push(base.tok.metafy(w)) }
+        }
+        if keep { sh.store(target, .Items { items: move items }, false) }
+    } else {
+        for next in move args {
+            let w = r.word(false, sh.env)
+            if show { shown.push_bytes(w); shown.push('\n') }
+            if keep { sh.assign(target, base.tok.metafy(w)) }
+            target = move next
+        }
+        let w = r.word(true, sh.env)
+        // White space at the end goes, and so does one other separator if it was the only one.
+        let all = base.tok.metafy(w)
+        let end = all.len()
+        let from: u64 = 0
+        let last_kept: u64 = 0
+        while from < end {
+            let n = char_len(all, from, utf8)
+            if sep_len(all, from, sh.env, true) == 0 { last_kept = from + n }
+            from += n
+        }
+        all.truncate(last_kept)
+        if show { shown.push_bytes(base.tok.unmetafy(all)); shown.push('\n') }
+        if keep { sh.assign(target, move all) }
+    }
+    if show { say(mut sh, name, 1, shown) }
+    sh.status = if r.at_end || sh.failed { 1 } else { 0 }
+}

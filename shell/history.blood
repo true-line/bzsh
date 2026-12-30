@@ -1,0 +1,528 @@
+// Ported from `loop` in zsh 5.9 `Src/init.c` and `bin_fc` in `Src/builtin.c`. See LICENSE-zsh.
+namespace shell
+
+priv const DEFAULT_HISTSIZE: i64 = 30
+
+// ---- parameters ----
+
+priv fn number_of(sh: Shell, name: [u8]) -> i64 {
+    match sh.params.get(name) { .Some(p) => match p.data { .Int { value } => value, _ => 0 }, .None => 0 }
+}
+
+/// Makes the list fit `$HISTSIZE` and `$SAVEHIST`, which can't go below 1 and 0.
+priv fn take_history_sizes(mut sh: Shell) {
+    let dups_first = sh.options.is_on(.HistExpireDupsFirst)
+    let size = number_of(sh, "HISTSIZE")
+    if size != sh.history.size() { sh.history.resize(size, dups_first) }
+    sh.history.set_save_size(number_of(sh, "SAVEHIST"))
+    show_history_sizes(mut sh)
+}
+
+/// Sets the two parameters to what the list in use has.
+priv fn show_history_sizes(mut sh: Shell) {
+    let sizes = [("HISTSIZE", sh.history.size()), ("SAVEHIST", sh.history.save_size())]
+    for (name, n) in sizes {
+        let _ = try { sh.params.set_int(name, n)?; true } catch { Refused { .. } => false }
+    }
+}
+
+priv fn text_of(sh: Shell, name: [u8]) -> Vec<u8> {
+    match sh.params.get(name) { .Some(p) => p.text(), .None => [] }
+}
+
+priv fn history_file(sh: Shell, path: Option<Vec<u8>>) -> Option<history.File> {
+    let name = if path is .Some(p) { p.clone() } else { text_of(sh, "HISTFILE") }
+    if name.len() == 0 { .None } else { .Some(history.File { path: move name, host: text_of(sh, "HOST") }) }
+}
+
+/// `$HISTORY_IGNORE`, if it is set and a pattern.
+priv fn ignored_history(mut sh: Shell) -> Option<pattern.Prog> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let text = text_of(sh, "HISTORY_IGNORE")
+    if text.len() == 0 { return .None }
+    sh.make_pattern(mut text)
+    quiet_compile(mut sh, text)
+}
+
+priv fn is_ignored(prog: Option<pattern.Prog>, text: [u8], env: pattern.Env) -> bool { prog is .Some(p) && p.matches(text, env) }
+
+// ---- the file ----
+
+priv fn tell(mut sh: Shell, told: Vec<history.Trouble>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    for t in told { sh.warn(t.with(bzsys.error_text(t.errno))) }
+}
+
+priv fn read_history(mut sh: Shell, path: Option<Vec<u8>>, how: history.Reading, loud: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(f) = history_file(sh, path) else { return }
+    let opts = sh.options.clone()
+    let told = sh.history.read_file(f, how, loud, opts)
+    tell(mut sh, told)
+}
+
+priv fn write_history(mut sh: Shell, path: Option<Vec<u8>>, how: history.Writing) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(f) = history_file(sh, path) else { return }
+    let prog = ignored_history(mut sh)
+    let env = sh.env.clone()
+    let opts = sh.options.clone()
+    let told = sh.history.write_file(f, how, true, opts) { text => is_ignored(prog, text, env) }
+    tell(mut sh, told)
+}
+
+/// Saves the lists down to number `through`, or that many, and goes back to those below them.
+/// False if there were none. (C: `saveandpophiststack`)
+priv fn leave_history(mut sh: Shell, through: i64) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let n = sh.history.how_many_back(through, sh.params.level().to_i32())
+    for _ in 0..n {
+        write_history(mut sh, .None, .{ own_file: true })
+        let .Some(file) = sh.history.bring_back() else { return false }
+        set_history_file(mut sh, move file)
+        show_history_sizes(mut sh)
+    }
+    n > 0
+}
+
+/// At the end of a function, for `fc -ap`.
+priv fn end_local_history(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } { let _ = leave_history(mut sh, 0) }
+
+priv fn set_history_file(mut sh: Shell, move path: Option<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match move path {
+        .Some(p) => { sh.assign("HISTFILE", move p) },
+        .None => { let _ = forget(mut sh, [], "HISTFILE") },
+    }
+}
+
+// ---- commands from the user ----
+
+/// A path with its symbolic links followed as far as it exists.
+priv fn followed(path: [u8]) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let end = path.len()
+    while end > 0 {
+        let found: Option<Vec<u8>> = try { .Some(bzsys.real_path(base.tok.unmetafy(path[..end]))?) } catch { std.os.Errno { .. } => .None }
+        if found is .Some(real) {
+            let out = base.tok.metafy(real)
+            if out == b"/" && end < path.len() && path[end] == '/' { out = [] }
+            out.push_bytes(path[end..])
+            return out
+        }
+        end -= 1
+        while end > 0 && path[end] != '/' { end -= 1 }
+    }
+    path.to_vec()
+}
+
+priv fn answer_history(mut sh: Shell, ask: history.Ask) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match ask {
+        .Cwd => .Some(sh.pwd.clone()),
+        .Resolve { path } => .Some(followed(path)),
+        .Command { word } => {
+            for path in candidates(sh, word, false) {
+                let real = std.text.from_utf8(base.tok.unmetafy(path)) catch { std.Malformed { .. } => { continue } }
+                if bzsys.is_executable(real) { return .Some(path.clone()) }
+            }
+            .None
+        },
+        .Replace { .. } => { sh.unported("histsubstpattern"); .None },
+    }
+}
+
+/// Calls the function `name` and those in `$name_functions`. Gives the first status that isn't 0.
+/// (C: `callhookfunc`)
+priv fn run_hook(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let names: Vec<Vec<u8>> = [name.to_vec()]
+    if sh.params.get(joined(name, "_functions")) is .Some(p) && p.data is .Array { items } {
+        for f in items { names.push(f.clone()) }
+    }
+    let result: i32 = 0
+    let status = sh.status
+    for f in names {
+        if sh.functions.index_of_slice_opt(f) is .Some(i) {
+            let body = sh.bodies[sh.functions.values_view()[i]].share()
+            call(mut sh, f, args.clone(), body)
+            body.release()
+            if result == 0 { result = sh.status }
+        }
+    }
+    sh.status = status
+    result
+}
+
+/// Where the lines of a command come from.
+priv struct Lines {
+    fd: i32,
+    /// Text to read before `fd`, for `fc` and `r`.
+    ready: Option<Vec<u8>>,
+}
+
+priv fn Lines.next(mut l: Lines) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if l.ready is .Some(text) {
+        let end: u64 = 0
+        while end < text.len() && text[end] != '\n' { end += 1 }
+        if end < text.len() { end += 1 }
+        let line = text[..end].to_vec()
+        l.ready = .Some(text[end..].to_vec())
+        return line
+    }
+    read_line(l.fd)
+}
+
+/// Reads one command with history, and runs it. False at the end of the input.
+priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let prog = ignored_history(mut sh)
+    let env = sh.env.clone()
+    let opts = sh.options.clone()
+    let file = history_file(sh, .None) ?? history.File { path: [], host: [] }
+    if file.path.len() > 0 { sh.history.before_line(file, opts) { text => is_ignored(prog, text, env) } }
+    let typed = sh.history.begin(bzsys.now())
+    let fed: u64 = 0
+    let ended = false
+    // A recalled event may hold more commands than one. None runs unless all make sense.
+    let programs: Vec<base.ast.Program> = []
+    let wrong = false
+    loop {
+        let e = parser.event(syntax.NoNames {}, sh.options) catch {
+            syntax.SyntaxError { messages } => { sh.bad_syntax(messages); wrong = true; break },
+        }
+        match e {
+            .Program { program } => { programs.push(program.clone()) },
+            .Blank => { if programs.len() == 0 { break } },
+            .End if programs.len() > 0 => { break },
+            .End | .More { .. } => {
+                if ended { break }
+                let again = true
+                while again {
+                    let line = lines.next()
+                    if line.len() == 0 { ended = true; parser.close_input(); break }
+                    // The list is out of the shell meanwhile, because the answers need the shell.
+                    let list = std.mem.replace(mut sh.history, history.History.new(1, 0))
+                    let refused: Option<Vec<u8>> = .None
+                    again = list.read_line(mut typed, line, .{}, opts) { ask => answer_history(mut sh, ask) } catch {
+                        history.Refused { message } => { refused = .Some(message.clone()); false },
+                    }
+                    sh.history = move list
+                    if refused is .Some(m) {
+                        if m.len() > 0 { sh.fail_with(m) }
+                        sh.failed = true
+                        sh.status = 1
+                        wrong = true
+                    }
+                }
+                if wrong { break }
+                let text = typed.text()
+                parser.feed(text[fed..])
+                fed = text.len()
+            },
+        }
+    }
+    // What was fed of a command that failed must not become part of the next.
+    if wrong { parser = syntax.Parser.new([], .Lines, parser.line() + 1) }
+    let keep: history.Keep = .Normal
+    let line = typed.remembered(opts)
+    if line.len() > 0 {
+        let failed = std.mem.replace(mut sh.failed, false)
+        match run_hook(mut sh, "zshaddhistory", [line.clone()]) {
+            0 => {},
+            2 => { keep = .InMemory },
+            _ => { keep = .Briefly },
+        }
+        sh.failed = failed
+    }
+    if programs.len() > 0 && (opts.is_on(.HistNoStore) || opts.is_on(.HistNoFunctions)) {
+        let functions: Vec<Vec<u8>> = [std.bytes.of_str(n) for n in ["history", "r", "fc"] if sh.functions.index_of_slice_opt(std.bytes.of_str(n)) is .Some(_)]
+        if history.is_unwanted(programs[0], syntax.job_text(programs[0].body), opts, { name => functions.contains(name.to_vec()) }) { keep = .Briefly }
+    }
+    // The hook may have changed the options, the file or the list.
+    let now_file = history_file(sh, .None)
+    opts = sh.options.clone()
+    let entered = match now_file {
+        .Some(f) => sh.history.enter_shared(move typed, keep, parser.alias_space, f, opts) { text => is_ignored(prog, text, env) },
+        .None => sh.history.enter(move typed, keep, parser.alias_space, opts, bzsys.now()),
+    }
+    sh.typed_event = if entered.stored { sh.history.current() } else { sh.history.current() + 1 }
+    if entered.show {
+        let shown = joined(entered.text, "\n")
+        let _ = try { bzsys.write_all(2, base.tok.unmetafy(shown))?; true } catch { std.os.Errno { .. } => false }
+    }
+    if !entered.run || wrong { return !ended }
+    for p in programs { if sh.options.is_on(.Exec) && !sh.stops() { sh.run(p, false) } }
+    !ended
+}
+
+/// The commands of an interactive shell, up to the end of standard input. There are no prompts yet.
+priv fn run_interactive(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let parser = syntax.Parser.new([], .Lines, 1)
+    let lines = Lines { fd: 0, ready: .None }
+    let rcs = sh.options.is_on(.Rcs)
+    if rcs { read_history(mut sh, .None, .{ own_file: true }, false) }
+    while !sh.exiting {
+        // An error only ends the command it is in.
+        sh.failed = false
+        sh.returning = false
+        if !run_typed(mut sh, mut parser, mut lines) { break }
+    }
+    if sh.options.is_on(.Rcs) {
+        sh.failed = false
+        let _ = leave_history(mut sh, 1)
+        write_history(mut sh, .None, .{ own_file: true })
+    }
+}
+
+// ---- builtins ----
+
+/// `print -s` and `print -S`.
+priv fn remember_words(mut sh: Shell, words: Vec<Vec<u8>>, lexed: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let text: Vec<u8> = []
+    let spans: Vec<history.Span> = []
+    for i in 0..words.len() {
+        if i > 0 { text.push(' ') }
+        let from = text.len().to_u32()
+        text.push_bytes(words[i])
+        spans.push(history.Span { from, to: text.len().to_u32() })
+    }
+    let opts = sh.options.clone()
+    if lexed { spans = history.command_words(text, opts) }
+    sh.history.push(move text, move spans, opts, bzsys.now())
+}
+
+/// The line number that one argument of `fc` names. `.None` after a message.
+priv fn fc_event(mut sh: Shell, s: [u8]) -> Option<i64> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let i: u64 = 0
+    let minus = at_or_0(s, 0) == '-'
+    if minus || at_or_0(s, 0) == '+' { i = 1 }
+    let n: i64 = 0
+    while i < s.len() && is_digit(s[i]) { n = std.num.min(n * 10 + (s[i] - '0').to_i64(), 1 << 40); i += 1 }
+    if n != 0 || at_or_0(s, 0) == '0' {
+        if minus { n = sh.history.offset(sh.typed_event, -n, true) }
+        return .Some(std.num.max(n, 0))
+    }
+    if sh.history.starting(s) is .Some(p) { return .Some(sh.history.number(p)) }
+    sh.warn_from("fc", joined("event not found: ", s))
+    .None
+}
+
+/// Everything after the number that `s` starts with must be nothing.
+priv fn whole_number(s: [u8]) -> Option<i64> {
+    let i: u64 = if at_or_0(s, 0) == '-' || at_or_0(s, 0) == '+' { 1 } else { 0 }
+    let n: i64 = 0
+    while i < s.len() && is_digit(s[i]) { n = std.num.min(n * 10 + (s[i] - '0').to_i64(), 1 << 40); i += 1 }
+    if i < s.len() { .None } else { .Some(if at_or_0(s, 0) == '-' { -n } else { n }) }
+}
+
+priv fn fc_refuse(mut sh: Shell, name: [u8], message: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.warn_from(name, message)
+    sh.status = 1
+}
+
+/// `fc -p`
+priv fn fc_push(mut sh: Shell, local: bool, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let size = DEFAULT_HISTSIZE
+    let save: i64 = 0
+    if args.len() == 1 { size = sh.history.size(); save = sh.history.save_size() }
+    if args.len() > 1 {
+        let .Some(n) = whole_number(args[1]) else { fc_refuse(mut sh, "fc", "HISTSIZE must be an integer"); return }
+        size = n
+        save = n
+    }
+    if args.len() > 2 {
+        let .Some(n) = whole_number(args[2]) else { fc_refuse(mut sh, "fc", "SAVEHIST must be an integer"); return }
+        save = n
+    }
+    if args.len() > 3 { fc_refuse(mut sh, "fc", "too many arguments"); return }
+    let old = text_of(sh, "HISTFILE")
+    let kept: Option<Vec<u8>> = if old.len() > 0 { .Some(move old) } else { .None }
+    sh.history.set_aside(move kept, size, save, if local { sh.params.level().to_i32() } else { -1 })
+    show_history_sizes(mut sh)
+    let file: Option<Vec<u8>> = if args.len() > 0 && args[0].len() > 0 { .Some(args[0].clone()) } else { .None }
+    let read = file is .Some(_)
+    set_history_file(mut sh, move file)
+    if read { read_history(mut sh, .None, .{ own_file: true }, true) }
+    sh.status = 0
+}
+
+/// `fc`, `history` and `r`.
+priv fn run_fc(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<Vec<u8>>, again: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if flags.has('p') { fc_push(mut sh, flags.has('a'), args); return }
+    if flags.has('P') {
+        if args.len() > 0 { fc_refuse(mut sh, "fc", "too many arguments"); return }
+        sh.status = if leave_history(mut sh, -1) { 0 } else { 1 }
+        return
+    }
+    let prog: Option<pattern.Prog> = .None
+    if flags.has('m') && args.len() > 0 {
+        let text = args.remove(0) ?? []
+        sh.make_pattern(mut text)
+        prog = quiet_compile(mut sh, text)
+        if prog is .None { fc_refuse(mut sh, name, "invalid match pattern"); return }
+    }
+    if flags.has('R') || flags.has('W') || flags.has('A') {
+        let path: Option<Vec<u8>> = if args.len() > 0 { .Some(args[0].clone()) } else { .None }
+        if flags.has('R') { read_history(mut sh, path, .{ skip_old: flags.has('I') }, true) } else {
+            write_history(mut sh, path, .{ append: flags.has('A') && !flags.has('W'), skip_old: flags.has('I') })
+        }
+        sh.status = 0
+        return
+    }
+    let subs: Vec<(Vec<u8>, Vec<u8>)> = []
+    let used: u64 = 0
+    while used < args.len() {
+        let a = args[used].clone()
+        let eq = std.bytes.find_byte(a, 0, a.len(), '=')
+        if eq >= a.len() { break }
+        used += 1
+        if eq == 0 { fc_refuse(mut sh, name, joined("invalid replacement pattern: ", a)); return }
+        subs.push((a.view_of()[..eq].to_vec(), a.view_of()[eq + 1..].to_vec()))
+    }
+    drop_front(mut args, used)
+    let first: i64 = -1
+    let last: i64 = -1
+    if args.len() > 0 { let .Some(n) = fc_event(mut sh, args[0]) else { sh.status = 1; return }; first = n }
+    if args.len() > 1 { let .Some(n) = fc_event(mut sh, args[1]) else { sh.status = 1; return }; last = n }
+    if args.len() > 2 { fc_refuse(mut sh, "fc", "too many arguments"); return }
+    let current = sh.history.current()
+    let listing = flags.has('l')
+    if last == -1 {
+        last = first
+        // The command that asks isn't shown, unless something was added after it.
+        if listing && first < current {
+            last = std.num.max(if sh.typed_event == current { sh.history.offset(current, -1, false) } else { current }, sh.history.first())
+        }
+    }
+    if first == -1 {
+        first = std.num.max(sh.history.offset(if listing { current } else { sh.typed_event }, if listing { -16 } else { -1 }, flags.has('L')), 1)
+        if last < first { last = first }
+    }
+    if listing {
+        let _ = fc_list(mut sh, flags, first, last, subs, prog, false)
+        return
+    }
+    // The command that asks must not run itself.
+    if last >= current {
+        last = current - 1
+        if first > last { fc_refuse(mut sh, "fc", "current history line would recurse endlessly, aborted"); return }
+    }
+    let .Some(text) = fc_list(mut sh, flags, first, last, subs, prog, true) else { return }
+    if !again && !flags.has('s') {
+        let editor = flags.value('e') ?? text_of(sh, "FCEDIT")
+        if editor.len() == 0 { editor = text_of(sh, "EDITOR") }
+        if editor.len() == 0 { editor = b"vi".to_vec() }
+        if editor != b"-" {
+            let .Some(changed) = edited(mut sh, editor, text) else { return }
+            text = move changed
+        }
+    }
+    let _ = try { bzsys.write_all(2, text)?; true } catch { std.os.Errno { .. } => false }
+    let parser = syntax.Parser.new([], .Lines, 1)
+    let lines = Lines { fd: -1, ready: .Some(base.tok.metafy(text)) }
+    let _ = run_typed(mut sh, mut parser, mut lines)
+}
+
+/// Lets the user change `text` in an editor. `.None` if that failed, with `$?` set.
+priv fn edited(mut sh: Shell, editor: [u8], text: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let prefix = text_of(sh, "TMPPREFIX")
+    if prefix.len() == 0 { prefix = b"/tmp/zsh".to_vec() }
+    let path = joined(prefix, std.bytes.of_str("${sh.pid}.${bzsys.now()}.${sh.history.current()}"))
+    let real = base.tok.unmetafy(path)
+    try {
+        let fd = bzsys.private_open(real, .Fresh)?
+        let wrote = try bzsys.write_all(fd, text)
+        close_quietly(fd)
+        wrote?
+    } catch { std.os.Errno { code } => {
+        fc_refuse(mut sh, "fc", joined("can't open temp file: ", error_text(code)))
+        return .None
+    } }
+    let command = joined(editor, " ")
+    command.push_bytes(path)
+    run_text(mut sh, command, false)
+    let out: Option<Vec<u8>> = .None
+    if sh.status == 0 && !sh.failed {
+        out = try { .Some(base.tok.unmetafy(read_file(path)?)) } catch { std.os.Errno { code } => {
+            let m = joined(error_text(code), ": ")
+            m.push_bytes(path)
+            fc_refuse(mut sh, "fc", m)
+            .None
+        } }
+    } else { sh.status = 1 }
+    let _ = try { bzsys.unlink(real)?; true } catch { std.os.Errno { .. } => false }
+    out
+}
+
+/// C: `fcsubs`
+priv fn substituted(move s: Vec<u8>, subs: Vec<(Vec<u8>, Vec<u8>)>, mut any: bool) -> Vec<u8> {
+    for (from, to) in subs {
+        let i: u64 = 0
+        let out: Vec<u8> = []
+        while i < s.len() {
+            if i + from.len() <= s.len() && s.view_of()[i..i + from.len()] == from.view_of() {
+                out.push_bytes(to)
+                i += from.len()
+                any = true
+            } else { out.push(s[i]); i += 1 }
+        }
+        s = move out
+    }
+    s
+}
+
+/// The events from `first` to `last` as real bytes, bare if they are to be run. `.None` after a
+/// message. (C: `fclist`)
+priv fn fc_list(
+    mut sh: Shell,
+    flags: format.Flags,
+    first: i64,
+    last: i64,
+    subs: Vec<(Vec<u8>, Vec<u8>)>,
+    prog: Option<pattern.Prog>,
+    to_run: bool,
+) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !to_run { for c in std.bytes.of_str("dfEit") { if flags.has(c) { sh.unported("fc with times"); return .None } } }
+    let a = if flags.has('r') { last } else { first }
+    let b = if flags.has('r') { first } else { last }
+    sh.status = 1
+    if to_run && a > b { sh.warn_from("fc", "history events can't be executed backwards, aborted"); return .None }
+    let at = sh.history.find(a, if a < b { .Newer } else { .Older })
+    let out_of_range = match at { .Some(p) => { let n = sh.history.number(p); if a < b { n > b } else { n < b } }, .None => true }
+    if out_of_range {
+        if a == b { sh.warn_from("fc", std.bytes.of_str("no such event: $a")) } else { sh.warn_from("fc", "no events in that range") }
+        return .None
+    }
+    sh.refresh_env()
+    let e = sh.text_env()
+    let out: Vec<u8> = []
+    let done = false
+    while at is .Some(p) {
+        let n = sh.history.number(p)
+        if a < b { if n > b { break } } else { if n < b { break } }
+        if p is .Past { slot } {
+            let ev = sh.history.event(slot)
+            let hidden = (flags.has('L') && ev.foreign) || (flags.has('I') && ev.old)
+            if !hidden && (prog is .None || is_ignored(prog, ev.text, sh.env)) {
+                let any = subs.len() == 0
+                let line = substituted(ev.text.clone(), subs, mut any)
+                if any { done = true }
+                if !to_run && !flags.has('n') {
+                    let digits = int_text(n, 0, .{})
+                    for _ in digits.len()..5 { out.push(' ') }
+                    out.push_bytes(digits)
+                    out.push(if ev.foreign { '*' } else { ' ' })
+                    out.push(' ')
+                }
+                if !to_run && flags.has('D') {
+                    let took = if ev.finish != 0 { ev.finish - ev.start } else { 0 }
+                    out.push_bytes("${took / 60}:")
+                    if took % 60 < 10 { out.push('0') }
+                    out.push_bytes("${took % 60}  ")
+                }
+                out.push_bytes(base.tok.unmetafy(if to_run { line } else { text.visible(line, e, sh.options) }))
+                out.push('\n')
+            }
+        }
+        at = if a < b { sh.history.newer(p) } else { sh.history.older(p) }
+    }
+    if !to_run { say(mut sh, "fc", 1, out) }
+    if !done {
+        sh.status = 1
+        if subs.len() > 0 { sh.warn_from("fc", "no substitutions performed") } else { sh.warn_from("fc", "no matching events found") }
+        return .None
+    }
+    if to_run { sh.status = 0 }
+    .Some(move out)
+}
