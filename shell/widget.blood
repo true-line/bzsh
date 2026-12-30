@@ -122,8 +122,9 @@ priv fn take_input_back(sh: Shell, move io: Io, typed: bool) needs { bzsys.Posix
     if typed && !bzsys.is_tty(0) && sh.jobs.tty is .Some(tty) { let _ = try { bzsys.dup2(tty, 0)?; true } catch { std.os.Errno { .. } => false } }
 }
 
-/// They are locals of the function itself, so `local CURSOR` in it is the same one. (C: `makezleparams`)
-priv fn declare_widget_params(mut sh: Shell, counted: bool) {
+/// They are locals of the function itself, so `local CURSOR` in it is the same one. With `fixed`,
+/// none of them but `$registers` can be changed. (C: `makezleparams`)
+priv fn declare_widget_params(mut sh: Shell, counted: bool, fixed: bool) {
     let _ = try {
         for (name, kind, readonly) in WIDGET_PARAMS {
             let data: Data = match kind { .Text => .Scalar { text: [] }, .Number => .Int { value: 0 }, .List => .Array { items: [] }, .Table => .Hash { map: std.OrderedMap.new() } }

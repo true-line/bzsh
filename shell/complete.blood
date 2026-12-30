@@ -694,6 +694,7 @@ priv fn complete_once(mut sh: Shell, ask: Completing, takes_tab: bool, move same
         sh.options.set(.Xtrace, false)
         let outer = std.mem.replace(mut sh.in_widget, false)
         if sh.find_function(name) is .Some(i) {
+            if ask.in_editor { declare_widget_params(mut sh, ask.counted, true) }
             // compinit's functions run `exec </dev/null`, which must not outlast them.
             let io = Io.new()
             let typed = put_input_aside(mut io)
