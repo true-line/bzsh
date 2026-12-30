@@ -161,6 +161,9 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
     }
 }
 
+/// Where macOS keeps the functions of its own zsh, which has the version we port.
+priv const FUNCTION_DIRS: str = "/usr/local/share/zsh/site-functions:/usr/share/zsh/site-functions:/usr/share/zsh/5.9/functions"
+
 /// Parameters that are there from the start. The rest come with what they control.
 priv fn add_specials(mut params: Params, o: base.Options) {
     let pairs = [
@@ -180,7 +183,9 @@ priv fn add_specials(mut params: Params, o: base.Options) {
             true
         } catch { Refused { .. } => false }
     }
-    let _ = try { params.set_scalar("PATH", b"/bin:/usr/bin:/usr/ucb:/usr/local/bin".to_vec())?; true } catch { Refused { .. } => false }
+    for (name, value) in [("PATH", "/bin:/usr/bin:/usr/ucb:/usr/local/bin"), ("FPATH", FUNCTION_DIRS)] {
+        let _ = try { params.set_scalar(std.bytes.of_str(name), std.bytes.of_str(value))?; true } catch { Refused { .. } => false }
+    }
     add_numbers(mut params)
     for (name, value) in [("HISTSIZE", DEFAULT_HISTSIZE), ("SAVEHIST", 0i64), ("FUNCNEST", MAX_DEPTH)] {
         let attrs = Attrs { special: true, restricted: name != "FUNCNEST", base: 10 }
