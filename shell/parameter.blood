@@ -304,7 +304,7 @@ priv fn set_function(mut sh: Shell, name: [u8], text: [u8], off: bool) needs { b
     let .Some(p) = move parsed else { sh.warn("invalid function definition"); return }
     let base.ast.Program { body, patterns } = move p
     let def = base.ast.Function { names: [name.to_vec()], body: move body, patterns, args: [], traced: false, line: 0 }
-    put_function(mut sh, name, FuncEntry { body: 0, redirects: [], file: [], off }, move def)
+    define_function(mut sh, name, FuncEntry { body: 0, redirects: [], file: [], off }, move def)
 }
 
 priv fn set_live_option(mut sh: Shell, key: [u8], on: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {

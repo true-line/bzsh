@@ -29,12 +29,17 @@ priv fn list_off(mut list: Vec<Vec<u8>>, name: [u8], off: bool) {
     if off { list.push(name.to_vec()) }
 }
 
-priv fn turn_off(mut sh: Shell, t: Table, name: [u8], off: bool) {
+priv fn turn_off(mut sh: Shell, t: Table, name: [u8], off: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     match t {
         .Builtins => { list_off(mut sh.names.off_builtins, name, off) },
         .Words => { list_off(mut sh.names.off_words, name, off) },
         .Functions => {
             if sh.functions.index_of_slice_opt(name) is .Some(i) { let all = sh.functions.values_view_mut(); all[i].off = off }
+            // One that is a trap stops being one while it is off.
+            if trap_function_place(name) is .Some(at) {
+                if !off { let _ = set_trap(mut sh, at, Trap { kind: .Function, ..Trap.none() }) }
+                else if sh.traps.count > 0 && sh.traps.all[at].kind == .Function { sh.traps.all[at].kind = .Code; remove_trap(mut sh, at) }
+            }
         },
         .Suffixes => {
             if sh.names.suffixes.index_of_slice_opt(name) is .Some(i) { let all = sh.names.suffixes.values_view_mut(); all[i].off = off }
@@ -46,7 +51,7 @@ priv fn turn_off(mut sh: Shell, t: Table, name: [u8], off: bool) {
     }
 }
 
-priv fn table_remove(mut sh: Shell, t: Table, name: [u8]) {
+priv fn table_remove(mut sh: Shell, t: Table, name: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     match t {
         .Functions => { let _ = drop_function(mut sh, name) },
         .Suffixes => { let _ = sh.names.suffixes.remove(name.to_vec()) },

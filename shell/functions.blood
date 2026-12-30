@@ -206,6 +206,7 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
     }
     let old_traced = std.mem.replace(mut sh.traced_here, f.traced_local || (sh.traced_here && name == b"(anon)"))
     sh.options.set(.PrintExitValue, false)
+    let old_opts = sh.enter_options()
     sh.start_trap_scope()
     if sh.traps.state == .Primed { sh.traps.result = sh.traps.result - 1 }
     sh.params.enter()

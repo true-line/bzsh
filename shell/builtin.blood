@@ -5,7 +5,8 @@ namespace shell
 priv enum Builtin {
     True, False, Echo, Print, Pushln, Printf, Exit, Return, Break, Continue, Exec, Eval, Dot, Let, Test,
     Set, Shift, Typeset, Setopt, Unsetopt, Emulate, Unset, Cd, Pushd, Popd, Dirs, Pwd, Read, Umask,
-    Fc, Again, Alias, Unalias, Unfunction, Functions, Whence, Trap,
+    Fc, Again, Alias, Unalias, Unfunction, Functions, Whence, Getopts, Zmodload, Strftime, Stat, Sysread, Syswrite,
+    Sysopen, Sysseek, Syserror, Zsystem, Zselect, Enable, Disable, Hash, Rehash, Unhash, Trap,
 }
 
 /// How a builtin takes its options.
@@ -31,7 +32,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 54] = [
+priv const TABLE: [(str, Builtin, Style); 71] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
