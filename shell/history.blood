@@ -201,7 +201,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
                 let again = true
                 while again {
                     let line: Vec<u8> = if lines.edits {
-                        match sh.edit_line(typed.text().len() == 0) {
+                        match sh.edit_line(typed.text()) {
                             .Line(t) => t.clone(),
                             .End => [],
                             .Broken => { sh.failed = true; wrong = true; break },
