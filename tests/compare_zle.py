@@ -54,6 +54,7 @@ zle -N dump
 zle-line-init() { zle -U -- "$keys"; }
 # Without `localoptions`, which would undo the session's own options.
 precmd() {
+  fc -P; fc -p  # So that no key can reach an earlier line.
   local line x text st; local -a w
   while IFS= read -ru8 line; do
     w=( ${(s: :)line[3,-1]} )
