@@ -85,10 +85,10 @@ priv fn call_widget(mut sh: Shell, mut d: Desk, mut e: zle.Editor, name: [u8], a
     let io = Io.new()
     let traced = sh.options.is_on(.Xtrace)
     let is_widget = kind == .Widget
+    let typed = false
     if is_widget {
         // Keys are for the editor, so commands get nothing to read.
-        save_fd(mut io, 0)
-        let _ = try { let null = bzsys.open(b"/dev/null", .Read)?; bzsys.dup2(null, 0)?; bzsys.close(null)?; true } catch { std.os.Errno { .. } => false }
+        typed = put_input_aside(mut io)
         sh.options.set(.Xtrace, false)
     }
     let outer = std.mem.replace(mut sh.in_widget, is_widget)
@@ -96,13 +96,27 @@ priv fn call_widget(mut sh: Shell, mut d: Desk, mut e: zle.Editor, name: [u8], a
     call_function(mut sh, i, name, args.to_vec())
     sh.in_widget = outer
     if is_widget { sh.options.set(.Xtrace, traced) }
-    restore_fds(move io)
+    take_input_back(sh, move io, typed)
     take_back(mut sh, mut d, mut e)
     if sh.exiting { return .Status(sh.status) }
     sh.pipe_status = move pipe_status
     let result = std.mem.replace(mut sh.status, status)
     if sh.failed { sh.failed = false; return .Failed }
     .Status(result)
+}
+
+/// Descriptor 0 becomes /dev/null until `take_input_back`. Gives whether it was a terminal.
+priv fn put_input_aside(mut io: Io) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let typed = bzsys.is_tty(0)
+    save_fd(mut io, 0)
+    let _ = try { let null = bzsys.open(b"/dev/null", .Read)?; bzsys.dup2(null, 0)?; bzsys.close(null)?; true } catch { std.os.Errno { .. } => false }
+    typed
+}
+
+/// Without a terminal to read, every later command would be lost, so this doesn't rely on the copy alone.
+priv fn take_input_back(sh: Shell, move io: Io, typed: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    restore_fds(move io)
+    if typed && !bzsys.is_tty(0) && sh.jobs.tty is .Some(tty) { let _ = try { bzsys.dup2(tty, 0)?; true } catch { std.os.Errno { .. } => false } }
 }
 
 /// They are locals of the function itself, so `local CURSOR` in it is the same one. (C: `makezleparams`)

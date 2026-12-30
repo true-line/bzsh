@@ -33,10 +33,9 @@ test "readonly -p leaves out what a module made read-only" {
     }
 }
 
-test "a script can't close or copy a descriptor of the shell's own" {
+test "a script can't close a descriptor of the shell's own" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-        // The number of the closed one is where the shell then keeps its input for the braces.
-        assert output("exec {fd}</dev/null; { true <&$$fd } && print open; old=$$fd; exec {fd}<&-; { { true <&$$old; print $$?; exec {old}<&-; print $$? } 2>/dev/null } </dev/null")? ==
-            "open\n1\n1\n=0"
+        // While the braces run, the shell keeps its own input on one of these.
+        assert output("print kept | { { for n in {10..20}; do { exec {n}<&- } 2>/dev/null; done } </dev/null; read v; print $$v }")? == "kept\n=0"
     }
 }

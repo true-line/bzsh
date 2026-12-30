@@ -27,6 +27,8 @@ STEPS = [
     ("the arrow keys", b"\x1b[A\x1b[A\x1b[B\x1b[A\r", b"42-ok"),
     ("Tab for a command", b"whenc\t -w cd\r", b"cd: builtin"),
     ("Tab for a file", b"cat only-f\t\r", b"inside the file"),
+    ("input after Tab", b"[[ -t 0 ]]; echo $?-input\r", b"0-input"),
+    ("input that was left non-blocking", b"python3 -c 'import os; os.set_blocking(0, False)'\rpython3 -c 'import os; print(os.get_blocking(0), 6 * 7)'\r", b"True 42"),
     ("editing", b"echo wrld-ok\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D\x1b[Do\r", b"world-ok"),
     ("several lines", b"for i in 1 2 3; do\recho n$i\rdone\r", b"n3"),
     ("Ctrl-C", b"sleep 30\r\x03echo $?-after\r", b"130-after"),

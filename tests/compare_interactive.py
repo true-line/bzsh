@@ -113,6 +113,7 @@ CASES = {
     "complete a file": ([b"echo on\t", b"\r", b"echo d\t", b"\t", b"x\r", b"echo tw\t", b"\x7f\r"], FILES),
     "complete a command": ([b"whenc\t", b"-w cd\r", b"nosuchcom\t", C, b"ec\t"], FILES),
     "cycle through files": ([b"echo tw\t", b"\t", b"\t", b"\t", b"\r"], FILES + "setopt menucomplete noautolist"),
+    "input after Tab": ([b"cat di\t", C, b"[[ -t 0 ]]; echo $?\r", b"cat\r", b"typed\r", D, b"ls o\t\t\r", b"bindkey '^X?' _complete_debug '^Xh' _complete_help '^X^E' _expand_word\r", b"echo o\x18h", C, b"echo $HOME\x18\x05", C, b"[[ -t 0 ]]; echo $?\r", b"broken() { exec </etc/passwd; nosuch; return 3 }; compdef broken foo; bad() { exec <&-; return 1 }; compdef bad bar\r", b"foo \t", C, b"bar \t", C, b"[[ -t 0 ]]; echo $?\r"], FILES + COMPINIT),
     "complete with functions": ([b"echo on\t", b"\r", b"cd di\t", b"/\t", b"\r", b"echo $HOM\t", b"\r"], FILES + COMPINIT),
     "complete options": ([b"unseto\t", b"extendedgl\t", b"\r", b"kill -TER\t", C, b"ls /et\t", b"\r"], FILES + COMPINIT),
     "cycle with functions": ([b"echo tw\t", b"\t", b"\t", b" x\r", b"echo dir/\t", b"\t", b"\r"], FILES + COMPINIT + "setopt menucomplete noautolist"),
