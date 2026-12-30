@@ -1,0 +1,45 @@
+// Connections with a time limit, for zsh/zftp. `ftp.c` has the C side. Addresses are text, such as `::1`.
+namespace bzsys
+
+/// The addresses of a host in one of the two families, and its proper name.
+pub fn ftp_hosts(name: [u8], six: bool) -> (Vec<Vec<u8>>, Vec<u8>) needs { Files } fails { std.os.Errno } {
+    let out: Vec<u8> = Vec.filled(4096, 0)
+    let real: Vec<u8> = Vec.filled(1025, 0)
+    out.truncate(Files.ftp_hosts(c_bytes(name)?, if six { 1 } else { 0 }, mut out, mut real).to_u64())
+    let all: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    for i in 0..out.len() { if out[i] == 0 { all.push(out[from..i].to_vec()); from = i + 1 } }
+    (all, before_nul(real))
+}
+
+priv fn before_nul(text: [u8]) -> Vec<u8> { text[..std.bytes.find_byte(text, 0, text.len(), 0)].to_vec() }
+
+/// Begins to connect. The descriptor is a high one that programs don't get.
+pub fn ftp_dial(addr: [u8], port: i32) -> i32 needs { Files } fails { std.os.Errno } { Files.ftp_dial(c_bytes(addr)?, port)? }
+
+/// Whether it is connected. False when `ms` were not enough.
+pub fn ftp_dialed(fd: i32, ms: i64) -> bool needs { Files } fails { std.os.Errno } { Files.ftp_dialed(fd, ms)? == 1 }
+
+/// The address and port at the other end of a connection, or at this one.
+pub fn ftp_end(fd: i32, other: bool) -> (Vec<u8>, i32) needs { Files } fails { std.os.Errno } {
+    let out: Vec<u8> = Vec.filled(1025, 0)
+    let port = Files.ftp_end(fd, if other { 1 } else { 0 }, mut out)?
+    (before_nul(out), port)
+}
+
+/// Listens for the server that `control` is connected to. After a failure `step` tells what failed: 1 and 2
+/// for the socket, 3 for `bind` and 4 for `listen`.
+pub fn ftp_serve(control: i32, mut step: [i64]) -> i32 needs { Files } fails { std.os.Errno } { Files.ftp_serve(control, mut step)? }
+
+/// Takes a connection, but only from the host that `control` is connected to. `EAGAIN` after another one.
+pub fn ftp_accept(fd: i32, control: i32) -> i32 needs { Files } fails { std.os.Errno } { Files.ftp_accept(fd, control)? }
+
+pub fn ftp_tune(fd: i32, data: bool) needs { Files } { Files.ftp_tune(fd, if data { 1 } else { 0 }) }
+
+/// Sends what fits. `ETIMEDOUT` if nothing does within `ms`; -1 waits for ever.
+pub fn ftp_send(fd: i32, bytes: [u8], ms: i64, urgent: bool = false) -> u64 needs { Files } fails { std.os.Errno } {
+    Files.ftp_send(fd, bytes, ms, if urgent { 1 } else { 0 })?.to_u64()
+}
+
+/// Takes what has arrived, but nothing after the end of a line. 0 at the end of the connection.
+pub fn ftp_line(fd: i32, mut out: [u8]) -> u64 needs { Files } fails { std.os.Errno } { Files.ftp_line(fd, mut out)?.to_u64() }

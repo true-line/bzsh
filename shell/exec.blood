@@ -97,12 +97,16 @@ pub linear struct Shell {
     priv child_due: bool,
     /// How many pipelines are running inside each other.
     priv depth: u64,
+    /// The next command is a subshell that was just forked for `&`.
+    priv behind: bool,
     priv front: Front,
     priv history: history.History,
     /// Text for the line editor to start with, newest last. (C: `bufstack`)
     priv buffer: Vec<Vec<u8>>,
     /// The number of the command line that is running.
     priv typed_event: i64,
+    /// The word that `$SPROMPT` asks about, and what it may have meant.
+    priv spelled: Option<(Vec<u8>, Vec<u8>)>,
     /// The line editor, from when something first asks for it, such as `bindkey` in `.zshrc`.
     priv editor: Option<zle.Editor>,
     /// The terminal settings that commands get. (C: `shttyinfo`)
@@ -183,9 +187,9 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         status: 0, output_status: 0, pipe_status: [], last_background: 0, line: 0, subshell: 0, fork_level: 0,
         breaks: 0, continuing: false, loops: 0, returning: false, sourcing: 0, evals: 0, file: name.to_vec(), specials: Specials.new(), look: .{}, screen: Screen.new(), exiting: false, hung_up: false, no_exit_hook: false, failed: false,
         quiet: false, quiet_until_command: false, item_quiet: false, around: [],
-        started_us: bzsys.clock_us(), timing: false, front_text: .None, child_due: false, front: Front {},
+        started_us: bzsys.clock_us(), timing: false, front_text: .None, child_due: false, front: Front {}, behind: false,
         depth: 0,
-        jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, broken: false, trace: [], own_output: false, capture: .None, given_fds: [], functions: Map.new(), moving: .None, bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
+        jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, spelled: .None, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, broken: false, trace: [], own_output: false, capture: .None, given_fds: [], functions: Map.new(), moving: .None, bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, contents: [], commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
         assist: Assist {},
         editor: .None, desk: .None, tty_mode: .None, leave_warned: 0, editing: false, in_widget: false, spare_editors: [], watchers: [], covered: [], held_news: .None,
@@ -420,6 +424,7 @@ fn Shell.fork_into(mut sh: Shell, group: bzsys.Group, tty: Option<i32>, keep_tra
     let side = bzsys.fork(group, tty)?
     if side == .Child {
         sh.inherit_traps(keep_traps)
+        if !keep_traps { bzsys.forget_ignored() }
         sh.subshell = sh.subshell + 1
         sh.fork_level = sh.params.level()
         sh.jobs.enter_subshell(sh.options, false)
@@ -645,7 +650,8 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, ends: Ends, last: bool) 
 priv fn run_subshell(mut sh: Shell, body: base.ast.List, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let in_tail = last && sh.subshell == sh.specials.tail
     // A subshell that ends right after this one needs no process of its own.
-    if last && sh.subshell > 0 && sh.traps.count == 0 {
+    let behind = std.mem.replace(mut sh.behind, false)
+    if last && sh.subshell > 0 && (sh.traps.count == 0 || behind) {
         sh.subshell = sh.subshell + 1
         if in_tail { sh.specials.tail = sh.subshell }
         sh.jobs.enter_subshell(sh.options, true)
@@ -1254,6 +1260,7 @@ priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, la
     }
     let first: Option<Vec<u8>> = own.get_cloned(b"ARGV0".to_vec())
     if first is .None && sh.params.get("ARGV0") is .Some(p) && p.attrs.exported { first = .Some(p.text()) }
+    let has_slash = std.bytes.find_byte(name, 0, name.len(), '/') < name.len()
     // What the last directory that has the file said, if none of them could run it.
     let problem: Option<i32> = .None
     let told = false
@@ -1289,7 +1296,7 @@ priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, la
                         .Nothing => {},
                     }
                 }
-                if (code != std.os.ENOENT && code != std.os.ENOTDIR) || path == name { problem = .Some(code) }
+                if (code != std.os.ENOENT && code != std.os.ENOTDIR) || (has_slash && path == name) { problem = .Some(code) }
                 false
             } }
             if ran {
@@ -1302,8 +1309,6 @@ priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, la
             }
         }
     } catch { std.os.Errno { code } => { problem = .Some(code) } }
-    let has_slash = false
-    for c in name { if c == '/' { has_slash = true } }
     if has_slash && problem is .None { problem = .Some(std.os.ENOENT) }
     match problem {
         .Some(code) => {

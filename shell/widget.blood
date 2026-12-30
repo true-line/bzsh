@@ -56,7 +56,7 @@ fn Shell.make_room(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs }
 
 /// Runs what isn't a key, such as a trap, while a line is typed, and draws the line again if that needs it.
 priv fn while_typing(mut sh: Shell, mut d: Desk, mut e: zle.Editor, what: Meanwhile) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let status = sh.status
+    let (status, pipe_status) = (sh.status, sh.pipe_status.clone())
     lend(mut sh, mut d, mut e)
     match what {
         .Traps => run_pending_traps(mut sh),
@@ -64,6 +64,7 @@ priv fn while_typing(mut sh: Shell, mut d: Desk, mut e: zle.Editor, what: Meanwh
         .Ready { function, args } => {
             if sh.find_function(function) is .Some(i) { call_function(mut sh, i, function, args.clone()) }
             sh.status = status
+            sh.pipe_status = move pipe_status
         },
     }
     take_back(mut sh, mut d, mut e)
@@ -78,7 +79,7 @@ priv enum Meanwhile { Traps, Events, Ready { function: Vec<u8>, args: Vec<Vec<u8
 priv fn call_widget(mut sh: Shell, mut d: Desk, mut e: zle.Editor, name: [u8], args: [Vec<u8>], kind: zle.Calling) -> zle.Answer
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let .Some(i) = sh.find_function(name) else { return .Missing }
-    let status = sh.status
+    let (status, pipe_status) = (sh.status, sh.pipe_status.clone())
     let counted = e.modifier.counted
     lend(mut sh, mut d, mut e)
     let io = Io.new()
@@ -98,6 +99,7 @@ priv fn call_widget(mut sh: Shell, mut d: Desk, mut e: zle.Editor, name: [u8], a
     restore_fds(move io)
     take_back(mut sh, mut d, mut e)
     if sh.exiting { return .Status(sh.status) }
+    sh.pipe_status = move pipe_status
     let result = std.mem.replace(mut sh.status, status)
     if sh.failed { sh.failed = false; return .Failed }
     .Status(result)
@@ -148,7 +150,7 @@ priv fn widget_data(mut sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Pos
         "SUFFIX_START" => .Some(e.cursor - e.suffix.len),
         "SUFFIX_END" => .Some(e.cursor),
         "SUFFIX_ACTIVE" => .Some(e.suffix.len),
-        "ZLE_RECURSIVE" => .Some(0),
+        "ZLE_RECURSIVE" => .Some(e.depth),
         _ => .None,
     }
     if number is .Some(value) { return .Some(.Int { value }) }
@@ -304,7 +306,8 @@ priv fn run_on_line(mut sh: Shell, name: [u8], op: u8, flags: format.Flags, args
     sh.desk = .Some(move d)
     if op == 'f' && counted && sh.is_widget_param("NUMERIC") { sh.params.refill("NUMERIC", .Int { value: count }) }
     if problem is .Some(m) { sh.warn_from(name, m) }
-    sh.status = status
+    // `exit` in a widget that this one ran has set the status.
+    if !sh.exiting { sh.status = status }
 }
 
 fn Shell.is_widget_param(sh: Shell, name: str) -> bool { sh.params.find(name) is .Some(p) && p.attrs.live }

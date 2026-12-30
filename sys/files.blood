@@ -85,6 +85,16 @@ pub extern service Files {
     fn service_port(@ptr name: [u8]) -> i32 = "bzsys_service_port";
     fn host_addresses(@ptr name: [u8], mut out: [i64]) -> i64 = "bzsys_host_addresses";
     fn host_name_of(addr: i64, mut out: [u8]) = "bzsys_host_name_of";
+    // See ftp.blood.
+    fn ftp_hosts(@ptr name: [u8], six: i32, mut out: [u8], mut real: [u8]) -> i64 = "bzsys_ftp_hosts";
+    fn ftp_dial(@ptr addr: [u8], port: i32) -> i32 fails { std.os.Errno } = "bzsys_ftp_dial";
+    fn ftp_dialed(fd: i32, ms: i64) -> i32 fails { std.os.Errno } = "bzsys_ftp_dialed";
+    fn ftp_end(fd: i32, other: i32, mut out: [u8]) -> i32 fails { std.os.Errno } = "bzsys_ftp_end";
+    fn ftp_serve(control: i32, mut step: [i64]) -> i32 fails { std.os.Errno } = "bzsys_ftp_serve";
+    fn ftp_accept(fd: i32, control: i32) -> i32 fails { std.os.Errno } = "bzsys_ftp_accept";
+    fn ftp_tune(fd: i32, data: i32) = "bzsys_ftp_tune";
+    fn ftp_send(fd: i32, bytes: [u8], ms: i64, urgent: i32) -> i64 fails { std.os.Errno } = "bzsys_ftp_send";
+    fn ftp_line(fd: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_ftp_line";
     // See fileops.blood.
     fn enter_real(at: i32, @ptr path: [u8], strict: i32) -> i32 fails { std.os.Errno } = "bzsys_enter_real";
     fn remove_at(at: i32, @ptr path: [u8], dir: i32) -> i32 fails { std.os.Errno } = "bzsys_remove_at";

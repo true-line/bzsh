@@ -97,7 +97,7 @@ priv fn show_names_below(mut sh: Shell, mut d: Desk, mut e: zle.Editor, move nam
 /// Leaves the cursor below the text, with nothing else there. With `keep` the text is to stay where it is.
 priv fn go_below(mut sh: Shell, mut d: Desk, mut e: zle.Editor, keep: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     d.screen.list_done()
-    let _ = paint_line(mut sh, mut d, e, true)
+    let _ = paint_line(mut sh, mut d, mut e, true)
     d.screen.list = .None
     d.screen.list_place = .None
     d.screen.list_lines = 0

@@ -388,3 +388,11 @@ test "a new map under an old name" {
     assert bound(mut e, "N", [b"emacs".to_vec()]).2 == 0
     assert bound(mut e, "lL", [b"main".to_vec()]).0 == "bindkey -N main\n"
 }
+
+test "commands that tell about keys" {
+    let e = editor(false)
+    let log: Vec<Vec<u8>> = []
+    e.input.push_back(b"\x1bxwhere-is\rbackward-char\r")
+    let _ = e.step { x, q => reply(mut x, q, mut log) }
+    assert log.view_of()[log.len() - 1] == b"backward-char is on \"^B\" \"^[OD\" \"^[[D\""
+}

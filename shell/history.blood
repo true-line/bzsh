@@ -132,16 +132,18 @@ priv fn run_hook(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) -> i32 needs { b
         for f in items { names.push(f.clone()) }
     }
     let result: i32 = 0
-    let status = sh.status
     for f in names {
         if sh.find_function(f) is .Some(i) {
+            // Each of them sees `$?` and `$pipestatus` as they were.
+            let (status, pipe_status) = (sh.status, sh.pipe_status.clone())
             call_function(mut sh, i, f, args.clone())
             // `exit` in a hook ends the shell with its status.
             if sh.exiting { return sh.status }
             if result == 0 { result = sh.status }
+            sh.status = status
+            sh.pipe_status = move pipe_status
         }
     }
-    sh.status = status
     result
 }
 
@@ -201,6 +203,8 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
     let programs: Vec<base.ast.Program> = []
     let wrong = false
     let depth = sh.around.len()
+    let typing = opts.is_on(.Interactive) && opts.is_on(.ShinStdin) && lines.ready is .None
+    parser.checks = if !typing { .Nothing } else if opts.is_on(.CorrectAll) { .Words } else if opts.is_on(.Correct) { .Commands } else { .Nothing }
     loop {
         let (_, _, comment) = sh.hist_chars()
         parser.comment_char = comment
@@ -208,6 +212,24 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
             syntax.SyntaxError { messages } => { sh.bad_syntax(messages); wrong = true; break },
         }
         match e {
+            .Check { suspect } => {
+                sh.broken = false
+                let (verdict, word) = check_spelling(mut sh, suspect.word, suspect.is_command, true)
+                parser.answer(suspect, if verdict == .Fix { .Some(word.clone()) } else { .None })
+                if sh.failed {
+                    // Ctrl-C at the question.
+                    if sh.broken { sh.status = 130 }
+                    wrong = true
+                    break
+                }
+                if verdict == .Fix {
+                    let end = typed.text().len()
+                    let (bang, _, _) = sh.hist_chars()
+                    typed.correct(end - suspect.from_end, end - suspect.to_end, base.tok.untokenize(word), bang)
+                    fed = typed.text().len()
+                }
+                if verdict == .Abort || verdict == .Edit { typed.stop(verdict == .Edit); parser.checks = .Nothing }
+            },
             .Program { program } => { programs.push(program.clone()) },
             .Blank => { if programs.len() == 0 { break } },
             .End if programs.len() > 0 => { break },
@@ -295,7 +317,10 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
         }
     }
     if programs.len() > 0 && sh.leave_warned > 0 { sh.leave_warned = sh.leave_warned - 1 }
+    // Hooks and widgets are not part of a command.
+    sh.specials.origin = .Some("toplevel")
     for p in programs { if sh.options.is_on(.Exec) && !sh.stops() { sh.run(p, false) } }
+    sh.specials.origin = .None
     !ended
 }
 

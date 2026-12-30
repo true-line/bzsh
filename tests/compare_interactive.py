@@ -68,6 +68,7 @@ CASES = {
     "several lines": ([b"for i in 1 2; do\r", b"echo $i\r", b"done\r", UP, UP, b"\r"], ""),
     "continuation prompts": ([b"echo 'a\r", b"b'\r", b"if true\r", b"then\r", b"(echo x |\r", b"cat)\r", b"fi\r", b"cat <<E\r", b"x\r", b"E\r"], ""),
     "backslash": ([b"echo a \\\r", b"b\r", UP], ""),
+    "broken pipe": ([b"{ sleep .3; pwd } | true; echo $pipestatus\r", b"(sleep .3; echo hi) | true; echo $pipestatus\r"], ""),
     "autocd": ([b"usr/lib\r", b"pwd\r", b"..\r", b"pwd\r", b"lib/\r", b"..; pwd\r", b"/nosuch\r", b"d=/usr/lib\r", b"d\r", b"command /\r", b"pwd\r", b"/ x\r"],
         "cd /; setopt autocd cdablevars"),
     "interrupt": ([b"abc", C, b"echo $?\r", b"echo 'a\r", b"b", C, UP, C], ""),
@@ -99,6 +100,17 @@ CASES = {
     "hook lists": ([b"echo a\r"], "f() { echo f }; g() { echo g }; precmd_functions=(f g); preexec_functions=(g)"),
     "history references": ([b"echo a b\r", b"echo !$\r", b"!!:s/b/c\r", b"echo !nosuch\r", UP], ""),
     "histverify": ([b"echo a b\r", b"echo !$\r", b"X\r"], "setopt histverify"),
+    "correct": ([b"ehco a\r", b"y", UP, b"\x15ehco b\r", b"n", b"ehco c\r", b"a", UP, b"\x15ehco d\r", b"e", b"X\r", b"\r", b"echo ehco; ehco e | ct\r", b"y", b"y", b"nocorrect ehco f\r", b"\\ehco g\r", b"xyzzyq\r", b"echo $?\r"], "setopt correct"),
+    "answers to a correction": ([b"ehco a\r", b"Y", b"ehco a\r", b"x", b"\r", b"ehco a\r", b"N", b"ehco a\r", b"A", C, b"echo $?\r", b"ehco a\recho b\r"], "setopt correct"),
+    "correct in constructs": ([b"for i in 1; do ehco $i\r", b"y", b"done\r", b"ehco() echo f\r", b"ehco 1\r", b"function ecoh { pritn a }\r", b"y", b"ecoh\r", b"case a in (a) ehco 2x ;; esac; if treu; then flase; fi\r", b"y", b"y", b"echo $(ecohh)\r", b"(ecoo b)\r", b"y", UP], "setopt correct"),
+    "correct with aliases": ([b"lls\r", b"y", b"gti a\r", b"y", b"alias q='ehco z'\r", b"q\r", b"x=1 ehco 3\r", b"y", b">fiel ehco 4\r", b"y"], "setopt correct; alias lla='echo lla'; gito() { echo git $@ }"),
+    "correctall": ([b"echo on\\ file\r", b"echo tow1\r", b"y", b"cat dri/a dir/\r", b"y", b"echo $HOEM\r", b"y", b"cd ~/dri\r", b"y", b"echo =sl\r", b"y", b"echo -x new > twoo1\r", b"cat < tow1\r", b"y", b"echo a=b 'tow1' two*\r", b"echo in nosuchthingatall\r", UP], FILES + "setopt correctall"),
+    "own correction prompt": ([b"ehco a\r", b"y", b"_x\r", b"n", b"_ecoh\r", b"twoo1\r", b"echo ofo.o\r", b"echo ~/oen\r"], FILES + "touch foo.o oneo; setopt correctall; SPROMPT='%BFix %R? %r!%b '; CORRECT_IGNORE='_*'; CORRECT_IGNORE_FILE='*.o'"),
+    "correct with autocd": ([b"dri\r", b"y", b"cd\r", b"subb\r", b"y"], FILES + "mkdir -p up/subq; cdpath=(~/up); setopt correct autocd"),
+    "correct with zle off": ([b"ehco a\r", b"y", b"ehco a\r", b"e", b"\r"], "setopt correct; unsetopt zle"),
+    "correct and history": ([b"echo a\r", b"ehco !$ \\!x b\r", b"y", UP, b"\r", b"ehco !#:0\r", b"n"], "setopt correct"),
+    "correct in Dvorak": ([b"echi a\r", b"n", b"ecjo b\r", b"n", b"ECHO c\r", b"n"], "setopt correct dvorak"),
+    "spell-word": ([b"ehco\x1bs", b" tow1\x1bs", b" dri/a\x1bs", b" 'dri'/b\x1bs", b" $HOEM\x1b$", b" ~/tow2\x1bs", b" nosuchatall\x1bs", b"\r", b"; gti\x1bs", b"\x15echo tow1 x\x02\x02\x1bs", b"\x15echo a > tow2\x1bs", b"\x15echo $(ehco\x1bs", b" {tow1,dri\x1bs", b"\x15echo =sl\x1bs", b"\x15one\\ fiel\x1bs"], FILES + "gito() :"),
     "ignored commands": ([b"echo a\r", b" echo b\r", UP, DOWN, b"echo c\r", UP, UP], "setopt histignorespace"),
     "input for a command": ([b"cat\r", b"line\r", b"mo\x7fre\r", D, b"echo a\r"], ""),
     "settings for a command": ([b"stty -a | grep -o ' -*icanon\\| -*echo\\b\\|-*icrnl\\|susp = [^;]*'\r"], ""),
@@ -203,6 +215,14 @@ zle-line-pre-redraw() { POSTDISPLAY=" ${#BUFFER}" }; zle -N zle-line-pre-redraw;
 a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=(k1 k2 k3) }; w b '^Xb'; c() { registers[a]=reg; zle vi-set-buffer a; zle vi-put-after; zle -M "$registers[a] ${#registers}" }; w c '^Xc'; d() { registers[AA]=1 }; w d '^Xd'"""),
     "undo from a widget": ([b"ab\x18a", b"\x18b", b"\r"], WIDGETS + "a() { n=$UNDO_CHANGE_NO; BUFFER+=x; zle split-undo; BUFFER+=y }; w a '^Xa'; b() { zle undo $n; zle -M \"$UNDO_CHANGE_NO\" }; w b '^Xb'"),
     "incremental widget": ([b"abc\x18a", b"x", b"y", b"\r", b"z\r"], WIDGETS + "a() { local k; while read -k k; [[ $k != $'\\n' && $k != $'\\r' ]]; do LBUFFER+=\"<$k>\"; zle -R \"got $k\"; done }; w a '^Xa'"),
+    "run-help": ([b"ls -l foo; echo a b\x1bh", b"\r", b"ls -l foo\x01\x1b?", b"x=1 'l s' a | cat -n\x1bh", b"\r", b"\x15echo \x1bh", b"\x15\x1bh", b"ho", b"\x15", b"if tr\x1b?", b"\r", C, b"ls # cat; du\x1bh", b"a() { b ; }; c\x01\x1b?", b"\x15$(ls)x \x1bh", b"\r", b"ls >a cat | \x1bh"], "run-help() { print -rl HELP \"$@\" }; alias ls='ls -F'"),
+    "which-command": ([b"echo a\x1b?", b"\r", b"x"], "alias which-command=whence"),
+    "describe-key-briefly": ([b"abc\x18d", b"\x01", b"\x18d\x18u", b"\x18d\x1bz", b"\x18dq", b"\x18d\x18s", b"\x18d\xc3\xa9", b"\x18d\x18\x18", b"\x18d", C, b"\r"], "bindkey '^Xd' describe-key-briefly; bindkey -s '^Xs' 'a^Bc'; bindkey -s '^X^X' '\"$x\\\\'"),
+    "interrupt at a question": ([b"abc\x1bx", b"un" + C, b"echo $?\r", b"abc\x18wun" + C, b"\x1bxundo\x07", b"\r"], "bindkey '^Xw' where-is"),
+    "where-is": ([b"abc\x18w", b"undo\r", b"\x18wself-insert\r", b"\x18wbeep\r", b"\x18wkill-w\t", b"\r", b"\x18wnope\r", b"\x07", b"\x1bxwhere-is\r", b"up-line-or-history\r", b"\r"], "bindkey '^Xw' where-is; bindkey -r '^X^B'"),
+    "recursive-edit": ([b"ab\x18r", b"cd", b"\x18s", b"\r", b"\x18r", b"\x18r", b"\r", b"\r", b"\x18rx\x07", b"\x18ry", C, b"\x15\x18r", D, b"\x15\x18re\x18q", b"\r", b"\r", b"echo \t\x18r\t", b"\r", b"\r"], WIDGETS + "r() { local m=$BUFFER; BUFFER=; zle -R 'in it'; zle recursive-edit; zle -M \"st $? [$BUFFER] $ZLE_RECURSIVE $WIDGET $LASTWIDGET\"; BUFFER=$m$BUFFER }; w r '^Xr'; q() { zle -M \"depth $ZLE_RECURSIVE\"; zle accept-line }; w q '^Xq'"),
+    "exit in recursive-edit": ([b"ab\x18r", b"\x18e"], WIDGETS + "r() { zle recursive-edit; echo after }; w r '^Xr'; e() { exit 4 }; w e '^Xe'"),
+    "select-keymap in recursive-edit": ([b"ab\x18r", b"\x1b", b"hx", b"i", b"\r", b"\r"], WIDGETS + "r() { zle recursive-edit; zle -M \"$? $KEYMAP $BUFFER\" }; w r '^Xr'; bindkey -v '^Xr' r; bindkey -v"),
     "prompt from a trap": ([b"ab", b"", b"kill -USR1 $$\r", b"x\x18a", b""], WIDGETS + "trap 'n=1$n; zle && { zle reset-prompt; zle -M trap }' USR1; setopt promptsubst; PS1='$n> '; a() { (sleep 0.1; kill -USR1 $$; sleep 9) & }; w a '^Xa'"),
     "scheduled while typing": ([b"ab", *WAIT, *WAIT, b"c\r"], WIDGETS + "zmodload zsh/sched; sched +1 'zle -I; echo now'"),
     "local line": ([b"abc def\x02\x02\x18a", b"\x18s", b"\x15xyz\x18b", b"\x18s",b"\r"],WIDGETS + "in1() { local BUFFER=q; r=\"$BUFFER $CURSOR\"; }; a() { in1; zle -M \"$r | $BUFFER $CURSOR\" }; w a '^Xa'; b() { local CURSOR=1; local LBUFFER=no; local -a killring; killring=(a b); in1 }; w b '^Xb'"),
@@ -213,6 +233,13 @@ a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=
     "stop and bg": ([b"sleep 1\r", Z, b"bg\r", *WAIT, b"echo $?\r"], ""),
     "stop a subshell": ([b"(sleep 9; echo x)\r", Z, b"jobs\r", b"kill %1\r", b"\r"], ""),
     "stop a function": ([b"f() { sleep 9; echo no }\r", b"f\r", Z, b"jobs\r", b"echo $?\r"], ""),
+    "fg a function": ([b"f() { sleep 1; echo end }\r", b"f\r", Z, b"jobs -l | wc -l\r", b"fg\r", *WAIT, b"echo $?\r", b"jobs\r"], ""),
+    "bg a loop": ([b"for i in 1 2; do sleep 1; echo $i; done\r", Z, b"bg\r", *WAIT * 2, b"jobs\r"], ""),
+    "fg a group": ([b"{ sleep 2; sleep 1; echo end }; echo rest\r", Z, b"fg\r", Z, b"echo $?\r", b"fg\r", *WAIT * 2, b"jobs\r"], ""),
+    "kill a group": ([b"{ sleep 9; echo end }\r", Z, b"kill %1\r", b"", b"jobs\r"], ""),
+    "stop a loop in a pipeline": ([b"print -l a b | while read x; do sleep 1; echo $x; done\r", Z, b"jobs\r", b"fg\r", *WAIT * 2, b"jobs\r"], ""),
+    "stop a condition": ([b"if sleep 1; then echo yes; fi\r", Z, b"fg\r", *WAIT, b"echo $?\r"], ""),
+    "jobs of a subshell": ([b"sleep 9 &\r", b"(sleep 8 & jobs; print ${#jobstates})\r", b"(jobs)\r"], ""),
     "news about jobs": ([b"sleep 1 &\r", b"echo ab", *WAIT, b"c\r"], ""),
     "news in a second line": ([b"sleep 1 &\r", b"echo 'ab\r", b"cd", *WAIT, b"c'\r"], ""),
     "news at the prompt": ([b"sleep 1 &\r", b"echo ab", *WAIT, b"c\r"], "unsetopt notify"),
@@ -221,6 +248,7 @@ a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=
     "exit in a function": ([b"sleep 9 &\r", b"f() { exit 2; echo in }; f; echo no\r", b"echo $?\r", b"f\r", b"f\r"], ""),
     "end of file with a job": ([b"sleep 9 &\r", D, D], ""),
     "interrupt a pipeline": ([b"sleep 9 | cat\r", C, b"echo $? $pipestatus\r"], ""),
+    "interrupts ignored before": ([b"sleep 9\r", C, b"echo $?\r", b"trap '' INT\r", b"sleep 1\r", C, *WAIT, b"echo $?\r"], "", {"IGNORE_INT": "1"}),
     "interrupt a loop": ([b"while true; do :; done\r", C, b"echo a\r"], ""),
     "interrupt a function": ([b"f() { sleep 9; echo no }\r", b"f\r", C, b"echo $?\r"], ""),
     "stty": ([b"stty -echo\r", b"echo a\r", b"cat\r", b"q\r", D, b"stty echo\r"], ""),
@@ -279,6 +307,12 @@ a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=
     "vared hooks": ([b"x=1\r", b"vared -i one -f two x\r", b"b\r", b"print $x $seen\r"], "one() { LBUFFER+=in; }\ntwo() { seen=$BUFFER; }\nzle -N one\nzle -N two\n"),
     "vared in a widget": ([b"x=1\r", b"echo a\x18a", b"b\r"], "f() { vared x; }\nzle -N f\nbindkey '^Xa' f\n"),
     "vared sets a widget's text": ([b"x=1\r", b"vared x\r", b"\x18a", b"\r", b"print -r - $x\r"], "f() { BUFFER='a b'; CURSOR=1; }\nzle -N f\nbindkey '^Xa' f\n"),
+    "resize a prompt of two lines": ([b"ls\r", (24, 60), (24, 100), b"ab", (24, 50)], "setopt promptsubst; PS1=$'top${(l:$((COLUMNS-5))::-:):-x}\\nabc%# '"),
+    "hooks keep the status": ([b"false\r", b"(exit 4) | true\r"], "setopt promptsubst; PS1='<$A> '; n() { true }; a() { A=\"$? $pipestatus\" }; precmd_functions=(n a); preexec_functions=(n)"),
+    "status in a new prompt": ([b"(exit 4)\r", b"ab\x07", b"\r"], "PS1='%? %# '; g() { true; zle reset-prompt }; zle -N g; bindkey '^G' g"),
+    "zle in a prompt": ([b"ab\x07", b"(exit 4)\r", b"a\x07"], "setopt promptsubst; w() { : }; f() { zle; r=$?; zle -N w }; functions -M f 0 0 f; PS1='${$((f()))+}$r %?> '; g() { zle reset-prompt; zle -M \"$r\" }; zle -N g; bindkey '^G' g"),
+    "a prompt that asks for itself": ([b"ab\x07", b"\r"], "setopt promptsubst; n=0; f() { (( n++ < 3 )) && zle && zle reset-prompt; x=$n }; functions -M f 0 0 f; PS1='${$((f()))+}$x> '; g() { n=0; zle reset-prompt }; zle -N g; bindkey '^G' g"),
+    "context of an autoloaded widget": ([b"\x18a", b"\x18a"], "mkdir fn; print 'zle -M \"$zsh_eval_context\"' >fn/ff; fpath=($PWD/fn $fpath); autoload -Uz ff; zle -N ff; bindkey '^Xa' ff"),
 }
 
 def menu_case(seed):
@@ -318,6 +352,7 @@ def run(shell, case, quiet):
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(home)
+        if env.pop("IGNORE_INT", None): signal.signal(signal.SIGINT, signal.SIG_IGN)
         # Not the system's own startup files.
         os.execve(shell, ["zsh", "-d"], env)
     size = lambda rows, cols: fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))

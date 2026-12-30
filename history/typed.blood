@@ -21,8 +21,31 @@ pub struct Typed {
     priv open: bool = false,
     priv expanded: bool = false,
     priv only_show: bool = false,
+    /// See `Typed.stop`.
+    priv stopped: bool = false,
+    priv again: bool = false,
     /// Set when an expansion failed, which is where the command ends.
     priv failed: Option<Failed> = .None,
+}
+
+/// Replaces a word that was misspelled. The `bang` character in the new one is an ordinary one.
+pub fn Typed.correct(mut t: Typed, from: u64, to: u64, word: [u8], bang: u8) {
+    let new = t.text.view_of()[..from].to_vec()
+    new.push_bytes(word)
+    new.push_bytes(t.text.view_of()[to..])
+    let escapes: Vec<u64> = [at for at in t.escapes if at < from]
+    for i in 0..word.len() { if word[i] == bang { escapes.push(from + i) } }
+    for at in t.escapes { if at >= to { escapes.push(at - to + from + word.len()) } }
+    t.escapes = move escapes
+    if t.from >= to { t.from = t.from - to + from + word.len() }
+    if t.given >= to { t.given = t.given - to + from + word.len() }
+    t.text = move new
+}
+
+/// The command won't run. With `again` it goes back to the editor, and not into the history.
+pub fn Typed.stop(mut t: Typed, again: bool) {
+    t.stopped = true
+    t.again = again
 }
 
 /// What was read before an expansion that failed.

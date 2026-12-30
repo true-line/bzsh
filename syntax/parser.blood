@@ -129,6 +129,8 @@ priv struct Modes {
     /// Bits from `LEX_*`.
     lex_flags: u8,
     no_aliases: bool,
+    /// Words aren't checked for spelling here.
+    no_correct: bool,
     /// A command word comes next.
     cmd_pos: bool,
     after_redirect: bool,
@@ -168,6 +170,23 @@ priv struct Pending {
 
 /// How deep commands, conditions and quotes may nest. zsh has no limit and crashes instead.
 pub const MAX_DEPTH: u32 = 1000
+
+/// Which words are checked for spelling: with `CORRECT` those that name commands.
+@derive(Copy, Eq)
+pub enum Checks { Nothing, Commands, Words }
+
+/// A word that has been checked, and what it became.
+priv struct Checked { to: u64, word: Option<Vec<u8>> }
+
+/// A word that may be misspelled.
+pub struct Suspect {
+    /// With tokens.
+    pub word: Vec<u8>,
+    pub is_command: bool,
+    /// How far its start and end are from the end of the text that was fed.
+    pub from_end: u64,
+    pub to_end: u64,
+}
 
 /// Turns text into `base.ast`. One lives as long as its input does.
 pub struct Parser {
@@ -218,6 +237,14 @@ pub struct Parser {
     /// What completion looks for on this line.
     priv seek: Seek,
 
+    /// Where the current token starts in the typed text, or `.None` in the text of an alias.
+    priv token_from: Option<u64>,
+    /// Words that have been checked, by where they end.
+    priv checked: Vec<Checked>,
+    priv suspect: Option<Suspect>,
+
+    /// Which words of `Lines` to ask about with `Event.Check`.
+    pub checks: Checks,
     /// Treat `#` as an ordinary character, as interactive shells do inside `$(...)`.
     pub no_comments: bool,
     /// The third character of `$histchars`.
@@ -250,6 +277,7 @@ pub fn Parser.new(move text: Vec<u8>, source: Source, line: u64) -> Parser {
             raw: 0,
             lex_flags: 0,
             no_aliases: false,
+            no_correct: false,
             cmd_pos: true,
             after_redirect: false,
             old_cmd_pos: true,
@@ -280,6 +308,10 @@ pub fn Parser.new(move text: Vec<u8>, source: Source, line: u64) -> Parser {
         messages: [],
         failed: false,
         seek: Seek {},
+        token_from: .None,
+        checked: [],
+        suspect: .None,
+        checks: .Nothing,
         no_comments: false,
         comment_char: '#',
         alias_space: false,

@@ -37,6 +37,18 @@ test "hooks before a prompt" {
     }
 }
 
+test "each hook function sees the status of the last command" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert prompted("precmd() { true }; precmd_functions=(a b); a() { print $$? $$pipestatus; (exit 7) }; b() { print $$? $$pipestatus }; false | (exit 3)")? == "3 1 3\n3 1 3\n3 1 3\n3 1 3\n"
+    }
+}
+
+test "jobs in prompts" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert prompted("print -P '%j %(1j.yes.no)'; sleep 0.2 & sleep 0.2 & print -P '%j %(1j.yes.no) %(3j.yes.no)'; wait; print -P %j")? == "0 no\n2 yes no\n0\n"
+    }
+}
+
 test "news about mail" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bzmail")?
