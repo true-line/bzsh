@@ -1,0 +1,1162 @@
+// zsh/zftp, an FTP client in pieces for functions. Ported from zsh 5.9 `Src/Modules/zftp.c`. See
+// LICENSE-zsh. Meant to be different, as FTP has no protection of its own:
+// - Data only goes to and comes from the host of the control connection, whatever address a reply names.
+// - An argument with a line break is refused, since it would be a second command.
+// - Control characters in what a server says are shown as `^X`, not sent to the terminal.
+namespace shell
+
+@derive(Copy, Eq)
+priv enum Offers { Unknown, Yes, No }
+
+/// A server and what we know about it. (C: `zftp_session`)
+priv struct FtpSession {
+    name: Vec<u8>,
+    /// The parameters of a session that isn't the current one.
+    saved: Vec<(u64, Data)> = [],
+    /// From `zftp params`.
+    login: Option<Vec<Vec<u8>>> = .None,
+    control: Option<i32> = .None,
+    data: Option<i32> = .None,
+    has_size: Offers = .Unknown,
+    has_mdtm: Offers = .Unknown,
+    /// Of the bits below.
+    status: i32 = 0,
+}
+
+/// The next transfer is binary, and the current type is.
+priv const FTP_BINARY: i32 = 1
+priv const FTP_NOW_BINARY: i32 = 2
+priv const FTP_BLOCKS: i32 = 4
+priv const FTP_LOGGED_IN: i32 = 8
+priv const FTP_KNOWS_SYSTEM: i32 = 16
+priv const FTP_NOT_PASSIVE: i32 = 32
+/// Replies to `RETR` don't tell the size, and whether we have looked.
+priv const FTP_NO_SIZE: i32 = 64
+priv const FTP_TRIED_SIZE: i32 = 128
+priv const FTP_CLOSED: i32 = 256
+
+priv struct Ftp {
+    /// Never empty while the module is loaded.
+    list: Vec<FtpSession> = [],
+    at: u64 = 0,
+    /// The text of the last reply, and its code; 0 if there was none.
+    text: Vec<u8> = [],
+    code: i32 = 0,
+    /// The server has gone.
+    ended: bool = false,
+    closing: bool = false,
+    /// `$$ZFTP_TMOUT` ran out.
+    late: bool = false,
+    /// A file with the status of every session, so that the shell learns what a subshell did.
+    shared: Option<i32> = .None,
+    port: bool = true,
+    passive: bool = true,
+    dumb: bool = false,
+}
+
+priv fn Ftp.control(f: Ftp) -> Option<i32> { f.list[f.at].control }
+priv fn Ftp.data(f: Ftp) -> Option<i32> { f.list[f.at].data }
+priv fn Ftp.has(f: Ftp, bit: i32) -> bool { f.list[f.at].status & bit != 0 }
+priv fn Ftp.put(mut f: Ftp, bit: i32, on: bool) {
+    let old = f.list[f.at].status
+    f.list[f.at].status = if on { old | bit } else { (old | bit) - bit }
+}
+
+/// What a connection sets and its end takes away. (C: `zfparams`)
+priv const FTP_PARAMS: [str; 9] = ["ZFTP_HOST", "ZFTP_PORT", "ZFTP_IP", "ZFTP_SYSTEM", "ZFTP_USER", "ZFTP_ACCOUNT", "ZFTP_PWD", "ZFTP_TYPE", "ZFTP_MODE"]
+
+@derive(Copy, Eq)
+priv enum FtpVerb { Open, Params, Login, Test, Cd, Cdup, Dir, Ls, Type, Ascii, Binary, Mode, Local, Remote, Get, GetAt, Put, PutAt, Append, AppendAt, Delete, Mkdir, Rmdir, Rename, Quote, Site, Close, Session, RmSession }
+
+/// Each with the fewest and most arguments, and whether it needs a connection.
+priv const FTP_VERBS: [(str, FtpVerb, u64, u64, bool); 31] = [
+    ("open", .Open, 0, 4, false), ("params", .Params, 0, 4, false), ("login", .Login, 0, 3, true), ("user", .Login, 0, 3, true),
+    ("test", .Test, 0, 0, false), ("cd", .Cd, 1, 1, true), ("cdup", .Cdup, 0, 0, true), ("dir", .Dir, 0, 1000000, true),
+    ("ls", .Ls, 0, 1000000, true), ("type", .Type, 0, 1, true), ("ascii", .Ascii, 0, 0, true), ("binary", .Binary, 0, 0, true),
+    ("mode", .Mode, 0, 1, true), ("local", .Local, 0, 1000000, false), ("remote", .Remote, 1, 1000000, true),
+    ("get", .Get, 1, 1000000, true), ("getat", .GetAt, 2, 2, true), ("put", .Put, 1, 1000000, true), ("putat", .PutAt, 2, 2, true),
+    ("append", .Append, 1, 1000000, true), ("appendat", .AppendAt, 2, 2, true), ("delete", .Delete, 1, 1000000, true),
+    ("mkdir", .Mkdir, 1, 1, true), ("rmdir", .Rmdir, 1, 1, true), ("rename", .Rename, 2, 2, true), ("quote", .Quote, 1, 1000000, true),
+    ("site", .Site, 1, 1000000, true), ("close", .Close, 0, 0, true), ("quit", .Close, 0, 0, true),
+    ("session", .Session, 0, 1, false), ("rmsession", .RmSession, 0, 1, false),
+]
+
+// ---- parameters and functions ----
+
+/// Sets a parameter that is ours, unless the user made it something else. (C: `zfsetparam`)
+priv fn set_ftp(mut sh: Shell, name: str, move data: Data, readonly: bool = true) {
+    let id = std.bytes.of_str(name)
+    let is_new = true
+    let fits = false
+    if sh.params.get(id) is .Some(p) {
+        is_new = false
+        fits = match p.data { .Int { .. } => data is .Int { .. }, .Scalar { .. } => data is .Scalar { .. }, _ => false }
+    }
+    if fits { sh.params.refill(id, move data); return }
+    if is_new { let _ = try { sh.params.declare(id, move data, Attrs { readonly }, true)?; true } catch { Refused { .. } => false } }
+}
+
+priv fn set_ftp_text(mut sh: Shell, name: str, raw: [u8]) { set_ftp(mut sh, name, .Scalar { text: base.tok.metafy(raw) }) }
+
+priv fn unset_ftp(mut sh: Shell, name: str) {
+    let id = std.bytes.of_str(name)
+    let .Some(p) = sh.params.find(id) else { return }
+    let attrs = p.attrs
+    attrs.readonly = false
+    sh.params.set_attrs(id, attrs)
+    let _ = try { sh.params.unset(id)?; true } catch { Refused { .. } => false }
+}
+
+/// Calls a function of the user's, if there is one.
+priv fn ftp_hook(mut sh: Shell, name: str) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(i) = sh.find_function(name) else { return }
+    let status = sh.status
+    call_function(mut sh, i, name, [])
+    if !sh.exiting { sh.status = status }
+}
+
+// ---- waiting ----
+
+@derive(Copy, Eq)
+priv enum FtpWait { Ready, Late, Stopped }
+
+/// When `$$ZFTP_TMOUT` seconds from now are over. `.None` is never.
+priv fn ftp_limit(mut sh: Shell) -> Option<i64> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let n = seconds_in(mut sh, "ZFTP_TMOUT")
+    if n <= 0 { .None } else { .Some(bzsys.clock_us() + std.num.min(n, 100000000) * 1000000) }
+}
+
+/// The milliseconds until then. 0 once it is over, -1 for ever.
+priv fn ftp_left(end: Option<i64>) -> i64 needs { bzsys.Posix } {
+    let .Some(t) = end else { return -1 }
+    let left = t - bzsys.clock_us()
+    if left <= 0 { 0 } else { left / 1000 + 1 }
+}
+
+/// Ctrl-C while the server owes a reply. The first one still waits, or the next reply would be taken for
+/// this one. The second gives up on the server.
+priv fn ftp_gives_up(mut sh: Shell) -> bool needs { bzsys.Posix } {
+    if !bzsys.take_signal(.Int) { return false }
+    if sh.broken { return true }
+    sh.failed = true
+    sh.broken = true
+    false
+}
+
+priv fn wait_ftp(mut sh: Shell, fd: i32, end: Option<i64>, owed: bool) -> FtpWait needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    while true {
+        if owed { if ftp_gives_up(mut sh) { return .Late } } else if sh.is_interrupted() { return .Stopped }
+        let ms = ftp_left(end)
+        if bzsys.ready(fd, ms) { return .Ready }
+        if ms == 0 { return .Late }
+    }
+    .Late
+}
+
+// ---- the control connection ----
+
+@derive(Copy, Eq)
+priv enum Telnet { Text, Return, Command, Will, Do }
+
+/// One line from the server, without its end. Refuses whatever TELNET options it asks for. (C: `zfgetline`)
+priv fn read_ftp_line(mut sh: Shell, fd: i32) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.modules.ftp.ended = false
+    sh.modules.ftp.late = false
+    let line: Vec<u8> = []
+    let state: Telnet = .Text
+    let buf: Vec<u8> = Vec.filled(1024, 0)
+    let end = ftp_limit(mut sh)
+    while true {
+        if wait_ftp(mut sh, fd, end, true) != .Ready {
+            sh.warn_from("zftp", "timeout getting response")
+            sh.modules.ftp.late = true
+            return []
+        }
+        let n = bzsys.ftp_line(fd, mut buf) catch { std.os.Errno { code } => { if code == std.os.EINTR || code == std.os.EAGAIN { continue }; 0 } }
+        if n == 0 { sh.modules.ftp.ended = true; return line }
+        for i in 0..n {
+            let c = buf[i]
+            let add: Option<u8> = .None
+            match state {
+                .Text => {
+                    if c == '\n' { return line }
+                    if c == '\r' { state = .Return } else if c == 255 { state = .Command } else { add = .Some(c) }
+                },
+                .Return => {
+                    if c == '\n' { return line }
+                    state = .Text
+                    add = .Some('\r')
+                },
+                .Command => {
+                    state = if c == 251 || c == 252 { .Will } else if c == 253 || c == 254 { .Do } else { .Text }
+                    if state == .Text { add = .Some(c) }
+                },
+                .Will | .Do => {
+                    let answer: [u8; 3] = [255, if state == .Will { 254 } else { 252 }, c]
+                    let _ = try { let _ = bzsys.ftp_send(fd, answer, 0)?; true } catch { std.os.Errno { .. } => false }
+                    state = .Text
+                },
+            }
+            // zsh keeps 255 bytes.
+            if add is .Some(b) && line.len() < 8192 { line.push(b) }
+        }
+    }
+    line
+}
+
+/// What a server says, fit for a terminal.
+priv fn shown_ftp(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() {
+        let c = text[i]
+        if c == 127 { out.push_bytes("^?") }
+        else if c < 32 && c != '\t' { out.push('^'); out.push(c + 64) }
+        // The other control characters, in UTF-8.
+        else if c >= 128 && c < 160 && i > 0 && text[i - 1] == 0xc2 { let _ = out.try_pop(); out.push('?') }
+        else { out.push(c) }
+    }
+    out.push('\n')
+    out
+}
+
+priv fn tell_ftp(text: [u8]) needs { bzsys.Posix } {
+    let _ = try { bzsys.write_all(2, shown_ftp(text))?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Reads a reply of one or more lines. Gives its first digit, or 6 if there is no point in going on: the
+/// connection is closed or nobody is logged in. (C: `zfgetmsg`)
+priv fn ftp_reply(mut sh: Shell) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    while sh.modules.ftp.control() is .Some(fd) {
+        sh.modules.ftp.text = []
+        sh.modules.ftp.code = 0
+        let line = read_ftp_line(mut sh, fd)
+        if sh.modules.ftp.late || line.len() < 3 || !is_digit(line[0]) || !is_digit(line[1]) || !is_digit(line[2]) {
+            // It doesn't talk FTP.
+            sh.modules.ftp.ended = true
+            if !sh.modules.ftp.closing { close_ftp(mut sh, false) }
+            sh.modules.ftp.text = []
+            sh.modules.ftp.code = 0
+            set_ftp_text(mut sh, "ZFTP_REPLY", [])
+            return 6
+        }
+        let digits = line[..3].to_vec()
+        let code = int_prefix(digits).0.to_i32()
+        set_ftp_text(mut sh, "ZFTP_CODE", digits)
+        let from: u64 = std.num.min(line.len(), 4)
+        let done = at_or_0(line, 3) != '-'
+        let verbose = text_of(sh, "ZFTP_VERBOSE")
+        let whole = verbose.contains(digits[0])
+        let parts = !whole && !done && verbose.contains('0')
+        if whole { tell_ftp(line) } else if parts { tell_ftp(line[from..]) }
+        while !done && !sh.modules.ftp.ended {
+            line = read_ftp_line(mut sh, fd)
+            from = 0
+            if sh.modules.ftp.late { line = []; break }
+            if line.len() > 3 && line[..3] == digits {
+                done = line[3] == ' '
+                if done || line[3] == '-' { from = 4 }
+            } else if std.bytes.starts_with(line, b"    ") { from = 4 }
+            if whole { tell_ftp(line) } else if parts && !done { tell_ftp(line[from..]) }
+        }
+        sh.modules.ftp.text = line[from..].to_vec()
+        sh.modules.ftp.code = code
+        set_ftp_text(mut sh, "ZFTP_REPLY", line)
+        if (sh.modules.ftp.ended || sh.modules.ftp.late || code == 421) && !sh.modules.ftp.closing {
+            sh.modules.ftp.ended = true
+            let late = sh.modules.ftp.late
+            close_ftp(mut sh, false)
+            if !late { sh.warn_from("zftp", "remote server has closed connection") }
+            return 6
+        }
+        if code == 530 { return 6 }
+        if code != 120 { return (digits[0] - '0').to_i32() }
+        sh.warn_from("zftp", joined("delay expected, waiting: ", base.tok.metafy(sh.modules.ftp.text)))
+    }
+    6
+}
+
+/// Sends all of `bytes`, or fails. `ETIMEDOUT` after a while without progress.
+priv fn send_ftp_bytes(mut sh: Shell, fd: i32, bytes: [u8], owed: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let at: u64 = 0
+    let end = ftp_limit(mut sh)
+    while at < bytes.len() {
+        at += bzsys.ftp_send(fd, bytes[at..], ftp_left(end)) catch { std.os.Errno { code } => {
+            let stops = code != std.os.EINTR || (if owed { ftp_gives_up(mut sh) } else { sh.is_interrupted() })
+            if stops { fail std.os.Errno { code } }
+            0
+        } }
+    }
+}
+
+/// Sends a command and reads the reply. (C: `zfsendcmd`)
+priv fn ftp_send(mut sh: Shell, command: [u8]) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(fd) = sh.modules.ftp.control() else { return 6 }
+    for c in command { if c == '\r' || c == '\n' || c == 0 {
+        sh.modules.ftp.code = 0
+        sh.warn_from("zftp send", "line break in an argument")
+        return 6
+    } }
+    let line = command.to_vec()
+    line.push_bytes("\r\n")
+    sh.modules.ftp.late = false
+    let problem = try { send_ftp_bytes(mut sh, fd, line, true)?; 0 } catch { std.os.Errno { code } => code }
+    if problem == 0 { return ftp_reply(mut sh) }
+    sh.modules.ftp.code = 0
+    if problem == std.os.ETIMEDOUT || problem == std.os.EINTR {
+        sh.modules.ftp.late = true
+        sh.warn_from("zftp", "timeout sending message")
+    } else { sh.warn_from("zftp send", joined("failure sending control message: ", error_text(problem))) }
+    6
+}
+
+/// A command with one argument, which is as the shell keeps it.
+priv fn ftp_send_with(mut sh: Shell, verb: str, arg: [u8]) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    ftp_send(mut sh, joined(verb, base.tok.unmetafy(arg)))
+}
+
+/// Ends the current session's connection. (C: `zfclose`)
+priv fn close_ftp(mut sh: Shell, keep_params: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    close_ftp_data(mut sh)
+    let .Some(fd) = sh.modules.ftp.control() else { return }
+    sh.modules.ftp.closing = true
+    if !sh.modules.ftp.ended { let _ = ftp_send(mut sh, "QUIT") }
+    let at = sh.modules.ftp.at
+    sh.modules.ftp.list[at].control = .None
+    // `ztcp -c` may have closed it, and then the number may be something else by now.
+    if sh.modules.sessions.any(|s| s.fd == fd && s.kind == .Ftp) { close_session(mut sh, fd) }
+    sh.modules.ftp.put(FTP_CLOSED, true)
+    share_ftp(mut sh)
+    if !(sh.modules.ftp.list.any(|s| s.control is .Some(_))) && sh.modules.ftp.shared is .Some(file) {
+        close_quietly(file)
+        sh.modules.ftp.shared = .None
+    }
+    if !keep_params {
+        for name in FTP_PARAMS { unset_ftp(mut sh, name) }
+        ftp_hook(mut sh, "zftp_chpwd")
+    }
+    sh.modules.ftp.closing = false
+    sh.modules.ftp.late = false
+}
+
+// ---- status that subshells share ----
+
+/// Writes the status of the current session, or of all.
+priv fn share_ftp(mut sh: Shell, all: bool = false) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(file) = sh.modules.ftp.shared else { return }
+    let from = if all { 0u64 } else { sh.modules.ftp.at }
+    let to = if all { sh.modules.ftp.list.len() } else { from + 1 }
+    let out: Vec<u8> = []
+    for i in from..to { let s = sh.modules.ftp.list[i].status; out.push((s & 255).to_u8()); out.push((s / 256).to_u8()) }
+    let _ = try { let _ = bzsys.seek_to(file, (from * 2).to_i64(), 0)?; bzsys.write_all(file, out)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Finds out what a subshell has changed.
+priv fn learn_ftp(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(file) = sh.modules.ftp.shared else { return }
+    let buf: Vec<u8> = Vec.filled(sh.modules.ftp.list.len() * 2, 0)
+    let n = try { let _ = bzsys.seek_to(file, 0, 0)?; bzsys.read(file, mut buf)? } catch { std.os.Errno { .. } => 0 }
+    let old = sh.modules.ftp.list[sh.modules.ftp.at].status
+    for i in 0..n / 2 { sh.modules.ftp.list[i].status = buf[i * 2].to_i32() + buf[i * 2 + 1].to_i32() * 256 }
+    if sh.modules.ftp.control() is .None { return }
+    if sh.modules.ftp.has(FTP_CLOSED) { sh.modules.ftp.ended = true; close_ftp(mut sh, false); return }
+    let new = sh.modules.ftp.list[sh.modules.ftp.at].status
+    if old & FTP_BINARY != new & FTP_BINARY { set_ftp_text(mut sh, "ZFTP_TYPE", if new & FTP_BINARY != 0 { "I" } else { "A" }) }
+    if old & FTP_BLOCKS != new & FTP_BLOCKS { set_ftp_text(mut sh, "ZFTP_MODE", if new & FTP_BLOCKS != 0 { "B" } else { "S" }) }
+}
+
+// ---- the data connection ----
+
+priv fn close_ftp_data(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let at = sh.modules.ftp.at
+    if sh.modules.ftp.list[at].data is .Some(fd) { close_quietly(fd) }
+    sh.modules.ftp.list[at].data = .None
+}
+
+/// The port in a reply to `EPSV`, such as `(|||6446|)`.
+priv fn epsv_port(text: [u8]) -> Option<i32> {
+    let i = std.bytes.find_byte(text, 0, text.len(), '(') + 1
+    let c = at_or_0(text, i)
+    if c < 33 || c > 126 || at_or_0(text, i + 1) != c || at_or_0(text, i + 2) != c { return .None }
+    i += 3
+    let n: i32 = 0
+    let from = i
+    while is_digit(at_or_0(text, i)) { n = std.num.min(n * 10 + (text[i] - '0').to_i32(), 100000); i += 1 }
+    if i == from || n == 0 || n > 65535 || at_or_0(text, i) != c || at_or_0(text, i + 1) != ')' { .None } else { .Some(n) }
+}
+
+/// The port in a reply to `PASV`: six numbers, of which the first four are an address.
+priv fn pasv_port(text: [u8]) -> Option<i32> {
+    let i: u64 = 0
+    while i < text.len() && !is_digit(text[i]) { i += 1 }
+    let port: i32 = 0
+    for k in 0..6 {
+        if k > 0 { if at_or_0(text, i) != ',' { return .None }; i += 1 }
+        let from = i
+        let n: i32 = 0
+        while is_digit(at_or_0(text, i)) { n = std.num.min(n * 10 + (text[i] - '0').to_i32(), 1000); i += 1 }
+        if i == from || n > 255 { return .None }
+        if k >= 4 { port = port * 256 + n }
+    }
+    if port == 0 { .None } else { .Some(port) }
+}
+
+/// Connects within the time limit. Fails with `ETIMEDOUT`, or `EINTR` for Ctrl-C.
+priv fn dial_ftp(mut sh: Shell, addr: [u8], port: i32, end: Option<i64>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let fd = bzsys.ftp_dial(addr, port)?
+    while true {
+        let ms = ftp_left(end)
+        let problem = try { if bzsys.ftp_dialed(fd, ms)? { return fd }; if ms == 0 { std.os.ETIMEDOUT } else { 0 } } catch { std.os.Errno { code } => code }
+        if problem == 0 || (problem == std.os.EINTR && !sh.is_interrupted()) { continue }
+        close_quietly(fd)
+        fail std.os.Errno { code: problem }
+    }
+    fd
+}
+
+/// Gets a data connection ready. `.Some(true)` if it is made already, `.Some(false)` if the server is to
+/// connect to us. (C: `zfopendata`)
+priv fn open_ftp_data(mut sh: Shell, name: [u8]) -> Option<bool> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    close_ftp_data(mut sh)
+    if !sh.modules.ftp.port && !sh.modules.ftp.passive { sh.warn_from(name, "Must set preference S or P to transfer data"); return .None }
+    let .Some(control) = sh.modules.ftp.control() else { return .None }
+    let (peer, _) = bzsys.ftp_end(control, true) catch { std.os.Errno { code } => {
+        sh.warn_from(name, joined("can't get data socket: ", error_text(code)))
+        return .None
+    } }
+    let six = peer.contains(':')
+    let at = sh.modules.ftp.at
+    if sh.modules.ftp.passive && !sh.modules.ftp.has(FTP_NOT_PASSIVE) {
+        if ftp_send(mut sh, if six { "EPSV" } else { "PASV" }) == 6 { return .None }
+        if sh.modules.ftp.code < 500 || sh.modules.ftp.code > 504 {
+            let text = sh.modules.ftp.text.clone()
+            let .Some(port) = (if six { epsv_port(text) } else { pasv_port(text) }) else {
+                sh.warn_from(name, joined(if six { "bad response to EPSV: " } else { "bad response to PASV: " }, base.tok.metafy(text)))
+                return .None
+            }
+            let end = ftp_limit(mut sh)
+            let fd = dial_ftp(mut sh, peer, port, end) catch { std.os.Errno { code } => {
+                sh.warn_from(name, joined("connect failed: ", error_text(code)))
+                return .None
+            } }
+            sh.modules.ftp.list[at].data = .Some(fd)
+            return .Some(true)
+        }
+        sh.modules.ftp.put(FTP_NOT_PASSIVE, true)
+    }
+    if !sh.modules.ftp.port { sh.warn_from(name, "only sendport mode available for data"); return .None }
+    let step: [i64; 1] = [0]
+    let (here, port) = try {
+        let fd = bzsys.ftp_serve(control, mut step)?
+        sh.modules.ftp.list[at].data = .Some(fd)
+        step[0] = 1
+        bzsys.ftp_end(fd, false)?
+    } catch { std.os.Errno { code } => {
+        let what = if step[0] == 1 { "getsockname: " } else if step[0] == 4 { "listen: " } else { "bind: " }
+        sh.warn_from(name, if step[0] == 2 { joined("can't get data socket: ", error_text(code)) } else { about("failure on data socket: ", what, "", error_text(code), "") })
+        close_ftp_data(mut sh)
+        return .None
+    } }
+    let command = std.bytes.of_str(if six { "EPRT |2|" } else { "PORT " })
+    command.push_bytes(if six { here.clone() } else { [if c == '.' { ',' } else { c } for c in here] })
+    command.push_bytes(if six { "|$port|" } else { ",${port / 256},${port % 256}" })
+    if ftp_send(mut sh, command) >= 5 {
+        sh.warn_from(name, "port command failed")
+        close_ftp_data(mut sh)
+        return .None
+    }
+    .Some(false)
+}
+
+/// The number in front of `bytes`, as in `Opening data connection for x (1234 bytes)`.
+priv fn told_size(text: [u8]) -> Option<i64> {
+    let end = text.len()
+    for i in 0..text.len() { if std.bytes.starts_with(text[i..], b"bytes") { end = i; break } }
+    if end == text.len() { return .None }
+    while end > 0 && !is_digit(text[end - 1]) { end -= 1 }
+    let from = end
+    while from > 0 && is_digit(text[from - 1]) { from -= 1 }
+    if from == end { .None } else { .Some(int_prefix(text[from..end]).0) }
+}
+
+/// Starts a transfer with `command`, from the place that `rest` names. (C: `zfgetdata`)
+priv fn start_ftp(mut sh: Shell, name: [u8], rest: Option<Vec<u8>>, command: [u8], wants_size: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(connected) = open_ftp_data(mut sh, name) else { return false }
+    if (rest is .Some(r) && ftp_send_with(mut sh, "REST ", r) > 3) || ftp_send(mut sh, command) > 2 { close_ftp_data(mut sh); return false }
+    if wants_size || (!sh.modules.ftp.has(FTP_TRIED_SIZE) && std.bytes.starts_with(command, b"RETR")) {
+        let size = told_size(sh.modules.ftp.text)
+        sh.modules.ftp.put(FTP_TRIED_SIZE, true)
+        sh.modules.ftp.put(FTP_NO_SIZE, size is .None)
+        if wants_size && size is .Some(n) { set_ftp(mut sh, "ZFTP_SIZE", .Int { value: n }) }
+    }
+    let .Some(fd) = sh.modules.ftp.data() else { return false }
+    if !connected {
+        let .Some(control) = sh.modules.ftp.control() else { return false }
+        let end = ftp_limit(mut sh)
+        let got: Option<i32> = .None
+        let problem = std.os.EAGAIN
+        while got is .None && problem == std.os.EAGAIN {
+            problem = match wait_ftp(mut sh, fd, end, false) { .Ready => 0, .Late => std.os.ETIMEDOUT, .Stopped => std.os.EINTR }
+            if problem == 0 { got = try { .Some(bzsys.ftp_accept(fd, control)?) } catch { std.os.Errno { code } => { problem = code; .None } } }
+        }
+        close_ftp_data(mut sh)
+        if got is .None { sh.warn_from(name, joined("unable to accept data: ", error_text(problem))); return false }
+        let at = sh.modules.ftp.at
+        sh.modules.ftp.list[at].data = got
+    }
+    if sh.modules.ftp.data() is .Some(d) { bzsys.ftp_tune(d, true) }
+    true
+}
+
+/// Reads what is there. `.late` tells about a timeout, after a message.
+priv fn receive_ftp(mut sh: Shell, fd: i32, mut buf: [u8]) -> u64 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let end = ftp_limit(mut sh)
+    while true {
+        match wait_ftp(mut sh, fd, end, false) {
+            .Ready => {},
+            .Late => {
+                sh.modules.ftp.late = true
+                sh.warn_from("zftp", "timeout on network read")
+                fail std.os.Errno { code: std.os.ETIMEDOUT }
+            },
+            .Stopped => { fail std.os.Errno { code: std.os.EINTR } },
+        }
+        return bzsys.read(fd, mut buf) catch { std.os.Errno { code } => { if code != std.os.EINTR { fail std.os.Errno { code } }; continue } }
+    }
+    0
+}
+
+/// Fills `buf` unless the data ends first.
+priv fn fill_ftp(mut sh: Shell, fd: i32, mut buf: [u8]) -> u64 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < buf.len() {
+        let n = receive_ftp(mut sh, fd, mut buf[at..])?
+        if n == 0 { break }
+        at += n
+    }
+    at
+}
+
+/// One block of block mode: what is in it, and whether it is the last. (C: `zfread_block`)
+priv fn receive_block(mut sh: Shell, fd: i32) -> (Vec<u8>, bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    while true {
+        let head: Vec<u8> = Vec.filled(3, 0)
+        if fill_ftp(mut sh, fd, mut head)? != 3 {
+            sh.warn_from("zftp", "failure reading FTP block header")
+            fail std.os.Errno { code: std.os.EIO }
+        }
+        let is_last = head[0] & 64 != 0
+        let block: Vec<u8> = Vec.filled(head[1].to_u64() * 256 + head[2].to_u64(), 0)
+        if fill_ftp(mut sh, fd, mut block)? != block.len() {
+            sh.warn_from("zftp", "short data block")
+            fail std.os.Errno { code: std.os.EIO }
+        }
+        // A mark to restart from isn't data.
+        if head[0] & 16 == 0 { return (move block, is_last) }
+        if is_last { return ([], true) }
+    }
+    ([], true)
+}
+
+priv fn deliver_ftp(mut sh: Shell, fd: i32, bytes: [u8], blocks: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let all = if blocks { Vec.new<u8>() } else { bytes.to_vec() }
+    if blocks { all = [if bytes.len() == 0 { 64 } else { 0 }, (bytes.len() / 256).to_u8(), (bytes.len() % 256).to_u8()]; all.push_bytes(bytes) }
+    send_ftp_bytes(mut sh, fd, all, false) catch { std.os.Errno { code } => {
+        if code == std.os.ETIMEDOUT { sh.modules.ftp.late = true; sh.warn_from("zftp", "timeout on network write") }
+        fail std.os.Errno { code }
+    } }
+}
+
+/// A `SIGPIPE` becomes an error for a while.
+priv fn hold_pipe(sh: Shell, on: bool) needs { bzsys.Posix } {
+    let at = try { bzsys.Signal.Pipe.number()?.to_u64() } catch { std.os.Errno { .. } => { return } }
+    if at < sh.traps.all.len() && sh.traps.all[at].kind != .None { return }
+    if on { bzsys.trap_signal(at.to_i32(), .Ignore) } else { untrap_signal(sh, at) }
+}
+
+/// How a transfer ended. After `.Told` and `.Quiet` it was our side that failed, so the server must stop.
+@derive(Copy, Eq)
+priv enum FtpEnd { Fine, Failed, Told, Quiet }
+
+/// Moves a file between the data connection and standard input or output. True if all went well.
+/// (C: `zfsenddata`)
+priv fn move_ftp(mut sh: Shell, name: [u8], gets: bool, shows: bool, start: i64) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let done: i64 = 0
+    if shows && sh.find_function("zftp_progress") is .Some(_) {
+        ftp_hook(mut sh, "zftp_progress")
+        done = start
+    }
+    let told = done
+    let ascii = !sh.modules.ftp.has(FTP_NOW_BINARY)
+    let blocks = sh.modules.ftp.has(FTP_BLOCKS)
+    let end: FtpEnd = .Fine
+    let is_last = false
+    // The end of what came was a CR, which may belong to a line break.
+    let half = false
+    sh.modules.ftp.late = false
+    let buf: Vec<u8> = Vec.filled(if ascii && !gets { 16384 } else { 32768 }, 0)
+    hold_pipe(sh, true)
+    while end == .Fine && !is_last {
+        let .Some(fd) = sh.modules.ftp.data() else { end = .Failed; break }
+        let part: Vec<u8> = []
+        let reads = true
+        let problem = try {
+            if gets {
+                if blocks { let (b, last) = receive_block(mut sh, fd)?; part = move b; is_last = last }
+                else { part = buf[..receive_ftp(mut sh, fd, mut buf)?].to_vec() }
+            } else {
+                while true {
+                    part = buf[..(bzsys.read(0, mut buf) catch { std.os.Errno { code } => { if code != std.os.EINTR || sh.is_interrupted() { fail std.os.Errno { code } }; continue } })].to_vec()
+                    break
+                }
+            }
+            if part.len() == 0 { is_last = true }
+            if ascii { part = if gets { from_ftp_lines(part, mut half, is_last) } else { to_ftp_lines(part) } }
+            reads = false
+            if gets { deliver_here(mut sh, part)? } else if part.len() > 0 { deliver_ftp(mut sh, fd, part, blocks)? }
+            0
+        } catch { std.os.Errno { code } => code }
+        done += part.len().to_i64()
+        if problem != 0 {
+            let ours = reads != gets
+            let quiet = sh.modules.ftp.late || (sh.options.is_on(.Interactive) && (sh.failed || problem == std.os.EPIPE))
+            end = if !ours { .Failed } else if quiet { .Quiet } else { .Told }
+            if !quiet { sh.warn_from(name, joined(if reads { "read failed: " } else { "write failed: " }, error_text(problem))) }
+        } else if done != told && shows && sh.find_function("zftp_progress") is .Some(_) {
+            set_ftp(mut sh, "ZFTP_COUNT", .Int { value: done })
+            ftp_hook(mut sh, "zftp_progress")
+            told = done
+        }
+        if sh.failed && end == .Fine { end = .Quiet }
+    }
+    // Any timeout was on the data connection, so the other one can stay.
+    sh.modules.ftp.late = false
+    if end == .Fine && !gets && blocks && sh.modules.ftp.data() is .Some(fd) {
+        let ok = try { deliver_ftp(mut sh, fd, [], true)?; true } catch { std.os.Errno { .. } => false }
+        if !ok { end = .Failed }
+    }
+    hold_pipe(sh, false)
+    if sh.failed || end == .Told || end == .Quiet {
+        if end == .Told { sh.warn_from(name, "aborting data transfer...") }
+        if sh.modules.ftp.control() is .Some(fd) {
+            // As RFC 959 has it: IAC IP IAC, then SYNCH as urgent data.
+            let attention: [u8; 3] = [255, 244, 255]
+            let synch: [u8; 1] = [242]
+            let _ = try { let _ = bzsys.ftp_send(fd, attention, 1000)?; let _ = bzsys.ftp_send(fd, synch, 1000, true)?; true } catch { std.os.Errno { .. } => false }
+        }
+        let _ = ftp_send(mut sh, "ABOR")
+        end = .Failed
+    }
+    close_ftp_data(mut sh)
+    if ftp_reply(mut sh) > 2 { end = .Failed }
+    end == .Fine
+}
+
+priv fn deliver_here(mut sh: Shell, bytes: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        at += bzsys.write_some(1, bytes[at..]) catch { std.os.Errno { code } => { if code != std.os.EINTR || sh.is_interrupted() { fail std.os.Errno { code } }; 0 } }
+    }
+}
+
+priv fn to_ftp_lines(part: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(part.len() + part.len() / 16)
+    for c in part { if c == '\n' { out.push('\r') }; out.push(c) }
+    out
+}
+
+/// CR LF becomes LF. A CR at the end of `part` waits for what comes next.
+priv fn from_ftp_lines(part: [u8], mut half: bool, is_last: bool) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(part.len() + 1)
+    for c in part {
+        if half && c != '\n' { out.push('\r') }
+        half = c == '\r'
+        if !half { out.push(c) }
+    }
+    if half && is_last { out.push('\r'); half = false }
+    out
+}
+
+// ---- the subcommands ----
+
+/// Tells the server the type of the next transfer. (C: `zfsettype`)
+priv fn set_ftp_type(mut sh: Shell, binary: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.modules.ftp.has(FTP_NOW_BINARY) == binary { return }
+    if ftp_send(mut sh, if binary { "TYPE I" } else { "TYPE A" }) <= 2 { sh.modules.ftp.put(FTP_NOW_BINARY, binary) }
+}
+
+/// Asks for the directory. True if there is an answer. (C: `zfgetcwd`)
+priv fn find_ftp_pwd(mut sh: Shell) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.modules.ftp.dumb { return false }
+    if ftp_send(mut sh, "PWD") > 2 { unset_ftp(mut sh, "ZFTP_PWD"); return false }
+    let text = sh.modules.ftp.text.clone()
+    let i: u64 = 0
+    while at_or_0(text, i) == ' ' { i += 1 }
+    if i == text.len() { return false }
+    let quoted = text[i] == '"'
+    if quoted { i += 1 }
+    let dir: Vec<u8> = []
+    while i < text.len() {
+        if text[i] == (if quoted { '"' } else { ' ' }) {
+            // Two quotes stand for one in the name.
+            if !quoted || at_or_0(text, i + 1) != '"' { break }
+            i += 1
+        }
+        dir.push(text[i])
+        i += 1
+    }
+    set_ftp_text(mut sh, "ZFTP_PWD", dir)
+    ftp_hook(mut sh, "zftp_chpwd")
+    true
+}
+
+/// A line from standard input, after a prompt if it is a terminal. (C: `zfgetinfo`)
+priv fn ask_ftp(mut sh: Shell, prompt: [u8], secret: bool) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let typed = bzsys.is_tty(0)
+    let mode: Option<bzsys.TtyMode> = if typed { set_mode(0, false, secret) } else { .None }
+    if typed { let _ = try { bzsys.write_all(2, base.tok.unmetafy(prompt))?; true } catch { std.os.Errno { .. } => false } }
+    let line: Vec<u8> = []
+    let one: Vec<u8> = [0]
+    while true {
+        let n = bzsys.read(0, mut one) catch { std.os.Errno { code } => { if code == std.os.EINTR && !sh.is_interrupted() { continue }; 0 } }
+        if n == 0 || one[0] == '\n' { break }
+        line.push(one[0])
+    }
+    if mode is .Some(m) { let _ = try { bzsys.restore_mode(0, m)?; bzsys.write_all(1, "\n")?; true } catch { std.os.Errno { .. } => false } }
+    base.tok.metafy(line)
+}
+
+/// C: `zftp_login`
+priv fn log_in_ftp(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.modules.ftp.has(FTP_LOGGED_IN) && ftp_send(mut sh, "REIN") >= 4 { return false }
+    sh.modules.ftp.put(FTP_LOGGED_IN, false)
+    let used: u64 = 0
+    let user = if args.len() > 0 { used = 1; args[0].clone() } else { ask_ftp(mut sh, "User: ", false) }
+    let account: Option<Vec<u8>> = .None
+    let r = ftp_send_with(mut sh, "USER ", user)
+    // A server could ask for ever.
+    for _ in 0..10 {
+        let code = sh.modules.ftp.code
+        if r == 6 || sh.failed || (code != 331 && code != 332 && code != 532) { break }
+        let secret = code == 331
+        let answer = if used < args.len() { used += 1; args[used - 1].clone() } else { ask_ftp(mut sh, if secret { "Password: " } else { "Account: " }, secret) }
+        if !secret { account = .Some(answer.clone()) }
+        r = ftp_send_with(mut sh, if secret { "PASS " } else { "ACCT " }, answer)
+    }
+    if sh.modules.ftp.control() is .None { return false }
+    if r == 6 || (sh.modules.ftp.code != 230 && sh.modules.ftp.code != 202) { sh.warn_from(name, "login failed"); return false }
+    if used < args.len() { sh.warn_from(name, std.bytes.of_str("warning: ${args.len() - used} command arguments not used")) }
+    sh.modules.ftp.put(FTP_LOGGED_IN, true)
+    set_ftp(mut sh, "ZFTP_USER", .Scalar { text: user.clone() })
+    if account is .Some(a) { set_ftp(mut sh, "ZFTP_ACCOUNT", .Scalar { text: a.clone() }) }
+    if !sh.modules.ftp.dumb && !sh.modules.ftp.has(FTP_KNOWS_SYSTEM) {
+        if ftp_send(mut sh, "SYST") == 2 {
+            let system = sh.modules.ftp.text.clone()
+            if std.bytes.starts_with(system, b"UNIX Type: L8") { sh.modules.ftp.put(FTP_BINARY, true) }
+            set_ftp_text(mut sh, "ZFTP_SYSTEM", system)
+        }
+        if sh.modules.ftp.control() is .None { return false }
+        sh.modules.ftp.put(FTP_KNOWS_SYSTEM, true)
+    }
+    set_ftp_text(mut sh, "ZFTP_TYPE", if sh.modules.ftp.has(FTP_BINARY) { "I" } else { "A" })
+    find_ftp_pwd(mut sh)
+}
+
+/// The host and port of an argument such as `host:port` or `[::1]:port`. `.None` after a message.
+priv fn ftp_target(mut sh: Shell, name: [u8], text: [u8]) -> Option<(Vec<u8>, i32)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let host = text.to_vec()
+    let rest: Vec<u8> = []
+    if at_or_0(text, 0) == '[' {
+        let end = std.bytes.find_byte(text, 0, text.len(), ']')
+        if end >= text.len() || (end + 1 < text.len() && text[end + 1] != ':') {
+            sh.warn_from(name, joined("Invalid host format: ", text[1..]))
+            return .None
+        }
+        host = text[1..end].to_vec()
+        rest = text[end + 1..].to_vec()
+    } else {
+        let end = std.bytes.find_byte(text, 0, text.len(), ':')
+        host = text[..end].to_vec()
+        rest = text[end..].to_vec()
+    }
+    if rest.len() == 0 { return .Some((move host, bzsys.service_port("ftp") ?? 21)) }
+    let service = rest[1..].to_vec()
+    let (n, used) = int_prefix(service)
+    // zsh only takes a number that /etc/services has a name for.
+    let port: Option<i32> = if service.len() > 0 && used == service.len() { if n > 0 && n < 65536 { .Some(n.to_i32()) } else { .None } } else { bzsys.service_port(base.tok.unmetafy(service)) }
+    if port is .Some(p) { return .Some((move host, p)) }
+    sh.warn_from(name, about("Can't find port for service `", service, "'", [], ""))
+    .None
+}
+
+/// C: `zftp_open`
+priv fn open_ftp(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let at = sh.modules.ftp.at
+    if args.len() == 0 {
+        args = sh.modules.ftp.list[at].login.clone() ?? []
+        if args.len() == 0 { sh.warn_from(name, "no host specified"); return false }
+    }
+    close_ftp(mut sh, false)
+    let .Some((host, port)) = ftp_target(mut sh, name, args[0]) else { return false }
+    sh.modules.ftp.ended = true
+    let end = ftp_limit(mut sh)
+    let found = false
+    let problem: i32 = 0
+    let fd: Option<i32> = .None
+    for six in [true, false] {
+        let (all, real) = bzsys.ftp_hosts(base.tok.unmetafy(host), six) catch { std.os.Errno { .. } => (Vec.new<Vec<u8>>(), Vec.new<u8>()) }
+        if all.len() == 0 { continue }
+        found = true
+        set_ftp_text(mut sh, "ZFTP_HOST", real)
+        set_ftp(mut sh, "ZFTP_PORT", .Int { value: port.to_i64() })
+        for a in all {
+            fd = try { .Some(dial_ftp(mut sh, a, port, end)?) } catch { std.os.Errno { code } => { problem = code; .None } }
+            if fd is .Some(_) { set_ftp_text(mut sh, "ZFTP_IP", a) }
+            if fd is .Some(_) || problem == std.os.EINTR { break }
+        }
+        if fd is .Some(_) || problem == std.os.EINTR { break }
+    }
+    let .Some(control) = fd else {
+        if !found { sh.warn_from(name, joined("host not found: ", host)); return false }
+        let late = ftp_left(end) == 0
+        sh.warn_from(name, if late { joined("timeout connecting to ", text_of(sh, "ZFTP_HOST")) } else { joined("connect failed: ", error_text(problem)) })
+        for p in FTP_PARAMS { unset_ftp(mut sh, p) }
+        ftp_hook(mut sh, "zftp_chpwd")
+        return false
+    }
+    bzsys.ftp_tune(control, false)
+    sh.modules.sessions.retain { x => x.fd != control }
+    sh.modules.sessions.push(Session { fd: control, kind: .Ftp, port: 0, peer: 0, peer_port: 0 })
+    sh.modules.ftp.list[at].control = .Some(control)
+    sh.modules.ftp.list[at].has_size = .Unknown
+    sh.modules.ftp.list[at].has_mdtm = .Unknown
+    sh.modules.ftp.list[at].status = 0
+    sh.modules.ftp.ended = false
+    if ftp_reply(mut sh) >= 4 { close_ftp(mut sh, false); return false }
+    if sh.modules.ftp.shared is .None { sh.modules.ftp.shared = try { .Some(bzsys.temp([])?) } catch { std.os.Errno { .. } => .None } }
+    set_ftp_text(mut sh, "ZFTP_MODE", "S")
+    if args.len() > 1 { drop_front(mut args, 1); return log_in_ftp(mut sh, name, args) }
+    true
+}
+
+/// C: `zftp_params`
+priv fn keep_ftp_login(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let at = sh.modules.ftp.at
+    if args.len() == 0 {
+        let .Some(login) = sh.modules.ftp.list[at].login.clone() else { return false }
+        let out: Vec<u8> = []
+        for i in 0..login.len() {
+            let text = base.tok.unmetafy(login[i])
+            for c in text { out.push(if i == 2 { '*' } else { c }) }
+            out.push('\n')
+        }
+        say(mut sh, name, 1, out)
+        return true
+    }
+    if args[0] == b"-" { sh.modules.ftp.list[at].login = .None; return true }
+    let prompts: [str; 4] = ["Host: ", "User: ", "Password: ", "Account: "]
+    let login: Vec<Vec<u8>> = []
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        if sh.failed { return false }
+        login.push(if at_or_0(a, 0) == '?' { ask_ftp(mut sh, if a.len() > 1 { a[1..].to_vec() } else { std.bytes.of_str(prompts[i]) }, i == 2) } else if at_or_0(a, 0) == '\\' { a[1..].to_vec() } else { move a })
+    }
+    if sh.failed { return false }
+    sh.modules.ftp.list[at].login = .Some(move login)
+    true
+}
+
+/// Reads what the server says on its own, such as that it will close. 1 without a connection, 2 if it is
+/// gone now. (C: `zftp_test`)
+priv fn test_ftp(mut sh: Shell) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(fd) = sh.modules.ftp.control() else { return 1 }
+    if bzsys.ready(fd, 0) { let _ = ftp_reply(mut sh) }
+    if sh.modules.ftp.control() is .None { 2 } else { 0 }
+}
+
+/// A number and a time from the server, about a file there. `.Err` has what `zfstats` returns.
+priv fn remote_size(mut sh: Shell, file: [u8]) -> Result<i64, i32> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let at = sh.modules.ftp.at
+    if sh.modules.ftp.list[at].has_size == .No { return .Err(2) }
+    if ftp_send_with(mut sh, "SIZE ", file) == 6 || sh.modules.ftp.code == 550 { return .Err(1) }
+    if sh.modules.ftp.code < 300 { sh.modules.ftp.list[at].has_size = .Yes; return .Ok(int_prefix(sh.modules.ftp.text).0) }
+    if sh.modules.ftp.code >= 500 && sh.modules.ftp.code <= 504 { sh.modules.ftp.list[at].has_size = .No; return .Err(2) }
+    .Ok(-1)
+}
+
+priv fn remote_time(mut sh: Shell, file: [u8]) -> Result<Vec<u8>, i32> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let at = sh.modules.ftp.at
+    if sh.modules.ftp.list[at].has_mdtm == .No { return .Err(2) }
+    if ftp_send_with(mut sh, "MDTM ", file) == 6 || sh.modules.ftp.code == 550 { return .Err(1) }
+    if sh.modules.ftp.code < 300 { sh.modules.ftp.list[at].has_mdtm = .Yes; return .Ok(sh.modules.ftp.text.clone()) }
+    if sh.modules.ftp.code >= 500 && sh.modules.ftp.code <= 504 { sh.modules.ftp.list[at].has_mdtm = .No; return .Err(2) }
+    .Ok([])
+}
+
+/// Size and time of files here or there. Without arguments, of standard input. (C: `zftp_local`)
+priv fn list_ftp_facts(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>, remote: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let result: i32 = 0
+    let out: Vec<u8> = []
+    for i in 0..std.num.max(args.len(), 1) {
+        let size: i64 = 0
+        let time: Vec<u8> = []
+        let problem: i32 = 0
+        if remote {
+            if sh.modules.ftp.list[sh.modules.ftp.at].has_mdtm == .No { result = 2; break }
+            set_ftp_type(mut sh, sh.modules.ftp.has(FTP_BINARY))
+            match remote_size(mut sh, args[i]) { .Ok(n) => { size = n }, .Err(e) => { problem = e } }
+            if problem == 0 { match remote_time(mut sh, args[i]) { .Ok(t) => { time = t.clone() }, .Err(e) => { problem = e } } }
+        } else {
+            try {
+                let s = if args.len() == 0 { bzsys.stat_fd(0)? } else { bzsys.stat_full(base.tok.unmetafy(args[i]), true)? }
+                size = s.get(.Size).to_i64()
+                time = bzsys.time_text_in(s.get(.Mtime).to_i64(), true, b"%Y%m%d%H%M%S\0", 30)
+            } catch { std.os.Errno { .. } => { problem = 1 } }
+        }
+        if problem == 2 { result = 2; break }
+        if problem != 0 { result = 1; continue }
+        if args.len() > 1 { out.push_bytes(base.tok.unmetafy(args[i])); out.push(' ') }
+        out.push_bytes("$size ")
+        out.push_bytes(time)
+        out.push('\n')
+    }
+    if out.len() > 0 { say(mut sh, name, 1, out) }
+    result
+}
+
+/// `get`, `put`, `append` and the same from a place in the file. (C: `zftp_getput`)
+priv fn transfer_ftp(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>, verb: str, has_place: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let gets = verb == "RETR "
+    // Once a transfer couldn't start, that counts for the ones after it, too.
+    let result: i32 = 0
+    let wants_size = false
+    set_ftp_type(mut sh, sh.modules.ftp.has(FTP_BINARY))
+    let i: u64 = 0
+    while i < args.len() && sh.modules.ftp.control() is .Some(_) {
+        let file = args[i].clone()
+        if sh.find_function("zftp_progress") is .Some(_) {
+            let size: i64 = -1
+            let told = sh.modules.ftp.has(FTP_TRIED_SIZE) && !sh.modules.ftp.has(FTP_NO_SIZE)
+            if !gets { size = try { bzsys.stat_fd(0)?.get(.Size).to_i64() } catch { std.os.Errno { .. } => -1 } }
+            else if !sh.modules.ftp.dumb && !told { if remote_size(mut sh, file) is .Ok(n) { size = n } }
+            if gets && size == -1 { wants_size = true }
+            // 0 is likely a pipe.
+            if size > 0 { set_ftp(mut sh, "ZFTP_SIZE", .Int { value: size }) }
+            set_ftp(mut sh, "ZFTP_FILE", .Scalar { text: file.clone() })
+            set_ftp_text(mut sh, "ZFTP_TRANSFER", if gets { "G" } else { "P" })
+            set_ftp(mut sh, "ZFTP_COUNT", .Int { value: 0 })
+        }
+        let place: Option<Vec<u8>> = if has_place { .Some(args[i + 1].clone()) } else { .None }
+        let start = if place is .Some(p) { int_prefix(p).0 } else { 0 }
+        if !start_ftp(mut sh, name, place, joined(verb, base.tok.unmetafy(file)), wants_size) { result = 2 }
+        else if !move_ftp(mut sh, name, gets, true, start) { result = 1 }
+        if result != 2 && sh.find_function("zftp_progress") is .Some(_) {
+            set_ftp_text(mut sh, "ZFTP_TRANSFER", if gets { "GF" } else { "PF" })
+            ftp_hook(mut sh, "zftp_progress")
+        }
+        i += if has_place { 2 } else { 1 }
+        if sh.failed { break }
+    }
+    for p in ["ZFTP_SIZE", "ZFTP_FILE", "ZFTP_TRANSFER", "ZFTP_COUNT"] { unset_ftp(mut sh, p) }
+    result == 0
+}
+
+/// The current type or mode, or a new one: `which` has the letters there are.
+priv fn ftp_letter(mut sh: Shell, name: [u8], arg: [u8], what: str, which: str) -> Option<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let c = if arg.len() == 1 { upper(arg)[0] } else { 0 }
+    if std.bytes.of_str(which).contains(c) { return .Some(c) }
+    sh.warn_from(name, about("transfer ", std.bytes.of_str(what), " ", if what == "mode" && arg.len() > 0 { joined(upper(arg[..1]), arg[1..]) } else { arg.to_vec() }, " not recognised"))
+    .None
+}
+
+priv fn change_ftp_type(mut sh: Shell, binary: bool) -> bool {
+    sh.modules.ftp.put(FTP_BINARY, binary)
+    set_ftp_text(mut sh, "ZFTP_TYPE", if binary { "I" } else { "A" })
+    true
+}
+
+/// C: `zftp_mode`. There the change also clears the login and type, and block mode is for ever.
+priv fn change_ftp_mode(mut sh: Shell, name: [u8], arg: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(c) = ftp_letter(mut sh, name, arg, "mode", "SB") else { return false }
+    if ftp_send(mut sh, if c == 'S' { "MODE S" } else { "MODE B" }) > 2 { return false }
+    sh.modules.ftp.put(FTP_BLOCKS, c == 'B')
+    set_ftp_text(mut sh, "ZFTP_MODE", [c])
+    true
+}
+
+// ---- sessions ----
+
+/// Makes `name` the current session. (C: `newsession`)
+priv fn enter_ftp(mut sh: Shell, name: [u8]) {
+    let at: Option<u64> = .None
+    for i in 0..sh.modules.ftp.list.len() { if sh.modules.ftp.list[i].name == name { at = .Some(i) } }
+    if at is .None { sh.modules.ftp.list.push(FtpSession { name: name.to_vec() }) }
+    sh.modules.ftp.at = at ?? sh.modules.ftp.list.len() - 1
+    set_ftp(mut sh, "ZFTP_SESSION", .Scalar { text: name.to_vec() })
+}
+
+/// C: `switchsession`
+priv fn switch_ftp(mut sh: Shell, name: [u8]) {
+    enter_ftp(mut sh, name)
+    for p in FTP_PARAMS { unset_ftp(mut sh, p) }
+    let at = sh.modules.ftp.at
+    let saved = std.mem.replace(mut sh.modules.ftp.list[at].saved, [])
+    for (i, data) in saved { set_ftp(mut sh, FTP_PARAMS[i], data.clone()) }
+}
+
+priv fn change_ftp_session(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let at = sh.modules.ftp.at
+    if args.len() == 0 {
+        let out: Vec<u8> = []
+        for s in sh.modules.ftp.list { out.push_bytes(base.tok.unmetafy(s.name)); out.push('\n') }
+        say(mut sh, name, 1, out)
+        return
+    }
+    if args[0] == sh.modules.ftp.list[at].name { return }
+    let saved: Vec<(u64, Data)> = []
+    for i in 0..FTP_PARAMS.len() { if sh.params.get(std.bytes.of_str(FTP_PARAMS[i])) is .Some(p) { saved.push((i, p.data.clone())) } }
+    sh.modules.ftp.list[at].saved = move saved
+    switch_ftp(mut sh, args[0])
+}
+
+/// Takes a session away, or the current one. (C: `zftp_rmsession`)
+priv fn remove_ftp_session(mut sh: Shell, args: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let wanted = if args.len() > 0 { args[0].clone() } else { sh.modules.ftp.list[sh.modules.ftp.at].name.clone() }
+    let found: Option<u64> = .None
+    for i in 0..sh.modules.ftp.list.len() { if sh.modules.ftp.list[i].name == wanted { found = .Some(i) } }
+    let .Some(which) = found else { return false }
+    let current = sh.modules.ftp.at
+    sh.modules.ftp.at = which
+    // The last reply may have been another session's.
+    if which != current { sh.modules.ftp.ended = false }
+    close_ftp(mut sh, which != current)
+    sh.modules.ftp.list.retain { s => s.name != wanted }
+    if which == current {
+        sh.modules.ftp.at = 0
+        if sh.modules.ftp.list.len() == 0 { enter_ftp(mut sh, "default") } else { switch_ftp(mut sh, sh.modules.ftp.list[0].name.clone()) }
+    } else { sh.modules.ftp.at = if which < current { current - 1 } else { current } }
+    share_ftp(mut sh, true)
+    true
+}
+
+// ---- the builtin and the module ----
+
+priv fn read_ftp_prefs(mut sh: Shell, name: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.params.get("ZFTP_PREFS") is .None { return }
+    sh.modules.ftp.port = false
+    sh.modules.ftp.passive = false
+    sh.modules.ftp.dumb = false
+    for c in text_of(sh, "ZFTP_PREFS") {
+        match c {
+            'S' | 's' => { sh.modules.ftp.port = true },
+            // After `S` it would never be used.
+            'P' | 'p' => { if !sh.modules.ftp.port { sh.modules.ftp.passive = true } },
+            'D' | 'd' => { sh.modules.ftp.dumb = true },
+            _ => { sh.warn_from(name, about("preference ", [c], " not recognized", [], "")) },
+        }
+    }
+}
+
+/// C: `bin_zftp`
+priv fn run_zftp(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let word = args[0].clone()
+    let row: Option<(FtpVerb, u64, u64, bool)> = .None
+    for (w, v, least, most, connected) in FTP_VERBS { if std.bytes.of_str(w) == word { row = .Some((v, least, most, connected)) } }
+    let .Some((verb, least, most, connected)) = row else { sh.warn_from(name, joined("no such subcommand: ", word)); return }
+    drop_front(mut args, 1)
+    if args.len() < least || args.len() > most { sh.warn_from(name, joined("wrong no. of arguments for ", word)); return }
+    let full = joined("zftp ", word)
+    let is_session = verb == .Session || verb == .RmSession
+    if sh.modules.ftp.control() is .Some(fd) && !(sh.modules.sessions.any(|s| s.fd == fd && s.kind == .Ftp)) {
+        sh.modules.ftp.ended = true
+        close_ftp(mut sh, false)
+    }
+    if !is_session { learn_ftp(mut sh) }
+    let tested = if sh.modules.ftp.control() is .Some(_) && verb != .Test && !is_session { test_ftp(mut sh) } else { 0 }
+    if connected && sh.modules.ftp.control() is .None {
+        if tested != 2 { sh.warn_from(full, "not connected.") }
+        sh.status = 1
+        return
+    }
+    read_ftp_prefs(mut sh, name)
+    let status = do_ftp(mut sh, full, verb, args)
+    if sh.modules.ftp.late { sh.modules.ftp.ended = true; close_ftp(mut sh, false) }
+    share_ftp(mut sh)
+    if !sh.exiting { sh.status = status }
+}
+
+priv fn do_ftp(mut sh: Shell, name: [u8], verb: FtpVerb, args: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let ok = match verb {
+        .Open => open_ftp(mut sh, name, args.clone()),
+        .Params => keep_ftp_login(mut sh, name, args),
+        .Login => log_in_ftp(mut sh, name, args),
+        .Test => { return test_ftp(mut sh) },
+        .Cd | .Cdup => {
+            let up = verb == .Cdup || args[0] == b".." || args[0] == b"../"
+            (if up { ftp_send(mut sh, "CDUP") } else { ftp_send_with(mut sh, "CWD ", args[0]) }) <= 2 && find_ftp_pwd(mut sh)
+        },
+        .Dir | .Ls => {
+            set_ftp_type(mut sh, false)
+            let command = std.bytes.of_str(if verb == .Ls { "NLST" } else { "LIST" })
+            for a in args { command.push(' '); command.push_bytes(base.tok.unmetafy(a)) }
+            start_ftp(mut sh, name, .None, command, false) && move_ftp(mut sh, name, true, false, 0)
+        },
+        .Ascii => change_ftp_type(mut sh, false),
+        .Binary => change_ftp_type(mut sh, true),
+        .Type => {
+            if args.len() == 0 { say(mut sh, name, 1, if sh.modules.ftp.has(FTP_BINARY) { "I\n" } else { "A\n" }); return 0 }
+            let .Some(c) = ftp_letter(mut sh, name, args[0], "type", "ABI") else { return 1 }
+            change_ftp_type(mut sh, c != 'A')
+        },
+        .Mode => {
+            if args.len() == 0 { say(mut sh, name, 1, if sh.modules.ftp.has(FTP_BLOCKS) { "B\n" } else { "S\n" }); return 0 }
+            change_ftp_mode(mut sh, name, args[0])
+        },
+        .Local | .Remote => { return list_ftp_facts(mut sh, name, args, verb == .Remote) },
+        .Get => transfer_ftp(mut sh, name, args, "RETR ", false),
+        .GetAt => transfer_ftp(mut sh, name, args, "RETR ", true),
+        .Put => transfer_ftp(mut sh, name, args, "STOR ", false),
+        .PutAt => transfer_ftp(mut sh, name, args, "STOR ", true),
+        .Append => transfer_ftp(mut sh, name, args, "APPE ", false),
+        .AppendAt => transfer_ftp(mut sh, name, args, "APPE ", true),
+        .Delete => {
+            let all = true
+            for a in args { if ftp_send_with(mut sh, "DELE ", a) > 2 { all = false } }
+            all
+        },
+        .Mkdir => ftp_send_with(mut sh, "MKD ", args[0]) <= 2,
+        .Rmdir => ftp_send_with(mut sh, "RMD ", args[0]) <= 2,
+        .Rename => ftp_send_with(mut sh, "RNFR ", args[0]) == 3 && ftp_send_with(mut sh, "RNTO ", args[1]) == 2,
+        .Quote | .Site => {
+            let command: Vec<u8> = if verb == .Site { b"SITE".to_vec() } else { [] }
+            for a in args { if command.len() > 0 { command.push(' ') }; command.push_bytes(base.tok.unmetafy(a)) }
+            ftp_send(mut sh, command) <= 2
+        },
+        .Close => { close_ftp(mut sh, false); true },
+        .Session => { change_ftp_session(mut sh, name, args); true },
+        .RmSession => remove_ftp_session(mut sh, args),
+    }
+    if ok { 0 } else { 1 }
+}
+
+/// What loading the module does. (C: `boot_`)
+priv fn start_zftp(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let _ = require(mut sh, "zsh/net/tcp", .None, true)
+    if sh.params.get("ZFTP_VERBOSE") is .None { set_ftp(mut sh, "ZFTP_VERBOSE", .Scalar { text: b"450".to_vec() }, false) }
+    if sh.params.get("ZFTP_TMOUT") is .None { set_ftp(mut sh, "ZFTP_TMOUT", .Int { value: 60 }, false) }
+    if sh.params.get("ZFTP_PREFS") is .None { set_ftp(mut sh, "ZFTP_PREFS", .Scalar { text: b"PS".to_vec() }, false) }
+    enter_ftp(mut sh, "default")
+}
+
+/// Says goodbye to every server. (C: `zftp_cleanup`)
+fn Shell.end_ftp(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.modules.ftp.list.len() == 0 { return }
+    let current = sh.modules.ftp.at
+    for i in 0..sh.modules.ftp.list.len() {
+        sh.modules.ftp.at = i
+        sh.modules.ftp.ended = false
+        close_ftp(mut sh, i != current)
+    }
+    unset_ftp(mut sh, "ZFTP_SESSION")
+    sh.modules.ftp = Ftp {}
+}

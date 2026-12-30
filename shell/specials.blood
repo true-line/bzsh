@@ -22,6 +22,8 @@ priv struct Specials {
     last_math: math.Number,
     /// The math function that the next call is for: it gets that name as `$0`.
     called_as: Option<Vec<u8>>,
+    /// The process that started the shell. It stays the same in subshells, and when that process ends.
+    parent: i32,
 }
 
 priv struct HiddenValue { name: Vec<u8>, level: u32, value: (i64, i64) }
@@ -29,7 +31,7 @@ priv struct HiddenValue { name: Vec<u8>, level: u32, value: (i64, i64) }
 fn Specials.new() -> Specials needs { bzsys.Files } {
     // C takes the seed from the time, which is easy to guess.
     bzsys.seed_random(.None)
-    Specials { clock: clock_us(), hidden: [], origin: .Some("toplevel"), contexts: [], tail: 0, last_math: .Int { value: 0 }, called_as: .None }
+    Specials { clock: clock_us(), hidden: [], origin: .Some("toplevel"), contexts: [], tail: 0, last_math: .Int { value: 0 }, called_as: .None, parent: bzsys.ppid() }
 }
 
 priv fn clock_us() -> (i64, i64) needs { bzsys.Files } {
@@ -205,7 +207,7 @@ fn Shell.computed(sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Posix, bz
         "ARGC" => .Some(.Int { value: sh.args.len().to_i64() }),
         "LINENO" => .Some(.Int { value: sh.line.to_i64() }),
         "HISTCMD" => .Some(.Int { value: sh.history.current() }),
-        "PPID" => .Some(.Int { value: bzsys.ppid().to_i64() }),
+        "PPID" => .Some(.Int { value: sh.specials.parent.to_i64() }),
         "ZSH_SUBSHELL" => .Some(.Int { value: sh.subshell.to_i64() }),
         "TTYIDLE" => .Some(.Int { value: bzsys.tty_idle() }),
         "pipestatus" => .Some(.Array { items: [int_text(n.to_i64(), 0, .{}) for n in sh.pipe_status] }),
