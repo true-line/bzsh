@@ -11,8 +11,8 @@ priv struct Specials {
     clock: (i64, i64),
     /// Values to go back to when a function with a local `SECONDS` or `RANDOM` ends.
     hidden: Vec<HiddenValue>,
-    /// `zsh -c`.
-    one_command: bool,
+    /// The first word of `$zsh_eval_context`: `toplevel` or `cmdarg`, and none in startup files.
+    origin: Option<str>,
     /// What `$zsh_eval_context` has besides the calls: how many calls each comes after, and its word.
     contexts: Vec<(u64, str)>,
     /// The depth of subshells at which nothing is left to do for the shell outside: a program that takes
@@ -29,7 +29,7 @@ priv struct HiddenValue { name: Vec<u8>, level: u32, value: (i64, i64) }
 fn Specials.new() -> Specials needs { bzsys.Files } {
     // C takes the seed from the time, which is easy to guess.
     bzsys.seed_random(.None)
-    Specials { clock: clock_us(), hidden: [], one_command: false, contexts: [], tail: 0, last_math: .Int { value: 0 }, called_as: .None }
+    Specials { clock: clock_us(), hidden: [], origin: .Some("toplevel"), contexts: [], tail: 0, last_math: .Int { value: 0 }, called_as: .None }
 }
 
 priv fn clock_us() -> (i64, i64) needs { bzsys.Files } {
@@ -100,7 +100,6 @@ priv fn add_facts(mut sh: Shell, move name: Vec<u8>) needs { bzsys.Posix, bzsys.
         sh.assign(std.bytes.of_str(fact), base.tok.metafy(bzsys.fact(which)))
     }
     sh.assign("TTY", base.tok.metafy(bzsys.tty_name()))
-    sh.assign("ZSH_ARGZERO", sh.arg0.clone())
     sh.assign("ZSH_NAME", move name)
     sh.assign("ZSH_VERSION", b"5.9".to_vec())
     sh.assign("ZSH_PATCHLEVEL", b"zsh-5.9-0-g73d3173".to_vec())
@@ -207,7 +206,8 @@ fn Shell.enter_context(mut sh: Shell, word: str) { sh.specials.contexts.push((sh
 fn Shell.leave_context(mut sh: Shell) { let _ = sh.specials.contexts.try_pop() }
 
 priv fn eval_context(sh: Shell) -> Vec<Vec<u8>> {
-    let out: Vec<Vec<u8>> = [if sh.specials.one_command { b"cmdarg".to_vec() } else { b"toplevel".to_vec() }]
+    let out: Vec<Vec<u8>> = []
+    if sh.specials.origin is .Some(word) { out.push(std.bytes.of_str(word)) }
     let n = sh.calls.len()
     for i in 0..=n {
         for (depth, word) in sh.specials.contexts { if depth == i { out.push(std.bytes.of_str(word)) } }

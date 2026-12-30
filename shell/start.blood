@@ -40,10 +40,14 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
         if sh.arg0.len() == 0 { sh.arg0 = if start.script is .Some(path) { path.clone() } else { move arg0 } }
         add_facts(mut sh, if base_name == b"bzsh" { b"zsh".to_vec() } else { move base_name })
         if start.command is .Some(text) { sh.assign("ZSH_EXECUTION_STRING", text.clone()) }
-        if start.script is .Some(path) { sh.assign("ZSH_SCRIPT", path.clone()) }
+        if start.script is .Some(path) { sh.assign("ZSH_SCRIPT", path.clone()); sh.assign("ZSH_ARGZERO", path.clone()) }
         default_prompts(mut sh, start.command is .None && start.script is .None && sh.options.is_on(.Interactive))
+        sh.specials.origin = .None
         run_startup_files(mut sh, sh.options.is_on(.Login))
+        sh.specials.origin = .Some(if start.command is .Some(_) { "cmdarg" } else { "toplevel" })
         if !sh.exiting { run_start(mut sh, start) }
+        // The command of `-c` counts as running until the shell is gone.
+        if start.command is .None { sh.specials.origin = .None }
         run_logout_files(mut sh)
         sh.run_exit_trap()
     }
@@ -162,7 +166,6 @@ priv fn read_command_line(mut sh: Shell, args: Vec<Vec<u8>>) -> Option<Start> ne
     if wants_command {
         if at >= args.len() { return bad_start(mut sh, "string expected after -c", [], "") }
         start.command = .Some(args[at].clone())
-        sh.specials.one_command = true
         at += 1
     }
     if at < args.len() {

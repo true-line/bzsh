@@ -137,6 +137,9 @@ priv fn live_pairs(mut sh: Shell, name: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> needs {
             out.push((b"procsubstpid".to_vec(), b"0".to_vec()))
         },
         "history" => { out = history_pairs(sh) },
+        "jobstates" | "jobtexts" | "jobdirs" => {
+            for n in 1..=sh.jobs.highest() { if job_value(sh, name, n) is .Some(text) { out.push((int_text(n.to_i64(), 0, .{}), move text)) } }
+        },
         "functions" | "dis_functions" | "functions_source" | "dis_functions_source" => {
             let off = name.len() > 4 && name[..4] == b"dis_"
             let source = name[name.len() - 1] == 'e'
@@ -154,6 +157,17 @@ priv fn live_pairs(mut sh: Shell, name: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> needs {
         },
     }
     out
+}
+
+/// What `$jobstates`, `$jobtexts` or `$jobdirs` has for a job.
+priv fn job_value(sh: Shell, name: [u8], n: u64) -> Option<Vec<u8>> needs { bzsys.Posix } {
+    let .Some(job) = sh.jobs.look(n) else { return .None }
+    if job.procs.len() == 0 || job.hidden { return .None }
+    match word_str(name) {
+        "jobstates" => sh.jobs.state_text(n),
+        "jobtexts" => sh.jobs.text(n),
+        _ => .Some(job.dir.clone() ?? sh.pwd.clone()),
+    }
 }
 
 /// What is running, innermost first, each shown by `show` along with what called it.
@@ -256,6 +270,11 @@ priv fn live_key(mut sh: Shell, name: [u8], key: [u8]) -> Option<Vec<u8>> needs 
         "parameters" => param_type(mut sh, key),
         "commands" => { check_hash(mut sh); find_command(sh, key) },
         "nameddirs" => sh.named_dirs.get_cloned(key.to_vec()),
+        "jobstates" | "jobtexts" | "jobdirs" => {
+            // Keys that aren't numbers are names such as `%+` and `%sleep`.
+            let n: i64 = plain_int(key) ?? (sh.jobs.find(key, sh.options) catch { jobs.NoJob { message } => { sh.warn(message); return .None } }).to_i64()
+            if n < 1 { .None } else { job_value(sh, name, n.to_u64()) }
+        },
         "functions" | "dis_functions" | "functions_source" | "dis_functions_source" => {
             let source = name[name.len() - 1] == 'e'
             let missing: Option<Vec<u8>> = if source { .Some([]) } else { .None }

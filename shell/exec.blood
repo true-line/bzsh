@@ -136,7 +136,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         breaks: 0, continuing: false, loops: 0, returning: false, sourcing: 0, evals: 0, file: name.to_vec(), specials: Specials.new(), look: .{}, screen: Screen.new(), exiting: false, failed: false,
         quiet: false, quiet_until_command: false, item_quiet: false,
         jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, trace: [], own_output: false, given_fds: [], functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
-        calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(),
+        calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
     }
 }
 
@@ -1196,7 +1196,7 @@ priv fn reader_of(mut sh: Shell, path: [u8], args: [u8], code: i32) -> Launch ne
         if code == std.os.ENOENT {
             if at_or_0(name, 0) == '/' { return .Bad { name } }
             let found = false
-            for place in candidates(sh, base.tok.metafy(name), false, .None) {
+            for place in in_path(sh, base.tok.metafy(name), false, .None) {
                 if !found && bzsys.may_access(c_string(place) catch { std.os.Errno { .. } => { continue } }, 1) { program = base.tok.unmetafy(place); found = true }
             }
             if !found { return .Bad { name } }
