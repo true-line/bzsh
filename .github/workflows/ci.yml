@@ -48,7 +48,31 @@ jobs:
           sh "$RUNNER_TEMP/install.sh" --version "$ver"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood build bzsh --release -o "$RUNNER_TEMP/bzsh"
+      - name: Pack the program
+        run: |
+          mkdir "$RUNNER_TEMP/pack"
+          tar -czf "$RUNNER_TEMP/pack/bzsh-macos-arm64.tar.gz" -C "$PWD" LICENSE-zsh -C "$RUNNER_TEMP" bzsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bzsh-macos-arm64
+          path: ${{ runner.temp }}/pack
       - run: echo "ZSH_SOURCE=$(sh tests/fetch-zsh.sh "$RUNNER_TEMP/zsh")" >> "$GITHUB_ENV"
       - run: python3 tests/ztst.py --source "$ZSH_SOURCE" --shell /bin/zsh
-      - run: python3 tests/ztst.py --source "$ZSH_SOURCE" --shell "$RUNNER_TEMP/bzsh" --timeout 30 -v A B C D E W01
+      - run: python3 tests/ztst.py --source "$ZSH_SOURCE" --shell "$RUNNER_TEMP/bzsh" --timeout 30 -v A B C D E V W01
+      - run: blood build jobcheck.main -o "$RUNNER_TEMP/jobcheck"
+      - run: python3 tests/compare_jobs.py "$RUNNER_TEMP/jobcheck" /bin/zsh
       - run: python3 tests/bench.py /bin/zsh "$RUNNER_TEMP/bzsh"
+  # What people run to install it.
+  brew:
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      HOMEBREW_BZSH_BRANCH: ${{ github.head_ref || 'main' }}
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          git switch -c tap
+          brew tap true-line/bzsh "$PWD"
+          brew install --HEAD true-line/bzsh/bzsh
+          brew test --HEAD true-line/bzsh/bzsh

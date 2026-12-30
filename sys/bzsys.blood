@@ -20,6 +20,7 @@ pub extern service Posix {
     fn setpgid(pid: i32, pgid: i32) -> i32 fails { std.os.Errno } = "setpgid";
     fn kill(pid: i32, signo: i32) -> i32 fails { std.os.Errno } = "kill";
     fn access(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "access";
+    fn regex(@ptr re: [u8], @ptr text: [u8], any_case: i32, mut out: [i64], mut msg: [u8]) -> i64 = "bzsys_regex";
     fn look_at(@ptr path: [u8], follow: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_look_at";
     fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_chdir";
     fn ready(fd: i32, ms: i64) -> i32 = "bzsys_ready";
@@ -31,6 +32,7 @@ pub extern service Posix {
     fn reap(pid: i32, nohang: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_reap";
     fn usage(children: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_usage";
     fn clock_us(mut us: i64) -> i32 fails { std.os.Errno } = "bzsys_clock_us";
+    fn set_title(title: [u8]) = "bzsys_set_title";
     fn child_max() -> i64 = "bzsys_child_max";
     fn signal_count() -> i32 = "bzsys_signal_count";
     fn signal_name(signo: i32, mut out: [u8]) -> i64 = "bzsys_signal_name";
@@ -60,6 +62,7 @@ pub extern service Posix {
     fn tty_restore(tty: i32, buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_restore";
     fn tty_edit(tty: i32, saved: [u8], flow: i32, mut out: [i32]) -> i32 fails { std.os.Errno } = "bzsys_tty_edit";
     fn wait_any(fds: [i32], mut found: [i32], ms: i64) -> i32 fails { std.os.Errno } = "bzsys_wait_any";
+    fn share(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_share";
     fn make_blocking(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_make_blocking";
     fn tty_raw(tty: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_raw";
     fn local_now(mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_local_now";
@@ -180,9 +183,9 @@ pub fn exec_raw(path: [u8], argv: [u8], env: [u8]) needs { Posix } fails { std.o
     let _ = Posix.exec(path, argv, env, 0)?
 }
 
-/// `spawn` for byte strings, laid out as for `exec_raw`. The child stays in this process's group.
-pub fn spawn_raw(path: [u8], argv: [u8], env: [u8]) -> i32 needs { Posix } fails { std.os.Errno } {
-    Posix.spawn(path, argv, env, 0, [], -1, -1)?
+/// `spawn` for byte strings, laid out as for `exec_raw`.
+pub fn spawn_raw(path: [u8], argv: [u8], env: [u8], group: Group, foreground: Option<i32>) -> i32 needs { Posix } fails { std.os.Errno } {
+    Posix.spawn(path, argv, env, 0, [], group.raw(), foreground ?? -1)?
 }
 
 pub fn pid() -> i32 needs { Posix } { Posix.getpid() }
@@ -399,6 +402,9 @@ pub fn dup2(from: i32, to: i32) needs { Posix } fails { std.os.Errno } {
 
 /// Copies `fd` to a close-on-exec descriptor numbered 10 or higher, to restore it later.
 pub fn dup_high(fd: i32) -> i32 needs { Posix } fails { std.os.Errno } { Posix.dup_high(fd)? }
+
+/// Lets the programs we start see a descriptor that would close.
+pub fn share(fd: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.share(fd)? }
 
 pub fn close(fd: i32) needs { Posix } fails { std.os.Errno } {
     let _ = Posix.close(fd)?

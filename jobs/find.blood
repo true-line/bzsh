@@ -1,0 +1,75 @@
+// Ported from `getjob` and `findjobnam` in zsh 5.9 `Src/jobs.c`. See LICENSE-zsh.
+namespace jobs
+
+/// No job fits. The message is empty where zsh says nothing.
+pub struct NoJob { message: Vec<u8> }
+
+priv fn no_job(o: base.Options, message: [u8]) -> NoJob {
+    NoJob { message: if o.is_on(.PosixBuiltins) { [] } else { message.to_vec() } }
+}
+
+priv fn starts_with(s: [u8], prefix: [u8]) -> bool { s.len >= prefix.len && s[..prefix.len] == prefix }
+
+priv fn contains(s: [u8], part: [u8]) -> bool {
+    let i: u64 = 0
+    while i + part.len <= s.len {
+        if s[i..i + part.len] == part { return true }
+        i += 1
+    }
+    false
+}
+
+/// The job that a word such as `%2`, `%+`, `%name` or `%?text` stands for. In a subshell it may be a job
+/// of the shell outside. (`getjob`)
+pub fn Table.find(t: Table, word: [u8], o: base.Options) -> u64 fails { NoJob } {
+    if word.len == 0 || word[0] != '%' { return t.find_name(word, o)? }
+    let s = word[1..]
+    if s.len == 0 || s[0] == '%' || s[0] == '+' {
+        let .Some(n) = t.current else { fail no_job(o, b"no current job") }
+        return n
+    }
+    if s[0] == '-' {
+        let .Some(n) = t.previous else { fail no_job(o, b"no previous job") }
+        return n
+    }
+    if s[0] >= '0' && s[0] <= '9' {
+        let n: u64 = 0
+        for c in s {
+            if c < '0' || c > '9' || n > MOST_JOBS { break }
+            n = n * 10 + (c - '0').to_u64()
+        }
+        if t.look(n) is .Some(job) && !job.is_sub && (t.saved is .Some(_) || t.this != .Some(n)) { return n }
+        let m = b"%".to_vec()
+        m.push_bytes(s)
+        m.push_bytes(b": no such job")
+        fail no_job(o, m)
+    }
+    if s[0] != '?' { return t.find_name(s, o)? }
+    let i = t.last_slot()
+    while i > 0 {
+        if t.look(i) is .Some(job) && !job.is_sub && t.this != .Some(i) {
+            for p in job.procs { if contains(p.text, s[1..]) { return i } }
+        }
+        i -= 1
+    }
+    fail not_found(o, s)
+}
+
+priv fn not_found(o: base.Options, s: [u8]) -> NoJob {
+    let m = b"job not found: ".to_vec()
+    m.push_bytes(s)
+    no_job(o, m)
+}
+
+fn Table.last_slot(t: Table) -> u64 { if t.saved is .Some(old) { old.len() - 1 } else { t.jobs.len() - 1 } }
+
+/// The newest job whose command starts with `name`. (`findjobnam`)
+priv fn Table.find_name(t: Table, name: [u8], o: base.Options) -> u64 fails { NoJob } {
+    let i = t.last_slot()
+    while i > 0 {
+        if t.look(i) is .Some(job) && !job.is_sub && !job.hidden && t.this != .Some(i) && job.procs.len() > 0
+            && job.procs[0].text.len() > 0 && starts_with(job.procs[0].text, name) { return i }
+        i -= 1
+    }
+    fail not_found(o, name)
+}

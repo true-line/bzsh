@@ -1,0 +1,134 @@
+// Ported from `wait_for_processes` in zsh 5.9 `Src/signals.c` and `update_job` in `Src/jobs.c`. See
+// LICENSE-zsh.
+namespace jobs
+
+/// Takes in a child that changed state. Every change must come through here, or the job it belongs to
+/// never ends.
+pub fn Table.take(mut t: Table, c: bzsys.Reaped, o: base.Options, dir: [u8], mut out: Outcome) needs { bzsys.Posix, bzsys.Files } {
+    let state: State = match c.change {
+        .Exited { status } => .Exited { status },
+        .Killed { signo } => .Killed { signo, core: c.core },
+        .Stopped { signo } => .Stopped { signo },
+        .Continued => .Running,
+    }
+    let ended = state is .Exited { .. } | .Killed { .. }
+    out.job = .None
+    let ours = false
+    if t.find_process(c.pid, false) is .Some((n, i)) {
+        out.job = .Some(n)
+        ours = t.jobs[n].in_shell || t.jobs[n].builtin || t.this == .Some(n)
+        // The shell itself runs part of the pipeline and can't stop with the rest.
+        let in_builtin = t.this is .None || (t.this is .Some(m) && m < t.jobs.len() && t.jobs[m].builtin)
+        if (t.jobs[n].builtin || (t.feeding && in_builtin)) && state is .Stopped { signo } && signo == number(.Tstp) {
+            let _ = t.signal(n, number(.Cont), o)
+            out.warnings.push(b"job can't be suspended".to_vec())
+        } else {
+            t.jobs[n].procs[i].state = state
+            t.jobs[n].procs[i].ended = c.at
+            t.jobs[n].procs[i].usage = c.usage.clone()
+            if state == .Running { t.jobs[n].stopped = false }
+            if state is .Exited { .. } && c.pid == t.jobs[n].leader && is_gone(c.pid) {
+                if t.attached == c.pid && !t.jobs[n].no_tty { t.take_tty(o, mut out) }
+                t.jobs[n].leader = 0
+            }
+        }
+        t.update(n, o, dir, mut out)
+    } else if t.find_process(c.pid, true) is .Some((n, i)) {
+        out.job = .Some(n)
+        ours = t.jobs[n].in_shell || t.jobs[n].builtin || t.this == .Some(n)
+        t.jobs[n].helpers[i].state = state
+        t.update(n, o, dir, mut out)
+    }
+    if ended && !ours { t.remember(c.pid, state.status()) }
+}
+
+/// Works out what a job has come to. (`update_job`)
+priv fn Table.update(mut t: Table, n: u64, o: base.Options, dir: [u8], mut out: Outcome) needs { bzsys.Posix, bzsys.Files } {
+    for p in t.jobs[n].helpers { if p.state == .Running { return } }
+    let any_stopped = false
+    for p in t.jobs[n].procs {
+        if p.state == .Running { return }
+        if p.state.is_stopped() { any_stopped = true }
+    }
+    let count = t.jobs[n].procs.len()
+    let last: State = if count > 0 { t.jobs[n].procs[count - 1].state } else { .Exited { status: 0 } }
+    let of_leader: State = .Exited { status: 0 }
+    for p in t.jobs[n].procs { if p.pid == t.jobs[n].leader { of_leader = p.state } }
+
+    if any_stopped {
+        if t.jobs[n].own_mode && t.jobs[n].mode is .None && t.tty is .Some(tty) {
+            t.jobs[n].mode = try { .Some(bzsys.save_mode(tty)?) } catch { std.os.Errno { .. } => .None }
+        }
+        if t.jobs[n].is_sub {
+            t.jobs[n].changed = true
+            t.jobs[n].stopped = true
+            // The rest of the pipeline may still run, waiting to be stopped too.
+            if t.owner_of(n) is .Some(owner) {
+                let _ = send(-t.jobs[owner].leader, number(.Tstp))
+                t.jobs[owner].changed = true
+                t.jobs[owner].stopped = true
+                if o.is_on(.Notify) && t.jobs[owner].complete && !t.jobs[owner].hidden {
+                    let _ = t.print(owner, How { when: .Notice, format: Format.usual(o) }, o, dir, mut out)
+                }
+            }
+            return
+        }
+        if t.jobs[n].stopped { return }
+    }
+
+    let in_front = t.this == .Some(n)
+    let in_shell = t.jobs[n].in_shell
+    out.last = .Some(last.status())
+    if in_front && !in_shell { out.status = .Some(last.status()) }
+    if in_front && !any_stopped && !t.jobs[n].own_mode && !t.jobs[n].no_tty { out.adopt_mode = true }
+
+    let by_key = last is .Killed { signo, .. } && (signo == number(.Int) || signo == number(.Quit))
+    if o.is_on(.Monitor) {
+        let has_tty: i32 = if t.tty is .Some(tty) { bzsys.foreground(tty) catch { std.os.Errno { .. } => -1 } } else { -1 }
+        let empty = has_tty > 1 && is_gone(has_tty)
+        if has_tty != t.group && (in_front || in_shell) && (t.jobs[n].leader == has_tty || empty) {
+            if !t.feeding || any_stopped || empty {
+                t.take_tty(o, mut out)
+            } else {
+                // Other parts of the pipeline still use it.
+                t.jobs[n].take_tty = true
+            }
+            if t.feeding && by_key && in_shell { out.stop = .Loops }
+        }
+    } else if t.feeding && by_key && in_shell {
+        out.stop = .Loops
+    }
+
+    if any_stopped && t.jobs[n].has_sub { return }
+    t.jobs[n].changed = true
+    if any_stopped { t.jobs[n].stopped = true } else { t.jobs[n].done = true }
+    // A command that still runs in this shell has no status yet.
+    if (in_front || in_shell) && (!in_shell || t.jobs[n].complete) { out.pipe = .Some(t.pipe_status(n)) }
+    if !in_front && !in_shell && t.jobs[n].is_sub && t.jobs[n].done && t.owner_of(n) is .Some(owner) {
+        let _ = t.follow_sub(owner, false, o, dir, mut out)
+    }
+    if t.jobs[n].stopped && !t.jobs[n].done {
+        t.previous = t.current
+        t.current = .Some(n)
+    }
+    if (o.is_on(.Notify) || in_front) && t.jobs[n].complete {
+        let _ = t.print(n, How { when: .Notice, format: Format.usual(o) }, o, dir, mut out)
+    }
+    if !in_front { out.child_trap = true }
+    // With `monitor` the job is in a group of its own, so the shell did not get the key's signal.
+    if in_front && !in_shell && o.is_on(.Monitor) && of_leader is .Killed { signo, .. }
+        && (signo == number(.Int) || signo == number(.Quit)) { out.stop = .Signal { signo } }
+}
+
+/// `$pipestatus` as far as the table knows it. (`storepipestats`)
+fn Table.pipe_status(t: Table, n: u64) -> PipeStatus {
+    PipeStatus { each: [p.state.status() for p in t.jobs[n].procs], in_shell: t.jobs[n].in_shell }
+}
+
+/// The status of the whole pipeline with `PIPE_FAIL`, given the one it has without.
+pub fn PipeStatus.fail_status(p: PipeStatus, status: i32) -> i32 {
+    if p.in_shell && status != 0 { return status }
+    let worst: i32 = 0
+    for s in p.each { if s != 0 { worst = s } }
+    worst
+}

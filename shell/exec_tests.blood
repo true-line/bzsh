@@ -174,6 +174,9 @@ test "pipelines" {
         let codes = item(chain(pipe_of([subshell([one(s("exit 3"))]), subshell([one(s("exit 4"))]), s("true")])))
         assert result([codes.clone()], [])? == "=0"
         assert result([codes.clone()], [.PipeFail])? == "=4"
+        // Waiting inside the last part must not lose the status of the first: (exit 3) | { sleep 0.05; wait; }
+        let waits = item(chain(pipe_of([subshell([one(s("exit 3"))]), group([one(s("sleep 0.05")), one(s("wait"))])])))
+        assert result([waits], [.PipeFail])? == "=3"
         // The last part runs in this shell: echo a | { cat; exit 4; }; echo no
         let ends = item(chain(pipe_of([s("echo a"), group([one(s("cat")), one(s("exit 4"))])])))
         assert result([ends, one(s("echo no"))], [])? == "a\n=4"
@@ -279,9 +282,9 @@ test "assignments and the environment" {
         assert text(sh.params, "x") == b"5"
         let declared = try { sh.params.declare("z", .Scalar { text: b"8".to_vec() }, .{ exported: true }, true)?; true } catch { Refused { .. } => false }
         assert declared
-        let env = environment(mut sh, [assign("x", "6"), assign("y", "7")])
+        let env = environment(sh, own_values(mut sh, [assign("x", "6"), assign("y", "7")]))
         assert env == b"z=8\0x=6\0y=7\0"
-        let other = environment(mut sh, [assign("z", "9")])
+        let other = environment(sh, own_values(mut sh, [assign("z", "9")]))
         assert other == b"z=9\0"
         let _ = move sh.close()
     }

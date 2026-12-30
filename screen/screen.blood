@@ -1,0 +1,458 @@
+// Ported from `zrefresh` and its neighbours in zsh 5.9 `Src/Zle/zle_refresh.c`, and `trashzle` in
+// `Src/Zle/zle_main.c`. See LICENSE-zsh.
+namespace screen
+
+/// What to show, and the settings that matter.
+pub struct Frame {
+    /// The text, one number per character. A byte that isn't valid is `BAD_BYTE` plus the byte.
+    pub line: [u32],
+    /// Which character the cursor is on.
+    pub cursor: u64,
+    /// `$PREDISPLAY` and `$POSTDISPLAY`.
+    pub before: [u32],
+    pub after: [u32],
+    /// A line of its own below the text, such as the minibuffer.
+    pub status: Option<[u32]>,
+    pub spots: Spots,
+    pub highlights: [Highlight],
+    pub columns: u64,
+    pub lines: u64,
+    /// The options `singlelinezle`, `combiningchars` and `transientrprompt`.
+    pub single_line: bool,
+    pub combining: bool,
+    pub transient_right: bool,
+    /// `$ZLE_RPROMPT_INDENT`, usually 1.
+    pub right_indent: i64,
+    /// Whether the terminal driver turns tabs into spaces.
+    pub expands_tabs: bool,
+    /// Whether `$POSTEDIT` is set.
+    pub post_edit: bool,
+}
+
+/// The state of a completion list that shares the screen with the line.
+@derive(Copy, Eq, Show)
+pub enum List {
+    None,
+    /// `refresh` should ask for it.
+    Wanted,
+    /// It was just put on the screen.
+    New,
+    /// On the screen, and the most lines of text there have been above it.
+    Shown(u64),
+}
+
+/// Where a list is, compared with the prompt.
+@derive(Copy, Eq, Show)
+pub enum Place { None, Above, Below }
+
+/// The screen as the line editor knows it. Line 0 is the last line of the prompt.
+pub struct Screen {
+    /// What to send to the terminal. The caller writes it and clears it.
+    pub out: Vec<u8>,
+    /// About how many bytes the last `refresh` came to.
+    pub cost: u64,
+    /// Lines that the text takes up.
+    pub lines: u64,
+    pub list: List,
+    pub list_place: Place,
+    /// Lines of the last list, if it is below the prompt.
+    pub list_lines: u64,
+    /// Leave what is below the text on the screen. `finish` clears it.
+    pub keep_below: bool,
+    /// The next `refresh` should clear the list below the prompt.
+    pub clear_list: bool,
+    /// The list couldn't be cleared by itself, so the caller has to forget it.
+    pub list_lost: bool,
+    /// Something else wrote to the terminal, so the next `refresh` starts over.
+    pub reset: bool,
+    /// `finish` ran, so the prompt has to be expanded again.
+    pub finished: bool,
+    /// The window has a new size.
+    pub resized: bool,
+    /// Set this to have every use of a terminal capability noted in `uses`, for `zle -T tc`.
+    pub note_uses: bool,
+    pub uses: Vec<Use>,
+
+    priv left: Prompt,
+    priv right: Prompt,
+    /// `lpromptw`: 0 if the prompt fills its line.
+    priv left_width: u64,
+    /// Attributes that were turned on last.
+    priv on: u64,
+    priv styled: bool,
+    /// The attributes that end only together with all others: bold, and what the terminal ends with
+    /// the same text.
+    priv reset_by: u64,
+    priv new: Vec<Vec<Cell>>,
+    priv old: Vec<Vec<Cell>>,
+    priv old_lines: u64,
+    /// Where the cursor is.
+    priv row: u64,
+    priv col: u64,
+    /// The most lines that have been used, so moving down to them can't scroll.
+    priv max_lines: u64,
+    priv columns: u64,
+    priv height: u64,
+    priv real_height: u64,
+    /// Single-line mode: the first column shown, and how much of the prompt.
+    priv window: Option<u64>,
+    priv window_prompt: u64,
+    priv more_above: bool,
+    priv more_below: bool,
+    priv clear_ends: bool,
+    priv kept_below: bool,
+    priv show_right: bool,
+    priv right_shown: bool,
+    priv scrolls: u64,
+    priv old_scrolls: u64,
+    priv no_tabs: bool,
+    priv listing: bool,
+    /// Characters with combining ones after them. Each is a length and then the characters. An index
+    /// stands for the same text until the next reset, so cells can be compared by index.
+    priv glyphs: Vec<u32>,
+    priv glyph_index: Map<Vec<u32>, u32>,
+    priv paint: Vec<(u64, u64)>,
+    priv text: Vec<u32>,
+    // Work space for `refresh_line`.
+    priv new_row: Vec<Cell>,
+    priv old_row: Vec<Cell>,
+}
+
+/// One use of a capability: the bytes `from..to` of `Screen.out`.
+@derive(Copy, Eq, Show)
+pub struct Use { pub cap: term.Cap, pub arg: Option<u64>, pub from: u64, pub to: u64 }
+
+priv struct Prompt {
+    /// From `prompt.expand_marked`.
+    text: Vec<u8>,
+    /// Attributes at its end.
+    end: u64,
+    size: prompt.Size,
+}
+
+pub fn Screen.new() -> Screen {
+    Screen {
+        out: [], cost: 0, lines: 0, list: .None, list_place: .None, list_lines: 0, keep_below: false,
+        clear_list: false, list_lost: false, reset: true, finished: false, resized: false, note_uses: false,
+        uses: [], left: Prompt.none(), right: Prompt.none(), left_width: 0, on: 0, styled: true, reset_by: attr.undo(attr.BOLD), new: [], old: [],
+        old_lines: 0, row: 0, col: 0, max_lines: 0, columns: 0, height: 0, real_height: 0, window: .None,
+        window_prompt: 0, more_above: false, more_below: false, clear_ends: false, kept_below: false,
+        show_right: false, right_shown: false, scrolls: 0, old_scrolls: 0, no_tabs: false, listing: false,
+        glyphs: [0], glyph_index: Map.new(), paint: [], text: [], new_row: [], old_row: [],
+    }
+}
+
+priv fn Prompt.none() -> Prompt { Prompt { text: [], end: 0, size: prompt.Size { width: 0, height: 1 } } }
+
+/// Sets the prompts, as `prompt.expand_marked` returns them. Call it before the first `refresh` of a
+/// line, and again when `needs_prompt` says so. Start each expansion of the left one from `Look {}`.
+pub fn Screen.set_prompts(
+    mut s: Screen, move left: Vec<u8>, left_end: prompt.Change, move right: Vec<u8>, right_end: prompt.Change,
+) {
+    // The sizes stay: `redisplay` needs those of the prompt that is on the screen.
+    s.left.text = left
+    s.left.end = attr.of(left_end)
+    // What the right one doesn't mention stays as the left one left it.
+    let end = prompt.Change {
+        bold: if right_end.bold == .None { left_end.bold } else { right_end.bold },
+        standout: if right_end.standout == .None { left_end.standout } else { right_end.standout },
+        underline: if right_end.underline == .None { left_end.underline } else { right_end.underline },
+        fg: if right_end.fg == .Keep { left_end.fg } else { right_end.fg },
+        bg: if right_end.bg == .Keep { left_end.bg } else { right_end.bg },
+    }
+    s.right.text = right
+    s.right.end = attr.of(end)
+}
+
+/// Whether the next `refresh` will show the prompt again after `finish`.
+pub fn Screen.needs_prompt(s: Screen) -> bool { s.reset && s.finished && !s.keep_below }
+
+/// Starts over with an empty screen of this size, with the cursor just after the prompt.
+priv fn reset_rows(mut s: Screen, f: Frame, utf8: bool, short: bool) {
+    s.columns = std.num.max(f.columns, 1)
+    s.height = if short { 1 } else if f.lines < 2 { 24 } else { f.lines }
+    s.real_height = f.lines
+    s.row = 0
+    s.max_lines = 0
+    s.window_prompt = 0
+    s.window = .None
+    s.glyphs.truncate(1)
+    s.glyph_index.clear()
+    s.new.clear()
+    s.old.clear()
+    for _ in 0..s.height + 1 {
+        s.new.push([])
+        s.old.push([])
+    }
+    s.left.size = prompt.measure(s.left.text, .Stay(s.columns), utf8)
+    s.right.size = prompt.measure(s.right.text, .Wrap(s.columns), utf8)
+    s.left_width = s.left.size.width
+    if s.left_width == s.columns {
+        s.left_width = 0
+        s.left.size.height = s.left.size.height + 1
+    }
+    open_row(mut s.new[0], s.columns)
+    open_row(mut s.old[0], s.columns)
+    // zsh marks the first line this way when there is no prompt. It makes the first update clear it.
+    s.new[0][0] = Cell { ch: 10 }
+    s.old[0][0] = Cell { ch: 10 }
+    for i in 0..s.left_width {
+        s.new[0][i] = SPACE
+        s.old[0][i] = SPACE
+    }
+    s.col = s.left_width
+    s.old_lines = 0
+    s.lines = 0
+    if s.list is .Shown(_) { s.list = .Wanted }
+    s.finished = false
+}
+
+/// Makes room for a row: its columns, an end, and a cell that says whether the text goes on below.
+priv fn open_row(mut row: Vec<Cell>, columns: u64) {
+    row.reserve(columns + 2)
+    while row.len() < columns + 2 { row.push(END) }
+}
+
+/// Brings the terminal up to date. True means that the caller should now show the completion list,
+/// call `list_done`, and then call this again.
+pub fn Screen.refresh(mut s: Screen, caps: term.Caps, look: prompt.Terminal, palette: Palette, f: Frame) -> bool {
+    if s.listing { return false }
+    s.text.clear()
+    s.text.append_copy(f.before.to_vec())
+    s.text.append_copy(f.line.to_vec())
+    s.text.append_copy(f.after.to_vec())
+    let cursor = f.cursor + f.before.len()
+    s.styled = !f.single_line && caps.usable
+    s.reset_by = attr.undo(attr.BOLD)
+    if ends_all(caps, .StandoutEnd) { s.reset_by = s.reset_by | attr.undo(attr.STANDOUT) }
+    if ends_all(caps, .UnderlineEnd) { s.reset_by = s.reset_by | attr.undo(attr.UNDERLINE) }
+    let short = f.single_line || f.lines < 3 || !caps.usable
+    if s.clear_list && s.list_place == .Below { clear_below(mut s, caps, look) }
+    s.clear_list = false
+    s.cost = 0
+    s.no_tabs = f.expands_tabs
+    s.clear_ends = false
+    s.more_above = false
+    s.more_below = false
+
+    if s.reset {
+        start_over(mut s, caps, look, f, short)
+    } else if s.columns != std.num.max(f.columns, 1) || s.real_height != f.lines {
+        reset_rows(mut s, f, look.utf8, short)
+    }
+
+    if short {
+        paint(mut s.paint, 0, palette, f, true)
+        draw_single(mut s, caps, look, palette.special, f, cursor)
+    } else {
+        paint(mut s.paint, palette.plain, palette, f, false)
+        draw(mut s, caps, look, palette.special, f, cursor)
+    }
+
+    let stale = if s.list is .Shown(n) { n < s.lines } else { false }
+    if s.list == .New { s.list = .Shown(s.lines) }
+    if s.list == .Wanted || stale {
+        s.listing = true
+        return true
+    }
+    false
+}
+
+priv fn ends_all(caps: term.Caps, cap: term.Cap) -> bool {
+    let (text, plain): (Vec<u8>, Vec<u8>) = ([], [])
+    caps.put(mut text, cap)
+    caps.put(mut plain, .AllOff)
+    !text.is_empty() && text == plain
+}
+
+/// The caller has shown the list that `refresh` asked for.
+pub fn Screen.list_done(mut s: Screen) { s.listing = false }
+
+/// Clears the list below the text without touching the text.
+priv fn clear_below(mut s: Screen, caps: term.Caps, look: prompt.Terminal) {
+    if caps.has(.ClearEod) {
+        let (row, col) = (s.row, s.col)
+        // Moving right may print what is there, and that is in `old` now.
+        std.mem.swap(mut s.new[row], mut s.old[row])
+        move_to(mut s, caps, look, s.lines, 0)
+        send_plain(mut s, caps, look, .ClearEod)
+        move_to(mut s, caps, look, row, col)
+        std.mem.swap(mut s.new[row], mut s.old[row])
+    } else {
+        s.list_lost = true
+        move_to(mut s, caps, look, 0, 0)
+        s.keep_below = false
+        s.reset = true
+    }
+    s.list_place = .None
+    s.list_lines = 0
+    if s.list != .Wanted { s.list = .None }
+}
+
+/// Prints the prompt and clears what is after it.
+priv fn start_over(mut s: Screen, caps: term.Caps, look: prompt.Terminal, f: Frame, short: bool) {
+    s.old_scrolls = 0
+    let lines_left: Option<u64> = .None
+    if s.resized {
+        move_to(mut s, caps, look, 0, 0)
+        // Clears these even if the terminal can't clear to the end of the screen.
+        lines_left = .Some(s.old_lines)
+        s.resized = false
+        s.list_place = .None
+    }
+    for cap in [term.Cap.AllOff, .StandoutEnd, .UnderlineEnd] { send_style(mut s, caps, cap) }
+    reset_rows(mut s, f, look.utf8, short)
+    s.reset = false
+    s.right_shown = false
+    if !s.keep_below {
+        if caps.has(.ClearEod) { send_plain(mut s, caps, look, .ClearEod) } else { s.clear_ends = true }
+        if s.list_place == .Below { s.list_place = .None }
+    }
+    if lines_left is .Some(n) { s.old_lines = std.num.min(n, s.height) }
+    if short {
+        s.col = 0
+    } else if !s.keep_below && !s.left.text.is_empty() {
+        send_prompt(mut s)
+    } else {
+        let _ = send_look(mut s, caps, look, s.left.end)
+    }
+    if s.keep_below {
+        put(mut s, caps, look, Cell { ch: 13 })
+        s.col = 0
+        move_to(mut s, caps, look, 0, s.left_width)
+    }
+    s.kept_below = s.keep_below
+}
+
+/// The left prompt, from the start of its first line.
+priv fn send_prompt(mut s: Screen) {
+    push_text(mut s.out, s.left.text)
+    if s.left.size.width == s.columns { s.out.push('\n') }
+}
+
+/// Adds the real bytes of a prompt, without its marks.
+priv fn push_text(mut out: Vec<u8>, text: [u8]) {
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        i = i + 1
+        if c == base.tok.META && i < text.len() {
+            out.push(text[i] ^ 32)
+            i = i + 1
+        } else if !base.tok.is_token(c) {
+            out.push(c)
+        }
+    }
+}
+
+/// Lays out the text and updates every line that changed.
+priv fn draw(
+    mut s: Screen, caps: term.Caps, look: prompt.Terminal, special: u64, f: Frame, cursor: u64,
+) {
+    s.scrolls = 0
+    let (row, col) = lay_out(mut s, special, f, cursor)
+    decide_right(mut s, f)
+    for i in 0..s.lines {
+        // Lines that weren't used before have to be cleared.
+        if i >= s.old_lines { s.clear_ends = true }
+        shift_lines(mut s, caps, look, i)
+        refresh_line(mut s, caps, look, i)
+        if i == 0 && s.show_right && !s.right_shown { send_right(mut s, caps, look, f) }
+    }
+    if s.old_lines > s.lines {
+        s.clear_ends = true
+        for i in s.lines..s.old_lines { refresh_line(mut s, caps, look, i) }
+    }
+    if s.kept_below && f.post_edit {
+        let end = if s.left.end != 0 { s.left.end } else { s.right.end }
+        if end != 0 { let _ = send_look(mut s, caps, look, end) }
+    }
+    s.kept_below = false
+    s.right_shown = s.show_right
+    move_to(mut s, caps, look, row, col)
+    std.mem.swap(mut s.new, mut s.old)
+    s.old_lines = s.lines
+    s.old_scrolls = s.scrolls
+    s.max_lines = std.num.max(s.max_lines, s.lines)
+}
+
+/// Whether the right prompt exists and fits. If the start of the text is off the screen, this puts
+/// `>....` on the first line instead.
+priv fn decide_right(mut s: Screen, f: Frame) {
+    if !s.more_above {
+        let indent = std.num.max(f.right_indent, 0).to_u64()
+        s.show_right = !(s.finished && f.transient_right) && s.right.size.height == 1
+            && !s.right.text.is_empty() && !s.right.text.contains('\t')
+            && width(s.new[0]) + s.right.size.width + indent < s.columns
+        return
+    }
+    let from = s.left_width
+    for i in 0..s.columns {
+        s.new[0][i] = if i < from || i >= from + 5 { SPACE } else if i == from { Cell { ch: '>' } } else { Cell { ch: '.' } }
+    }
+    s.new[0][s.columns] = END
+    s.new[0][s.columns + 1] = END
+}
+
+priv fn send_right(mut s: Screen, caps: term.Caps, look: prompt.Terminal, f: Frame) {
+    let indent = std.num.max(f.right_indent, 0).to_u64()
+    move_to(mut s, caps, look, 0, s.columns - indent - s.right.size.width)
+    push_text(mut s.out, s.right.text)
+    if indent > 0 {
+        s.col = s.columns - indent
+    } else {
+        put(mut s, caps, look, Cell { ch: 13 })
+        s.col = 0
+    }
+    // Back to the attributes of the left prompt, but only where the right one left others.
+    let (left, right) = (s.left.end, s.right.end)
+    let change = left & (attr.undo(right) | attr.undone(right))
+    let fg = attr.FG | attr.FG_VALUE | attr.FG_RGB
+    let bg = attr.BG | attr.BG_VALUE | attr.BG_RGB
+    if left & attr.FG != 0 && (right & attr.FG == 0 || (left ^ right) & fg != 0) { change = change | (left & fg) }
+    if left & attr.BG != 0 && (right & attr.BG == 0 || (left ^ right) & bg != 0) { change = change | (left & bg) }
+    if change & s.reset_by != 0 { change = left }
+    if change != 0 { let _ = send_look(mut s, caps, look, change) }
+}
+
+/// Finishes with the line: draws it one last time, and leaves the cursor below it. `post_edit` is
+/// `$POSTEDIT` as real bytes. The caller restores the terminal's modes.
+pub fn Screen.finish(
+    mut s: Screen, caps: term.Caps, look: prompt.Terminal, palette: Palette, f: Frame, post_edit: [u8],
+) {
+    if s.finished { return }
+    let list = s.list
+    s.list = .None
+    s.finished = true
+    let _ = s.refresh(caps, look, palette, f)
+    s.list = list
+    move_to(mut s, caps, look, s.lines, 0)
+    if s.keep_below && caps.has(.ClearEod) {
+        send(mut s, caps, .ClearEod)
+        s.keep_below = false
+        s.list_place = .None
+    }
+    s.out.append_copy(post_edit.to_vec())
+    s.reset = true
+}
+
+/// `clear-screen`. Expand the prompt again after it.
+pub fn Screen.clear(mut s: Screen, caps: term.Caps, look: prompt.Terminal) {
+    send_plain(mut s, caps, look, .ClearScreen)
+    s.reset = true
+    s.keep_below = false
+}
+
+/// `redisplay`: goes back to the start of the prompt, so that the next `refresh` draws over it.
+pub fn Screen.redisplay(mut s: Screen, caps: term.Caps, look: prompt.Terminal) {
+    move_to(mut s, caps, look, 0, 0)
+    put(mut s, caps, look, Cell { ch: 13 })
+    send_many(mut s, caps, .Up, .MultUp, s.left.size.height - 1)
+    s.reset = true
+    s.keep_below = false
+}
+
+/// Moves the cursor to a line, counted from the last one of the prompt, and a column.
+pub fn Screen.move_to(mut s: Screen, caps: term.Caps, look: prompt.Terminal, row: u64, col: u64) {
+    move_to(mut s, caps, look, row, col)
+}

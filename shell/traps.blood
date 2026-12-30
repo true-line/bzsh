@@ -245,6 +245,7 @@ priv fn run_trap(mut sh: Shell, at: u64, t: Trap, function: Option<(Vec<u8>, Fun
     let returning = std.mem.replace(mut sh.returning, false)
     let exiting = std.mem.replace(mut sh.exiting, false)
     let quiet = sh.quiet
+    let quiet_return = sh.quiet_return
     let quiet_until_command = sh.quiet_until_command
     let item_quiet = sh.item_quiet
     let status = sh.status
@@ -270,7 +271,9 @@ priv fn run_trap(mut sh: Shell, at: u64, t: Trap, function: Option<(Vec<u8>, Fun
     } else {
         sh.traps.in_code = true
         sh.traps.result = -2
+        sh.enter_context("trap")
         run_list(mut sh, t.code, false)
+        sh.leave_context()
     }
     let new_state = sh.traps.state
     let new_result = sh.traps.result
@@ -282,6 +285,7 @@ priv fn run_trap(mut sh: Shell, at: u64, t: Trap, function: Option<(Vec<u8>, Fun
     sh.traps.in_code = in_code
     sh.traps.level = level
     sh.quiet = quiet
+    sh.quiet_return = quiet_return
     sh.quiet_until_command = quiet_until_command
     sh.item_quiet = item_quiet
     sh.line = line
@@ -310,6 +314,7 @@ priv fn run_debug_trap(mut sh: Shell, item: Option<base.ast.Item>) -> bool needs
     sh.options.set(.ErrExit, false)
     let done = sh.traps.zerr_done
     let quiet = std.mem.replace(mut sh.quiet, true)
+    let quiet_return = std.mem.replace(mut sh.quiet_return, true)
     let name = b"ZSH_DEBUG_CMD".to_vec()
     if item is .Some(i) {
         if i.chain.first.commands.len() > 0 && !sh.in_code_trap() { sh.line = i.chain.first.commands[0].line }
@@ -320,6 +325,7 @@ priv fn run_debug_trap(mut sh: Shell, item: Option<base.ast.Item>) -> bool needs
     let skips = item is .Some(_) && (sh.options.is_on(.ErrExit) || sh.stops())
     sh.options.set(.ErrExit, errexit)
     sh.quiet = quiet
+    sh.quiet_return = quiet_return
     sh.traps.zerr_done = done
     skips
 }
@@ -347,10 +353,13 @@ fn Shell.poll_traps(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs 
 }
 
 priv fn run_pending_traps(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.child_due { sh.run_child_trap() }
     let set = bzsys.take_traps()
+    if set == 0 { return }
+    let child = (bzsys.signal_number(b"CHLD") ?? 0).to_u64()
     let at: u64 = 0
     while set != 0 {
-        if set & 1 != 0 { sh.do_trap(at) }
+        if set & 1 != 0 { if at == child { continue_child(mut sh) } else { sh.do_trap(at) } }
         set = set >> 1
         at += 1
     }

@@ -1,0 +1,445 @@
+// Ported from zsh 5.9 `Src/jobs.c`. See LICENSE-zsh.
+namespace jobs
+
+/// What a process is doing, as far as the shell knows.
+@derive(Copy, Eq, Show)
+pub enum State {
+    Running,
+    Exited { status: i32 },
+    Killed { signo: i32, core: bool },
+    Stopped { signo: i32 },
+}
+
+/// The `$?` value.
+pub fn State.status(s: State) -> i32 {
+    match s {
+        .Running => 0,
+        .Exited { status } => status,
+        .Killed { signo, .. } => 128 + signo,
+        .Stopped { signo } => 128 + signo,
+    }
+}
+
+pub fn State.is_stopped(s: State) -> bool { s is .Stopped { .. } }
+
+pub struct Process {
+    pub pid: i32,
+    /// The command as `jobs` shows it, metafied. May be empty if nobody will ask.
+    pub text: Vec<u8>,
+    pub state: State = .Running,
+    /// Microseconds since 1970.
+    pub began: i64,
+    pub ended: i64 = 0,
+    pub usage: bzsys.Usage = bzsys.Usage {},
+}
+
+/// Something to tidy up when a job ends.
+pub enum Leftover {
+    /// A descriptor to close.
+    Fd { fd: i32 },
+    /// A temporary file to delete.
+    File { path: Vec<u8> },
+}
+
+/// A pipeline. (`struct job`; the flags are its `STAT_*` bits.)
+pub struct Job {
+    /// The slot is taken.
+    pub used: bool = false,
+    /// The process group, or 0.
+    pub leader: i32 = 0,
+    /// Of a job with a sub-job: that job's number. Of a sub-job: the pid of the shell that waits for it.
+    pub other: i32 = 0,
+    /// Where the shell was when the job started.
+    pub dir: Option<Vec<u8>> = .None,
+    pub procs: Vec<Process> = [],
+    /// Processes that serve the pipeline, such as those for several redirections of one descriptor.
+    pub helpers: Vec<Process> = [],
+    pub leftovers: Vec<Leftover> = [],
+    /// The command sets `STTY`, so the terminal settings belong to the job.
+    pub own_mode: bool = false,
+    pub mode: Option<bzsys.TtyMode> = .None,
+
+    /// Changed since it was last reported.
+    pub changed: bool = false,
+    pub stopped: bool = false,
+    pub done: bool = false,
+    /// `time` is in front of it.
+    pub timed: bool = false,
+    /// The shell has started all of it, so it may leave the table.
+    pub complete: bool = false,
+    /// Never shown to the user.
+    pub hidden: bool = false,
+    /// The last command of the pipeline runs in this shell.
+    pub in_shell: bool = false,
+    /// That command is a builtin.
+    pub builtin: bool = false,
+    /// The terminal settings it leaves behind are not taken over.
+    pub no_tty: bool = false,
+    priv has_sub: bool = false,
+    priv is_sub: bool = false,
+    priv had_sub: bool = false,
+    priv orphan: bool = false,
+    /// The shell that was forked for the rest of the pipeline leads the group.
+    priv shell_leads: bool = false,
+    /// Take the terminal back when the job is deleted.
+    priv take_tty: bool = false,
+    /// `disown` was asked for while a sub-job still ran.
+    priv disowned: bool = false,
+}
+
+/// A piece of output, in order.
+pub enum Piece {
+    /// Real bytes, not metafied.
+    Text { text: Vec<u8> },
+    /// A directory, metafied, to be shown with named directories as `~name`.
+    Dir { path: Vec<u8> },
+    /// A job that has left the table: the place to report its time, if it is `timed` or
+    /// `$REPORTTIME` asks for it.
+    Ended { job: Job },
+}
+
+/// How a signal that ended the foreground job reaches the shell itself.
+@derive(Copy, Eq, Show)
+pub enum Stop {
+    No,
+    /// As if the shell had got this signal: run its trap, or else abandon the command line.
+    Signal { signo: i32 },
+    /// Leave the loops that read from the pipeline that was killed.
+    Loops,
+}
+
+/// What the statuses of a pipeline were, without the part that ran in this shell.
+pub struct PipeStatus {
+    pub each: Vec<i32>,
+    /// The status of the last command, which ran in this shell, comes after these.
+    pub in_shell: bool,
+}
+
+/// What the shell has to do after a job changed or was printed.
+pub struct Outcome {
+    /// The job that changed; `.None` for a child that no job has.
+    pub job: Option<u64> = .None,
+    /// For the terminal, or for standard output where a `jobs` command asked.
+    pub out: Vec<Piece> = [],
+    /// Messages, which start with the shell's name and line as usual.
+    pub warnings: Vec<Vec<u8>> = [],
+    /// The new `$?`.
+    pub status: Option<i32> = .None,
+    /// The status of the last job that finished or stopped, in front or not. (`lastval2`)
+    pub last: Option<i32> = .None,
+    pub pipe: Option<PipeStatus> = .None,
+    pub stop: Stop = .No,
+    /// The foreground job ended well: its terminal settings become the shell's.
+    pub adopt_mode: bool = false,
+    /// The shell has the terminal again, and the window may have a new size.
+    pub got_tty: bool = false,
+    /// The terminal can't be handed over, so `monitor` has to be turned off.
+    pub lost_tty: bool = false,
+    /// A trap for CHLD is due.
+    pub child_trap: bool = false,
+}
+
+pub struct Table {
+    /// Job N is at N; the first is never used.
+    priv jobs: Vec<Job>,
+    /// The job being started or waited for. The caller sets it back after a nested one.
+    pub this: Option<u64>,
+    priv current: Option<u64>,
+    priv previous: Option<u64>,
+    /// In a subshell: the jobs of the shell it came from, for `jobs` to list.
+    priv saved: Option<Vec<Job>>,
+    /// Background processes that ended, oldest first, for `wait PID`.
+    priv ended: Vec<Ended>,
+    priv most_ended: u64,
+    /// The shell's own process group and its terminal.
+    pub group: i32,
+    /// The group the shell was started in, which `suspend` stops.
+    pub outer: i32,
+    pub tty: Option<i32>,
+    /// The group that last got the terminal.
+    priv attached: i32,
+    priv tty_failed: bool,
+    /// `$COLUMNS`
+    pub columns: u64,
+    pub in_subshell: bool,
+    /// The shell is running the right-hand side of a pipeline itself. (`list_pipe`)
+    pub feeding: bool,
+}
+
+@derive(Copy)
+priv struct Ended {
+    pid: i32,
+    status: i32,
+}
+
+priv const MOST_JOBS: u64 = 1000
+
+/// `group` is the shell's process group and `tty` its terminal, if it has job control.
+pub fn Table.new(group: i32, tty: Option<i32>) -> Table {
+    Table {
+        jobs: [Job {}], this: .None, current: .None, previous: .None, saved: .None, ended: [], most_ended: 0,
+        group, outer: group, tty, attached: group, tty_failed: false, columns: 80, in_subshell: false, feeding: false,
+    }
+}
+
+pub fn Table.get(t: Table, n: u64) -> Option<view Job> {
+    if n > 0 && n < t.jobs.len() && t.jobs[n].used { t.jobs.get_view(n) } else { .None }
+}
+
+/// The highest number in use, or 0.
+pub fn Table.highest(t: Table) -> u64 { t.jobs.len() - 1 }
+
+pub fn Table.current_job(t: Table) -> Option<u64> { t.current }
+pub fn Table.previous_job(t: Table) -> Option<u64> { t.previous }
+
+/// Starts a new job and makes it `this`. `.None` means that the table is full: the message is
+/// `TABLE_FULL`.
+pub fn Table.begin(mut t: Table) -> Option<u64> {
+    let n: u64 = 1
+    while n < t.jobs.len() && t.jobs[n].used { n += 1 }
+    if n >= MOST_JOBS { return .None }
+    let job = Job { used: true }
+    if n == t.jobs.len() { t.jobs.push(move job) } else { t.jobs[n] = move job }
+    t.this = .Some(n)
+    .Some(n)
+}
+
+pub const TABLE_FULL: str = "job table full or recursion limit exceeded"
+
+/// Changes flags and the like of a job that is being started.
+pub fn Table.with_job(mut t: Table, n: u64, f: (mut Job) -> ()) {
+    if n < t.jobs.len() && t.jobs[n].used { f(mut t.jobs[n]) }
+}
+
+/// Adds a process to a job. `leader` is the group that was given the terminal for it, if any. Else the
+/// first process leads the job's group.
+pub fn Table.add(mut t: Table, n: u64, pid: i32, move text: Vec<u8>, began: i64, leader: Option<i32>) {
+    if n >= t.jobs.len() || !t.jobs[n].used { return }
+    if leader is .Some(g) {
+        t.jobs[n].leader = g
+        t.attached = g
+    } else if t.jobs[n].leader == 0 {
+        t.jobs[n].leader = pid
+    }
+    t.jobs[n].procs.push(Process { pid, text: move text, began })
+    // An earlier part may have ended before this one was added.
+    t.jobs[n].done = false
+}
+
+/// Adds a process that serves a job without being part of the pipeline.
+pub fn Table.add_helper(mut t: Table, n: u64, pid: i32, began: i64) {
+    if n >= t.jobs.len() || !t.jobs[n].used { return }
+    t.jobs[n].helpers.push(Process { pid, text: [], began })
+    t.jobs[n].done = false
+}
+
+pub fn Table.has_processes(t: Table, n: u64) -> bool {
+    n < t.jobs.len() && (t.jobs[n].procs.len() > 0 || t.jobs[n].helpers.len() > 0)
+}
+
+/// `this` becomes a background job. Prints its number and pids where `monitor` is on.
+pub fn Table.send_back(mut t: Table, o: base.Options, mut out: Outcome) needs { bzsys.Posix, bzsys.Files } {
+    let .Some(n) = t.this else { return }
+    t.jobs[n].no_tty = true
+    if !t.in_subshell {
+        if !t.is_stopped(t.current) {
+            t.current = .Some(n)
+            t.choose_previous()
+        } else if !t.is_stopped(t.previous) {
+            t.previous = .Some(n)
+        }
+        if o.is_on(.Monitor) && t.jobs[n].procs.len() > 0 {
+            let s = "[$n]"
+            for p in t.jobs[n].procs { s.push(" ${p.pid}") }
+            s.push("\n")
+            out.out.push(.Text { text: std.bytes.of_str(s) })
+        }
+    }
+    if t.has_processes(n) {
+        t.jobs[n].complete = true
+        t.close_fds(n)
+    } else {
+        let _ = t.delete(n, false, o, mut out)
+    }
+    t.this = .None
+}
+
+priv fn Table.is_stopped(t: Table, n: Option<u64>) -> bool {
+    n is .Some(i) && i < t.jobs.len() && t.jobs[i].stopped
+}
+
+/// Records where the shell is for every job that has no directory yet. Call it before `cd`.
+pub fn Table.note_dir(mut t: Table, dir: [u8]) {
+    for i in 1..t.jobs.len() {
+        if t.jobs[i].used && t.jobs[i].dir is .None { t.jobs[i].dir = .Some(dir.to_vec()) }
+    }
+}
+
+/// Picks a new `%-`: a stopped job if there is one, else any other. (`setprevjob`)
+fn Table.choose_previous(mut t: Table) {
+    for only_stopped in [true, false] {
+        let i = t.jobs.len() - 1
+        while i > 0 {
+            let j = t.jobs.get_view(i)
+            if j is .Some(job) && job.used && !job.is_sub && (job.stopped || !only_stopped)
+                && t.current != .Some(i) && t.this != .Some(i) {
+                t.previous = .Some(i)
+                return
+            }
+            i -= 1
+        }
+    }
+    t.previous = .None
+}
+
+/// Makes sure that `%+` and `%-` are jobs that exist. Call it before a job command. (`setcurjob`)
+pub fn Table.settle_current(mut t: Table) {
+    for round in 0..2 {
+        let .Some(c) = t.current else { return }
+        if t.current != t.this && c < t.jobs.len() && t.jobs[c].used { return }
+        t.current = t.previous
+        t.choose_previous()
+    }
+}
+
+/// After job `n` left the table.
+fn Table.forget_current(mut t: Table, n: u64) {
+    if t.current == .Some(n) {
+        t.current = t.previous
+        t.previous = .Some(n)
+    }
+    if t.previous == .Some(n) { t.choose_previous() }
+}
+
+/// Finds a process in a job that isn't done: a running one if possible, since a pid may be used again.
+fn Table.find_process(t: Table, pid: i32, helpers: bool) -> Option<(u64, u64)> {
+    let found: Option<(u64, u64)> = .None
+    for i in 1..t.jobs.len() {
+        if !t.jobs[i].used || t.jobs[i].done { continue }
+        let n = if helpers { t.jobs[i].helpers.len() } else { t.jobs[i].procs.len() }
+        for k in 0..n {
+            let p = if helpers { t.jobs[i].helpers[k].pid } else { t.jobs[i].procs[k].pid }
+            if p != pid { continue }
+            let state = if helpers { t.jobs[i].helpers[k].state } else { t.jobs[i].procs[k].state }
+            found = .Some((i, k))
+            if state == .Running { return found }
+        }
+    }
+    found
+}
+
+/// The job that has a process, for `wait PID`.
+pub fn Table.job_of(t: Table, pid: i32) -> Option<u64> {
+    if t.find_process(pid, false) is .Some((n, _)) { .Some(n) } else { .None }
+}
+
+/// What one process of a job came to, as `$?` would have it. `.None` if it isn't in the job any more.
+pub fn Table.status_of(t: Table, n: u64, pid: i32) -> Option<i32> {
+    if n >= t.jobs.len() { return .None }
+    for p in t.jobs[n].procs { if p.pid == pid { return .Some(p.state.status()) } }
+    .None
+}
+
+/// Whether a process of a job is running or stopped, so that `wait PID` has to wait.
+pub fn Table.is_alive(t: Table, pid: i32) -> bool {
+    let .Some((n, k)) = t.find_process(pid, false) else { return false }
+    let state = t.jobs[n].procs[k].state
+    state == .Running || state.is_stopped()
+}
+
+/// The job that has `n` as its sub-job.
+fn Table.owner_of(t: Table, n: u64) -> Option<u64> {
+    for i in 1..t.jobs.len() {
+        if t.jobs[i].has_sub && t.jobs[i].other == n.to_i32() && t.jobs[i].leader != 0 { return .Some(i) }
+    }
+    .None
+}
+
+// ---- background processes that ended ----
+
+fn Table.remember(mut t: Table, pid: i32, status: i32) needs { bzsys.Posix } {
+    if t.most_ended == 0 { t.most_ended = bzsys.child_max() }
+    if t.ended.len() >= t.most_ended { t.ended = t.ended[1..].to_vec() }
+    t.ended.push(Ended { pid, status })
+}
+
+/// The status of a background process that ended. Each can be asked for once.
+pub fn Table.take_status(mut t: Table, pid: i32) -> Option<i32> {
+    for i in 0..t.ended.len() {
+        if t.ended[i].pid == pid {
+            return try { .Some(t.ended.remove(i)?.status) } catch { std.NotFound { .. } => .None }
+        }
+    }
+    .None
+}
+
+// ---- leaving the table ----
+
+/// Closes the descriptors that a job's processes read from or write to, so that they see the end.
+pub fn Table.close_fds(mut t: Table, n: u64) needs { bzsys.Posix } {
+    let kept: Vec<Leftover> = []
+    for x in move std.mem.take(mut t.jobs[n].leftovers) {
+        match x {
+            .Fd { fd } => { let _ = try { bzsys.close(fd)?; true } catch { std.os.Errno { .. } => false } },
+            .File { path } => { kept.push(.File { path: path.clone() }) },
+        }
+    }
+    t.jobs[n].leftovers = move kept
+}
+
+/// Takes a job out of the table and returns it. A disowned job keeps its files.
+pub fn Table.delete(mut t: Table, n: u64, disown: bool, o: base.Options, mut out: Outcome) -> Option<Job> needs { bzsys.Posix, bzsys.Files } {
+    if n == 0 || n >= t.jobs.len() || !t.jobs[n].used { return .None }
+    if !disown {
+        t.close_fds(n)
+        for x in t.jobs[n].leftovers {
+            if x is .File { path } {
+                let _ = try { bzsys.unlink(base.tok.unmetafy(path))?; true } catch { std.os.Errno { .. } => false }
+            }
+        }
+    }
+    if t.jobs[n].take_tty { t.take_tty(o, mut out) }
+    let sub = t.jobs[n].other.to_u64()
+    if t.jobs[n].has_sub && sub < t.jobs.len() && t.jobs[sub].is_sub { t.jobs[sub].orphan = true }
+    let job = std.mem.replace(mut t.jobs[n], Job {})
+    if job.had_sub { let _ = t.delete(sub, false, o, mut out) }
+    while t.jobs.len() > 1 && !t.jobs[t.jobs.len() - 1].used { t.jobs.truncate(t.jobs.len() - 1) }
+    .Some(move job)
+}
+
+/// In a new subshell: the jobs belong to the shell outside. With `monitor` they can still be listed.
+pub fn Table.enter_subshell(mut t: Table, o: base.Options) {
+    // The subshell itself takes the first number, so its own background jobs start at 2.
+    let jobs = std.mem.replace(mut t.jobs, [Job {}, Job { used: true }])
+    t.in_subshell = true
+    if o.is_on(.PosixJobs) {
+        t.saved = .None
+    } else if o.is_on(.Monitor) && jobs.len() > 1 {
+        // Not the job that this subshell is part of.
+        if t.this is .Some(n) && n < jobs.len() { jobs[n] = Job {} }
+        t.saved = .Some(move jobs)
+    }
+    t.this = .None
+}
+
+/// A subshell starts background jobs of its own, so the outer ones are no longer shown.
+pub fn Table.forget_saved(mut t: Table) { t.saved = .None }
+
+/// Job commands show, but can't change, the jobs of the shell outside.
+pub fn Table.shows_saved(t: Table) -> bool { t.saved is .Some(_) }
+
+/// The numbers of the jobs that `jobs` lists.
+pub fn Table.listed(t: Table, o: base.Options) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if t.saved is .Some(old) && !o.is_on(.Monitor) {
+        for i in 1..old.len() { if old[i].used { out.push(i) } }
+    } else {
+        for i in 1..t.jobs.len() { if t.jobs[i].procs.len() > 0 && t.this != .Some(i) { out.push(i) } }
+    }
+    out
+}
+
+/// Whether a listed job is stopped and whether it may be shown.
+pub fn Table.look(t: Table, n: u64) -> Option<view Job> {
+    if t.saved is .Some(old) { if n < old.len() && old[n].used { old.get_view(n) } else { .None } } else { t.get(n) }
+}

@@ -1,0 +1,68 @@
+// Every expected value here is what zsh 5.9 gives, except where a comment says otherwise.
+namespace shell
+
+/// `word` expanded, with `|` between the words, where `a` is `aba`, `b` is `x`, `p` is a path, `list` is
+/// `(ab ac ad)`, `z` is `one 'two three'` and `e` is `\C-a^A`.
+priv fn expanded(word: str) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let sh = Shell.new("zsh", base.Options.new(.Zsh))
+    let known = try {
+        sh.params.set_scalar("a", b"aba".to_vec())?
+        sh.params.set_scalar("b", b"x".to_vec())?
+        sh.params.set_scalar("p", b"/no/./such/../dir/".to_vec())?
+        sh.params.set_scalar("z", b"one 'two three'".to_vec())?
+        sh.params.set_scalar("e", b"\\C-a^A".to_vec())?
+        sh.params.set_array("list", [b"ab".to_vec(), b"ac".to_vec(), b"ad".to_vec()])?
+        true
+    } catch { Refused { .. } => false }
+    assert known
+    let marked: Vec<u8> = syntax.mark_word(std.bytes.of_str(word), sh.names, sh.options, 1) catch { syntax.SyntaxError { .. } => [] }
+    let out: Vec<u8> = []
+    match expand_words(mut sh, [move marked], false) {
+        .Some(words) => {
+            for w in words {
+                if out.len() > 0 { out.push('|') }
+                out.push_bytes(base.tok.untokenize(w))
+            }
+        },
+        .None => { out = b"failed".to_vec() },
+    }
+    let _ = move sh.close()
+    std.text.from_utf8_lossy(out)
+}
+
+test "path modifiers" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert expanded(r"${p:a}") == "/no/dir"
+        assert expanded(r"${p:A}") == "/no/dir"
+        assert expanded(r"${p:a:t}") == "dir"
+        // Nothing there exists, so there is nothing to follow.
+        assert expanded(r"${p:P}") == "/no/./such/../dir/"
+        assert expanded(r"${b:c}") == "x"
+    }
+}
+
+test "splitting and escape flags" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert expanded(r"${(z)z}") == "one|'two three'"
+        assert expanded(r"${(g:ce:)e}") == "\x01\x01"
+    }
+}
+
+test "an expansion that :s puts in runs later" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert expanded(r"$a:s/a/${b}/") == "xba"
+        assert expanded(r"${a:gs/a/-${b}/}") == "-xb-x"
+        assert expanded(r"p${a:s/a/${b}/}") == r"p${b}ba"
+        assert expanded(r"p${list:s/a/${b}/}q") == "pxb|xc|xdq"
+    }
+}
+
+test "a quoted array counts its elements" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert expanded(r"'x'${(j:,:)list:0:2}") == "xab,ac"
+        assert expanded("\"$${list:1:2}\"") == "ac ad"
+        assert expanded("\"$${(j:,:)list:0:2}\"") == "ab,ac"
+        // zsh forgets the second modifier here.
+        assert expanded("\"$${list:1:1:u}\"") == "AC"
+    }
+}
