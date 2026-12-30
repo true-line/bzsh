@@ -196,6 +196,35 @@ priv fn kill_region(mut e: Editor) -> bool {
     true
 }
 
+/// `deltochar` in `deltochar.c`: kills up to a character that is typed next, and with it unless `zap`.
+priv fn delete_to_char(mut e: Editor, zap: bool, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let .Some(c) = full_char(mut e, false, ask) else { return false }
+    let n = e.modifier.count
+    let at = e.cursor
+    if n > 0 {
+        for i in 0..n {
+            while at < len(e) && char(e, at) != c { at = next(e, at) }
+            if at >= len(e) { return false }
+            if !zap || i + 1 < n { at = next(e, at) }
+        }
+        let size = at - e.cursor
+        kill_right(mut e, size, .Back)
+        return true
+    }
+    // The one under the cursor doesn't count.
+    if at > 0 { at = prev(e, at) }
+    for i in 0..-n {
+        if at <= 0 { return false }
+        while at > 0 && char(e, at) != c { at = prev(e, at) }
+        if char(e, at) != c { return false }
+        if i + 1 < -n { at = prev(e, at) }
+    }
+    if n == 0 { return false }
+    let size = e.cursor - at - (if zap { 1 } else { 0 })
+    kill_left(mut e, size, .Front)
+    true
+}
+
 /// `text` is metafied.
 priv fn copy_region_as_kill(mut e: Editor, text: Option<Vec<u8>>) -> bool {
     if text is .Some(t) {

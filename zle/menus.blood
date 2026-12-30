@@ -33,6 +33,12 @@ pub fn Editor.set_menus(mut e: Editor, on: bool) {
     }
 }
 
+/// Adds or takes away the commands of `zsh/deltochar`.
+pub fn Editor.set_delete_to_char(mut e: Editor, on: bool) {
+    if (e.widgets.widget(Command.DeleteToChar.fixed()) is .Some(_)) == on { return }
+    for c in [Command.DeleteToChar, .ZapToChar] { e.widgets.show(c, on) }
+}
+
 /// The keymap, which is made again if `bindkey -d` took it away.
 priv fn list_map(mut e: Editor, which: ListMap) -> u32 {
     let name = std.bytes.of_str(which.name())

@@ -3,7 +3,7 @@
 namespace shell
 
 /// The modules there are, with their features in zsh's order. `zsh/main` has none that can change.
-priv const MODULES: [(str, str); 34] = [
+priv const MODULES: [(str, str); 35] = [
     ("zsh/main", ""),
     ("zsh/attr", "b:zdelattr b:zgetattr b:zlistattr b:zsetattr"),
     // For a kind of capabilities that macOS never had. There zsh has them only in name, too.
@@ -14,6 +14,7 @@ priv const MODULES: [(str, str); 34] = [
     ("zsh/complist", ""),
     ("zsh/computil", "b:comparguments b:compdescribe b:compfiles b:compgroups b:compquote b:comptags b:comptry b:compvalues"),
     ("zsh/datetime", "b:strftime p:EPOCHSECONDS p:EPOCHREALTIME p:epochtime"),
+    ("zsh/deltochar", ""),
     ("zsh/files", "b:chgrp b:chmod b:chown b:ln b:mkdir b:mv b:rm b:rmdir b:sync b:zf_chgrp b:zf_chmod b:zf_chown b:zf_ln b:zf_mkdir b:zf_mv b:zf_rm b:zf_rmdir b:zf_sync"),
     ("zsh/langinfo", "p:langinfo"),
     ("zsh/mapfile", "p:mapfile"),

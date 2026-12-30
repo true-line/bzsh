@@ -94,8 +94,11 @@ fn Shell.need_editor(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs
     }
 }
 
-/// `zsh/complist` brings a command and keymaps for the editor.
-priv fn set_menus(m: Modules, mut e: zle.Editor) { e.set_menus(m.get(b"zsh/complist").loaded) }
+/// `zsh/complist` brings a command and keymaps for the editor, and `zsh/deltochar` two commands.
+priv fn set_menus(m: Modules, mut e: zle.Editor) {
+    e.set_menus(m.is_loaded(b"zsh/complist"))
+    e.set_delete_to_char(m.is_loaded(b"zsh/deltochar"))
+}
 
 priv fn key_text(sh: Shell, c: term.Cap) -> Option<Vec<u8>> {
     if sh.screen.caps.has(c) { .Some(term.plain(sh.screen.caps.text(c))) } else { .None }

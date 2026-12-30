@@ -221,11 +221,14 @@ pub enum Command {
     YankPop,
     /// Only there while `zsh/complist` is loaded.
     MenuSelect,
+    /// Only there while `zsh/deltochar` is loaded.
+    DeleteToChar,
+    ZapToChar,
 }
 
-priv const COUNT: u64 = 194
+priv const COUNT: u64 = 196
 
-priv const COMMANDS: [(str, u16); 194] = [
+priv const COMMANDS: [(str, u16); 196] = [
     ("accept-and-hold", 0),
     ("accept-and-infer-next-history", 0),
     ("accept-and-menu-complete", MENU | KEEP_SUFFIX),
@@ -420,6 +423,8 @@ priv const COMMANDS: [(str, u16); 194] = [
     ("yank", YANK_BEFORE | KEEP_SUFFIX),
     ("yank-pop", KEEP_SUFFIX | NOT_COMMAND),
     ("menu-select", MENU | KEEP_SUFFIX | COMPLETES),
+    ("delete-to-char", KILL | KEEP_SUFFIX),
+    ("zap-to-char", KILL | KEEP_SUFFIX),
 ]
 
 pub fn Command.name(c: Command) -> str { COMMANDS[std.arena.Ordinal.index(c)].0 }
@@ -451,7 +456,7 @@ pub fn Widgets.new() -> Widgets {
         if i >= COUNT { name.push('.') }
         name.push_str(command.name())
         w.by_name.insert(name.clone(), i.to_u32())
-        let widget: Option<Widget> = if command == .MenuSelect { .None } else { .Some(.Command(command)) }
+        let widget: Option<Widget> = if command == .MenuSelect || command == .DeleteToChar || command == .ZapToChar { .None } else { .Some(.Command(command)) }
         w.all.push(Entry { name: move name, widget: move widget, fixed: i >= COUNT })
     }
     w
