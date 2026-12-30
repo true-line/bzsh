@@ -108,8 +108,9 @@ def main(path):
     leftover = os.popen("ps -A -o args=").read().splitlines().count("sleep 30")
     check("no program outlives its job", leftover == 0, leftover)
 
+    # Wait for raw mode by reading: macOS holds the mode change until the terminal's output is read.
     sh.send(b"key\n")
-    time.sleep(0.3)
+    sh.until(re.compile(rb"press a key\r\n"))
     sh.send(b"\x03")
     st, out = sh.prompt()
     check("raw mode reads Ctrl-C as a byte", b"first 3" in out, out)

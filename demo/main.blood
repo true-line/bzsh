@@ -165,6 +165,7 @@ priv fn shell() -> u8 needs { bzsys.Posix, std.sys.Env } fails { std.os.Errno } 
             "jobs" => { for j in jobs { say("${j.pgid} stopped ${j.text}")? } },
             "key" => {
                 bzsys.raw_mode(TTY)?
+                say("press a key")?
                 let got = bzsys.read(TTY, mut buf)?
                 bzsys.restore_mode(TTY, mode)?
                 say("read $got byte(s), first ${buf[0]}")?
