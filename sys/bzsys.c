@@ -601,6 +601,11 @@ int64_t bzsys_user_name(char *buf, size_t len) {
     return bz_copy(buf, len, p ? p->pw_name : NULL);
 }
 
+int64_t bzsys_user_home(const char *name, char *buf, size_t len) {
+    struct passwd *p = getpwnam(name);
+    return bz_copy(buf, len, p ? p->pw_dir : NULL);
+}
+
 int64_t bzsys_tty_name(char *buf, size_t len) {
     for (int fd = 0; fd < 3; fd++) {
         const char *name = isatty(fd) ? ttyname(fd) : NULL;

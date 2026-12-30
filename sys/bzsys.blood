@@ -53,6 +53,7 @@ pub extern service Posix {
     fn time_text(seconds: i64, @ptr format: [u8], mut buf: [u8]) -> i64 = "bzsys_time_text";
     fn host_name(mut buf: [u8]) -> i64 = "bzsys_host_name";
     fn user_name(mut buf: [u8]) -> i64 = "bzsys_user_name";
+    fn user_home(@ptr name: [u8], mut buf: [u8]) -> i64 = "bzsys_user_home";
     fn tty_name(mut buf: [u8]) -> i64 = "bzsys_tty_name";
     fn tty_size(tty: i32, mut rows: i32, mut cols: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_size";
 }
@@ -487,6 +488,18 @@ pub fn user_name() -> Vec<u8> needs { Posix } {
     let n = Posix.user_name(mut buf)
     buf.truncate(n.to_u64())
     buf
+}
+
+/// The home directory of the user `name`, if there is one.
+pub fn home_of_user(name: [u8]) -> Option<Vec<u8>> needs { Posix } {
+    if name.len() == 0 || std.bytes.find_byte(name, 0, name.len(), 0) < name.len() { return .None }
+    let z = name.to_vec()
+    z.push(0)
+    let buf: Vec<u8> = Vec.filled(1024, 0)
+    let n = Posix.user_home(z, mut buf)
+    if n <= 0 { return .None }
+    buf.truncate(n.to_u64())
+    .Some(buf)
 }
 
 /// The path of the terminal on standard input, output or error, or nothing.
