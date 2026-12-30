@@ -49,6 +49,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
         sh.options.set(.Restricted, false)
         if bzsys.in_installer() != .No { sh.options.set(.Privileged, true) }
         if on_terminal && start.command is .None && start.script is .None { sh.options.set(.Interactive, true) }
+        if sh.options.is_on(.Interactive) && !names_option(typed, .HashDirs) { sh.options.set(.HashDirs, true) }
         if !sh.options.is_on(.Interactive) || !on_terminal { for o in [base.Opt.Zle, .Monitor] { sh.options.set(o, false) } }
         if sh.options.is_on(.Interactive) && on_terminal { sh.open_terminal() }
         if start.stdin && arg0.len() > 0 { sh.name = arg0.clone() }
@@ -90,6 +91,12 @@ pub fn Shell.add_parameters(mut sh: Shell, env: Vec<Vec<u8>>) needs { bzsys.Posi
     for (name, value) in [("NULLCMD", "cat"), ("READNULLCMD", "more")] { sh.assign(std.bytes.of_str(name), std.bytes.of_str(value)) }
     sh.assign(b"TIMEFMT", std.bytes.of_str(DEFAULT_TIMEFMT))
     add_facts(mut sh, b"zsh".to_vec())
+}
+
+/// Whether the command line names an option, so that its default doesn't count.
+priv fn names_option(typed: [Vec<u8>], opt: base.Opt) -> bool {
+    for t in typed { if base.Setting.from_name(t) is .Some(s) && s.opt == opt { return true } }
+    false
 }
 
 priv fn file_name(path: [u8]) -> Vec<u8> {
