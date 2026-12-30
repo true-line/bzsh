@@ -2,16 +2,24 @@
 // and `dump_autoload` in zsh 5.9 `Src/parse.c`. See LICENSE-zsh.
 namespace shell
 
-// A file starts with MAGIC, then in 32 bits each, lowest byte first: the version of the packed
-// programs, the flags, the size of everything before the programs, and the size of the shell's
-// version, which follows. Then for each program: where it starts after that first part, its size, how
-// a function of that name loads, the size of its name, and the name as it was given, metafied.
+// A file starts as zsh's own do, so that the two shells can meet each other's files, which have the same
+// names, without a complaint: 12 words of 32 bits, lowest byte first, then a head for each program. The
+// words are MAGIC, the flags, and the shell's version as text. After that, where zsh has zeros, ours have
+// MARK and the version of the packed programs. A head has six words: where the program starts, in words
+// from the start of the file, its size in bytes, two that only zsh uses, the size of the head in words,
+// and how a function of that name loads, with the place of the last part of the name in the bits above.
+// The name follows, metafied, and zeros up to a whole word. The first program follows the last head, so
+// the first word of the first head also tells where the heads end.
 //
-// The first bytes differ from those of zsh's own files. Each shell takes the other's files for damaged
-// ones and reads the text instead.
+// Neither shell can run the other's programs. `zcompile -t` lists them all the same, but in our files the
+// last part of each name is empty for zsh, so it never finds a function there and reads the text instead.
 
-priv const MAGIC: [u8; 8] = b"bzsh zwc"
-priv const FIRST_PART: u64 = 24
+priv const MAGIC: u32 = 0x04050607
+priv const MARK: [u8; 8] = b"bzsh zwc"
+/// Where MARK is. The version is before it.
+priv const MARK_AT: u64 = 16
+priv const FIRST_PART: u64 = 48
+priv const HEAD: u64 = 24
 /// Only shown by `zcompile -t`: files are always read, not mapped.
 priv const MAPPED: u32 = 1
 /// From this size on `zcompile` marks a file as one to map.
@@ -27,7 +35,8 @@ priv struct Packed { name: Vec<u8>, start: u64, size: u64, style: u32 }
 
 /// The first part of a compiled file, or why it is none.
 priv enum Header {
-    Good { mapped: bool, version: Vec<u8>, all: Vec<Packed> },
+    /// `ours` is false if this shell can't run the programs: zsh or another version of bzsh wrote them.
+    Good { ours: bool, mapped: bool, version: Vec<u8>, all: Vec<Packed> },
     CannotOpen,
     Invalid,
     WrongVersion { version: Vec<u8> },
@@ -63,23 +72,36 @@ priv fn read_up_to(fd: i32, mut out: Vec<u8>, n: u64) -> bool needs { bzsys.Posi
 /// Reads the first part of a compiled file. (C: `load_dump_header`)
 priv fn read_header(fd: i32, size: u64) -> Header needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let s: Vec<u8> = []
-    if !read_up_to(fd, mut s, FIRST_PART) || s[..8] != MAGIC { return .Invalid }
-    let whole = u32_at(s, 16).to_u64()
-    let at = FIRST_PART + u32_at(s, 20).to_u64()
+    if !read_up_to(fd, mut s, FIRST_PART + 4) { return .Invalid }
+    // Before bzsh wrote zsh's header, its files started with MARK.
+    if s[..8] == MARK { return .Good { ours: false, mapped: false, version: b"5.9".to_vec(), all: [] } }
+    if u32_at(s, 0) != MAGIC { return .Invalid }
+    let version = up_to_nul(s[8..FIRST_PART]).to_vec()
+    if version != b"5.9" { return .WrongVersion { version: move version } }
+    let mapped = u32_at(s, 4) & MAPPED != 0
+    let ours = s[MARK_AT..MARK_AT + 8] == MARK
+    // No names, so that `zrecompile` takes the file for one to write again.
+    if ours && u32_at(s, MARK_AT + 8) != syntax.PACK_VERSION { return .Good { ours: false, mapped, version: move version, all: [] } }
+    let whole = u32_at(s, FIRST_PART).to_u64() * 4
     // The size may be anything in a damaged file, so it is checked before that much is read.
-    if whole > size || at > whole || !read_up_to(fd, mut s, whole) { return .Invalid }
-    let version = s[FIRST_PART..at].to_vec()
-    if u32_at(s, 8) != syntax.PACK_VERSION || version != b"5.9" { return .WrongVersion { version: move version } }
+    if whole > size || !read_up_to(fd, mut s, whole) { return .Invalid }
     let all: Vec<Packed> = []
+    let at = FIRST_PART
     while at < whole {
-        let end = at + 16 + u32_at(s, at + 12).to_u64()
-        let start = whole + u32_at(s, at).to_u64()
+        let end = at + u32_at(s, at + 16).to_u64() * 4
+        let start = u32_at(s, at).to_u64() * 4
         let n = u32_at(s, at + 4).to_u64()
-        if end > whole || start + n > size { return .Invalid }
-        all.push(Packed { name: s[at + 16..end].to_vec(), start, size: n, style: u32_at(s, at + 8) })
+        if end <= at + HEAD || end > whole || start < whole || start + n > size { return .Invalid }
+        all.push(Packed { name: up_to_nul(s[at + HEAD..end]).to_vec(), start, size: n, style: u32_at(s, at + 20) & 3 })
         at = end
     }
-    .Good { mapped: u32_at(s, 12) & MAPPED != 0, version: move version, all: move all }
+    .Good { ours, mapped, version: move version, all: move all }
+}
+
+priv fn up_to_nul(s: [u8]) -> [u8] {
+    let n: u64 = 0
+    while n < s.len() && s[n] != 0 { n += 1 }
+    s[..n]
 }
 
 /// Opens a compiled file. The descriptor is -1 unless the header is good.
@@ -118,7 +140,10 @@ priv fn from_compiled(mut sh: Shell, path: [u8], name: [u8], load: bool) -> Opti
     if !known {
         let (opened, header) = open_compiled(path)
         fd = opened
-        let .Good { all, .. } = header else { return .None }
+        let .Good { ours: true, all, .. } = header else {
+            if fd >= 0 { close_quietly(fd) }
+            return .None
+        }
         for p in all { if place is .None && last_part(p.name) == name { place = .Some((p.start, p.size, p.style)) } }
         if all.len() > 1 {
             let table = Map.with_capacity<Vec<u8>, (u64, u64, u32)>(all.len())
@@ -205,29 +230,46 @@ priv struct ToPack { name: Vec<u8>, bytes: Vec<u8>, style: u32 }
 
 /// The bytes of a compiled file. `map` is what `-M` or `-R` said.
 priv fn compiled_bytes(all: Vec<ToPack>, map: Option<bool>) -> Vec<u8> {
-    let version = b"5.9"
-    let first = FIRST_PART + version.len()
+    let whole = FIRST_PART
     let total: u64 = 0
-    for p in all { first += 16 + p.name.len(); total += p.bytes.len() }
-    let out = Vec.with_capacity<u8>(first + total)
-    out.push_bytes(MAGIC)
+    for p in all { whole += head_size(p.name); total += in_words(p.bytes.len()) }
+    let out = Vec.with_capacity<u8>(whole + total)
+    out.push_u32_le(MAGIC)
+    out.push_u32_le(if map ?? (whole + total >= LEAST_MAPPED) { MAPPED } else { 0 })
+    out.push_bytes(b"5.9")
+    fill(mut out, MARK_AT)
+    out.push_bytes(MARK)
     out.push_u32_le(syntax.PACK_VERSION)
-    out.push_u32_le(if map ?? (first + total >= LEAST_MAPPED) { MAPPED } else { 0 })
-    out.push_u32_le(first.to_u32())
-    out.push_u32_le(version.len().to_u32())
-    out.push_bytes(version)
-    let start: u64 = 0
+    fill(mut out, FIRST_PART)
+    let start = whole
     for p in all {
-        out.push_u32_le(start.to_u32())
+        let end = out.len() + head_size(p.name)
+        out.push_u32_le((start / 4).to_u32())
         out.push_u32_le(p.bytes.len().to_u32())
-        out.push_u32_le(p.style)
-        out.push_u32_le(p.name.len().to_u32())
+        out.push_u32_le(0)
+        out.push_u32_le(0)
+        out.push_u32_le((head_size(p.name) / 4).to_u32())
+        // For zsh the last part of the name starts at its end.
+        out.push_u32_le(p.name.len().to_u32() * 4 + p.style)
         out.push_bytes(p.name)
-        start += p.bytes.len()
+        fill(mut out, end)
+        start += in_words(p.bytes.len())
     }
-    for p in all { out.push_bytes(p.bytes) }
+    for p in all {
+        out.push_bytes(p.bytes)
+        let end = in_words(out.len())
+        fill(mut out, end)
+    }
     out
 }
+
+/// `n` bytes, rounded up to whole words.
+priv fn in_words(n: u64) -> u64 { (n + 3) / 4 * 4 }
+
+priv fn head_size(name: [u8]) -> u64 { HEAD + in_words(name.len() + 1) }
+
+/// Adds zeros until `out` has `n` bytes.
+priv fn fill(mut out: Vec<u8>, n: u64) { if n > out.len() { out.resize_u8(n, 0) } }
 
 /// A compiled file on its way: it takes its place under `path` once it is whole, so that no other
 /// shell reads half of it.
@@ -349,9 +391,9 @@ priv fn run_zcompile(mut sh: Shell, name: [u8], g: format.Flags, args: Vec<Vec<u
     if current && sh.options.is_on(.KshAutoload) { sh.warn_from(name, "functions will use zsh style autoloading") }
     if args.len() == 0 { sh.warn_from(name, "too few arguments"); sh.status = 1; return }
     if g.has('t') {
-        let .Some(.Good { mapped, version, all }) = told_header(mut sh, name, compiled_name(args[0])) else { sh.status = 1; return }
+        let .Some(.Good { ours, mapped, version, all }) = told_header(mut sh, name, compiled_name(args[0])) else { sh.status = 1; return }
         if args.len() > 1 {
-            sh.status = if args[1..].all(|a| all.any(|p| last_part(p.name) == a)) { 0 } else { 1 }
+            sh.status = if ours && args[1..].all(|a| all.any(|p| last_part(p.name) == a)) { 0 } else { 1 }
             return
         }
         let out = joined(if mapped { b"zwc file (mapped) for zsh-".to_vec() } else { b"zwc file (read) for zsh-".to_vec() }, version)
@@ -374,7 +416,8 @@ priv fn run_zcompile(mut sh: Shell, name: [u8], g: format.Flags, args: Vec<Vec<u
 /// `autoload -w file`: marks every function in a compiled file. False after a message.
 /// (C: `dump_autoload`)
 priv fn autoload_compiled(mut sh: Shell, command: [u8], file: [u8], on: u32, given: Given) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let .Some(.Good { all, .. }) = told_header(mut sh, command, compiled_name(file)) else { return false }
+    let .Some(.Good { ours, all, .. }) = told_header(mut sh, command, compiled_name(file)) else { return false }
+    if !ours { sh.warn_from(command, joined("zwc file is from another shell or version: ", compiled_name(file))); return false }
     let good = true
     for p in all {
         let name = last_part(p.name).to_vec()
