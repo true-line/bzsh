@@ -20,6 +20,8 @@ pub struct NameTable {
     pub off_builtins: Vec<Vec<u8>>,
     /// A function file is read that was marked with `autoload -U`.
     pub no_aliases: bool = false,
+    /// `private` is a reserved word, as zsh/param/private is loaded.
+    has_private: bool = false,
     /// An alias was made with `alias -g`. It stays set if that one is removed.
     pub any_global: bool = false,
 }
@@ -50,7 +52,7 @@ impl syntax.Names for NameTable {
     }
     fn is_disabled(n: NameTable, word: [u8]) -> bool {
         for w in n.off_words { if w == word { return true } }
-        false
+        !n.has_private && word == b"private"
     }
 }
 

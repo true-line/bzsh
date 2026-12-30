@@ -187,7 +187,7 @@ priv fn store_whole(mut sh: Shell, name: [u8], move new: New, append: bool) need
     let unique = false
     sh.freshen(name)
     if sh.params.find(name) is .Some(p) {
-        fixed = p.attrs.special || (p.is_set && p.tied is .Some(_))
+        fixed = p.attrs.special || p.attrs.private || (p.is_set && p.tied is .Some(_))
         unique = p.attrs.unique
     }
     match move new {
