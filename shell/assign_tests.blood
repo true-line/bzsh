@@ -1,0 +1,63 @@
+// Every expected value here is what zsh 5.9 prints for the same script.
+namespace shell
+
+priv fn script(text: str, on: Vec<base.Opt>) -> str
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno, std.Malformed, syntax.SyntaxError } {
+    let options = base.Options.new(.Zsh)
+    for o in on { options.set(o, true) }
+    let p = syntax.parse(std.bytes.of_str(text), NameTable.new(), options, 1)?
+    result(p.body.items, on)?
+}
+
+test "elements given by key" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert script("a=(x [3]=y z); typeset -p a", [])? == "typeset -a a=( x '' y z )\n=0"
+        assert script("a=(1 2 3); a+=([2]=b [5]=e); typeset -p a", [])? == "typeset -a a=( 1 b 3 '' e )\n=0"
+        assert script("a=(1 2 3); a=([2]+=x); typeset -p a", [])? == "typeset -a a=( '' x )\n=0"
+        assert script("typeset -A h; h=([k]=v [m]+=n); print -r -- $$h[k] $$h[m]", [])? == "v n\n=0"
+        assert script("typeset -A h=(k v); h+=([k]+=w); typeset -p h", [])? == "typeset -A h=( [k]=vw )\n=0"
+        assert script("v='p q'; a=([1+1]=$$v); typeset -p a", [])? == "typeset -a a=( '' 'p q' )\n=0"
+        assert script("typeset -A h; h=(k v [m]=n)", [])? == "zsh:1: bad [key]=value syntax for associative array\n=1"
+        assert script("a=([0]=x)", [])? == "zsh:1: bad subscript for direct array assignment: 0\n=1"
+        assert script("a=([-1]=x)", [])? == "zsh:1: bad subscript for direct array assignment: -1\n=1"
+    }
+}
+
+test "keys count from zero with `ksharrays`" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert script("a=([0]=x [2]=z); typeset -p a", [.KshArrays])? == "typeset -a a=( x '' z )\n=0"
+        assert script("a=(1 2 3); a[1]=(p q); typeset -p a", [.KshArrays])? == "typeset -a a=( 1 p q 3 )\n=0"
+        assert script("a=(1 2 3); a+=x; typeset -p a", [.KshArrays])? == "typeset -a a=( 1x 2 3 )\n=0"
+        assert script("a=(1 2 3); a[0]+=x; typeset -p a", [.KshArrays])? == "typeset -a a=( 1x 2 3 )\n=0"
+        assert script("typeset -A h=(k v); x=$$h; typeset -p x", [.KshArrays])? == "typeset x=v\n=0"
+    }
+}
+
+test "assignments with subscripts" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert script("a=(1 2 3); a[@]+=(4); typeset -p a", [])? == "typeset -a a=( 1 2 3 4 )\n=0"
+        assert script("a=(1 2 3); a[2]+=(x y); typeset -p a", [])? == "typeset -a a=( 1 2 x y 3 )\n=0"
+        assert script("a=(1 2 3); a[2,3]=(x); typeset -p a", [])? == "typeset -a a=( 1 x )\n=0"
+        assert script("a=(1 2 3); a[2]=(); typeset -p a", [])? == "typeset -a a=( 1 3 )\n=0"
+        assert script("a=(1 2 3); a[-1]+=x; typeset -p a", [])? == "typeset -a a=( 1 2 3x )\n=0"
+        assert script("a=(1); a[4]=x; typeset -p a", [])? == "typeset -a a=( 1 '' '' x )\n=0"
+        assert script("a=(1 2 3); a[(r)2]=x; typeset -p a", [])? == "typeset -a a=( 1 x 3 )\n=0"
+        assert script("s=hello; s[2,3]=EY; typeset -p s", [])? == "typeset s=hEYlo\n=0"
+        assert script("s=hello; s[-1]+=!; typeset -p s", [])? == "typeset s=hello!\n=0"
+        assert script("set -- 1 2 3; argv[2]=(x y); print -r -- $$#: $$*", [])? == "4: 1 x y 3\n=0"
+        assert script("typeset -A h=(k v); h[k]+=w; typeset -p h", [])? == "typeset -A h=( [k]=vw )\n=0"
+        assert script("typeset -A h=(k v); h[k]=(x)", [])? == "zsh:1: h: attempt to set slice of associative array\n=1"
+        assert script("a=(1 2 3); a[-9]=(x)", [])? == "=0"
+        assert script("readonly r=1; r[1]=x", [])? == "zsh:1: read-only variable: r\n=1"
+    }
+}
+
+test "numbers and tied parameters" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert script("integer i=5; i+=3; typeset -p i", [])? == "typeset -i i=8\n=0"
+        assert script("integer i=5; i[1]+=3", [])? == "zsh:1: attempt to add to slice of a numeric variable\n=1"
+        assert script("typeset -T S s; s=(a b); s[2]=(c d); print -r -- $$S", [])? == "a:c:d\n=0"
+        assert script("typeset -T S s; S=a:b; s[1]+=x; print -r -- $$S", [])? == "ax:b\n=0"
+        assert script("typeset -UT S s; S=a:b:a; typeset -p s", [])? == "typeset -aUT S s=( a b )\n=0"
+    }
+}

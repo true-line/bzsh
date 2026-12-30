@@ -205,12 +205,14 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
     let old_line = sh.line
     let old_loops = sh.loops
     let old_options = sh.options.clone()
+    let old_patterns = sh.off_patterns
     let switches = f.sticky is .Some(_) && f.sticky != sh.sticky
     let old_sticky = sh.sticky.clone()
     if switches && f.sticky is .Some(own) {
         sh.options.emulate(own.emulation, own.fully)
         for (opt, on) in own.changed { sh.options.set(opt, on) }
         sh.sticky = f.sticky.clone()
+        sh.off_patterns = pattern.Disabled.new()
         sh.renew_env()
     }
     if f.traced || f.traced_local { sh.options.set(.Xtrace, true) }
@@ -241,15 +243,19 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
                 let loaded = sh.bodies[at].share()
                 let own = sh.functions.values_view()[i].redirects.clone()
                 let io = Io.new()
+                // What the file defines on the way is from that file.
+                let entry = sh.functions.values_view()[i].clone()
+                let outer_file = std.mem.replace(mut sh.file, if entry.in_dir { slashed(entry.file, name) } else { entry.file.clone() })
                 if own.len() == 0 || redirect(mut sh, .{}, own, mut io) { loaded.with { b => run_list(mut sh, b.body, false) } } else { sh.status = 1 }
                 restore_fds(move io)
+                sh.file = move outer_file
                 loaded.release()
             }
         } else { sh.status = 1 }
     } else {
         body.with { b => run_list(mut sh, b.body, false) }
     }
-    sh.params.leave()
+    if sh.params.leave() { sh.find_locale() }
     sh.leave_options(old_opts)
     sh.quiet_return = quiet_return
     sh.keeps_line = keeps_line
@@ -269,6 +275,7 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
         sh.continuing = false
         sh.loops = old_loops
     }
+    if sh.options.is_on(.LocalPatterns) { sh.off_patterns = old_patterns }
     if switches {
         sh.options = move old_options
         sh.sticky = move old_sticky
@@ -387,7 +394,7 @@ priv fn load_function(mut sh: Shell, name: [u8], f: FuncEntry, style: Option<boo
 /// A message about the function that is being called, as from the place that called it.
 fn Shell.warn_outside(mut sh: Shell, message: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let n = sh.calls.len()
-    if n == 0 || sh.calls[n - 1].name != sh.name { sh.warn(message); return }
+    if n == 0 || sh.calls[n - 1].kind != .Function || sh.calls[n - 1].name != sh.name { sh.warn(message); return }
     let name = std.mem.replace(mut sh.name, sh.calls[n - 1].caller.clone())
     let line = sh.line
     sh.line = sh.calls[n - 1].line
@@ -598,7 +605,7 @@ priv fn run_functions(mut sh: Shell, name: [u8], g: Given, args: Vec<Vec<u8>>) n
         } else {
             let given_dir = dir is .Some(_)
             let from: Vec<u8> = if dir is .Some(d) { d.clone() } else { Vec.new<u8>() }
-            let entry = FuncEntry { body: 0, redirects: [], file: move from, in_dir: given_dir }
+            let entry = FuncEntry { body: 0, redirects: [], file: move from, in_dir: given_dir, sticky: sh.sticky.clone() }
             entry.set_bits(on)
             define_function(mut sh, short, move entry, no_body(0))
         }

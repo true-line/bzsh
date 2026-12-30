@@ -36,7 +36,7 @@ priv fn unquote(s: [u8], how: Quoting, rc: bool) -> Unquoted {
     out
 }
 
-priv fn split_word(mut c: Completion, e: Env, ask: Ask -> Answer) -> bool {
+priv fn split_word(mut c: Completion, e: Env) -> bool {
     let how = c.vars.stack[0]
     let rc = e.options.is_on(.RcQuotes)
     let s = c.vars.prefix.clone()
@@ -45,8 +45,7 @@ priv fn split_word(mut c: Completion, e: Env, ask: Ask -> Answer) -> bool {
     // The cursor in the unquoted text.
     let at: u64 = 0
     while at < u.text.len() && u.from[at] < c.vars.prefix.len() { at += 1 }
-    let .Lexed(lexed) = ask(.Split { text: u.text.clone(), cursor: at }) else { return false }
-    if lexed.current >= lexed.words.len() { return false }
+    let .Some(lexed) = syntax.split_at_cursor(u.text, at, e.options) else { return false }
     let size = u.text.len()
     let from = std.num.min(lexed.from, size)
     let to = std.num.min(std.num.max(lexed.to, from), size)
@@ -65,7 +64,7 @@ priv fn split_word(mut c: Completion, e: Env, ask: Ask -> Answer) -> bool {
         if to > open && tokens.len() > 1 && tokens[tokens.len() - 1] == mark { close = to - 1 }
         cursor = std.num.min(std.num.max(cursor, open), close)
         c.vars.auto_quote = .Some(if c.vars.stack.len() > 1 { [] } else {
-            quote_levels(u.text[from..open], c.vars.stack, true, e.text, e.options)
+            quote_levels(u.text[from..open], c.vars.stack, true, e)
         })
     } else {
         c.vars.auto_quote = .None
@@ -93,8 +92,8 @@ priv fn split_word(mut c: Completion, e: Env, ask: Ask -> Answer) -> bool {
     let n = p.len()
     if n > 1 && p[n - 1] == '\\' && p[n - 2] != '\\' && p[n - 2] != base.tok.META { c.vars.prefix.truncate(n - 1) }
     c.vars.qiprefix.push_bytes(c.vars.iprefix)
-    c.vars.qiprefix.push_bytes(quote_levels(before, c.vars.stack, true, e.text, e.options))
-    let end = quote_levels(after, c.vars.stack, true, e.text, e.options)
+    c.vars.qiprefix.push_bytes(quote_levels(before, c.vars.stack, true, e))
+    let end = quote_levels(after, c.vars.stack, true, e)
     end.push_bytes(c.vars.isuffix)
     end.push_bytes(c.vars.qisuffix)
     c.vars.qisuffix = move end
@@ -102,6 +101,8 @@ priv fn split_word(mut c: Completion, e: Env, ask: Ask -> Answer) -> bool {
     c.vars.isuffix = []
     c.vars.words = [base.tok.untokenize(w) for w in lexed.words]
     c.vars.current = lexed.current.to_i64() + 1
+    // As in zsh, no brace or slash is added after a parameter now.
+    c.parameter_start = .None
     true
 }
 

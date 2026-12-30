@@ -1,0 +1,599 @@
+// The word at the cursor, ready to complete, and whether to expand it instead. Ported from the second
+// half of `get_comp_string`, and from `docomplete`, in zsh 5.9 `Src/Zle/zle_tricky.c`. See LICENSE-zsh.
+//
+// zsh skips a character too many after `${...}` and after `$?` when it looks for braces, and at the end
+// of the word it reads on past that. Here it goes on right after them.
+namespace complete
+
+/// What `find_word` gives.
+pub struct Found {
+    pub word: Word
+    /// The line without the quotes in the word. `Word.from` and `Word.to` are places in this.
+    pub line: Line
+    /// The word before braces were taken out of it. `origword`
+    pub typed: Vec<u8>
+}
+
+/// Whether the cursor is in the name of a parameter. `parambeg` in C, which has other rules than
+/// `check_param`: it leaves out any `${...}` that is complete.
+priv fn is_in_name(s: [u8], at: u64, e: Env) -> bool {
+    let p = std.num.min(at, s.len())
+    while p > 0 && !is_dollar(byte_at(s, p)) { p -= 1 }
+    if !is_dollar(byte_at(s, p)) { return false }
+    while p > 0 && is_dollar(s[p - 1]) { p -= 1 }
+    while is_dollar(byte_at(s, p + 1)) && is_dollar(byte_at(s, p + 2)) { p += 2 }
+    let next = byte_at(s, p + 1)
+    if next == base.tok.INPAR || next == base.tok.INBRACK || next == '\'' { return false }
+    let b = p + 1
+    let braces = next == base.tok.INBRACE
+    if braces {
+        if skip_group(s, b, base.tok.INBRACE, base.tok.OUTBRACE) is .Some(_) { return false }
+        b += 1
+        if byte_at(s, b) == base.tok.INPAR {
+            let .Some(end) = skip_group(s, b, base.tok.INPAR, base.tok.OUTPAR) else { return false }
+            b = end
+        }
+    }
+    b = skip_flags(s, b)
+    let end = b
+    if braces { while byte_at(s, end) == base.tok.DNULL { end += 1 } }
+    end = after_name(s, end, e)
+    at >= b && at <= end
+}
+
+/// Past what can come before the name of a parameter.
+priv fn skip_flags(s: [u8], from: u64) -> u64 {
+    let b = from
+    while b < s.len() && (s[b] == '^' || s[b] == base.tok.HAT || s[b] == '=' || s[b] == base.tok.EQUALS || s[b] == '~' || s[b] == base.tok.TILDE) { b += 1 }
+    let c = byte_at(s, b)
+    if c == '#' || c == base.tok.POUND || c == '+' { b + 1 } else { b }
+}
+
+priv fn is_special_name(c: u8) -> bool {
+    is_dollar(c) || c == base.tok.QUEST || c == base.tok.STAR || c == '?' || c == '*' || c == '$' || c == '-' || c == '!' || c == '@'
+}
+
+/// Past the name at `at`.
+priv fn after_name(s: [u8], at: u64, e: Env) -> u64 {
+    let c = byte_at(s, at)
+    if is_special_name(c) { return at + 1 }
+    if c < '0' || c > '9' { return name_end(s, at, false, e) }
+    let end = at
+    while byte_at(s, end) >= '0' && byte_at(s, end) <= '9' { end += 1 }
+    end
+}
+
+priv fn cut_bytes(mut s: Vec<u8>, at: u64, n: u64) {
+    let tail = s[std.num.min(at + n, s.len())..].to_vec()
+    s.truncate(at)
+    s.push_bytes(tail)
+}
+
+/// Finds the word at the cursor of a metafied line. `before` has the lines of the same command that were
+/// typed before this one. `prefix_only` ends the word at the cursor, as `expand-or-complete-prefix` does.
+/// `None` if there can't be a word. The first half of `docomplete` in C, after history expansion.
+pub fn find_word<N: syntax.Names>(line: Line, before: [u8], prefix_only: bool, names: N, e: Env) -> Option<Found> {
+    let all = before.to_vec()
+    all.push_bytes(line.text)
+    let cursor = before.len() + std.num.min(line.cursor, line.text.len())
+    let .Some(at) = syntax.cursor_word(all, cursor, prefix_only, names, e.options) else { return .None }
+    let w = Word {
+        text: at.text.clone(), at: 0, from: 0, to: 0, is_command: at.is_command, command: at.command.clone(),
+        redirect: if at.is_redirect { .Some(at.redirect.clone() ?? []) } else { .None }, redirections: at.redirections.clone(),
+        name: at.name.clone(), in_subscript: at.in_subscript, in_array: at.in_array, words: at.words.clone(),
+        word_at: at.word_at, backtick: is_in_backticks(all[..cursor]),
+        place: match at.place {
+            .Nothing => .Nothing, .Math => .Math, .Condition => .Condition, .Assignment => .Assignment, .Parameter => .Parameters,
+        },
+    }
+    let c = Cleaning {
+        text: [], line: Line { text: move all, cursor }, at: 0, from: std.num.max(at.from, 0).to_u64(), to: std.num.max(at.to, 0).to_u64(),
+    }
+    if w.place != .Math { c.join_lines() }
+    if w.place != .Math { find_subscript(mut w, at.at, e) }
+    if w.place == .Math { find_expression(mut w, mut c, names, e) }
+    let edge = c.from
+    c.to = std.num.min(std.num.max(c.to, edge), c.line.text.len())
+    c.at = c.line.cursor.to_i64() - c.from.to_i64()
+    c.text = std.mem.take(mut w.text)
+    plain_quotes(mut c.text, c.at, e)
+    find_quotes(mut w, mut c.text)
+    if byte_at(c.text, 0) == base.tok.EQUALS && !e.options.is_on(.Equals) { c.text[0] = '=' }
+    c.remove_quotes(e)
+    let typed = c.text.clone()
+    w.text = move c.text
+    w.at = std.num.min(std.num.max(c.at, 0).to_u64(), w.text.len())
+    if !e.options.is_on(.IgnoreBraces) { take_braces(mut w, e) }
+    if w.place == .Assignment { w.is_command = false }
+    if w.is_command && w.place == .Nothing { w.place = .Command }
+    // The word may have begun on an earlier line.
+    let gone = before.len()
+    if c.from < gone { return .None }
+    w.from = c.from - gone
+    w.to = c.to - gone
+    let l = Line { text: c.line.text[gone..].to_vec(), cursor: std.num.max(c.line.cursor, gone) - gone }
+    .Some(Found { word: move w, line: move l, typed })
+}
+
+/// Counts quotes up to the cursor. zsh does this without the lexer, too.
+priv fn is_in_backticks(s: [u8]) -> bool {
+    let (ticks, doubles, singles) = (false, false, false)
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == '`' && !singles { ticks = !ticks } else if c == '"' && !singles && !ticks { doubles = !doubles }
+            else if c == '\'' && !doubles { singles = !singles } else if c == '\\' && !singles { i += 1 }
+        i += 1
+    }
+    ticks
+}
+
+/// Looks for a `[` before the cursor that isn't closed. As in zsh, this counts as a subscript even
+/// without a `$` before the name.
+priv fn find_subscript(mut w: Word, cursor: i64, e: Env) {
+    let s: [u8] = w.text
+    let to = std.num.min(std.num.max(cursor, 0).to_u64(), s.len())
+    let i: u64 = 0
+    // At the start of a command, no bracket closes them.
+    if w.is_command { while i < to && s[i] == base.tok.INBRACK { i += 1 } }
+    let open: u64 = 0
+    let start: u64 = if s.len() > 0 && !is_name_char(s, 0, e) { char_len(s, 0, e) } else { 0 }
+    let name: Option<(u64, u64)> = .None
+    while i < to {
+        if s[i] == base.tok.INBRACK {
+            open += 1
+            name = .Some((start, i))
+            i += 1
+        } else if open > 0 && s[i] == base.tok.OUTBRACK {
+            open -= 1
+            i += 1
+        } else {
+            let n = char_len(s, i, e)
+            if !is_name_char(s, i, e) { start = i + n }
+            i += n
+        }
+    }
+    if open == 0 { return }
+    let found: Option<Vec<u8>> = if name is .Some((a, b)) { if a < b { .Some(s[a..b].to_vec()) } else { .None } } else { .None }
+    w.place = .Math
+    w.in_subscript = true
+    if found is .Some(_) { w.name = move found }
+}
+
+priv fn char_len(s: [u8], i: u64, e: Env) -> u64 {
+    if s[i] < 128 || base.tok.is_token(s[i]) { 1 } else { std.num.max(text.read_char(s, i, e.text, e.options).len, 1) }
+}
+
+priv fn is_name_char(s: [u8], i: u64, e: Env) -> bool { name_end(s[i..std.num.min(i + char_len(s, i, e), s.len())], 0, false, e) > 0 }
+
+/// Takes all of the expression, or subscript, as the word.
+priv fn find_expression<N: syntax.Names>(mut w: Word, mut c: Cleaning, names: N, e: Env) {
+    let l: [u8] = c.line.text
+    let level: u64 = 0
+    let i = c.line.cursor
+    let from: u64 = 0
+    let open: Option<u64> = .None
+    while i > 0 {
+        i -= 1
+        let b = l[i]
+        let stop = i == 0
+        if !stop {
+            if b == ']' || b == ')' { level += 1 }
+                else if b == '[' { if level == 0 { stop = true } else { level -= 1 } }
+                else if b == '(' { if level == 0 && l[i - 1] == '(' { stop = true } else if level > 0 { level -= 1 } }
+        }
+        if stop {
+            from = i + 1
+            open = .Some(i)
+            break
+        }
+    }
+    c.from = from
+    if open is .Some(o) {
+        let b = l[o]
+        if b == '[' || b == '(' {
+            if skip_group(l, o, b, if b == '[' { ']' } else { ')' }) is .Some(end) { c.to = end - 1 }
+        }
+    }
+    let to = std.num.min(std.num.max(c.to, from), l.len())
+    let s = l[from..to].to_vec()
+    if from > 2 && l[from - 1] == '[' {
+        // Letters are longer than a byte, so this has to begin at the start of the line.
+        let start: u64 = 0
+        let i: u64 = 0
+        while i < from - 1 {
+            let n = char_len(l, i, e)
+            if !is_name_char(l, i, e) { start = i + n }
+            i += n
+        }
+        if start < from - 1 {
+            w.name = .Some(l[start..from - 1].to_vec())
+            w.in_subscript = true
+        }
+    }
+    w.text = syntax.mark_unfinished(s, names, e.options)
+}
+
+/// Double quotes around a name stay as they are, and all quotes in `${...}`.
+priv fn plain_quotes(mut s: Vec<u8>, at: i64, e: Env) {
+    let all = is_in_name(s, std.num.max(at, 0).to_u64(), e)
+    let level: i64 = 0
+    for i in 0..s.len() {
+        let b = s[i]
+        if (all || level != 0) && b == base.tok.SNULL { s[i] = '\'' }
+            else if (all || level != 0) && b == base.tok.DNULL { s[i] = '"' }
+            else if is_dollar(b) && byte_at(s, i + 1) == base.tok.INBRACE { level += 1 }
+            else if b == base.tok.OUTBRACE { level -= 1 }
+    }
+}
+
+/// Finds out if the whole word is in quotes.
+priv fn find_quotes(mut w: Word, mut s: Vec<u8>) {
+    let first = byte_at(s, 0)
+    let dollars = is_dollar(first) && byte_at(s, 1) == base.tok.SNULL
+    if !(first == base.tok.SNULL || first == base.tok.DNULL || dollars) || has_real_token(s[1..]) { return }
+    let how: Quoting = if dollars { .Dollars } else if first == base.tok.SNULL { .Single } else { .Double }
+    let start: u64 = if dollars { 1 } else { 0 }
+    let mark: Vec<u8> = if how == .Double { b"\"" } else { b"'" }
+    w.quote = .Some(how)
+    w.open_quote = std.bytes.of_str(mark_of(how))
+    if s.len() > start + 1 && s[s.len() - 1] == s[start] { w.close_quote = mark.clone() }
+    w.auto_quote = .Some(move mark)
+    if how == .Double {
+        // History expansion takes the backslash out.
+        for i in 0..s.len() { if s[i] == '\\' && byte_at(s, i + 1) == '!' { s[i] = base.tok.BNULL } }
+    }
+}
+
+/// Whether there is a token that isn't for quotes.
+priv fn has_real_token(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let next = byte_at(s, i + 1)
+        if (s[i] == base.tok.QSTRING && next == '\'') || (s[i] == base.tok.STRING && next == base.tok.SNULL) {
+            i += 2
+            continue
+        }
+        if base.tok.is_token(s[i]) && !base.tok.is_null(s[i]) { return true }
+        i += 1
+    }
+    false
+}
+
+/// The word and the line while quotes are taken out of both.
+priv struct Cleaning {
+    text: Vec<u8>
+    line: Line
+    /// The cursor in the word. `offs`
+    at: i64
+    from: u64
+    to: u64
+}
+
+/// Takes `n` bytes out of the line at `i`, before the end of the word.
+priv fn Cleaning.cut_line(mut c: Cleaning, i: u64, n: u64) {
+    cut_bytes(mut c.line.text, i, n)
+    c.to = if c.to > n { c.to - n } else { 0 }
+}
+
+/// The lexer dropped a backslash before a newline, so drop them from the line, too. zsh doesn't, and is
+/// then wrong about the cursor.
+priv fn Cleaning.join_lines(mut c: Cleaning) {
+    let (ticks, doubles, singles) = (false, false, false)
+    let i = c.from
+    while i < std.num.min(c.to, c.line.text.len()) {
+        let b = c.line.text[i]
+        if b == '`' && !singles { ticks = !ticks } else if b == '"' && !singles && !ticks { doubles = !doubles }
+            else if b == '\'' && !doubles { singles = !singles } else if b == '\\' && !singles {
+                if byte_at(c.line.text, i + 1) == '\n' {
+                    c.cut_line(i, 2)
+                    if c.line.cursor > i { c.line.cursor = std.num.max(i, c.line.cursor - std.num.min(2, c.line.cursor)) }
+                    continue
+                }
+                i += 1
+            }
+        i += 1
+    }
+}
+
+/// Removes the quotes from the word and the line. Backslashes stay on the line.
+priv fn Cleaning.remove_quotes(mut c: Cleaning, e: Env) {
+    let rc = e.options.is_on(.RcQuotes)
+    // In single quotes.
+    let inside = false
+    let p: u64 = 0
+    let i = c.from
+    while p < c.text.len() {
+        let b = c.text[p]
+        let next = byte_at(c.text, p + 1)
+        let skip: u64 = 0
+        if b == base.tok.STRING && next == base.tok.SNULL {
+            let q = p + 2
+            while q < c.text.len() && c.text[q] != base.tok.SNULL && i + (q - p) < c.line.cursor { q += 1 }
+            skip = 2
+            if q < c.text.len() {
+                let out: Vec<u8> = []
+                let end = p
+                if c.text[q] == base.tok.SNULL { end = syntax.dollar_quoted(c.text, p + 2, e.options.is_on(.PosixStrings), mut out).0 }
+                if end > p && out.len() <= end - p {
+                    // This is what it stands for.
+                    let less = end - p - out.len()
+                    replace_bytes(mut c.text, p, end - p, out)
+                    if less > 0 {
+                        if i < c.line.cursor { c.at -= less.to_i64() }
+                        let old = c.line.cursor
+                        c.cut_line(i, less)
+                        if old > i { c.line.cursor = std.num.max(old - std.num.min(less, old), i) }
+                    }
+                    replace_bytes(mut c.line.text, i, out.len(), out)
+                    p += out.len()
+                    i += out.len()
+                    continue
+                }
+                inside = true
+            }
+        } else if b == base.tok.QSTRING && next == base.tok.SNULL {
+            skip = 2
+        } else if base.tok.is_null(b) {
+            skip = 1
+        }
+        if skip == 0 {
+            if inside && b == '\'' && i < c.line.cursor { c.at -= 1 }
+            p += 1
+            i += 1
+            continue
+        }
+        if i < c.line.cursor { c.at -= skip.to_i64() }
+        if b == base.tok.SNULL && rc { inside = !inside }
+        if b != base.tok.BNULL {
+            let old = c.line.cursor
+            c.cut_line(i, skip)
+            if old + 1 > i { if old >= i { c.line.cursor = std.num.max(old - std.num.min(skip, old), c.from) } }
+        } else if p + 1 < c.text.len() {
+            if c.line.cursor == i + 1 {
+                c.line.cursor += 1
+                c.at += 1
+            }
+            i += 1
+        } else {
+            let old = c.line.cursor
+            let end = c.to
+            if end > 0 { c.cut_line(end - 1, 1) }
+            if old == end { c.line.cursor = std.num.max(if end > 0 { end - 1 } else { 0 }, c.from) }
+            i += 1
+        }
+        cut_bytes(mut c.text, p, skip)
+    }
+}
+
+priv fn replace_bytes(mut s: Vec<u8>, at: u64, n: u64, with: [u8]) {
+    let tail = s[std.num.min(at + n, s.len())..].to_vec()
+    s.truncate(at)
+    s.push_bytes(with)
+    s.push_bytes(tail)
+}
+
+/// Takes braces that aren't closed before the cursor out of the word, such as `{a,` in `x{a,b`, and what
+/// closes them after it.
+priv fn take_braces(mut w: Word, given: Env) {
+    let how: Vec<Quoting> = [w.quote ?? .Backslash]
+    let e = given
+    let s = w.text.clone()
+    let cursor = if e.options.is_on(.CompleteInWord) { w.at } else { s.len() }
+    // The word without them, and the place in it.
+    let rest = s.clone()
+    let i: u64 = 0
+    let p: u64 = 0
+    let at = w.at
+    let before: Vec<Brace> = []
+    let after: Vec<Brace> = []
+    // The brace that is open: where it is in `s` and in `rest`, and the end of its last comma.
+    let open: Option<(u64, u64)> = .None
+    let end: u64 = 0
+    // The first comma after the cursor.
+    let comma: Option<u64> = .None
+    let last: Option<u64> = .None
+    let first: Option<u64> = .None
+    let any_comma = false
+    while p < s.len() {
+        let b = s[p]
+        let next = byte_at(s, p + 1)
+        if is_dollar(b) {
+            if next == base.tok.INBRACE || next == base.tok.INPAR || next == base.tok.INBRACK {
+                let close = if next == base.tok.INBRACE { base.tok.OUTBRACE } else if next == base.tok.INPAR { base.tok.OUTPAR } else { base.tok.OUTBRACK }
+                let .Some(q) = skip_group(s, p + 1, next, close) else { break }
+                i += q - p
+                p = q
+                continue
+            }
+            if next != base.tok.SNULL {
+                let q = p + 1
+                while q < s.len() && (skip_flags(s, q) > q) { q = skip_flags(s, q) }
+                let n: u64 = 0
+                if is_special_name(byte_at(s, q)) {
+                    n = 2
+                } else {
+                    let name = after_name(s, q, e)
+                    if name == q { break }
+                    if byte_at(s, name) == base.tok.INBRACE { return }
+                    n = name - p
+                }
+                i += n
+                p += n
+                continue
+            }
+        } else if p < cursor {
+            if b == base.tok.OUTBRACE { return }
+            if b == base.tok.INBRACE {
+                if skip_group(s, p, base.tok.INBRACE, base.tok.OUTBRACE) is .Some(q) {
+                    i += q - p
+                    p = q
+                    continue
+                }
+                e.commas = true
+                w.in_braces = true
+                if open is .Some((from, place)) {
+                    let n = end - from
+                    before.push(brace_before(s[from..end], rest[..place], how, e))
+                    cut_bytes(mut rest, place, n)
+                    i -= n
+                    if place < at { at -= std.num.min(n, at - place) }
+                }
+                open = .Some((p, i))
+                last = .Some(p)
+                end = p + 1
+            } else if b == base.tok.COMMA && open is .Some(_) {
+                end = p + 1
+                any_comma = true
+            }
+        } else {
+            if b == base.tok.INBRACE {
+                if skip_group(s, p, base.tok.INBRACE, base.tok.OUTBRACE) is .Some(q) {
+                    i += q - p
+                    p = q
+                    continue
+                }
+                w.in_braces = true
+                return
+            }
+            if p == cursor {
+                if open is .Some((from, place)) {
+                    let n = end - from
+                    before.push(brace_before(s[from..end], rest[..place], how, e))
+                    cut_bytes(mut rest, place, n)
+                    i -= n
+                    if place < at { at -= std.num.min(n, at - place) }
+                }
+                open = .None
+            }
+            if b == base.tok.COMMA {
+                if comma is .None { comma = .Some(p) }
+                any_comma = true
+            } else if b == base.tok.OUTBRACE {
+                let from = comma ?? p
+                let n = p + 1 - from
+                if first is .None { first = .Some(p + 1) }
+                let text = base.tok.untokenize(quote_levels(s[from..p + 1], how, false, e))
+                after.push(Brace.new(text, (i + 1 - n).to_i64(), n.to_i64()))
+                comma = .None
+            }
+        }
+        p += 1
+        i += 1
+    }
+    if p == cursor {
+        if open is .Some((from, place)) {
+            before.push(brace_before(s[from..end], rest[..place], how, e))
+            cut_bytes(mut rest, place, end - from)
+            if place < at { at -= std.num.min(end - from, at - place) }
+        }
+    }
+    // The last one comes first.
+    while after.try_pop() is .Some(b) {
+        let place = b.at.to_u64()
+        let n = b.quoted_at.to_u64()
+        let tail = rest[place + n..].to_vec()
+        let len = quote_levels(tail, how, false, e).len()
+        cut_bytes(mut rest, place, n)
+        w.after.push(Brace.new(b.text, tail.len().to_i64(), len.to_i64()))
+    }
+    w.before = move before
+    if any_comma {
+        if last is .Some(q) { w.pre = .Some(base.tok.untokenize(s[..q])) }
+        if first is .Some(q) { w.post = .Some(base.tok.untokenize(s[q..])) }
+    }
+    w.text = move rest
+    w.at = std.num.min(at, w.text.len())
+}
+
+priv fn brace_before(s: [u8], rest: [u8], how: [Quoting], e: Env) -> Brace {
+    let text = base.tok.untokenize(quote_levels(s, how, false, e))
+    Brace.new(text, rest.len().to_i64(), quote_levels(rest, how, false, e).len().to_i64())
+}
+
+// ---- expanding or completing ----
+
+/// Whether `expand-or-complete` should expand this word. If the expansion then changes nothing, the word
+/// is completed after all. The middle of `docomplete` in C.
+pub fn Completion.should_expand(c: Completion, f: Found, e: Env, ask: Ask -> Answer) -> bool {
+    let s: [u8] = f.word.text
+    let exact = e.options.is_on(.RecExact)
+    if !e.options.is_on(.GlobComplete) && has_wilds(s, e.options) { return true }
+    if byte_at(s, 0) == base.tok.EQUALS {
+        // `=command`
+        let known = ask(.IsOnlyCommand { name: s[1..].to_vec() })
+        if known is .Yes || (known is .No && exact) { return true }
+    }
+    let at = f.line.cursor - std.num.min(f.word.from, f.line.cursor)
+    let q: u64 = 0
+    let decided = false
+    while q == 0 || q < at {
+        while q < s.len() && s[q] != base.tok.STRING { q += 1 }
+        let next = byte_at(s, q + 1)
+        if q >= s.len() || next == base.tok.INPAR || next == base.tok.INPARMATH || next == base.tok.INBRACK { break }
+        q += 1
+        decided = true
+        if next == base.tok.INBRACE {
+            // Only if the cursor is right after it.
+            q = skip_group(s, q, base.tok.INBRACE, base.tok.OUTBRACE) ?? s.len() + 1
+            if q == at { return true }
+            continue
+        }
+        while q < s.len() && (s[q] == '^' || s[q] == base.tok.HAT || s[q] == '=' || s[q] == base.tok.EQUALS || s[q] == '~' || s[q] == base.tok.TILDE) { q += 1 }
+        let mark = byte_at(s, q)
+        if (mark == '#' || mark == base.tok.POUND || mark == '+') && byte_at(s, q + 1) != base.tok.STRING { q += 1 }
+        let end = std.num.min(after_name(s, q, e), s.len())
+        if at != end {
+            q = end
+            continue
+        }
+        let first = byte_at(s, q)
+        if first >= '0' && first <= '9' { return true }
+        let known = ask(.IsOnlyParameter { name: base.tok.untokenize(s[q..end]) })
+        return known is .Yes || (known is .No && exact && !c.in_menu)
+    }
+    if decided { return false }
+    for b in s { if b == base.tok.TICK || b == base.tok.QTICK || is_dollar(b) { return true } }
+    false
+}
+
+/// `cmphaswilds` in C.
+priv fn has_wilds(word: [u8], o: base.Options) -> bool {
+    let s = word
+    if s.len() == 1 && (s[0] == base.tok.INBRACK || s[0] == base.tok.OUTBRACK) { return false }
+    let i: u64 = 0
+    // `%?name` is a job.
+    if byte_at(s, 0) == '%' && byte_at(s, 1) == base.tok.QUEST { i = 2 }
+    if byte_at(s, i) == base.tok.TILDE && byte_at(s, i + 1) == base.tok.INBRACK {
+        let end = std.bytes.find_byte(s, i + 2, s.len(), base.tok.OUTBRACK)
+        if end < s.len() { i = end + 1 }
+    }
+    while i < s.len() {
+        let b = s[i]
+        if is_dollar(b) {
+            i += 1
+            let next = byte_at(s, i)
+            if next == base.tok.INBRACE {
+                i = skip_group(s, i, base.tok.INBRACE, base.tok.OUTBRACE) ?? s.len()
+            } else if is_dollar(next) {
+                i += 1
+            } else {
+                while i < s.len() && (s[i] == '^' || s[i] == base.tok.HAT || s[i] == '=' || s[i] == base.tok.EQUALS || s[i] == '~' || s[i] == base.tok.TILDE) { i += 1 }
+                if byte_at(s, i) == '#' || byte_at(s, i) == base.tok.POUND { i += 1 }
+                if byte_at(s, i) == base.tok.STAR || byte_at(s, i) == base.tok.QUEST { i += 1 }
+            }
+            continue
+        }
+        if ((b == base.tok.POUND || b == base.tok.HAT) && o.is_on(.ExtendedGlob)) || b == base.tok.STAR || b == base.tok.BAR || b == base.tok.QUEST { return true }
+        let close: u8 = if b == base.tok.INBRACK { base.tok.OUTBRACK } else if b == base.tok.INANG { base.tok.OUTANG }
+            else if b == base.tok.INBRACE && !o.is_on(.IgnoreBraces) { base.tok.OUTBRACE }
+            else if b == base.tok.INPAR && byte_at(s, i + 1) == ':' { base.tok.OUTPAR } else { 0 }
+        if close != 0 {
+            if skip_group(s, i, b, close) is .Some(_) { return true }
+            // zsh goes on from the end if it isn't closed.
+            return false
+        }
+        i += 1
+    }
+    false
+}

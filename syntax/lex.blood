@@ -104,6 +104,7 @@ priv fn Parser.token<N: Names>(mut p: Parser, names: N) -> Tok {
         while is_blank(c) && !p.m.stop { c = p.get() }
         p.m.tok_line = p.line
         if p.m.stop { return if p.failed { .Bad } else { .End } }
+        p.seek_token()
         if p.m.in_arith { return p.arith_part(names, c) }
         if c != '\\' { break }
         if !p.eat('\n') { return p.word_from(names, c, false) }
@@ -807,6 +808,7 @@ priv fn Parser.single_quoted(mut p: Parser, sub: bool) -> u8 {
 priv fn Parser.backquoted(mut p: Parser, sub: bool) -> u8 {
     p.word.push(base.tok.TICK)
     p.open.push(.Backquote)
+    p.seek_open()
     let c = p.get()
     while c != '`' && !p.m.stop {
         if c == '\\' {
@@ -825,7 +827,9 @@ priv fn Parser.backquoted(mut p: Parser, sub: bool) -> u8 {
         c = p.get()
     }
     p.close()
-    if c == '`' && !p.m.stop { base.tok.TICK } else { c }
+    if c != '`' || p.m.stop { return c }
+    p.seek_close()
+    base.tok.TICK
 }
 
 /// Reads as inside double quotes, up to `end` (`dquote_parse`). `sub` is for text that has been read
@@ -846,6 +850,7 @@ priv fn Parser.quoted_inner<N: Names>(mut p: Parser, names: N, end: u8, sub: boo
     let bad: u8 = 0
     let math = end == ')' || end == ']' || p.m.in_for > 0
     let depth = p.open.len()
+    let sought = math && p.seek_math()
     let _ = p.copy_run(QUOTED_PLAIN, end)
     let c = p.get()
     while (c != end || braces > 0 || (math && (parens > 0 || bracks > 0)) || tick > 0) && !p.m.stop {
@@ -914,9 +919,11 @@ priv fn Parser.quoted_inner<N: Names>(mut p: Parser, names: N, end: u8, sub: boo
                 c = base.tok.QTICK
                 if tick == 0 {
                     tick = 1
+                    p.seek_open()
                     p.open.push(.Backquote)
                 } else {
                     tick = 0
+                    p.seek_close()
                     p.close()
                 }
             },
@@ -956,6 +963,7 @@ priv fn Parser.quoted_inner<N: Names>(mut p: Parser, names: N, end: u8, sub: boo
         c = p.get()
     }
     p.open.truncate(depth)
+    if sought { p.seek_math_end() }
     if p.m.stop { return if tick > 0 || end != 0 || bad != 0 { 1 } else { 0 } }
     if bad == 1 { c } else { bad }
 }
@@ -977,7 +985,9 @@ fn Parser.enter(mut p: Parser) -> bool {
 /// as typed to `word`, up to but not including that `)` (`skipcomm`). False if there is none.
 priv fn Parser.skip_command<N: Names>(mut p: Parser, names: N) -> bool {
     p.word.push(base.tok.INPAR)
+    p.seek_open()
     if !p.enter() { return false }
+    let seeking = std.mem.replace(mut p.seek.on, false)
     let saved = p.m
     let pending = std.mem.take(mut p.pending)
     let docs = p.docs.len()
@@ -1015,6 +1025,8 @@ priv fn Parser.skip_command<N: Names>(mut p: Parser, names: N) -> bool {
         p.word = move word
     }
     p.m.stop = stop
+    p.seek.on = seeking
+    if !stop { p.seek_close() }
     !stop
 }
 
@@ -1067,6 +1079,7 @@ priv fn Parser.expand_alias<N: Names>(mut p: Parser, names: N) -> bool {
         return p.push_alias(names, std.bytes.of_str(text))
     }
     p.m.shown = .Word
+    if p.seek_word() { return false }
     if tok == .Word {
         let plain = std.mem.take(mut p.scratch)
         plain.clear()

@@ -102,7 +102,8 @@ priv fn Table.update(mut t: Table, n: u64, o: base.Options, dir: [u8], mut out: 
     if any_stopped && t.jobs[n].has_sub { return }
     t.jobs[n].changed = true
     if any_stopped { t.jobs[n].stopped = true } else { t.jobs[n].done = true }
-    if in_front || in_shell { out.pipe = .Some(t.pipe_status(n)) }
+    // A command that still runs in this shell has no status yet.
+    if (in_front || in_shell) && (!in_shell || t.jobs[n].complete) { out.pipe = .Some(t.pipe_status(n)) }
     if !in_front && !in_shell && t.jobs[n].is_sub && t.jobs[n].done && t.owner_of(n) is .Some(owner) {
         let _ = t.follow_sub(owner, false, o, dir, mut out)
     }
