@@ -84,7 +84,7 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
     let i = at + 1
     let c = at_or_0(s, i)
     let t = base.tok.typed(c)
-    let starts = is_name(c) || t == '#' || t == '-' || t == '!' || t == '$' || t == '?' || t == '*' || c == '@'
+    let starts = is_name(c) || (c >= 128 && sh.wide_names() && starts_wide(s, i)) || t == '#' || t == '-' || t == '!' || t == '$' || t == '?' || t == '*' || c == '@'
         || c == base.tok.INBRACE || t == '=' || t == '^' || t == '~' || c == '+'
     if !starts { return .Some(unchanged(s, at)) }
 
@@ -120,14 +120,14 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
             split = if double { 0 } else { 2 }
             if no_join < 2 { no_join = if !double && no_ifs { 1 } else { 0 } }
             i += if double { 2 } else { 1 }
-        } else if t == '#' && (braces || !sh.options.is_on(.PosixIdentifiers)) && counts(s, i) {
+        } else if t == '#' && (braces || !sh.options.is_on(.PosixIdentifiers)) && (counts(s, i) || (sh.wide_names() && starts_wide(s, i + 1))) {
             count = 1 + f.count
             i += 1
         } else if t == '~' && c != 0 {
             glob = if double { 0 } else { 2 }
             i += if double { 2 } else { 1 }
         } else if c == '+' {
-            if is_name(next) || (f.by_name && is_dollar(next)
+            if is_name(next) || (next >= 128 && sh.wide_names() && starts_wide(s, i + 1)) || (f.by_name && is_dollar(next)
                 && (at_or_0(s, i + 2) == base.tok.INBRACE || at_or_0(s, i + 2) == base.tok.INPAR)) {
                 check_set = true
                 i += 1
@@ -344,7 +344,8 @@ priv fn expand_param(mut sh: Shell, whole_word: [u8], at: u64, quoted: bool, mod
         } else if unset != 0 {
             if unset > 0 && !sh.options.is_on(.Unset) { return not_set(mut sh, ident) }
             w.text = []
-            w.list = 0
+            // `"$x[@]"` of an array that was only declared is no word at all.
+            if w.list < 0 { w.items = [] } else { w.list = 0 }
         }
         if colon && braces {
             if !modify_value(mut sh, ident, body, mut unset, check_set, args_hack, rejoin, mut w, true) { return .None }
@@ -789,7 +790,7 @@ priv fn int_arg(mut sh: Shell, s: [u8], at: u64) -> Option<(i64, u64)> needs { b
 /// The argument of `(s)` and `(j)`. (`untok_and_escape`)
 priv fn flag_text(sh: Shell, s: [u8], escapes: bool, tokens: bool) -> Vec<u8> {
     let out: Option<Vec<u8>> = .None
-    if escapes && s.len() > 1 && is_dollar(s[0]) && name_end(s, 1) == s.len() {
+    if escapes && s.len() > 1 && is_dollar(s[0]) && name_end(s, 1, sh.wide_names()) == s.len() {
         out = .Some(match sh.params.get(s[1..]) { .Some(p) => p.text(), .None => [] })
     }
     let text = match move out { .Some(t) => t, .None => {
@@ -959,7 +960,7 @@ priv fn combine(mut sh: Shell, ident: [u8], body: [u8], unset: i32, mut w: Work)
     let longest = op == '^' && base.tok.typed(at_or_0(body, 1)) == '^'
     if longest { i = 2 }
     let name = base.tok.untokenize(body[i..])
-    if name_end(name, 0) != name.len() { sh.fail_with(joined("not an identifier: ", name)); return false }
+    if name_end(name, 0, sh.wide_names()) != name.len() { sh.fail_with(joined("not an identifier: ", name)); return false }
     if unset > 0 && !sh.options.is_on(.Unset) { let _ = not_set(mut sh, ident); return false }
     if sh.params.find(name) is .None { let _ = sh.load_param(name) }
     sh.freshen(name)

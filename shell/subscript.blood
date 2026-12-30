@@ -57,10 +57,22 @@ priv fn loose(move data: Data) -> Lookup {
 }
 
 /// Where a name ends. (`itype_end` with `IIDENT`)
-priv fn name_end(s: [u8], at: u64) -> u64 {
+priv fn name_end(s: [u8], at: u64, wide: bool) -> u64 {
     let i = at
-    while i < s.len() && is_name(s[i]) { i += 1 }
+    while i < s.len() {
+        if is_name(s[i]) { i += 1; continue }
+        if !wide || !starts_wide(s, i) { break }
+        i = syntax.letter_end(s, i)
+    }
     i
+}
+
+/// Whether names may have letters beyond ASCII.
+fn Shell.wide_names(sh: Shell) -> bool { sh.utf8() && !sh.options.is_on(.PosixIdentifiers) }
+
+/// Whether there is a letter or digit beyond ASCII at `at`.
+priv fn starts_wide(s: [u8], at: u64) -> bool {
+    at < s.len() && s[at] >= 128 && !base.tok.is_token(s[at]) && syntax.letter_end(s, at) > at
 }
 
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
@@ -101,7 +113,7 @@ priv fn fetch(mut sh: Shell, s: [u8], mut at: u64, brackets: i32, want: Want, qu
             return .Some(v)
         }
     } else {
-        i = name_end(s, i)
+        i = name_end(s, i, sh.wide_names())
         if i == from {
             let t = base.tok.typed(c)
             if t != '?' && t != '#' && t != '$' && t != '*' && t != '-' && t != '!' && t != '@' { return .None }
@@ -118,7 +130,8 @@ priv fn fetch(mut sh: Shell, s: [u8], mut at: u64, brackets: i32, want: Want, qu
         v.at = name == b"@"
         is_list = true
     } else if sh.params.find(name) is .Some(p) {
-        if !p.is_set { return .None }
+        if !p.is_set && !p.attrs.declared { return .None }
+        v.unset = !p.is_set
         v.attrs = p.attrs
         v.level = p.level
         v.tied = p.tied is .Some(_)
@@ -137,7 +150,7 @@ priv fn fetch(mut sh: Shell, s: [u8], mut at: u64, brackets: i32, want: Want, qu
     }
     if brackets > 0 && at < s.len() && is_open(s[at]) {
         if !get_index(mut sh, s, mut at, mut v, quoted) { return .Some(v) }
-    } else if !want.assigning && is_list && is_name(name[0]) && sh.options.is_on(.KshArrays) {
+    } else if !want.assigning && is_list && (is_name(name[0]) || name[0] >= 128) && sh.options.is_on(.KshArrays) {
         v.end = 1
         v.list = false
     }

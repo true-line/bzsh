@@ -20,6 +20,8 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     let base_name = file_name(arg0)
     // By zsh's first-letter rule our own name would mean bash.
     let e = if base_name == b"bzsh" { base.Emulation.Zsh } else { base.Emulation.from_name(base_name) }
+    // It decides which parameters there are, so this can't wait for the other options.
+    if typed.len() > 2 && typed[1] == b"--emulate" { e = base.Emulation.from_name(typed[2]) }
     let sh = Shell.new(b"zsh", base.Options.new(e))
     // Messages about the command line have no line number and always start with "zsh: ".
     sh.options.set(.ShinStdin, true)

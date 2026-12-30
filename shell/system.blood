@@ -11,7 +11,7 @@ priv fn count_option(mut sh: Shell, name: [u8], flags: format.Flags, letter: u8,
 
 /// Whether what an option or argument names can be assigned to.
 priv fn check_target(mut sh: Shell, name: [u8], var: Option<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    if var is .Some(v) && !is_target(v) { sh.warn_from(name, joined("not an identifier: ", v)); return false }
+    if var is .Some(v) && !is_target(sh, v) { sh.warn_from(name, joined("not an identifier: ", v)); return false }
     true
 }
 
@@ -225,7 +225,7 @@ priv fn flock(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) -> i32 needs { bzsy
             let value: Option<Vec<u8>> = .None
             if k < word.len() { value = .Some(word[k..].to_vec()); k = word.len() } else if i < args.len() { value = .Some(args[i].clone()); i += 1 }
             if c == 'f' {
-                if value is .None || (value is .Some(v) && !is_target(v)) { sh.warn_from(name, "flock: option f requires a variable name"); return 1 }
+                if value is .None || (value is .Some(v) && !is_target(sh, v)) { sh.warn_from(name, "flock: option f requires a variable name"); return 1 }
                 into = move value
                 continue
             }
@@ -357,7 +357,7 @@ priv fn run_zselect(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys
                 ms = std.num.min(std.num.max(plain_int(value) ?? 0, 0), 214748364) * 10
                 continue
             }
-            if is_digit(at_or_0(value, 0)) || !is_target(value) { sh.warn_from(name, joined("invalid array name: ", value)); return }
+            if is_digit(at_or_0(value, 0)) || !is_target(sh, value) { sh.warn_from(name, joined("invalid array name: ", value)); return }
             if c == 'a' { array = move value } else { hash = .Some(move value) }
         }
     }

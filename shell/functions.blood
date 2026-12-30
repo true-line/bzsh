@@ -661,7 +661,7 @@ priv fn run_math_functions(mut sh: Shell, name: [u8], g: Given, args: Vec<Vec<u8
     sh.status = 1
     let least: i64 = if whole { 1 } else { 0 }
     let most: i64 = if whole { 1 } else { -1 }
-    if !is_identifier(args[0]) {
+    if !sh.is_identifier(args[0]) {
         let m = joined("-M ", args[0])
         m.push_bytes(": bad math function name")
         sh.warn_from(name, m)

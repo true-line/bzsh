@@ -420,10 +420,10 @@ priv fn run_shift(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec
 
 // ---- unset ----
 
-priv fn is_identifier(s: [u8]) -> bool {
+fn Shell.is_identifier(sh: Shell, s: [u8]) -> bool {
     if s.len() == 0 { return false }
     if is_digit(s[0]) { for c in s { if !is_digit(c) { return false } }; return true }
-    name_end(s, 0) == s.len()
+    name_end(s, 0, sh.wide_names()) == s.len()
 }
 
 priv fn forget(mut sh: Shell, name: [u8], var: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
@@ -462,7 +462,7 @@ priv fn run_unset(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<
         while open < a.len() && a[open] != '[' { open += 1 }
         let var = a[..open].to_vec()
         let has_index = open < a.len()
-        if !is_identifier(var) || (has_index && a[a.len() - 1] != ']') {
+        if !sh.is_identifier(var) || (has_index && a[a.len() - 1] != ']') {
             sh.warn_from(name, joined(a, ": invalid parameter name"))
             sh.failed = true
             bad = true

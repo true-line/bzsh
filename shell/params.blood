@@ -44,6 +44,8 @@ pub struct Attrs {
     pub special: bool = false,
     /// It shows a table of the shell, and `Shell.freshen` must run before its value is read.
     pub live: bool = false,
+    /// It was declared without a value, with `typesettounset`: it is unset but keeps its type.
+    pub declared: bool = false,
     pub pad: Pad = .None,
     pub case: Case = .Asis,
     /// Field width for `pad`; 0 means the length of the first value.
@@ -271,6 +273,24 @@ pub fn Params.all_names(p: Params) -> Vec<Vec<u8>> {
     let out = [n.clone() for n in p.table.keys_view()]
     out.sort()
     out
+}
+
+/// Gives `name` an empty value if it is unset, even when it is read-only.
+pub fn Params.set_empty(mut p: Params, name: [u8]) {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return }
+    let q = p.table.values_view_mut()
+    q[i].is_set = true
+    q[i].attrs.declared = false
+}
+
+/// Something is assigned to `name`: if it was only declared, it now has an empty value of its type.
+pub fn Params.wake(mut p: Params, name: [u8]) {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return }
+    let all: [Param] = p.table.values_view()
+    if all[i].is_set || !all[i].attrs.declared || all[i].attrs.readonly { return }
+    let q = p.table.values_view_mut()
+    q[i].is_set = true
+    q[i].attrs.declared = false
 }
 
 /// Every parameter that has a value, in the order zsh lists them.
@@ -554,6 +574,15 @@ pub fn Params.unset(mut p: Params, name: [u8]) fails { Refused } {
     let .Some(i) = p.table.index_of_slice_opt(name) else { return }
     let level = p.table.values_view()[i].level
     p.check(name, p.table.values_view()[i])?
+    if p.table.values_view()[i].tied is .Some(other) && p.table.values_view()[i].attrs.special {
+        // Both halves of a special pair stay what they are, and come back when either is assigned.
+        let q = p.table.values_view_mut()
+        q[i].is_set = false
+        q[i].attrs.declared = false
+        q[i].data = if q[i].data is .Array { .. } { .Array { items: [] } } else { .Scalar { text: [] } }
+        p.follow(name)
+        return
+    }
     if p.table.values_view()[i].tied is .Some(other) {
         let partner = other.clone()
         let mine = p.table.values_view_mut()
@@ -569,6 +598,7 @@ pub fn Params.unset(mut p: Params, name: [u8]) fails { Refused } {
     if level > 0 || p.table.values_view()[i].attrs.special {
         let q = p.table.values_view_mut()
         q[i].is_set = false
+        q[i].attrs.declared = false
         if !q[i].attrs.live && !(q[i].attrs.special && q[i].data is .Int { .. }) { q[i].data = .Scalar { text: [] } }
         return
     }

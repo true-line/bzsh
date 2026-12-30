@@ -61,3 +61,46 @@ test "numbers and tied parameters" {
         assert script("typeset -UT S s; S=a:b:a; typeset -p s", [])? == "typeset -aUT S s=( a b )\n=0"
     }
 }
+
+test "declared without a value" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert script("f() { local x; print $${+x} $${(t)x}; typeset -p x; x=1; typeset -p x; unset x; typeset -p x }; f", [.TypesetToUnset])? == "0 scalar-local\ntypeset x\ntypeset x=1\n=0"
+        assert script("f() { local -A h; h=(a b); integer i; i+=4; typeset -p h i }; f", [.TypesetToUnset])? == "typeset -A h=( [a]=b )\ntypeset -i i=4\n=0"
+        assert script("typeset -a z; print a \"$$z[@]\" b \"$$z\" c $${#z} $${z:-d}", [.TypesetToUnset])? == "a b  c 0 d\n=0"
+        assert script("f() { local PATH; print $${+PATH} $$#path }; f", [.TypesetToUnset])? == "1 1\n=0"
+        assert script("readonly x; typeset -p x; x=1", [.TypesetToUnset])? == "typeset -r x\nzsh:1: read-only variable: x\n=1"
+    }
+}
+
+test "unset parameters in POSIX mode" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert script("readonly x; print $${+x}; export x; typeset -p x", [.PosixBuiltins])? == "0\nexport -r x=''\n=0"
+        assert script("export y; readonly y; print $${+y}; readonly -p | while read a; do [[ $$a = *y ]] && print $$a; done", [.PosixBuiltins])? == "0\nreadonly y\n=0"
+    }
+}
+
+test "words that stay reserved when their builtin is off" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert script("disable typeset; typeset x=`echo a b`; print $$x; f() { local HISTSIZE; print $$HISTSIZE }; f", [])? == "a b\n30\n=0"
+    }
+}
+
+test "unset halves of tied parameters" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert script("unset manpath; print $${+MANPATH}; manpath=(/a /b); print $$MANPATH; unset MANPATH; print $${+manpath}; MANPATH=/c:/d; print $$manpath", [])? == "0\n/a:/b\n0\n/c /d\n=0"
+        assert script("f() { local STRING=a:b; typeset -T STRING string; print $$STRING $$string; unset string; STRING=x:y; print $$STRING $$string }; f", [])? == "a:b a b\nx:y\n=0"
+        assert script("f() { local path=; print $$#path; local fpath=q; print $$#fpath $$FPATH }; f", [])? == "0\n1 q\n=0"
+    }
+}
+
+test "names beyond ASCII" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert script("LC_ALL=C.UTF-8; hähä=3; print $$hähä $${hähä}x $${#hähä} $$((hähä+1)); setopt posixidentifiers; print $$hähä", [])? == "3 3x 1 4\nähä\n=0"
+    }
+}
+
+test "special builtins keep assignments in POSIX mode" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert script("FOO=val0; FOO=1 times >/dev/null; print $$FOO; FOO=2 command times >/dev/null; print $$FOO", [.PosixBuiltins])? == "1\n1\n=0"
+    }
+}
