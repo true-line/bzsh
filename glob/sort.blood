@@ -1,0 +1,161 @@
+// Sorting matches. Ported from zsh 5.9 `Src/glob.c` and `Src/sort.c`. See LICENSE-zsh.
+namespace glob
+
+/// Puts matches in the order the `o` and `O` qualifiers ask for. Files that are equal in it go by
+/// name, where C leaves them in any order.
+priv fn sort<S: std.Storable + ?Discard>(
+    mut sh: S,
+    mut found: Vec<Match>,
+    q: Qualifiers,
+    ask: (mut S, Ask) -> Answer fails E,
+) needs { bzsys.Files } fails { E } {
+    if q.sorts[0].by == .Nothing || found.len() < 2 { return }
+    let order = Order { numeric: q.numeric, by_bytes: bzsys.collates_bytes() }
+    // The usual case: plain names in the order of their bytes.
+    if order.by_bytes && !order.numeric && q.sorts.len() == 1 && q.sorts[0].by == .Name {
+        let down = q.sorts[0].down
+        let plain = true
+        for m in found { if std.bytes.find_byte(m.name, 0, m.name.len(), base.tok.META) < m.name.len() { plain = false } }
+        if plain {
+            sort_plain(mut found, down)
+            return
+        }
+    }
+    for m in mut found {
+        let raw = base.tok.unmetafy(m.name)
+        raw.push(0)
+        m.raw = move raw
+    }
+    for s in q.sorts {
+        if s.by != .Code { continue }
+        for m in mut found {
+            let key = match ask(mut sh, .SortKey { code: s.code, name: m.name })? {
+                .Text { text } => base.tok.unmetafy(text),
+                _ => base.tok.unmetafy(m.name),
+            }
+            key.push(0)
+            m.texts.push(move key)
+        }
+    }
+    found.sort_by { a, b => compare(a, b, q, order) }
+}
+
+/// Sorts by the bytes of `name`. Comparing the first few that differ as one number is quick, and
+/// settles most cases.
+priv fn sort_plain(mut found: Vec<Match>, down: bool) {
+    let shared = found[0].name.len()
+    for m in found {
+        let i: u64 = 0
+        while i < shared && i < m.name.len() && m.name[i] == found[0].name[i] { i += 1 }
+        shared = i
+    }
+    for m in mut found {
+        let key: u64 = 0
+        for i in shared..shared + 8 { key = (key << 8) | peek(m.name, i).to_u64() }
+        m.key = key
+    }
+    found.sort_by { a, b =>
+        let c = if a.key != b.key { a.key.cmp(b.key) } else { std.bytes.cmp(a.name, b.name) }
+        if down { reverse(c) } else { c }
+    }
+}
+
+/// (C: `gmatchcmp`)
+priv fn compare(a: Match, b: Match, q: Qualifiers, order: Order) -> std.Ordering needs { bzsys.Files } {
+    let number: u64 = 0
+    let text: u64 = 0
+    for s in q.sorts {
+        let c: std.Ordering = match s.by {
+            .Name => compare_text(a.raw, b.raw, order),
+            .Depth => compare_depth(a.raw, b.raw),
+            .Code => {
+                text += 1
+                compare_text(a.texts[text - 1], b.texts[text - 1], order)
+            }
+            .Size | .Links => {
+                number += 1
+                a.numbers[number - 1].0.cmp(b.numbers[number - 1].0)
+            }
+            // The newest comes first.
+            .Time { .. } => {
+                number += 1
+                let x = a.numbers[number - 1]
+                let y = b.numbers[number - 1]
+                if x.0 != y.0 { y.0.cmp(x.0) } else { y.1.cmp(x.1) }
+            }
+            .Nothing => .Equal,
+        }
+        if c != .Equal { return if s.down { reverse(c) } else { c } }
+    }
+    std.bytes.cmp(a.raw, b.raw)
+}
+
+priv fn reverse(c: std.Ordering) -> std.Ordering {
+    match c {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+/// What is in a subdirectory goes before what is next to that directory.
+priv fn compare_depth(a: [u8], b: [u8]) -> std.Ordering {
+    let i: u64 = 0
+    while a[i] == b[i] && a[i] != 0 { i += 1 }
+    // A slash at the end doesn't count.
+    if (a[i] == 0 || b[i] == 0) && i > 0 && a[i - 1] == '/' { i -= 1 }
+    let deep_a = has_slash_inside(a, i)
+    let deep_b = has_slash_inside(b, i)
+    if deep_a == deep_b { .Equal } else if deep_a { .Less } else { .Greater }
+}
+
+priv fn has_slash_inside(s: [u8], from: u64) -> bool {
+    // The last two bytes are the last character of the name and the NUL.
+    for i in from..std.num.max(s.len(), from + 2) - 2 { if s[i] == '/' { return true } }
+    false
+}
+
+/// How to compare text.
+@derive(Copy)
+pub struct Order {
+    pub numeric: bool
+    /// What `bzsys.collates_bytes` says.
+    pub by_bytes: bool
+}
+
+/// Compares two strings, real bytes that end in NUL, in the locale's order. With `numeric`, runs of
+/// digits go by value. (C: `zstrcmp`)
+pub fn compare_text(a: [u8], b: [u8], order: Order) -> std.Ordering needs { bzsys.Files } {
+    if order.numeric {
+        let i: u64 = 0
+        while a[i] == b[i] && a[i] != 0 { i += 1 }
+        if is_digit(a[i]) || is_digit(b[i]) {
+            while i > 0 && is_digit(a[i - 1]) { i -= 1 }
+            if is_digit(a[i]) && is_digit(b[i]) {
+                let x = i
+                let y = i
+                while a[x] == '0' { x += 1 }
+                while b[y] == '0' { y += 1 }
+                while is_digit(a[x]) && a[x] == b[y] {
+                    x += 1
+                    y += 1
+                }
+                if is_digit(a[x]) || is_digit(b[y]) {
+                    let c = a[x].cmp(b[y])
+                    while is_digit(a[x]) && is_digit(b[y]) {
+                        x += 1
+                        y += 1
+                    }
+                    // More digits make the larger number.
+                    if is_digit(a[x]) { return .Greater }
+                    if is_digit(b[y]) { return .Less }
+                    return c
+                }
+            }
+        }
+    }
+    if order.by_bytes { std.bytes.cmp(a, b) } else { bzsys.collate(a, b) }
+}
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }

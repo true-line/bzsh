@@ -1,0 +1,242 @@
+// Ported from zsh 5.9 `Src/glob.c`. See LICENSE-zsh.
+namespace glob
+
+/// A word that can't be expanded. `message` is what zsh prints, metafied.
+pub struct Error { pub message: Vec<u8> }
+
+priv fn error(what: str, about: [u8]) -> Error {
+    let message = std.bytes.of_str(what)
+    message.push_bytes(base.tok.untokenize(about))
+    Error { message }
+}
+
+/// What a word is expanded with.
+pub struct Setup {
+    pub options: base.Options
+    pub disabled: pattern.Disabled
+    pub env: pattern.Env
+    /// Whether the locale's characters are UTF-8.
+    pub utf8: bool
+    /// For completion: leave out names that don't begin and end with these, given as real bytes.
+    pub prefix: Vec<u8> = []
+    pub suffix: Vec<u8> = []
+    /// Leave the tokens in a word that stays as it is.
+    pub keep_tokens: bool = false
+}
+
+/// How the words of one command line did, for the `cshnullglob` option. If only `failed` is set at
+/// the end of the line, zsh prints `no match`. Code that runs for a qualifier needs one of its own.
+/// (C: `badcshglob`)
+@derive(Copy, Eq, Show)
+pub struct Tally {
+    pub matched: bool = false
+    pub failed: bool = false
+}
+
+/// What globbing asks of the shell. Text is metafied, and code has no tokens in it.
+@derive(Copy)
+pub enum Ask {
+    /// Asked before each directory. Answer `Done`, or fail to stop, for example after Ctrl-C.
+    Continue,
+    /// Run code with `$REPLY` set to the name, for the `e` and `+` qualifiers: `Tested`.
+    Test { code: [u8], name: [u8] },
+    /// The same for sorting, with `oe` and `o+`: `Text` with the new `$REPLY`, or `Refused` if the
+    /// code failed.
+    SortKey { code: [u8], name: [u8] },
+    /// Apply modifiers such as `:t:r`: `Text`.
+    Modify { mods: [u8], name: [u8] },
+    /// Read the subscript at the start of the text, which begins with `[`: `Subscript` or `Refused`.
+    Subscript { text: [u8] },
+    /// Print a warning: `ERROR: NAME`, for an error number of the system: `Done`.
+    Warn { code: i32, name: [u8] },
+    /// Print this warning: `Done`.
+    WarnText { text: [u8] },
+}
+
+pub enum Answer {
+    Done,
+    Refused,
+    /// `names` is what to use in place of the name: the array `$reply` or else `$reply` or `$REPLY`
+    /// alone. `.None` keeps the name.
+    Tested { ok: bool, names: Option<Vec<Vec<u8>>> },
+    Text { text: Vec<u8> },
+    /// `[first,last]` as typed, so that they count from 1 or, below 0, from the end; both the same
+    /// for `[n]`. `used` is how much of the text it took, with the brackets.
+    Subscript { first: i64, last: i64, used: u64 },
+}
+
+/// The words that `word` stands for. (C: `zglob`)
+///
+/// `word` is metafied with tokens, and marks left by quotes must be gone. `ask` gets the shell back
+/// while this runs and may have failures of its own.
+pub fn expand<S: std.Storable + ?Discard>(
+    mut sh: S,
+    word: [u8],
+    set: Setup,
+    mut tally: Tally,
+    ask: (mut S, Ask) -> Answer fails E,
+) -> Vec<Vec<u8>> needs { bzsys.Files } fails { Error, E } {
+    let o = set.options
+    let rules = pattern.Rules.new(o, set.disabled, set.utf8)
+    let as_is = word.to_vec()
+    let wild = pattern.has_wilds(mut as_is, rules)
+    if !wild || !o.is_on(.Glob) || !o.is_on(.Exec) { return [unchanged(as_is, set)] }
+    let (q, len) = read_qualifiers<S>(mut sh, as_is, set, ask)?
+    let .Some(path) = parse_path(as_is[..len], set, rules) else {
+        if o.is_on(.BadPattern) { fail error("bad pattern: ", as_is) }
+        return [unchanged(as_is, set)]
+    }
+    for part in path.parts {
+        if part.prog.warning is .Some(text) { let _ = ask(mut sh, .WarnText { text })? }
+    }
+    let found = scan<S>(mut sh, path, q, set, ask)?
+    if found.len() > 0 {
+        tally.matched = true
+    } else if !q.null_glob {
+        if o.is_on(.CshNullGlob) {
+            tally.failed = true
+        } else if o.is_on(.Nomatch) {
+            fail error("no matches found: ", as_is)
+        } else {
+            let plain = base.tok.untokenize(as_is)
+            // zsh keeps the word if a subscript would drop it, unless an earlier word had matches.
+            let kept = pick(q, 1)
+            if kept.from == kept.to && (tally.matched || tally.failed) { return [] }
+            return with_words(q, [move plain])
+        }
+    }
+    sort<S>(mut sh, mut found, q, ask)?
+    let picked = pick(q, found.len())
+    let out: Vec<Vec<u8>> = Vec.with_capacity(picked.to - picked.from)
+    for i in picked.from..picked.to { out.push(std.mem.take(mut found[i].name)) }
+    with_words(q, move out)
+}
+
+priv fn unchanged(word: [u8], set: Setup) -> Vec<u8> {
+    if set.keep_tokens { word.to_vec() } else { base.tok.untokenize(word) }
+}
+
+/// The part of `n` matches that the subscript asks for. Unsorted matches count from the last one
+/// found, as in zsh.
+priv fn pick(q: Qualifiers, n: u64) -> pattern.Span {
+    let p = pick_sorted(q, n)
+    if q.sorts[0].by == .Nothing && p.to > p.from { pattern.Span { from: n - p.to, to: n - p.from } } else { p }
+}
+
+priv fn pick_sorted(q: Qualifiers, n: u64) -> pattern.Span {
+    let count = n.to_i64()
+    let from = if q.first > 0 { q.first - 1 } else if q.first < 0 { std.num.max(q.first + count, 0) } else { 0 }
+    let to = if q.last < 0 { q.last + count + 1 } else { std.num.min(q.last, count) }
+    if to <= from { pattern.Span { from: 0, to: 0 } } else { pattern.Span { from: from.to_u64(), to: to.to_u64() } }
+}
+
+/// Puts the words of `P` qualifiers around each match. (C: `insert_glob_match`)
+priv fn with_words(q: Qualifiers, move found: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    if q.before.len() == 0 && q.after.len() == 0 { return found }
+    let out: Vec<Vec<u8>> = []
+    for name in move found {
+        for w in q.before { out.push(w.clone()) }
+        out.push(move name)
+        for w in q.after { out.push(w.clone()) }
+    }
+    out
+}
+
+// ---- the path ----
+
+/// One part of the path. (C: `struct complist`)
+priv struct Part {
+    prog: pattern.Prog
+    repeat: Repeat = .Once
+    /// Whether a repeated part goes through symbolic links.
+    follow: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Repeat { Once, Any, AtLeastOnce }
+
+priv struct Path { absolute: bool, parts: Vec<Part> }
+
+/// `.None` for a bad pattern. (C: `parsepat` and `parsecomplist`)
+priv fn parse_path(exp: [u8], set: Setup, rules: pattern.Rules) -> Option<Path> {
+    let flags = rules.file_flags()
+    let at: u64 = 0
+    let disabled = set.disabled.names(true)
+    let hash = set.options.is_on(.ExtendedGlob) && !disabled.contains("#")
+    let paren = !set.options.is_on(.ShGlob) && !disabled.contains("(")
+    let ksh_at = set.options.is_on(.KshGlob) && !disabled.contains("@(")
+    // Flags at the start come before the path, so `(#i)/etc` is not a directory called `(#i)`.
+    let open: u64 = if ksh_at && peek(exp, 0) == '@' { 1 } else { 0 }
+    if hash && (open == 1 || paren) && peek(exp, open) == base.tok.INPAR && peek(exp, open + 1) == base.tok.POUND {
+        let end = std.bytes.find_byte(exp, open, exp.len(), base.tok.OUTPAR) + 1
+        if end > exp.len() { return .None }
+        let from: u64 = 0
+        try {
+            let _ = pattern.compile_file_part(exp[open..end], mut from, rules, pattern.Mode {}, mut flags)?
+        } catch { pattern.BadPattern { .. } => return .None }
+        at = end
+    }
+    let absolute = peek(exp, at) == '/'
+    if absolute { at += 1 }
+    let parts: Vec<Part> = []
+    try {
+        while true {
+            if stars(exp, at, set.options) is .Some(s) {
+                at = s.next
+                let prog = pattern.compile_file_part(b"", mut 0, rules, pattern.Mode { anything: true }, mut flags)?
+                parts.push(Part { prog: move prog, repeat: .Any, follow: s.follow })
+                continue
+            }
+            let close: Option<u64> = if paren && peek(exp, at) == base.tok.INPAR { closing(exp, at) } else { .None }
+            if close is .Some(end) && hash && peek(exp, end + 1) == base.tok.POUND && exp[end - 1] == '/' {
+                at += 1
+                let prog = pattern.compile_file_part(exp, mut at, rules, pattern.Mode {}, mut flags)?
+                if at != end - 1 { return .None }
+                at = end + 2
+                let repeat: Repeat = .Any
+                if peek(exp, at) == base.tok.POUND {
+                    repeat = .AtLeastOnce
+                    at += 1
+                }
+                // `(/)#` would go on for ever.
+                if prog.literal() is .Some(text) && text.len() == 0 { repeat = .Once }
+                parts.push(Part { prog: move prog, repeat })
+                continue
+            }
+            let prog = pattern.compile_file_part(exp, mut at, rules, pattern.Mode { top_file: true }, mut flags)?
+            parts.push(Part { prog: move prog })
+            if at >= exp.len() { break }
+            if exp[at] != '/' { return .None }
+            at += 1
+        }
+    } catch { pattern.BadPattern { .. } => return .None }
+    .Some(Path { absolute, parts: move parts })
+}
+
+@derive(Copy)
+priv struct Stars { next: u64, follow: bool }
+
+/// `**/` or `***/`, or without the `/` for `globstarshort`, when a `*` stays for the next part.
+priv fn stars(exp: [u8], at: u64, o: base.Options) -> Option<Stars> {
+    if peek(exp, at) != base.tok.STAR || peek(exp, at + 1) != base.tok.STAR { return .None }
+    let follow = peek(exp, at + 2) == base.tok.STAR
+    let end = at + if follow { 3 } else { 2 }
+    if peek(exp, end) == '/' { return .Some(Stars { next: end + 1, follow }) }
+    if o.is_on(.GlobStarShort) { .Some(Stars { next: end - 1, follow }) } else { .None }
+}
+
+/// The parenthesis that closes the one at `at`. (C: `skipparens`)
+priv fn closing(exp: [u8], at: u64) -> Option<u64> {
+    let depth: u64 = 0
+    for i in at..exp.len() {
+        if exp[i] == base.tok.INPAR { depth += 1 }
+        if exp[i] == base.tok.OUTPAR {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+@inline
+priv fn peek(s: [u8], i: u64) -> u8 { if i < s.len() { s[i] } else { 0 } }
