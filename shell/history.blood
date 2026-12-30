@@ -470,7 +470,7 @@ priv fn substituted(move s: Vec<u8>, subs: Vec<(Vec<u8>, Vec<u8>)>, mut any: boo
 }
 
 /// How `-t`, `-i`, `-E`, `-f` or `-d` shows the time of an event.
-priv fn time_format(flags: format.Flags) -> Option<Vec<u8>> {
+priv fn event_time_format(flags: format.Flags) -> Option<Vec<u8>> {
     if flags.value('t') is .Some(f) { return .Some(f.clone()) }
     for (letter, f) in [("i", "%Y-%m-%d %H:%M"), ("E", "%f.%-m.%Y %H:%M"), ("f", "%-m/%f/%Y %H:%M"), ("d", "%H:%M")] {
         if flags.has(std.bytes.of_str(letter)[0]) { return .Some(std.bytes.of_str(f)) }
@@ -509,7 +509,7 @@ priv fn fc_list(
     prog: Option<pattern.Prog>,
     to_run: bool,
 ) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let times: Option<Vec<u8>> = if to_run { .None } else { time_format(flags) }
+    let times: Option<Vec<u8>> = if to_run { .None } else { event_time_format(flags) }
     let a = if flags.has('r') { last } else { first }
     let b = if flags.has('r') { first } else { last }
     sh.status = 1
