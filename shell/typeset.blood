@@ -264,6 +264,10 @@ priv fn typeset_one(mut sh: Shell, job: Job, move item: Item) -> bool needs { bz
     }
     let .Some(a) = sizes(mut sh, job, on, with_bits(start, on & ~READONLY)) else { return false }
     let is_set = !unset_now && (has_value || fresh_special || !sh.options.is_on(.TypesetToUnset))
+    if fresh_special && sh.editing && old_attrs.live {
+        sh.freshen(name)
+        sh.covered.push((level, name.clone()))
+    }
     let hiding: Option<(i64, i64)> = if fresh_special { value_to_hide(sh, name) } else { .None }
     if !is_set && sh.options.is_on(.TypesetToUnset) { a.declared = true }
     let r = try {

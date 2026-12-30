@@ -148,6 +148,7 @@ a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=
     "incremental widget": ([b"abc\x18a", b"x", b"y", b"\r", b"z\r"], WIDGETS + "a() { local k; while read -k k; [[ $k != $'\\n' && $k != $'\\r' ]]; do LBUFFER+=\"<$k>\"; zle -R \"got $k\"; done }; w a '^Xa'"),
     "prompt from a trap": ([b"ab", b"", b"kill -USR1 $$\r", b"x\x18a", b""], WIDGETS + "trap 'n=1$n; zle && { zle reset-prompt; zle -M trap }' USR1; setopt promptsubst; PS1='$n> '; a() { (sleep 0.1; kill -USR1 $$; sleep 9) & }; w a '^Xa'"),
     "scheduled while typing": ([b"ab", *WAIT, *WAIT, b"c\r"], WIDGETS + "zmodload zsh/sched; sched +1 'zle -I; echo now'"),
+    "local line": ([b"abc def\x02\x02\x18a", b"\x18s", b"\x15xyz\x18b", b"\x18s",b"\r"],WIDGETS + "in1() { local BUFFER=q; r=\"$BUFFER $CURSOR\"; }; a() { in1; zle -M \"$r | $BUFFER $CURSOR\" }; w a '^Xa'; b() { local CURSOR=1; local LBUFFER=no; local -a killring; killring=(a b); in1 }; w b '^Xb'"),
     "watched descriptors": ([b"ab", *WAIT, b"c\r", b"zle -F\r", b"zle -F $fd h; zle -F $fd; zle -F 99; zle -F x\r"], WIDGETS + "h() { read -r -u $1 l && { zle -I; print got $l $2 }; [[ -n $2 ]] && { zle -F $1; exec {fd}<&- } }; exec {fd}< <(sleep 1; echo line); zle -F $fd h"),
     "history file": ([b"echo new\r", UP, UP, UP, C, b"exit\r"], "HISTFILE=~/h; HISTSIZE=100; SAVEHIST=100; echo 'echo old' >~/h"),
     "login shell": ([b"logout\r"], ""),

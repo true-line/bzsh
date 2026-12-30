@@ -117,6 +117,8 @@ pub linear struct Shell {
     priv spare_editors: Vec<zle.Editor>,
     /// `zle -F`
     priv watchers: Vec<Watcher>,
+    /// Parameters of the editor that are local once more, and the level of the function that did it.
+    priv covered: Vec<(u32, Vec<u8>)>,
     /// Collects news about jobs while a line is being edited, instead of printing it.
     priv held_news: Option<Vec<u8>>,
     /// `.None` until lines are read from a terminal.
@@ -192,7 +194,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, broken: false, trace: [], own_output: false, capture: .None, given_fds: [], functions: Map.new(), moving: .None, bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, contents: [], commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
         assist: Assist {},
-        editor: .None, desk: .None, tty_mode: .None, leave_warned: 0, editing: false, in_widget: false, spare_editors: [], watchers: [], held_news: .None,
+        editor: .None, desk: .None, tty_mode: .None, leave_warned: 0, editing: false, in_widget: false, spare_editors: [], watchers: [], covered: [], held_news: .None,
     }
 }
 
