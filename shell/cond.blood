@@ -164,7 +164,7 @@ priv fn unary(mut sh: Shell, op: u8, a: [u8], from: Option<Vec<u8>>) -> i32 need
         'v' => {
             let at: u64 = 0
             let v = fetch(mut sh, a, mut at, 1, Want {}, false)
-            return truth(match v { .Some(p) => at == a.len() && !p.unset && !p.empty && (!is_array(sh, p) || p.list || has_item(sh, p)), .None => false })
+            return truth(match v { .Some(p) => at == a.len() && !p.unset && !p.empty && (is_array(sh, p) || (p.start == 0 && p.end == -1)) && (!is_array(sh, p) || p.list || has_item(sh, p)), .None => false })
         },
         'o' => {
             let s = if a.len() == 1 { base.Setting.from_letter(a[0], sh.options.is_on(.ShOptionLetters)) } else { base.Setting.from_name(a) }

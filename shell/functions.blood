@@ -193,7 +193,8 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
     let old_args = std.mem.replace(mut sh.args, move args)
     let old_name = std.mem.replace(mut sh.name, name.to_vec())
     let old_arg0 = sh.arg0.clone()
-    if sh.options.is_on(.FunctionArgzero) { sh.arg0 = name.to_vec() }
+    let called_as = std.mem.replace(mut sh.specials.called_as, .None)
+    if sh.options.is_on(.FunctionArgzero) { sh.arg0 = called_as ?? name.to_vec() }
     let old_line = sh.line
     let old_loops = sh.loops
     let old_options = sh.options.clone()

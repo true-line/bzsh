@@ -372,6 +372,7 @@ priv fn start_process(mut sh: Shell, p: base.ast.Program, reads: bool) -> (i32, 
             let _ = try { bzsys.dup2(theirs, place)?; true } catch { std.os.Errno { .. } => { bzsys.exit_now(1); false } }
             close_quietly(theirs)
             sh.loops = 0
+            sh.enter_context(if reads { "outsubst" } else { "insubst" })
             sh.run(p, true)
             sh.leave_child(true)
         },
@@ -429,6 +430,7 @@ priv fn output_file(mut sh: Shell, p: base.ast.Program) -> Vec<u8> needs { bzsys
             let _ = try { bzsys.dup2(fd, 1)?; true } catch { std.os.Errno { .. } => { bzsys.exit_now(1); false } }
             close_quietly(fd)
             sh.loops = 0
+            sh.enter_context("equalsubst")
             sh.run(p, true)
             sh.leave_child(true)
         },

@@ -311,10 +311,16 @@ priv fn list_params(mut sh: Shell, name: [u8], arrays: bool, only_names: bool) n
     let out: Vec<u8> = []
     for var in all_params(sh) {
         if !arrays && sh.modules.has_stub('p', var) { out.push_bytes(var); out.push('\n'); continue }
+        sh.freshen(var)
         if sh.params.get(var) is .Some(p) {
             if arrays && !(p.data is .Array { .. }) { continue }
             out.push_bytes(var)
             if !only_names && !p.attrs.hide_value { out.push('='); out.push_bytes(value_text(sh, p, false)) }
+            out.push('\n')
+        } else if computed_param(sh, var) is .Some(p) {
+            if arrays && !(p.data is .Array { .. }) { continue }
+            out.push_bytes(var)
+            if !only_names { out.push('='); out.push_bytes(value_text(sh, p, false)) }
             out.push('\n')
         }
     }

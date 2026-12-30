@@ -1,0 +1,29 @@
+// Every expected value here is what zsh 5.9 prints for the script.
+namespace shell
+
+test "SECONDS counts, changes type and can be local" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("SECONDS=100; print $$SECONDS; (( SECONDS += 3 )); print $$SECONDS; typeset -F 2 SECONDS; print $${SECONDS%.*} $${(t)SECONDS}; typeset -i SECONDS; f() { local SECONDS; print $$SECONDS; SECONDS=50 }; f; print $$SECONDS $${(t)SECONDS}")? ==
+            "100\n103\n103 float-special\n2#0\n2#1100111 integer-special\n=0"
+    }
+}
+
+test "read-only and private parameters" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("RANDOM=42; a=$$RANDOM; RANDOM=42; print $$(( a == RANDOM )) $$(( UID == EUID )); PPID=3; print no")? == "1 1\nzsh:1: read-only variable: PPID\n=1"
+        assert output("f() { local status=3; print no }; f")? == "f: read-only variable: status\n=1"
+        assert output("f() { print $$ZSH_EVAL_CONTEXT $$(print $$zsh_eval_context[-1]) }; f; eval 'print $$ZSH_EVAL_CONTEXT'; print $${(t)zsh_eval_context}")? ==
+            "toplevel:shfunc cmdsubst\ntoplevel:eval\narray-readonly-tied-special\n=0"
+        // A number from the environment is never evaluated.
+        assert plain_number(b"12x") == 12
+        assert plain_number(b"-3") == -3
+        assert plain_number(b"a[1]") == 0
+    }
+}
+
+test "math functions written in the shell" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("functions -M sq 1 1; sq() { (( $$1 * $$1 )) }; false; print $$(( sq(3) + sq(1.5) )) $$?; functions -Ms len 1 1 sf; sf() { print $$0; (( $$#1 )) }; print $$(( len( a, b) )); functions -M nope; print $$(( nope() ))")? ==
+            "11.25 1\nlen\n5\nzsh:1: no such function: nope\n=1"
+    }
+}

@@ -191,7 +191,7 @@ priv fn run_hash(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u
             }
         } else if sh.commands.index_of_slice_opt(key) is .None {
             let found = false
-            for path in candidates(sh, key, false) { if !found && at_or_0(path, 0) == '/' && is_command(path) { found = true; sh.commands.insert(key.clone(), path.clone()) } }
+            for path in candidates(sh, key, false, .None) { if !found && at_or_0(path, 0) == '/' && is_command(path) { found = true; sh.commands.insert(key.clone(), path.clone()) } }
             if !found { sh.warn_from(name, joined("no such command: ", key)); bad = true; continue }
         }
         if flags.has('v') { out.push_bytes(table_line(mut sh, t, key, false)) }

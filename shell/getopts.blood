@@ -1,8 +1,11 @@
 // Ported from `bin_getopts` in zsh 5.9 `Src/builtin.c`. See LICENSE-zsh.
 namespace shell
 
-priv fn opt_index(sh: Shell) -> i64 {
-    match sh.params.get("OPTIND") { .Some(p) => match p.data { .Int { value } => value, _ => plain_int(p.text()) ?? 0 }, .None => 0 }
+priv fn opt_index(sh: Shell) -> i64 { int_param(sh, "OPTIND") }
+
+/// A parameter's value as an integer; 0 if it has none.
+priv fn int_param(sh: Shell, name: str) -> i64 {
+    match sh.params.get(name) { .Some(p) => match p.data { .Int { value } => value, _ => plain_int(p.text()) ?? 0 }, .None => 0 }
 }
 
 /// Sets `$OPTIND`, `$ERRNO` and such, unless the parameter is gone or may not change.
@@ -22,7 +25,8 @@ fn Shell.enter_options(mut sh: Shell) -> (i64, u64) {
 }
 
 /// Comes after the function's own parameters are gone, since `OPTIND` may be one of them.
-fn Shell.leave_options(mut sh: Shell, old: (i64, u64)) {
+fn Shell.leave_options(mut sh: Shell, old: (i64, u64)) needs { bzsys.Files } {
+    if sh.specials.hidden.len() > 0 { end_locals(mut sh) }
     if sh.options.is_on(.PosixBuiltins) { return }
     note(mut sh, "OPTIND", old.0)
     sh.modules.opt_at = old.1

@@ -547,7 +547,7 @@ pub fn Params.unset(mut p: Params, name: [u8]) fails { Refused } {
     if level > 0 || p.table.values_view()[i].attrs.special {
         let q = p.table.values_view_mut()
         q[i].is_set = false
-        if !q[i].attrs.live { q[i].data = .Scalar { text: [] } }
+        if !q[i].attrs.live && !(q[i].attrs.special && q[i].data is .Int { .. }) { q[i].data = .Scalar { text: [] } }
         return
     }
     let _ = p.table.remove(name.to_vec())

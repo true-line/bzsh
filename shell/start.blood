@@ -21,6 +21,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     let sh = Shell.new(b"zsh", base.Options.new(e))
     // Messages about the command line have no line number and always start with "zsh: ".
     sh.options.set(.ShinStdin, true)
+    add_defaults(mut sh)
     for e in env { import(mut sh, e) }
     sh.find_locale()
     bzsys.use_locale()
@@ -33,7 +34,10 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     sh.arg0 = []
     if read_command_line(mut sh, typed) is .Some(start) {
         if start.stdin && arg0.len() > 0 { sh.name = arg0.clone() }
-        if sh.arg0.len() == 0 { sh.arg0 = move arg0 }
+        if sh.arg0.len() == 0 { sh.arg0 = if start.script is .Some(path) { path.clone() } else { move arg0 } }
+        add_facts(mut sh, if base_name == b"bzsh" { b"zsh".to_vec() } else { move base_name })
+        if start.command is .Some(text) { sh.assign("ZSH_EXECUTION_STRING", text.clone()) }
+        if start.script is .Some(path) { sh.assign("ZSH_SCRIPT", path.clone()) }
         default_prompts(mut sh, start.command is .None && start.script is .None && sh.options.is_on(.Interactive))
         run_start(mut sh, start)
         sh.run_exit_trap()
@@ -61,9 +65,14 @@ priv fn import(mut sh: Shell, entry: [u8]) needs { bzsys.Posix, bzsys.Files, bzs
     let text = base.tok.metafy(entry[eq + 1..])
     let name = entry[..eq].to_vec()
     // Not taken from outside, for safety.
-    if name == b"MODULE_PATH" || name == b"IFS" { return }
+    if is_private(name) { return }
     try {
-        sh.params.set_scalar(name, move text)?
+        if sh.params.find(name) is .Some(p) && p.data is .Int { .. } {
+            sh.params.set_int(name, plain_number(text))?
+            sh.wrote(name)
+        } else {
+            sh.params.set_scalar(name, move text)?
+        }
         if sh.params.find(name) is .Some(p) {
             let attrs = p.attrs
             attrs.exported = true
@@ -148,6 +157,7 @@ priv fn read_command_line(mut sh: Shell, args: Vec<Vec<u8>>) -> Option<Start> ne
     if wants_command {
         if at >= args.len() { return bad_start(mut sh, "string expected after -c", [], "") }
         start.command = .Some(args[at].clone())
+        sh.specials.one_command = true
         at += 1
     }
     if at < args.len() {
@@ -193,7 +203,7 @@ priv fn write_out(mut sh: Shell, text: [u8]) -> i32 needs { bzsys.Posix, bzsys.F
 priv fn read_script(mut sh: Shell, mut path: Vec<u8>) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
     let first: Option<Vec<u8>> = try { .Some(read_file(path)?) } catch { std.os.Errno { code } => { if !sh.options.is_on(.PathScript) { fail std.os.Errno { code } }; .None } }
     if first is .Some(text) { return text.clone() }
-    for place in candidates(sh, path, false, .None) {
+    for place in in_path(sh, path, false, .None) {
         let found: Option<Vec<u8>> = try { .Some(read_file(place)?) } catch { std.os.Errno { .. } => .None }
         if found is .Some(text) { path = place.clone(); return text.clone() }
     }
@@ -379,7 +389,7 @@ priv fn run_source(mut sh: Shell, command: [u8], args: [Vec<u8>]) needs { bzsys.
     let error: i32 = std.os.ENOENT
     let places: Vec<Vec<u8>> = []
     if has_slash || command == b"source" { places.push(path.clone()) }
-    if !has_slash { for c in move candidates(sh, path, false, .None) { places.push(move c) } }
+    if !has_slash { for c in move in_path(sh, path, false, .None) { places.push(move c) } }
     for place in places {
         if text is .None {
             text = try { .Some(read_file(place)?) } catch { std.os.Errno { code } => {

@@ -5,7 +5,9 @@ namespace shell
 priv enum Builtin {
     True, False, Echo, Print, Pushln, Printf, Exit, Return, Break, Continue, Exec, Eval, Dot, Let, Test,
     Set, Shift, Typeset, Setopt, Unsetopt, Emulate, Unset, Cd, Pushd, Popd, Dirs, Pwd, Read, Umask,
-    Fc, Again, Alias, Unalias, Unfunction, Functions, Whence, Trap, Echotc, Echoti,
+    Fc, Again, Alias, Unalias, Unfunction, Functions, Whence, Getopts, Zmodload, Strftime, Stat, Sysread, Syswrite,
+    Sysopen, Sysseek, Syserror, Zsystem, Zselect, Enable, Disable, Hash, Rehash, Unhash, Trap,
+    Echotc, Echoti,
 }
 
 /// How a builtin takes its options.
@@ -31,7 +33,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 56] = [
+priv const TABLE: [(str, Builtin, Style); 73] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -69,8 +71,8 @@ priv const TABLE: [(str, Builtin, Style); 56] = [
     ("pushd", .Pushd, Style { letters: "qsPL", skip_invalid: true, skip_dash: true, dashes_end: true, most: 2 }),
     ("popd", .Popd, Style { letters: "q", skip_invalid: true, skip_dash: true, dashes_end: true, most: 1 }),
     ("dirs", .Dirs, Style { letters: "clpv" }),
-    ("echotc", .Echotc, Style { least: 1 }),
-    ("echoti", .Echoti, Style { least: 1 }),
+    ("echotc", .Echotc, Style { least: 1, in_module: true }),
+    ("echoti", .Echoti, Style { least: 1, in_module: true }),
     ("pwd", .Pwd, Style { letters: "rLP", most: 0 }),
     ("read", .Read, Style { letters: "cd:ek:%lnpqrst:%zu:AE" }),
     ("umask", .Umask, Style { letters: "S", most: 1 }),

@@ -10,11 +10,11 @@ impl math.Shell for Shell {
     fn arg_count(sh: Self) -> i64 { sh.args.len().to_i64() }
     fn number(sh: Self, name: [u8]) -> Option<math.Number> {
         match sh.params.get(name) {
-            .Some(p) => match p.data {
+            .Some(p) => if p.attrs.live { .None } else { match p.data {
                 .Int { value } => .Some(.Int { value }),
                 .Float { value, .. } => .Some(.Float { value }),
                 _ => .None,
-            },
+            } },
             .None => .None,
         }
     }
@@ -35,6 +35,7 @@ priv fn base_of(name: [u8]) -> [u8] from { name } {
 /// `failed`, and the result is `.None`. (C: `matheval`)
 pub fn Shell.arith(mut sh: Shell, text: [u8]) -> Option<math.Number> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     try { .Some(evaluate(mut sh, text)?) } catch { math.Error { message } => {
+        sh.specials.last_math = .Int { value: 0 }
         sh.fail_with(message)
         .None
     } }
@@ -49,7 +50,9 @@ pub fn Shell.arith_int(mut sh: Shell, text: [u8]) -> Option<i64> needs { bzsys.P
 }
 
 priv fn evaluate(mut sh: Shell, text: [u8]) -> math.Number needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { math.Error } {
-    math.eval<Place, Shell>(mut sh, text, { mut sh, move ask, name => answer(mut sh, move ask, name)? })?
+    let n = math.eval<Place, Shell>(mut sh, text, { mut sh, move ask, name => answer(mut sh, move ask, name)? })?
+    sh.specials.last_math = n
+    n
 }
 
 priv fn bad(message: str) -> math.Error { math.Error { message: std.bytes.of_str(message) } }
@@ -58,6 +61,10 @@ priv fn bad(message: str) -> math.Error { math.Error { message: std.bytes.of_str
 priv fn resolve(mut sh: Shell, name: [u8]) -> Place needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { math.Error } {
     let base_name = base_of(name)
     let open = base_name.len()
+    match sh.params.find(base_name) {
+        .Some(p) => { if p.attrs.live { sh.freshen(base_name) } },
+        .None => { if sh.load_param(base_name) { sh.freshen(base_name) } },
+    }
     if open == name.len() { return Place { at: .None } }
     let inside = name[open + 1..name.len() - 1]
     let is_hash = match sh.params.find(base_name) {
@@ -129,11 +136,14 @@ priv fn answer(mut sh: Shell, move ask: math.Ask<Place>, name: [u8]) -> math.Ans
         },
         .Write { place, value } => {
             let _ = write_place(mut sh, name, place, value)?
+            sh.wrote(base_of(name))
             .Done
         },
         .Assign { value } => {
             let place = resolve(mut sh, name)?
-            .Assigned { kind: write_place(mut sh, name, place, value)? }
+            let kind = write_place(mut sh, name, place, value)?
+            sh.wrote(base_of(name))
+            .Assigned { kind }
         },
         .Text => {
             let place = resolve(mut sh, name)?
@@ -145,10 +155,9 @@ priv fn answer(mut sh: Shell, move ask: math.Ask<Place>, name: [u8]) -> math.Ans
                 .None => .Missing,
             }
         },
-        // `functions -M` will add its own here.
         .Function => match math_takes(mut sh, name) { .Some(function) => .Takes { function }, .None => .Missing },
         .Call { args } => .Value { value: call_math(mut sh, name, args) },
-        .CallText { arg } => .Value { value: call_math_text(mut sh, arg) },
+        .CallText { arg } => .Value { value: call_math_text(mut sh, name, arg) },
         .Warn => {
             sh.warn(name)
             .Done

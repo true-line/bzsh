@@ -16,6 +16,7 @@ priv const ATAN2: i32 = 47
 
 /// What a function takes, if a module has it. Loads the module when that is asked for.
 priv fn math_takes(mut sh: Shell, name: [u8]) -> Option<math.Function> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if own_math(sh, name) is .Some(f) { return .Some(math.Function { min: f.least.to_u32(), max: if f.most < 0 { .None } else { .Some(f.most.to_u32()) }, text: f.text }) }
     if !sh.modules.is_on(feature_name('f', name)) && !autoload_now(mut sh, 'f', name, "math function") { return .None }
     if name == b"systell" { return .Some(math.Function { min: 1, max: .Some(1), text: false }) }
     if name == b"rand48" { return .Some(math.Function { min: 0, max: .Some(1), text: true }) }
@@ -23,7 +24,27 @@ priv fn math_takes(mut sh: Shell, name: [u8]) -> Option<math.Function> needs { b
     .None
 }
 
+/// One made with `functions -M`.
+priv fn own_math(sh: Shell, name: [u8]) -> Option<MathFunction> {
+    for f in sh.math_functions { if f.name == name { return .Some(f.clone()) } }
+    .None
+}
+
+/// Its result is that of the last arithmetic the shell function did. (C: the end of `callmathfunc`)
+priv fn call_own_math(mut sh: Shell, f: MathFunction, move args: Vec<Vec<u8>>) -> math.Number needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let function = f.calls ?? f.name.clone()
+    let .Some(i) = sh.find_function(function) else { sh.fail_with(joined("no such function: ", function)); return .Int { value: 0 } }
+    let status = sh.status
+    let pipe_status = sh.pipe_status.clone()
+    sh.specials.called_as = .Some(f.name.clone())
+    call_function(mut sh, i, function, move args)
+    sh.status = status
+    sh.pipe_status = move pipe_status
+    sh.specials.last_math
+}
+
 priv fn call_math(mut sh: Shell, name: [u8], args: Vec<math.Number>) -> math.Number needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if own_math(sh, name) is .Some(f) { return call_own_math(mut sh, f, [number_text(n, 0, .{}) for n in args]) }
     if name == b"systell" {
         let fd = args[0].to_int()
         if fd < 0 || fd > 2147483647 { sh.fail_with("file descriptor out of range"); return .Int { value: 0 } }
@@ -53,7 +74,8 @@ priv fn call_math(mut sh: Shell, name: [u8], args: Vec<math.Number>) -> math.Num
 }
 
 /// `rand48(name)`: the seed is in a parameter, as 12 hexadecimal digits.
-priv fn call_math_text(mut sh: Shell, typed: [u8]) -> math.Number needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn call_math_text(mut sh: Shell, name: [u8], typed: [u8]) -> math.Number needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if own_math(sh, name) is .Some(f) { return call_own_math(mut sh, f, [typed.to_vec()]) }
     let from: u64 = 0
     let to = typed.len()
     while from < to && (typed[from] == ' ' || typed[from] == '\t') { from += 1 }

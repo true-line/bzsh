@@ -3,13 +3,15 @@
 namespace shell
 
 /// The modules there are, with their features in zsh's order. `zsh/main` has none that can change.
-priv const MODULES: [(str, str); 7] = [
+priv const MODULES: [(str, str); 9] = [
     ("zsh/main", ""),
     ("zsh/datetime", "b:strftime p:EPOCHSECONDS p:EPOCHREALTIME p:epochtime"),
     ("zsh/mathfunc", "f:abs f:acos f:acosh f:asin f:asinh f:atan f:atanh f:cbrt f:ceil f:copysign f:cos f:cosh f:erf f:erfc f:exp f:expm1 f:fabs f:float f:floor f:fmod f:gamma f:hypot f:ilogb f:int f:j0 f:j1 f:jn f:ldexp f:lgamma f:log f:log10 f:log1p f:log2 f:logb f:nextafter f:rand48 f:rint f:scalb f:signgam f:sin f:sinh f:sqrt f:tan f:tanh f:y0 f:y1 f:yn"),
     ("zsh/parameter", PARAMETER_FEATURES),
     ("zsh/stat", "b:stat b:zstat"),
     ("zsh/system", "b:syserror b:sysread b:syswrite b:sysopen b:sysseek b:zsystem f:systell p:errnos p:sysparams"),
+    ("zsh/termcap", "b:echotc p:termcap"),
+    ("zsh/terminfo", "b:echoti p:terminfo"),
     ("zsh/zselect", "b:zselect"),
 ]
 
@@ -48,9 +50,12 @@ pub struct Modules {
 pub fn Modules.new() -> Modules {
     let m = Modules { table: Map.new(), on: Map.new(), stubs: Map.new(), opt_at: 0, locks: [], hashed_path: [], seed: [] }
     m.table.insert(b"zsh/main".to_vec(), Module { loaded: true })
-    let auto = split_plain(PARAMETER_FEATURES)
-    for f in auto { m.stubs.insert(f.clone(), Stub { module: b"zsh/parameter".to_vec(), all: false }) }
-    m.table.insert(b"zsh/parameter".to_vec(), Module { autoloads: move auto })
+    for (name, features) in MODULES {
+        if name != "zsh/parameter" && name != "zsh/termcap" && name != "zsh/terminfo" { continue }
+        let auto = split_plain(features)
+        for f in auto { m.stubs.insert(f.clone(), Stub { module: std.bytes.of_str(name), all: false }) }
+        m.table.insert(std.bytes.of_str(name), Module { autoloads: move auto })
+    }
     m
 }
 

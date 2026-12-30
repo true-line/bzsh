@@ -47,6 +47,8 @@ fn Shell.freshen(mut sh: Shell, name: [u8]) needs { bzsys.Posix, bzsys.Files, bz
 }
 
 priv fn live_data(mut sh: Shell, name: [u8]) -> Data needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if special_value(sh, name) is .Some(d) { return d }
+    if is_terminal_table(name) { return terminal_table(sh, name == b"termcap") }
     let (seconds, nanos) = bzsys.time_now() catch { std.os.Errno { .. } => (0i64, 0i64) }
     match live_kind(name).0 {
         .Int => .Int { value: seconds },
@@ -59,6 +61,8 @@ priv fn live_data(mut sh: Shell, name: [u8]) -> Data needs { bzsys.Posix, bzsys.
         },
     }
 }
+
+priv fn is_terminal_table(name: [u8]) -> bool { name == b"termcap" || name == b"terminfo" }
 
 priv fn live_list(mut sh: Shell, name: [u8]) -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     match word_str(name) {
@@ -206,8 +210,9 @@ priv fn function_file(sh: Shell, i: u64, name: [u8]) -> Vec<u8> {
 }
 
 /// Parameters that are not in the table because the shell works them out.
-priv const COMPUTED: [str; 16] = [
+priv const COMPUTED: [str; 19] = [
     "!", "#", "$", "*", "-", "0", "?", "@", "ARGC", "HISTCMD", "LINENO", "ZSH_SUBSHELL", "argv", "pipestatus", "status", "PPID",
+    "TTYIDLE", "ZSH_EVAL_CONTEXT", "zsh_eval_context",
 ]
 
 /// Second names of options.
@@ -267,6 +272,7 @@ priv fn live_key(mut sh: Shell, name: [u8], key: [u8]) -> Option<Vec<u8>> needs 
             }
         },
         _ => {
+            if is_terminal_table(name) { return if terminal_table(sh, name == b"termcap") is .Hash { map } { map.get_cloned(key.to_vec()) } else { .None } }
             for (k, value) in live_pairs(mut sh, name) { if k == key { return .Some(value.clone()) } }
             .None
         },
