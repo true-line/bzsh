@@ -9,7 +9,7 @@ completion yet. What is missing says `not ported yet`.
 - `base/`: options, token bytes, character classes and the syntax tree, ported from zsh.
 - `syntax/`, `pattern/`, `glob/`, `math/`, `text/`, `format/`, `prompt/`, `history/`: parts of zsh that
   work on their own.
-- `jobs/`: the job table. Scripts use it for background jobs, `wait` and `kill`. It does not control a
+- `jobs/`: the job table. Every pipeline goes through it, and `time` reports from it. It does not control a
   terminal in `bzsh` yet; `tools/jobcheck/` is a tiny shell that shows it doing so.
 - `sys/` (`bzsys`): processes, job control, signals, descriptors and terminals. The rest of the shell
   goes through it and never calls the OS for these directly. `bzsys.c` holds the parts that need C
