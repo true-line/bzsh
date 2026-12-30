@@ -1,0 +1,233 @@
+// Ported from `zregexparse` in zsh 5.9 `Src/Modules/zutil.c`. See LICENSE-zsh.
+namespace shell
+
+/// One `/pattern/`: a state of the machine.
+priv struct RegexState {
+    cutoff: u8,
+    /// `.None` for `/[]/`, which never matches.
+    source: Option<Vec<u8>>,
+    guard: Option<Vec<u8>> = .None,
+    action: Option<Vec<u8>> = .None,
+    branches: Vec<RegexBranch> = [],
+}
+
+/// A way to go on: the next state, and the actions on the way there.
+priv struct RegexBranch { state: u64, actions: Vec<Vec<u8>> }
+
+/// A part of the expression: how to get in and out, and the actions if it matches nothing at all.
+priv struct RegexPart { empty: Option<Vec<Vec<u8>>>, ins: Vec<RegexBranch>, outs: Vec<RegexBranch> }
+
+priv struct RegexParser { words: Vec<Vec<u8>>, at: u64, states: Vec<RegexState>, depth: u64 }
+
+@derive(Copy)
+priv struct BadRegexWords {}
+
+priv const MOST_REGEX_DEPTH: u64 = 500
+
+priv fn RegexParser.word(p: RegexParser) -> Vec<u8> { if p.at < p.words.len() { p.words[p.at].clone() } else { [] } }
+
+priv fn RegexParser.connect(mut p: RegexParser, outs: Vec<RegexBranch>, ins: Vec<RegexBranch>) {
+    for o in outs {
+        for i in ins {
+            let actions = o.actions.clone()
+            actions.append_move(i.actions.clone())
+            p.states[o.state].branches.push(RegexBranch { state: i.state, actions: move actions })
+        }
+    }
+}
+
+/// The rest of the next word if it starts with `mark`.
+priv fn RegexParser.marked(mut p: RegexParser, mark: u8) -> Option<Vec<u8>> {
+    let w = p.word()
+    if at_or_0(w, 0) != mark { return .None }
+    p.at += 1
+    .Some(w[1..].to_vec())
+}
+
+/// `/pattern/ [%lookahead%] [-guard] [:action]` or `( ... )`. `.None` if there is no such thing here.
+priv fn RegexParser.element(mut p: RegexParser) -> Option<RegexPart> fails { BadRegexWords } {
+    let w = p.word()
+    let n = w.len()
+    if w == b"(" {
+        p.at += 1
+        p.depth += 1
+        if p.depth > MOST_REGEX_DEPTH { fail BadRegexWords {} }
+        let inner = p.choice()?
+        if p.word() != b")" { fail BadRegexWords {} }
+        p.at += 1
+        p.depth -= 1
+        return .Some(move inner)
+    }
+    if at_or_0(w, 0) != '/' || n < 2 { return .None }
+    let cutoff = w[n - 1]
+    let end = n - 1
+    if cutoff != '/' {
+        if n < 3 || w[n - 2] != '/' || (cutoff != '+' && cutoff != '-') { return .None }
+        end = n - 2
+    }
+    p.at += 1
+    let look = p.word()
+    let ahead: Option<Vec<u8>> = .None
+    if look.len() >= 2 && look[0] == '%' && look[look.len() - 1] == '%' { p.at += 1; ahead = .Some(look[1..look.len() - 1].to_vec()) }
+    let source: Option<Vec<u8>> = .None
+    if w[1..end] != b"[]" {
+        let s = b"(#b)((#B)".to_vec()
+        s.push_bytes(w[1..end])
+        s.push(')')
+        if ahead is .Some(a) { s.push_bytes("(#B)"); s.push_bytes(a) }
+        s.push('*')
+        source = .Some(move s)
+    }
+    let guard = p.marked('-')
+    let action = p.marked(':')
+    let state = p.states.len()
+    p.states.push(RegexState { cutoff, source: move source, guard: move guard, action: move action })
+    .Some(RegexPart { empty: .None, ins: [RegexBranch { state, actions: [] }], outs: [RegexBranch { state, actions: [] }] })
+}
+
+/// An element, and `#` if it repeats.
+priv fn RegexParser.closure(mut p: RegexParser) -> Option<RegexPart> fails { BadRegexWords } {
+    let .Some(part) = p.element()? else { return .None }
+    if p.word() == b"#" {
+        while p.word() == b"#" { p.at += 1 }
+        p.connect(part.outs, part.ins)
+        part.empty = .Some([])
+    }
+    .Some(move part)
+}
+
+priv fn RegexParser.sequence(mut p: RegexParser) -> RegexPart fails { BadRegexWords } {
+    let empty: Option<Vec<Vec<u8>>> = .Some([])
+    let ins: Vec<RegexBranch> = []
+    let outs: Vec<RegexBranch> = []
+    while true {
+        let w = p.word()
+        if w.len() >= 2 && w[0] == '{' && w[w.len() - 1] == '}' {
+            p.at += 1
+            let action = w[1..w.len() - 1].to_vec()
+            if empty is .Some(e) { let all = e.clone(); all.push(action.clone()); empty = .Some(move all) }
+            for i in 0..outs.len() { outs[i].actions.push(action.clone()) }
+            continue
+        }
+        let .Some(next) = p.closure()? else { break }
+        let RegexPart { empty: next_empty, ins: next_ins, outs: next_outs } = move next
+        p.connect(outs, next_ins)
+        if empty is .Some(e) {
+            for i in 0..next_ins.len() {
+                let all = e.clone()
+                all.append_move(next_ins[i].actions.clone())
+                next_ins[i].actions = move all
+            }
+            ins.append_move(move next_ins)
+        }
+        if next_empty is .Some(e) {
+            for i in 0..outs.len() { outs[i].actions.append_move(e.clone()) }
+            outs.append_move(move next_outs)
+        } else { outs = move next_outs }
+        let both: Option<Vec<Vec<u8>>> = .None
+        if empty is .Some(a) && next_empty is .Some(b) { let all = a.clone(); all.append_move(b.clone()); both = .Some(move all) }
+        empty = move both
+    }
+    RegexPart { empty: move empty, ins: move ins, outs: move outs }
+}
+
+priv fn RegexParser.choice(mut p: RegexParser) -> RegexPart fails { BadRegexWords } {
+    let out = p.sequence()?
+    while p.word() == b"|" {
+        p.at += 1
+        let RegexPart { empty, ins, outs } = p.sequence()?
+        if out.empty is .None { out.empty = move empty }
+        out.ins.append_move(move ins)
+        out.outs.append_move(move outs)
+    }
+    out
+}
+
+priv fn run_zregexparse(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let extended = sh.options.is_on(.ExtendedGlob)
+    let p = RegexParser { words: [a.clone() for a in args[3..]], at: 0, states: [], depth: 0 }
+    let whole: Option<RegexPart> = try { .Some(p.choice()?) } catch { BadRegexWords { .. } => .None }
+    if p.at < p.words.len() { whole = .None }
+    let .Some(all) = whole else {
+        sh.warn_from(name, if p.at < p.words.len() { joined("invalid regex : ", p.word()) } else { b"not enough regex arguments".to_vec() })
+        sh.status = 3
+        return
+    }
+    sh.options.set(.ExtendedGlob, true)
+    let status = walk_regex(mut sh, p.states, all, args, flags.has('c'))
+    sh.options.set(.ExtendedGlob, extended)
+    sh.status = status
+}
+
+priv fn run_action(mut sh: Shell, code: [u8], word: str) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let p = syntax.parse(code, sh.names, sh.options, std.num.max(sh.line, 1).to_u64()) catch {
+        syntax.SyntaxError { messages } => { sh.bad_syntax(messages); sh.status = 1; return },
+    }
+    sh.enter_context(word)
+    sh.run(p, false)
+    sh.leave_context()
+}
+
+/// Goes through the text as far as the states match. 0 if they match all of it, 1 if the next ones
+/// don't, 2 if there are none, 3 for a bad pattern. (C: `rmatch`)
+priv fn walk_regex(mut sh: Shell, states: Vec<RegexState>, all: RegexPart, args: Vec<Vec<u8>>, completing: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let subject = args[2]
+    let from: u64 = 0
+    let point: i64 = 0
+    sh.assign_int(args[0], 0)
+    sh.assign_int(args[1], 0)
+    if !completing && subject.len() == 0 && all.empty is .Some(e) {
+        for a in e { run_action(mut sh, a, "zregexparse-action") }
+        return 0
+    }
+    let last: Option<u64> = .None
+    let progs: Vec<Option<pattern.Prog>> = Vec.filled(states.len(), .None)
+    // The places since the last cut whose actions tell what could come next; `.None` is the start.
+    let open: Vec<Option<u64>> = [.None]
+    let moved = true
+    while moved && !sh.stops() {
+        moved = false
+        let before = save_match(sh)
+        let ways: [RegexBranch] = if last is .Some(i) { states[i].branches } else { all.ins }
+        for b in ways {
+            let s = states[b.state]
+            let .Some(source) = s.source else { continue }
+            if progs[b.state] is .None { progs[b.state] = text_pattern(mut sh, source) }
+            let .Some(prog) = progs[b.state] else { return 3 }
+            if !sh.matches(prog, subject[from..]) { continue }
+            if s.guard is .Some(g) { run_action(mut sh, g, "zregexparse-guard"); if sh.status != 0 { continue } }
+            // C counts characters here but moves on by as many bytes.
+            let text: Vec<u8> = if array_of(sh, "match") is .Some(m) && m.len() > 0 { m[0].clone() } else { [] }
+            let n = char_count(text, sh.utf8()).to_i64()
+            from = std.num.min(from + text.len(), subject.len())
+            let after = save_match(sh)
+            restore_match(mut sh, before)
+            for a in b.actions { run_action(mut sh, a, "zregexparse-action") }
+            restore_match(mut sh, after)
+            point += n
+            sh.assign_int(args[1], point)
+            last = .Some(b.state)
+            if s.cutoff == '-' || (s.cutoff == '/' && n > 0) {
+                open = []
+                sh.assign_int(args[0], point)
+            }
+            open.push(last)
+            moved = true
+            break
+        }
+    }
+    if !completing && from == subject.len() && last is .Some(i) {
+        for b in all.outs {
+            if b.state != i { continue }
+            for a in b.actions { run_action(mut sh, a, "zregexparse-action") }
+            return 0
+        }
+    }
+    let any = false
+    for place in open {
+        let branches: [RegexBranch] = if place is .Some(i) { states[i].branches } else { all.ins }
+        any = branches.len() > 0
+        for b in branches { if states[b.state].action is .Some(a) { run_action(mut sh, a, "zregexparse-action") } }
+    }
+    if any { 1 } else { 2 }
+}
