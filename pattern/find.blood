@@ -107,7 +107,7 @@ priv fn first_byte(p: Prog) -> Option<u8> {
     let top = p.nodes[1]
     if top.op != .Branch || p.nodes[top.next.to_u64()].op != .End { return .None }
     let n = p.nodes[top.a.to_u64()]
-    if n.op is .Exactly { .. } && n.b > 0 { .Some(p.text[n.a.to_u64()]) } else { .None }
+    if n.op == .Exactly && n.b > 0 { .Some(p.text[n.a.to_u64()]) } else { .None }
 }
 
 priv fn is_even(p: Prog) -> bool {
@@ -127,7 +127,7 @@ priv fn needed(p: Prog) -> Option<Span> {
     while at != 0 {
         let n = p.nodes[at.to_u64()]
         if n.op == .SetFlags { break }
-        if n.op is .Exactly { .. } && n.b > 0 { found = .Some(Span { from: n.a.to_u64(), to: (n.a + n.b).to_u64() }) }
+        if n.op == .Exactly && n.b > 0 { found = .Some(Span { from: n.a.to_u64(), to: (n.a + n.b).to_u64() }) }
         at = n.next
     }
     found
