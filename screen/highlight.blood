@@ -1,0 +1,180 @@
+// Ported from `zle_set_highlight`, `get_region_highlight` and `set_region_highlight` in zsh 5.9
+// `Src/Zle/zle_refresh.c`, and `allocate_colour_buffer` in `Src/prompt.c`. See LICENSE-zsh.
+namespace screen
+
+/// `$zle_highlight`: how to show each kind of text.
+@derive(Copy)
+pub struct Palette {
+    priv plain: u64,
+    /// Characters that can't be shown as they are.
+    priv special: u64,
+    /// In the order of `Spots`.
+    priv spots: [u64; 4],
+}
+
+/// The parts of the line that get a look of their own.
+pub struct Spots {
+    pub selection: Option<Span> = .None,
+    pub search: Option<Span> = .None,
+    pub suffix: Option<Span> = .None,
+    pub pasted: Option<Span> = .None,
+}
+
+/// Characters of the line, without the text before it. `end` isn't included.
+@derive(Copy, Eq, Show)
+pub struct Span { pub start: u64, pub end: u64 }
+
+/// Reads the words of `$zle_highlight`. This also replaces the color codes in `term`, and they stay
+/// replaced when the parameter changes, as in zsh.
+pub fn Palette.read(words: [Vec<u8>], mut term: prompt.Terminal) -> Palette {
+    let p = Palette { plain: 0, special: attr.STANDOUT, spots: [attr.STANDOUT, attr.UNDERLINE, attr.BOLD, attr.STANDOUT] }
+    for w in words {
+        if w == b"none" {
+            p = Palette { plain: 0, special: 0, spots: [0; 4] }
+            continue
+        }
+        let .Some(colon) = std.bytes.find_byte_opt(w, 0x3a) else { continue }
+        let rest = w[colon + 1..]
+        match w[..colon].to_vec().into_str_lossy() {
+            "default" => { p.plain = read_attr(rest, term) }
+            "special" => { p.special = read_attr(rest, term) }
+            "region" => { p.spots[0] = read_attr(rest, term) }
+            "isearch" => { p.spots[1] = read_attr(rest, term) }
+            "suffix" => { p.spots[2] = read_attr(rest, term) }
+            "paste" => { p.spots[3] = read_attr(rest, term) }
+            "fg_start_code" => { term.fg.start = color_code(rest, term.utf8) }
+            "fg_default_code" => { term.fg.default = color_code(rest, term.utf8) }
+            "fg_end_code" => { term.fg.end = color_code(rest, term.utf8) }
+            "bg_start_code" => { term.bg.start = color_code(rest, term.utf8) }
+            "bg_default_code" => { term.bg.default = color_code(rest, term.utf8) }
+            "bg_end_code" => { term.bg.end = color_code(rest, term.utf8) }
+            _ => {}
+        }
+    }
+    p
+}
+
+priv fn read_attr(s: [u8], term: prompt.Terminal) -> u64 {
+    let at: u64 = 0
+    let (_, change) = prompt.read_highlight(s, mut at, term)
+    attr.of(change)
+}
+
+priv fn color_code(s: [u8], utf8: bool) -> Vec<u8> { base.tok.metafy(format.unescape(s, .Bindkey, utf8).text) }
+
+/// One entry of `$region_highlight`.
+pub struct Highlight {
+    /// Characters of the line. Below 0 if it wasn't a number.
+    pub start: i64,
+    pub end: i64,
+    /// Whether to count from the start of `Frame.before` instead.
+    pub with_before: bool,
+    pub look: prompt.Look,
+    /// A word for the owner of the entry, to find it again.
+    pub memo: Option<Vec<u8>>,
+    priv attr: u64,
+}
+
+/// Reads an entry such as `P0 20 fg=red,bold memo=me`.
+pub fn Highlight.read(s: [u8], term: prompt.Terminal) -> Highlight {
+    let at: u64 = 0
+    let with_before = s.len() > 0 && s[0] == 'P'
+    if with_before { at = 1 }
+    let start = read_place(s, mut at)
+    let end = read_place(s, mut at)
+    skip_blanks(s, mut at)
+    let (look, change) = prompt.read_highlight(s, mut at, term)
+    skip_blanks(s, mut at)
+    let memo: Option<Vec<u8>> = .None
+    if std.bytes.starts_with(s[at..], b"memo=") {
+        let from = at + 5
+        at = from
+        while at < s.len() && s[at] != ',' && s[at] != 0 && !is_blank(s[at]) {
+            // A NUL can be written only as two bytes, and ends the word too.
+            if s[at] == base.tok.META && at + 1 < s.len() {
+                if s[at + 1] == 32 { break }
+                at = at + 1
+            }
+            at = at + 1
+        }
+        memo = .Some(s[from..at].to_vec())
+    }
+    Highlight { start, end, with_before, look, memo, attr: attr.of(change) }
+}
+
+/// The entry as `$region_highlight` shows it.
+pub fn Highlight.describe(h: Highlight) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if h.with_before { out.push('P') }
+    out.push_i64(h.start)
+    out.push(' ')
+    out.push_i64(h.end)
+    out.push(' ')
+    out.append_copy(h.look.describe())
+    if h.memo is .Some(memo) {
+        out.push_str(" memo=")
+        out.append_copy(memo)
+    }
+    out
+}
+
+@inline
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn skip_blanks(s: [u8], mut at: u64) { while at < s.len() && is_blank(s[at]) { at = at + 1 } }
+
+/// A decimal number, or -1 if there is none. One that is too big stays at the biggest `int`.
+priv fn read_place(s: [u8], mut at: u64) -> i64 {
+    skip_blanks(s, mut at)
+    let i = at
+    let negative = i < s.len() && s[i] == '-'
+    if i < s.len() && (s[i] == '-' || s[i] == '+') { i = i + 1 }
+    let digits = i
+    let n: i64 = 0
+    while i < s.len() && s[i] >= '0' && s[i] <= '9' {
+        n = std.num.min(n * 10 + (s[i] - '0').to_i64(), std.i32.MAX.to_i64())
+        i = i + 1
+    }
+    if i == digits { return -1 }
+    at = i
+    if negative { -n } else { n }
+}
+
+/// Works out the attributes of every character of `before`, the line and `after` together: for each,
+/// what to turn on and what to turn off after it. zsh goes through all highlights for each character.
+/// This takes each highlight once, so a line with hundreds of them stays quick.
+/// Where highlights overlap, the last color wins, but in single-line mode the first one does.
+priv fn paint(mut out: Vec<(u64, u64)>, plain: u64, p: Palette, f: Frame, first_wins: bool) {
+    let total = f.before.len() + f.line.len() + f.after.len()
+    out.clear()
+    for _ in 0..total { out.push((plain, 0)) }
+    let shift = f.before.len()
+    let spots = [f.spots.selection, f.spots.search, f.spots.suffix, f.spots.pasted]
+    for i in 0..4u64 {
+        if spots[i] is .Some(span) {
+            paint_span(mut out, p.spots[i], span.start.to_i64(), span.end.to_i64(), shift, first_wins)
+        }
+    }
+    for h in f.highlights {
+        paint_span(mut out, h.attr, h.start, h.end, if h.with_before { 0 } else { shift }, first_wins)
+    }
+}
+
+priv fn paint_span(mut out: Vec<(u64, u64)>, look: u64, start: i64, end: i64, shift: u64, first_wins: bool) {
+    let total = out.len().to_i64()
+    let from = std.num.max(start + shift.to_i64(), 0)
+    let to = std.num.min(end + shift.to_i64(), total)
+    if from >= to { return }
+    let colors = attr.FG | attr.BG
+    for i in from.to_u64()..to.to_u64() {
+        let was = out[i].0
+        out[i].0 = if first_wins {
+            was | if was & colors != 0 { look & ~attr.COLOR } else { look }
+        } else {
+            // A color replaces everything from earlier entries, even bold.
+            look | if look & colors != 0 { was & ~attr.LOOK } else { was }
+        }
+    }
+    let last = to.to_u64() - 1
+    out[last].1 = out[last].1 | attr.undo(look)
+}
