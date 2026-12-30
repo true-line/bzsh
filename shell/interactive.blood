@@ -90,7 +90,7 @@ fn Shell.need_editor(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs
     }
     sh.find_terminal()
     let arrows = zle.Arrows { up: key_text(sh, .UpKey), down: key_text(sh, .DownKey), left: key_text(sh, .LeftKey), right: key_text(sh, .RightKey) }
-    let vi = names_vi(text_of(sh, "VISUAL")) || names_vi(text_of(sh, "EDITOR"))
+    let vi = sh.options.is_on(.Vi) || (!sh.options.is_on(.Emacs) && (names_vi(text_of(sh, "VISUAL")) || names_vi(text_of(sh, "EDITOR"))))
     let e = zle.Editor.new(editor_rules(sh), arrows, vi)
     set_menus(sh.modules, mut e)
     sh.editor = .Some(move e)

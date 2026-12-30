@@ -229,7 +229,8 @@ priv fn run_test(mut sh: Shell, name: [u8], args: [Vec<u8>]) needs { bzsys.Posix
     if words.len() == 0 { sh.status = 1; return }
     let t = syntax.parse_test(words, sh.options) catch {
         syntax.SyntaxError { messages } => {
-            for m in messages { sh.warn_from(name, m.text) }
+            // zsh leaves the builtin's name out here.
+            for m in messages { sh.warn(m.text) }
             sh.status = 2
             return
         },
