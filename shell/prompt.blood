@@ -3,6 +3,22 @@ namespace shell
 
 /// Expands a prompt as `print -P` does. Takes and gives metafied text.
 pub fn Shell.expand_prompt(mut sh: Shell, typed: [u8]) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let text = substituted_prompt(mut sh, typed)
+    let (terminal, options, look) = prompt_setup(mut sh)
+    let out = prompt.expand(text, terminal, options, mut look, { q => answer_prompt(mut sh, q) })
+    sh.look = look
+    out
+}
+
+/// The same for the line editor: see `prompt.expand_marked`.
+fn Shell.expand_marked(mut sh: Shell, typed: [u8], mut look: prompt.Look) -> (Vec<u8>, prompt.Change) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let text = substituted_prompt(mut sh, typed)
+    let (terminal, options, _) = prompt_setup(mut sh)
+    prompt.expand_marked(text, terminal, options, mut look, { q => answer_prompt(mut sh, q) })
+}
+
+/// Does what `PROMPT_SUBST` asks for.
+priv fn substituted_prompt(mut sh: Shell, typed: [u8]) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let text = typed.to_vec()
     if sh.options.is_on(.PromptSubst) {
         // Neither an error nor a status gets out of here.
@@ -14,14 +30,13 @@ pub fn Shell.expand_prompt(mut sh: Shell, typed: [u8]) -> Vec<u8> needs { bzsys.
         sh.failed = failed
         sh.status = status
     }
+    text
+}
+
+priv fn prompt_setup(mut sh: Shell) -> (prompt.Terminal, base.Options, prompt.Look) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let columns = match sh.params.get("COLUMNS") { .Some(p) => as_columns(p.text()), .None => 80 }
     sh.find_terminal()
-    let terminal = prompt_terminal(sh, columns)
-    let options = sh.options.clone()
-    let look = sh.look
-    let out = prompt.expand(text, terminal, options, mut look, { q => answer_prompt(mut sh, q) })
-    sh.look = look
-    out
+    (prompt_terminal(sh, columns), sh.options.clone(), sh.look)
 }
 
 priv fn as_columns(text: [u8]) -> u64 {
@@ -90,9 +105,11 @@ priv fn answer_prompt(mut sh: Shell, ask: prompt.Ask) -> prompt.Answer needs { b
             let s = sh.screen.caps.color(index, foreground)
             if s.len() > 0 { .Text(base.tok.metafy(s)) } else { .None }
         },
-        // These wait for history, jobs, spelling correction and `%_`.
-        .History | .Jobs => .Number(0),
-        .Suggestion | .Typed | .Constructs | .NearColor { .. } => .None,
+        .History => .Number(sh.history.current()),
+        .Constructs => .Open(sh.open.clone()),
+        // These wait for jobs and spelling correction.
+        .Jobs => .Number(0),
+        .Suggestion | .Typed | .NearColor { .. } => .None,
     }
 }
 

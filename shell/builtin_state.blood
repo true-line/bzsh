@@ -10,8 +10,9 @@ fn Shell.change_option(mut sh: Shell, s: base.Setting, on: bool) -> bool {
     match s.opt {
         .Restricted => { if sh.options.is_on(.Restricted) { return value } },
         .Interactive | .ShinStdin | .SingleCommand => { return sh.options.is_on(s.opt) == value },
-        // These need a terminal, which nothing here has yet.
-        .Monitor | .Zle => { if value { return sh.options.is_on(s.opt) } },
+        // This needs a terminal, which nothing here has yet.
+        .Monitor => { if value { return sh.options.is_on(s.opt) } },
+        .Zle => { if value && !sh.options.is_on(.Interactive) { return sh.options.is_on(s.opt) } },
         .Emacs => { if value { sh.options.set(.Vi, false) } },
         .Vi => { if value { sh.options.set(.Emacs, false) } },
         _ => {},

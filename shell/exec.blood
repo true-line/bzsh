@@ -79,6 +79,12 @@ pub linear struct Shell {
     priv history: history.History,
     /// The number of the command line that is running.
     priv typed_event: i64,
+    /// The line editor, from when something first asks for it, such as `bindkey` in `.zshrc`.
+    priv editor: Option<zle.Editor>,
+    /// `.None` until lines are read from a terminal.
+    priv desk: Option<Desk>,
+    /// What the command that is being typed has open, for `%_`.
+    priv open: Vec<prompt.Construct>,
     priv names: NameTable,
     priv traps: Traps,
     /// What `emulate ... -c` runs under. Functions it defines keep that.
@@ -137,6 +143,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         quiet: false, quiet_until_command: false, item_quiet: false,
         jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, trace: [], own_output: false, given_fds: [], functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
+        editor: .None, desk: .None, open: [],
     }
 }
 

@@ -148,6 +148,8 @@ priv struct Lines {
     fd: i32,
     /// Text to read before `fd`, for `fc` and `r`.
     ready: Option<Vec<u8>>,
+    /// They are typed in the line editor.
+    edits: bool = false,
 }
 
 priv fn Lines.next(mut l: Lines) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
@@ -185,9 +187,16 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
             .End if programs.len() > 0 => { break },
             .End | .More { .. } => {
                 if ended { break }
+                sh.open = if e is .More { open } { open_constructs(open) } else { [] }
                 let again = true
                 while again {
-                    let line = lines.next()
+                    let line: Vec<u8> = if !lines.edits { lines.next() } else {
+                        match sh.edit_line(typed.text().len() == 0) {
+                            .Line(t) => t.clone(),
+                            .End => [],
+                            .Broken => { sh.failed = true; wrong = true; break },
+                        }
+                    }
                     if line.len() == 0 { ended = true; parser.close_input(); break }
                     // The list is out of the shell meanwhile, because the answers need the shell.
                     let list = std.mem.replace(mut sh.history, history.History.new(1, 0))
@@ -210,6 +219,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
             },
         }
     }
+    if lines.edits { sh.leave_editing() }
     // What was fed of a command that failed must not become part of the next.
     if wrong { parser = syntax.Parser.new([], .Lines, parser.line() + 1) }
     let keep: history.Keep = .Normal
@@ -239,7 +249,14 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
         let shown = joined(entered.text, "\n")
         let _ = try { bzsys.write_all(2, base.tok.unmetafy(shown))?; true } catch { std.os.Errno { .. } => false }
     }
+    if entered.edit { sh.start_next_line(entered.text) }
     if !entered.run || wrong { return !ended }
+    if sh.find_function("preexec") is .Some(_) || sh.params.get("preexec_functions") is .Some(_) {
+        for p in programs {
+            let _ = run_hook(mut sh, "preexec", [if entered.stored { entered.text.clone() } else { [] }, syntax.job_text(p.body), syntax.text_of(p.body, 0, 0)])
+            sh.failed = false
+        }
+    }
     for p in programs { if sh.options.is_on(.Exec) && !sh.stops() { sh.run(p, false) } }
     !ended
 }
@@ -256,11 +273,15 @@ priv fn run_interactive(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.D
         sh.returning = false
         if !run_typed(mut sh, mut parser, mut lines) { break }
     }
-    if sh.options.is_on(.Rcs) {
-        sh.failed = false
-        let _ = leave_history(mut sh, 1)
-        write_history(mut sh, .None, .{ own_file: true })
-    }
+    save_history(mut sh)
+}
+
+/// When an interactive shell ends.
+priv fn save_history(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.options.is_on(.Rcs) { return }
+    sh.failed = false
+    let _ = leave_history(mut sh, 1)
+    write_history(mut sh, .None, .{ own_file: true })
 }
 
 // ---- builtins ----

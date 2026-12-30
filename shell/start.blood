@@ -37,7 +37,11 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     sh.assign(b"ZSH_ARGZERO", arg0.clone())
     // How `login` and terminals ask for a login shell.
     if arg0.len() > 0 && arg0[0] == '-' { sh.options.set(.Login, true) }
+    let on_terminal = bzsys.is_tty(0)
+    sh.options.set(.Zle, on_terminal)
     if read_command_line(mut sh, typed) is .Some(start) {
+        if on_terminal && start.command is .None && start.script is .None { sh.options.set(.Interactive, true) }
+        if !sh.options.is_on(.Interactive) { sh.options.set(.Zle, false) }
         if start.stdin && arg0.len() > 0 { sh.name = arg0.clone() }
         if sh.arg0.len() == 0 { sh.arg0 = if start.script is .Some(path) { path.clone() } else { move arg0 } }
         add_facts(mut sh, if base_name == b"bzsh" { b"zsh".to_vec() } else { move base_name })
@@ -223,10 +227,8 @@ priv fn read_script(mut sh: Shell, mut path: Vec<u8>) -> Vec<u8> needs { bzsys.P
 priv fn run_start(mut sh: Shell, start: Start) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     // Job control needs a terminal to hand over.
     if sh.jobs.tty is .None { sh.options.set(.Monitor, false) }
-    let interactive = start.command is .None && start.script is .None && bzsys.is_tty(0) && bzsys.is_tty(2)
-    if interactive || (sh.options.is_on(.Interactive) && start.command is .None && start.script is .None && bzsys.is_tty(0)) {
-        sh.warn("interactive use on a terminal is not ported yet; give -c or a script")
-        sh.status = 1
+    if sh.options.is_on(.Interactive) && start.command is .None && start.script is .None && bzsys.is_tty(0) {
+        run_editing(mut sh)
         return
     }
     if start.command is .Some(text) {
