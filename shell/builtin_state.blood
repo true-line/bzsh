@@ -361,7 +361,7 @@ priv fn list_params(mut sh: Shell, name: [u8], arrays: bool, only_names: bool) n
 
 /// Quotes a word so that reading it back gives the same word, as real bytes. (C: `quotedzputs`)
 fn Shell.quoted(sh: Shell, s: [u8]) -> Vec<u8> {
-    base.tok.unmetafy(text.quote_value(s, sh.quote_env(), sh.options))
+    base.tok.unmetafy(text.quote_value(s, sh.text_env(), sh.options))
 }
 
 /// The right side of `name=value` as `typeset` prints it. `lines` puts each element on its own line.
