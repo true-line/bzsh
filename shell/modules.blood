@@ -3,7 +3,7 @@
 namespace shell
 
 /// The modules there are, with their features in zsh's order. `zsh/main` has none that can change.
-priv const MODULES: [(str, str); 21] = [
+priv const MODULES: [(str, str); 24] = [
     ("zsh/main", ""),
     ("zsh/complete", "b:compadd b:compset c:after c:between c:prefix c:suffix"),
     ("zsh/computil", "b:comparguments b:compdescribe b:compfiles b:compgroups b:compquote b:comptags b:comptry b:compvalues"),
@@ -12,6 +12,9 @@ priv const MODULES: [(str, str); 21] = [
     ("zsh/langinfo", "p:langinfo"),
     ("zsh/mapfile", "p:mapfile"),
     ("zsh/mathfunc", "f:abs f:acos f:acosh f:asin f:asinh f:atan f:atanh f:cbrt f:ceil f:copysign f:cos f:cosh f:erf f:erfc f:exp f:expm1 f:fabs f:float f:floor f:fmod f:gamma f:hypot f:ilogb f:int f:j0 f:j1 f:jn f:ldexp f:lgamma f:log f:log10 f:log1p f:log2 f:logb f:nextafter f:rand48 f:rint f:scalb f:signgam f:sin f:sinh f:sqrt f:tan f:tanh f:y0 f:y1 f:yn"),
+    ("zsh/nearcolor", ""),
+    ("zsh/net/socket", "b:zsocket"),
+    ("zsh/net/tcp", "b:ztcp"),
     ("zsh/parameter", PARAMETER_FEATURES),
     ("zsh/pcre", "b:pcre_compile b:pcre_match b:pcre_study C:pcre-match"),
     ("zsh/regex", "C:regex-match"),
@@ -68,11 +71,13 @@ pub struct Modules {
     tty_frozen: bool,
     /// The commands of `zpty`, newest first.
     priv ptys: Vec<PtyCommand>,
+    /// The sockets of `ztcp`, oldest first.
+    priv sessions: Vec<Session>,
     priv watching: Watching,
 }
 
 pub fn Modules.new() -> Modules {
-    let m = Modules { table: Map.new(), on: Map.new(), stubs: Map.new(), opt_at: 0, locks: [], hashed_path: [], seed: [], styles: Map.new(), events: [], tty_frozen: false, watching: Watching {}, ptys: [] }
+    let m = Modules { table: Map.new(), on: Map.new(), stubs: Map.new(), opt_at: 0, locks: [], hashed_path: [], seed: [], styles: Map.new(), events: [], tty_frozen: false, watching: Watching {}, ptys: [], sessions: [] }
     m.table.insert(b"zsh/main".to_vec(), Module { loaded: true })
     for (name, features) in MODULES {
         let loads = false
@@ -320,6 +325,7 @@ priv fn unload(mut sh: Shell, cname: [u8], name: [u8], silent: bool) -> bool nee
     }
     let old = sh.modules.get(real)
     if old.loaded { clear_features(mut sh, real) }
+    if real == b"zsh/zpty" { sh.end_ptys() } else if real == b"zsh/net/tcp" { sh.close_sessions() }
     sh.modules.change(real) { m => { m.loaded = false } }
     if old.autoloads.len() > 0 { let _ = autoload(mut sh, "zsh", .Some(real), old.autoloads, 0, Auto { ignore: true }) }
     else if old.deps.len() == 0 { let _ = sh.modules.table.remove(real) }
