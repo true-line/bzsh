@@ -86,7 +86,7 @@ pub fn main() fails { std.sys.IoError, syntax.SyntaxError } {
             }
             let key = step[0]
             let function: Option<Vec<u8>> = if key >= 'a' { .Some(b"fn".to_vec()) } else { .None }
-            let done = sh.complete_line(shell.Completing { tab: tab_of(key), text: text.clone(), cursor, function, prefix_only: (key | 32) == 'p' }) { a => suffix.answer(a) }
+            let done = sh.complete_line(shell.Completing { tab: tab_of(key), text: text.clone(), cursor, function, prefix_only: (key | 32) == 'p' }) { _sh, a => suffix.answer(a) }
             if args.len() > 3 {
                 if done.show_list {
                     match sh.show_matches(number_in(args[2]), number_in(args[3]), .None) {

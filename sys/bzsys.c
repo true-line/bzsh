@@ -744,6 +744,12 @@ int bzsys_make_blocking(int fd) {
     return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
 }
 
+/* How many typed bytes nobody has read yet. */
+int bzsys_waiting_bytes(int tty) {
+    int n = 0;
+    return ioctl(tty, FIONREAD, &n) == 0 ? n : 0;
+}
+
 int bzsys_tty_size(int tty, int *rows, int *cols) {
     struct winsize ws;
     if (ioctl(tty, TIOCGWINSZ, &ws) != 0) return -1;

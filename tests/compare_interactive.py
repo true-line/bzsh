@@ -33,6 +33,12 @@ MENU = "unsetopt flowcontrol; zmodload zsh/complist; MENUSELECT=0; bindkey -M me
 RIGHT = b"\x1b[C"
 MANY = "touch {apple,banana,cherry,date,elder,fig,grape}{1..9}\n"
 
+
+def completing(body, more=""):
+    """A `zle -C` widget on ^Xc whose function is this."""
+    return FILES + "zmodload zsh/complete; cc() { " + body + " }; zle -C cw complete-word cc; bindkey '^Xc' cw; " + more
+
+
 # Name: (steps, .zshrc, more settings)
 CASES = {
     "pages": ([(8, 40), b"ls \t", b"\t", b"\r", b"\r", b" ", b"\x15ls \t", DOWN, b"x", b"\r"], MANY + MENU + "LISTPROMPT=\n"),
@@ -136,6 +142,20 @@ CASES = {
     "list on a prompt with two lines": ([b"ls \t", b"\t", b"\x15", b"\r"], FILES + "PS1=$'%~\\n> '; RPS1=right\n"),
     "list and resize": ([b"ls \t", (24, 50), b"\t", b"x\r"], FILES),
     "list and clear": ([b"ls \t", L, b"\t", b"\r"], FILES),
+    "message from completion": ([b"ls t\x18c", b"x", b"\x18c", b"\r"], completing("zle -M hello; zle -M $'two\\nlines'; compadd two three")),
+    "message above a list": ([b"ls t\x18c", b"\x18c", b"x", b"\r"], completing("zle -M top; compadd two three; compstate[list]=list")),
+    "status from completion": ([b"ls t\x18c", b"x", b"\x18c", b"\r"], completing("zle -R status a b c; sleep 1; compadd two")),
+    "completion clears the list": ([b"ls t\x18c", b"\x18c", b"\x18c", b"\r"], completing("compadd two three; zle -R -c")),
+    "keys from completion": ([b"ls t\x18c", b"x", b"\x18c", b"\r"], completing("zle -U yz; compadd two")),
+    "keymap from completion": ([b"ls t\x18c", b"0iX", b"\r"], completing("zle -K vicmd; compadd two")),
+    "no widgets in completion": ([b"ls t\x18c", b"\x15cat ~/st\r"], completing("zle beep 2>~/st; echo $? >>~/st; zle; echo $? >>~/st; zle -f kill 2>>~/st; echo $? >>~/st; compadd two")),
+    "output from completion": ([b"ls t\x18c", b"x", b"\x18c", b"\r"], completing("zle -I; echo out; compadd two")),
+    "errors in completion": ([b"ls t\x18c", b"x", b"\x18c", b"\r"], completing("cd /nosuch; compadd -Z; BUFFER=x")),
+    "new widget in completion": ([b"ls t\x18c", b"\x18n", b"\r"], completing("zle -N nn; bindkey '^Xn' nn; compadd two", "nn() { BUFFER+=n }; ")),
+    "editor parameters in completion": ([b"ab\x01\x1b3ls t\x18c", b"\x15cat ~/st\r"], completing("for i in CONTEXT CURSOR HISTNO KEYMAP LASTWIDGET LBUFFER MARK NUMERIC PENDING RBUFFER WIDGET WIDGETFUNC WIDGETSTYLE ZLE_STATE killring registers; do print -r - $i ${(Pt)i} ${(qqqP)i}; done >~/st; compadd two")),
+    "trap in completion": ([b"ls t\x18c", b"\r"], completing("kill -USR1 $$; compadd two", "TRAPUSR1() { zle -M trapped }; ")),
+    "completion from a widget": ([b"ls t\x18w", b"\r"], completing("zle -M in; compadd two", "ww() { zle cw; zle -M \"$? $BUFFER\" }; zle -N ww; bindkey '^Xw' ww")),
+    "bytes waiting": ([b"\x18pabc", b"\r"], "pp() { sleep .3; zle -M \"$PENDING $KEYS_QUEUED_COUNT\" }; zle -N pp; bindkey '^Xp' pp"),
     "packed list": ([b"ls \t", b"\r"], "touch a{1..20} " + "b" * 40 + "; setopt listpacked\n"),
     "list with rows first": ([b"ls \t", b"\r"], "touch a{1..40}; setopt listrowsfirst\n"),
     "list of an expansion": ([b"echo *\x18g", b"x", b"\x18g", b"\r"], FILES),

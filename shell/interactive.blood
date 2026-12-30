@@ -719,17 +719,16 @@ priv fn complete_typed(mut sh: Shell, mut d: Desk, mut e: zle.Editor, c: zle.Com
         tab: tab_of(c), text: t.text.clone(), cursor: t.cursor, before: d.before.clone(), vared: d.vared.clone(), function: function.clone(), args: args.to_vec(),
         count: e.modifier.count, is_plain_tab: e.input.keys == b"\t" && only_blanks_before(e), prefix_only: c == .ExpandOrCompletePrefix,
         list_on_screen: d.screen.list_place != .None,
-        shown: if function is .Some(f) { shown_values(e, d, t, f, c.name()) } else { [] },
+        in_editor: true, counted: e.modifier.counted,
     }
-    let (remove, space) = (text_if_set(sh, "ZLE_REMOVE_SUFFIX_CHARS"), text_if_set(sh, "ZLE_SPACE_SUFFIX_CHARS"))
     let had_menu = sh.assist.system is .Some(s) && s.in_menu && s.current() is .Some(_)
-    if c == .MenuSelect && had_menu && !(select_match(mut sh, mut d, mut e, request, c, true) is .Dropped | .Handed) { return 0 }
-    let done = sh.complete_line(request) { a => answer_suffix(mut e, a, remove, space) }
+    if c == .MenuSelect && had_menu && !(select_match(mut sh, mut d, mut e, request, true) is .Dropped | .Handed) { return 0 }
+    let done = complete_here(mut sh, mut d, mut e, request)
     set_menus(sh.modules, mut e)
     if done.text != t.text || done.cursor != t.cursor { e.set_text(done.text, done.cursor) }
     if !had_menu && sh.assist.system is .Some(s) && s.in_menu && s.current() is .Some(_) {
-        if select_match(mut sh, mut d, mut e, request, c, false) != .Not { return 0 }
-        if c == .MenuSelect && select_match(mut sh, mut d, mut e, request, c, true) != .Not { return 0 }
+        if select_match(mut sh, mut d, mut e, request, false) != .Not { return 0 }
+        if c == .MenuSelect && select_match(mut sh, mut d, mut e, request, true) != .Not { return 0 }
     }
     if done.show_list { d.screen.list = .Wanted }
     if done.clear_list { d.screen.clear_list = true }
@@ -742,6 +741,20 @@ priv fn complete_typed(mut sh: Shell, mut d: Desk, mut e: zle.Editor, c: zle.Com
         if !(e.type_text(key) { x, q => answer_editor(mut sh, mut d, mut x, q) }) { return 1 }
     }
     done.status
+}
+
+/// Completes with the editor in the shell, so that a completion function can use `zle -M` and the like.
+priv fn complete_here(mut sh: Shell, mut d: Desk, mut e: zle.Editor, request: Completing) -> Completed needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let (remove, space) = (text_if_set(sh, "ZLE_REMOVE_SUFFIX_CHARS"), text_if_set(sh, "ZLE_SPACE_SUFFIX_CHARS"))
+    lend(mut sh, mut d, mut e)
+    let done = sh.complete_line(request) { s, a =>
+        let .Some(real) = std.mem.replace(mut s.editor, .None) else { return .None }
+        let answer = answer_suffix(mut real, a, remove, space)
+        s.editor = .Some(move real)
+        answer
+    }
+    take_back(mut sh, mut d, mut e)
+    done
 }
 
 priv fn text_if_set(sh: Shell, name: str) -> Option<Vec<u8>> {
@@ -771,22 +784,6 @@ priv fn answer_suffix(mut e: zle.Editor, a: complete.Ask, remove: Option<Vec<u8>
         _ => {},
     }
     .None
-}
-
-/// The parameters about the editor that a completion function can read.
-priv fn shown_values(e: zle.Editor, d: Desk, t: zle.Text, function: [u8], style: str) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let widget = if e.running is .Some(w) { e.widgets.name(w).to_vec() } else { [] }
-    let last = if e.previous is .Some(w) { e.widgets.name(w).to_vec() } else { [] }
-    let all: Vec<(Vec<u8>, Vec<u8>)> = [
-        (b"BUFFER".to_vec(), t.text.clone()), (b"LBUFFER".to_vec(), t.text.view_of()[..t.cursor].to_vec()),
-        (b"RBUFFER".to_vec(), t.text.view_of()[t.cursor..].to_vec()), (b"PREBUFFER".to_vec(), d.before.clone()),
-        (b"CURSOR".to_vec(), int_text(e.cursor, 10, .{})), (b"CONTEXT".to_vec(), if d.before.len() > 0 { b"cont".to_vec() } else { b"start".to_vec() }),
-        (b"KEYMAP".to_vec(), e.keymaps.selected.clone()), (b"KEYS".to_vec(), base.tok.metafy(e.input.keys)),
-        (b"WIDGET".to_vec(), move widget), (b"LASTWIDGET".to_vec(), move last), (b"WIDGETFUNC".to_vec(), function.to_vec()),
-        (b"WIDGETSTYLE".to_vec(), std.bytes.of_str(style)),
-    ]
-    if e.modifier.counted { all.push((b"NUMERIC".to_vec(), int_text(e.modifier.count, 10, .{}))) }
-    all
 }
 
 /// The next line starts as an event.
@@ -952,10 +949,10 @@ priv fn run_zle(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8
         },
         'F' => run_watch(mut sh, name, flags, args),
         'T' => run_transform(mut sh, name, flags, args),
-        _ if has_line(sh) && !(op == 0 && args.len() == 0) => run_on_line(mut sh, name, op, flags, args),
+        _ if if op == 0 { args.len() > 0 && takes_widgets(sh) } else if op == 'f' { takes_widgets(sh) } else { has_line(sh) } => run_on_line(mut sh, name, op, flags, args),
         'M' | 'U' | 'K' => sh.warn_from(name, "can only be called from widget function"),
         'R' | 'I' => {},
         'f' => sh.warn_from(name, "can only set flags from a widget"),
-        _ => if args.len() == 0 { sh.status = if has_line(sh) { 0 } else { 1 } } else { sh.warn_from(name, "widgets can only be called when ZLE is active") },
+        _ => if args.len() == 0 { sh.status = if takes_widgets(sh) { 0 } else { 1 } } else { sh.warn_from(name, "widgets can only be called when ZLE is active") },
     }
 }
