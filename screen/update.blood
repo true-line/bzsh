@@ -1,0 +1,465 @@
+// Ported from `refreshline`, `moveto`, `zwcputc` and the terminal output in zsh 5.9
+// `Src/Zle/zle_refresh.c`. See LICENSE-zsh.
+namespace screen
+
+/// Sends a capability. Turn attributes off first if it changes what is on the screen.
+priv fn send(mut s: Screen, caps: term.Caps, cap: term.Cap) {
+    let from = s.out.len()
+    caps.put(mut s.out, cap)
+    s.cost = s.cost + caps.cost(cap)
+    if s.note_uses { s.uses.push(Use { cap, arg: .None, from, to: s.out.len() }) }
+}
+
+priv fn send_arg(mut s: Screen, caps: term.Caps, cap: term.Cap, n: u64) {
+    let from = s.out.len()
+    s.cost = s.cost + caps.put_arg(mut s.out, cap, n)
+    if s.note_uses { s.uses.push(Use { cap, arg: .Some(n), from, to: s.out.len() }) }
+}
+
+/// Repeats a capability, in the shorter of the two ways. False if the terminal has neither.
+priv fn send_many(mut s: Screen, caps: term.Caps, one: term.Cap, many: term.Cap, n: u64) -> bool {
+    if caps.has(many) && (!caps.has(one) || caps.cost(many) <= caps.cost(one) * n) {
+        send_arg(mut s, caps, many, n)
+        return true
+    }
+    if !caps.has(one) { return false }
+    for _ in 0..n { send(mut s, caps, one) }
+    true
+}
+
+/// Sends a capability with every attribute off, so that it doesn't paint with them.
+priv fn send_plain(mut s: Screen, caps: term.Caps, look: prompt.Terminal, cap: term.Cap) {
+    all_off(mut s, caps, look)
+    send(mut s, caps, cap)
+}
+
+priv fn all_off(mut s: Screen, caps: term.Caps, look: prompt.Terminal) {
+    if s.on == 0 { return }
+    let _ = send_look(mut s, caps, look, attr.undo(s.on))
+    s.on = 0
+}
+
+/// Sends a capability that sets an attribute. Single-line mode uses none of them. `zle -T` doesn't
+/// see these, as in zsh.
+priv fn send_style(mut s: Screen, caps: term.Caps, cap: term.Cap) { if s.styled { caps.put(mut s.out, cap) } }
+
+/// Turns attributes off and on. True if that also turned off all the others, as ending bold does on
+/// every terminal. zsh forgets about that, and loses the color of text around bold parts.
+priv fn send_look(mut s: Screen, caps: term.Caps, look: prompt.Terminal, bits: u64) -> bool {
+    if bits & attr.undo(attr.BOLD) != 0 { send_style(mut s, caps, .AllOff) }
+    if bits & attr.undo(attr.STANDOUT) != 0 { send_style(mut s, caps, .StandoutEnd) }
+    if bits & attr.undo(attr.UNDERLINE) != 0 { send_style(mut s, caps, .UnderlineEnd) }
+    if bits & attr.BOLD != 0 { send_style(mut s, caps, .Bold) }
+    if bits & attr.STANDOUT != 0 { send_style(mut s, caps, .Standout) }
+    if bits & attr.UNDERLINE != 0 { send_style(mut s, caps, .Underline) }
+    if bits & (attr.FG | attr.undo(attr.FG)) != 0 { send_color(mut s, caps, look, bits, true) }
+    if bits & (attr.BG | attr.undo(attr.BG)) != 0 { send_color(mut s, caps, look, bits, false) }
+    s.styled && bits & s.reset_by != 0
+}
+
+priv fn send_color(mut s: Screen, caps: term.Caps, look: prompt.Terminal, bits: u64, foreground: bool) {
+    let text = look.color(attr.color(bits, foreground), foreground) { (n: u32, fg: bool) -> Vec<u8> => caps.color(n, fg) }
+    s.out.append_copy(text)
+}
+
+/// Sends one cell and moves nothing: the caller keeps track of the cursor.
+priv fn put(mut s: Screen, caps: term.Caps, look: prompt.Terminal, c: Cell) {
+    let shown: u64 = 0
+    put_after(mut s, caps, look, c, mut shown)
+    s.cost = s.cost + 1
+}
+
+/// Sends cells in a row, setting attributes only where they change.
+priv fn put_run(mut s: Screen, caps: term.Caps, look: prompt.Terminal, from: u64, count: u64) {
+    let shown: u64 = 0
+    for i in from..from + count {
+        let c = s.new_row[i]
+        put_after(mut s, caps, look, c, mut shown)
+    }
+    s.cost = s.cost + count * 4
+}
+
+/// `shown` is what the cell before left on.
+priv fn put_after(mut s: Screen, caps: term.Caps, look: prompt.Terminal, c: Cell, mut shown: u64) {
+    if s.on & ~c.attr != 0 {
+        let _ = send_look(mut s, caps, look, attr.undo(s.on & ~c.attr))
+        s.on = 0
+    }
+    if c.attr & attr.ON != 0 && shown != c.attr & attr.LOOK {
+        s.on = c.attr & attr.ON
+        let _ = send_look(mut s, caps, look, c.attr & attr.LOOK)
+    }
+    if c.attr & attr.GLYPH != 0 {
+        let at = c.ch.to_u64()
+        for i in at + 1..at + 1 + s.glyphs[at].to_u64() { let _ = s.out.push_scalar(s.glyphs[i]) }
+    } else if c.ch < 128 {
+        s.out.push(c.ch.to_u8())
+    } else if c.ch != WIDE {
+        let _ = s.out.push_scalar(c.ch)
+    }
+    let off = c.attr & attr.OFF
+    if off != 0 {
+        let reset = send_look(mut s, caps, look, off)
+        s.on = if reset { 0 } else { s.on & ~attr.undone(off) }
+        shown = if reset { 0 } else { c.attr & attr.LOOK & ~attr.undone(off) }
+    } else {
+        shown = c.attr & attr.LOOK
+    }
+}
+
+/// If a line was added or taken away near `i`, moves the lines below on the terminal, so that they
+/// don't have to be sent again.
+priv fn shift_lines(mut s: Screen, caps: term.Caps, look: prompt.Terminal, i: u64) {
+    if s.kept_below || i == 0 || i + 1 >= s.old_lines { return }
+    if caps.auto_margin && s.col == s.columns { return }
+    if s.new[i].is_empty() || s.old[i].is_empty() || same_start(s.old[i], s.new[i], 16) { return }
+    if caps.has(.DelLine) && cell(s.old[i + 1], 0).ch != 0 && same_start(s.old[i + 1], s.new[i], 16) {
+        move_to(mut s, caps, look, i, 0)
+        send(mut s, caps, .DelLine)
+        for j in i..s.old_lines - 1 { s.old.swap(j, j + 1) }
+        s.old_lines = s.old_lines - 1
+        s.old[s.old_lines].clear()
+    } else if caps.has(.InsLine) && s.old_lines < s.max_lines && !s.new[i + 1].is_empty()
+        && same_start(s.old[i], s.new[i + 1], 16) {
+        // Not once all lines are in use: that would push the last one off the screen.
+        move_to(mut s, caps, look, i, 0)
+        send(mut s, caps, .InsLine)
+        let j = s.old_lines
+        while j > i {
+            s.old.swap(j, j - 1)
+            j = j - 1
+        }
+        s.old[i].clear()
+        s.old_lines = s.old_lines + 1
+    }
+}
+
+/// Makes one line of the terminal match `new`.
+priv fn refresh_line(mut s: Screen, caps: term.Caps, look: prompt.Terminal, row: u64) {
+    s.new_row.clear()
+    s.new_row.append_copy(s.new[row])
+    s.old_row.clear()
+    if row < s.old_lines { s.old_row.append_copy(s.old[row]) }
+    let columns = s.columns
+    let used = width(s.new_row)
+    let new_len = used
+    let old_len = width(s.old_row)
+
+    // The quick way to clear a line that isn't used any more.
+    if s.clear_ends && used == 0 && !(caps.auto_margin && row + 1 < s.lines) && caps.has(.ClearEol) {
+        move_to(mut s, caps, look, row, 0)
+        send_plain(mut s, caps, look, .ClearEol)
+        return
+    }
+
+    // 1: pad the new line with spaces, so that it has every column that must be written.
+    let right_changed = s.show_right != s.right_shown
+    if s.clear_ends || (used == 0 && (row != 0 || !s.show_right)) || (row == 0 && right_changed) {
+        open_row(mut s.new_row, columns)
+        for i in used..columns { s.new_row[i] = SPACE }
+        s.new_row[columns] = END
+        if used < columns { s.new_row[columns + 1] = END }
+        // Next time this will be the old line. The prompt's line doesn't keep its padding.
+        if row != 0 && !s.new[row].is_empty() {
+            s.new[row].clear()
+            s.new[row].append_copy(s.new_row)
+        }
+        new_len = columns
+    } else if old_len > used {
+        s.new_row.reserve(old_len + 1)
+        while s.new_row.len() < old_len + 1 { s.new_row.push(END) }
+        for i in used..old_len { s.new_row[i] = SPACE }
+        s.new_row[old_len] = END
+        new_len = old_len
+    }
+
+    // 2: find where the rest of the line is blank, if clearing it is worth it. A full line that goes
+    // on below isn't cleared, because the terminal would no longer join the two when copying.
+    let joined = caps.auto_margin && row + 1 < s.lines && used == columns
+    let clear_from: Option<u64> = .None
+    if !joined && caps.has(.ClearEol) && (new_len == columns || right_changed) {
+        let i = new_len
+        while i > 0 && s.new_row[i - 1] == SPACE { i = i - 1 }
+        let j = old_len
+        while j > 0 && s.old_row[j - 1] == SPACE { j = j - 1 }
+        if j > i + caps.cost(.ClearEol) || (new_len == columns && s.new_row[columns - 1] == SPACE) {
+            clear_from = .Some(i)
+        }
+    }
+
+    // `n` and `o` are places in the new and the old line. They drift apart when characters are
+    // inserted or deleted. `at` is the column.
+    let n: u64 = 0
+    let o: u64 = 0
+    let at: u64 = 0
+    // 2b: the cursor waits at the right margin. Writing the next character wraps it, which also tells
+    // the terminal that the two lines are one.
+    if caps.auto_margin && s.col == columns {
+        let goes_on = cell(s.new[s.row], columns + 1).ch == 10
+        s.row = s.row + 1
+        if goes_on {
+            s.col = 1
+            let first = if s.row < s.new.len() { cell(s.new[s.row], 0) } else { END }
+            put(mut s, caps, look, if first.ch != 0 { first } else { SPACE })
+            if row == s.row {
+                n = 1
+                if cell(s.old_row, 0).ch != 0 { o = 1 }
+                at = 1
+            }
+        } else {
+            s.col = 0
+            put(mut s, caps, look, Cell { ch: 10 })
+        }
+    }
+    // 2c: nothing to do inside the prompt.
+    if row == 0 && s.left_width > 0 {
+        let skip = s.left_width - at
+        n = n + skip
+        o = std.num.min(o + skip, old_len)
+        at = s.left_width
+    }
+    while cell(s.new_row, n).ch == WIDE {
+        n = n + 1
+        at = at + 1
+        s.col = s.col + 1
+        if cell(s.old_row, o).ch != 0 { o = o + 1 }
+    }
+
+    // 3: write what differs. `extra` is how many columns too many the terminal has on this line.
+    let extra: i64 = 0
+    let pushed_off = false
+    while true {
+        if cell(s.new_row, n).ch != WIDE && cell(s.old_row, o).ch != WIDE {
+            if cell(s.new_row, n).ch != 0 && cell(s.old_row, o).ch != 0 && cell(s.old_row, o + 1) == cell(s.new_row, n + 1) {
+                // One matching character by itself isn't worth moving over.
+                let was = at
+                while cell(s.new_row, n).ch != 0 && cell(s.old_row, o) == cell(s.new_row, n) {
+                    n = n + 1
+                    o = o + 1
+                    at = at + 1
+                }
+                while at > was && (cell(s.new_row, n).ch == WIDE || cell(s.old_row, o).ch == WIDE) {
+                    n = n - 1
+                    o = o - 1
+                    at = at - 1
+                }
+            }
+            if cell(s.new_row, n).ch == 0 {
+                if at == columns && caps.auto_margin && extra > 0 && pushed_off && s.col != columns {
+                    move_to(mut s, caps, look, row, columns - 1)
+                    let last = s.new_row[n - 1]
+                    put(mut s, caps, look, last)
+                    s.col = s.col + 1
+                    return
+                }
+                if extra <= 0 || at >= columns { return }
+                if caps.has(.ClearEol) && extra >= caps.cost(.ClearEol).to_i64() && !joined { clear_from = .Some(0) }
+            }
+            move_to(mut s, caps, look, row, at)
+            if clear_from is .Some(from) && at >= from {
+                send_plain(mut s, caps, look, .ClearEol)
+                return
+            }
+            if cell(s.new_row, n).ch == 0 {
+                // Only what insertions pushed to the right is left.
+                let count = std.num.min(columns - at, extra.to_u64())
+                if caps.has(.Del) && many_cost(caps, .Del, .MultDel, count) <= count + 1 {
+                    send_many(mut s, caps, .Del, .MultDel, count)
+                } else {
+                    s.col = s.col + count
+                    for _ in 0..count { put(mut s, caps, look, SPACE) }
+                }
+                return
+            }
+            if cell(s.old_row, o).ch == 0 {
+                let count = (clear_from ?? new_len).saturating_sub(s.col)
+                put_run(mut s, caps, look, n, count)
+                s.col = s.col + count
+                if clear_from is .Some(_) { send_plain(mut s, caps, look, .ClearEol) }
+                return
+            }
+            // Inserting and deleting would move the right prompt.
+            if (row != 0 || !s.show_right || !s.right_shown) && cell(s.new_row, n + 1).ch != 0
+                && cell(s.old_row, o + 1).ch != 0 && cell(s.old_row, o + 1) != cell(s.new_row, n + 1) {
+                if caps.has(.Del) && find_deleted(s, caps, n, o) is .Some(count) {
+                    // Some terminals fill the end of the line with the current attributes.
+                    all_off(mut s, caps, look)
+                    send_many(mut s, caps, .Del, .MultDel, count)
+                    o = o + count
+                    extra = extra - count.to_i64()
+                    while cell(s.old_row, o).ch == WIDE {
+                        o = o + 1
+                        extra = extra - 1
+                    }
+                    continue
+                }
+                // Not on the last line of the screen, where a character pushed off could scroll it.
+                if caps.has(.Ins) && s.row + 1 != s.real_height && find_inserted(s, caps, n, o) is .Some(found) {
+                    let count = found
+                    send_many(mut s, caps, .Ins, .MultIns, count)
+                    put_run(mut s, caps, look, n, count)
+                    n = n + count
+                    while cell(s.new_row, n).ch == WIDE {
+                        n = n + 1
+                        count = count + 1
+                    }
+                    extra = extra + count.to_i64()
+                    s.col = s.col + count
+                    at = s.col
+                    // Forget what was pushed off the right side.
+                    let room = columns.saturating_sub(at)
+                    let i: u64 = 0
+                    while i < room && cell(s.old_row, o + i).ch != 0 { i = i + 1 }
+                    while cell(s.old_row, o + i).ch == WIDE { i = i + 1 }
+                    if i >= room {
+                        while i > 0 && cell(s.old_row, o + i - 1).ch == WIDE { i = i - 1 }
+                        s.old_row.truncate(o + i)
+                        pushed_off = true
+                    }
+                    continue
+                }
+            }
+        }
+        // Nothing clever to do: write a character, and all columns of a wide one that was there.
+        if cell(s.new_row, n).ch == 0 { return }
+        while true {
+            let c = s.new_row[n]
+            let gone = cell(s.old_row, o).attr & ~c.attr & attr.ON
+            if gone != 0 { let _ = send_look(mut s, caps, look, attr.undo(gone)) }
+            put(mut s, caps, look, c)
+            n = n + 1
+            if cell(s.old_row, o).ch != 0 { o = o + 1 }
+            at = at + 1
+            s.col = s.col + 1
+            let (new_ch, old_ch) = (cell(s.new_row, n).ch, cell(s.old_row, o).ch)
+            if !((old_ch == WIDE && new_ch != 0) || (new_ch == WIDE && old_ch != 0)) { break }
+        }
+    }
+}
+
+priv fn many_cost(caps: term.Caps, one: term.Cap, many: term.Cap, n: u64) -> u64 {
+    if caps.has(many) { caps.cost(many) } else { n * caps.cost(one) }
+}
+
+/// How many characters to delete so that what follows matches, if that is cheaper than writing it.
+priv fn find_deleted(s: Screen, caps: term.Caps, n: u64, o: u64) -> Option<u64> {
+    let i: u64 = 1
+    while cell(s.old_row, o + i).ch != 0 {
+        if many_cost(caps, .Del, .MultDel, i) < same_run(s.old_row, o + i, s.new_row, n) { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}
+
+/// The same for inserting.
+priv fn find_inserted(s: Screen, caps: term.Caps, n: u64, o: u64) -> Option<u64> {
+    let i: u64 = 1
+    while cell(s.new_row, n + i).ch != 0 {
+        if many_cost(caps, .Ins, .MultIns, i) < same_run(s.old_row, o, s.new_row, n + i) { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}
+
+/// Moves the cursor.
+priv fn move_to(mut s: Screen, caps: term.Caps, look: prompt.Terminal, row: u64, col: u64) {
+    if s.col == s.columns {
+        // The cursor waits at the right margin, and terminals differ in what comes next. Go to the
+        // next line for certain.
+        s.row = s.row + 1
+        s.col = 0
+        if caps.auto_margin {
+            let rep = if s.row < s.lines { cell(s.new[s.row], 0) } else { END }
+            if rep.ch == 0 { rep = SPACE }
+            put(mut s, caps, look, rep)
+            put(mut s, caps, look, Cell { ch: 13 })
+            if s.row < s.old_lines && cell(s.old[s.row], 0).ch != 0 { s.old[s.row][0] = rep }
+        } else {
+            put(mut s, caps, look, Cell { ch: 13 })
+            put(mut s, caps, look, Cell { ch: 10 })
+        }
+    }
+    if row == s.row && col == s.col { return }
+    if row < s.row {
+        send_many(mut s, caps, .Up, .MultUp, s.row - row)
+        s.row = row
+    }
+    // Below the lines used so far, only a newline is sure to make room.
+    while row > s.row {
+        if s.row + 1 < s.max_lines {
+            let to = std.num.min(row, s.max_lines - 1)
+            down(mut s, caps, look, to - s.row)
+            s.row = to
+            if to == row { break }
+        }
+        put(mut s, caps, look, Cell { ch: 13 })
+        s.col = 0
+        while row > s.row {
+            put(mut s, caps, look, Cell { ch: 10 })
+            s.row = s.row + 1
+        }
+    }
+    if col != s.col { move_across(mut s, caps, look, col) }
+}
+
+priv fn down(mut s: Screen, caps: term.Caps, look: prompt.Terminal, n: u64) {
+    if send_many(mut s, caps, .Down, .MultDown, n) { return }
+    for _ in 0..n { put(mut s, caps, look, Cell { ch: 10 }) }
+    put(mut s, caps, look, Cell { ch: 13 })
+    s.col = 0
+}
+
+/// Moves the cursor within its line.
+priv fn move_across(mut s: Screen, caps: term.Caps, look: prompt.Terminal, col: u64) {
+    if col == s.col { return }
+    if (!caps.has(.MultLeft) || col == 0) && col <= s.col / 2 {
+        put(mut s, caps, look, Cell { ch: 13 })
+        s.col = 0
+    }
+    if col < s.col {
+        send_many(mut s, caps, .Left, .MultLeft, s.col - col)
+    } else if col > s.col {
+        move_right(mut s, caps, look, col)
+    }
+    s.col = col
+}
+
+priv fn move_right(mut s: Screen, caps: term.Caps, look: prompt.Terminal, col: u64) {
+    if caps.has(.MultRight) {
+        send_arg(mut s, caps, .MultRight, col - s.col)
+        return
+    }
+    if caps.has(.HorizPos) {
+        send_arg(mut s, caps, .HorizPos, col)
+        return
+    }
+    let at = s.col
+    if !s.no_tabs && caps.has(.NextTab) && (at | 7) < col {
+        at = (at | 7) + 1
+        send(mut s, caps, .NextTab)
+        while at + 8 <= col {
+            send(mut s, caps, .NextTab)
+            at = at + 8
+        }
+        if at == col { return }
+    }
+    // Otherwise write what is there already, starting with the prompt if the cursor is in it.
+    if s.row == 0 && at < s.left_width && s.height > 1 {
+        let length: u64 = 0
+        for c in s.left.text { if c != base.tok.META { length = length + 1 } }
+        if caps.has(.Right) && caps.cost(.Right) * (col - at) <= length {
+            for _ in at..s.left_width { send(mut s, caps, .Right) }
+        } else {
+            if at != 0 { put(mut s, caps, look, Cell { ch: 13 }) }
+            send_many(mut s, caps, .Up, .MultUp, s.left.size.height - 1)
+            send_prompt(mut s)
+        }
+        at = s.left_width
+    }
+    let have = width(s.new[s.row])
+    while at < col {
+        let c = if at < have { s.new[s.row][at] } else { SPACE }
+        put(mut s, caps, look, c)
+        at = at + 1
+    }
+}
