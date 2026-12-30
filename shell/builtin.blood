@@ -6,6 +6,7 @@ priv enum Builtin {
     True, False, Echo, Print, Pushln, Printf, Exit, Return, Break, Continue, Exec, Eval, Dot, Let, Test,
     Set, Shift, Typeset, Setopt, Unsetopt, Emulate, Unset, Cd, Pushd, Popd, Dirs, Pwd, Read, Umask,
     Fc, Again, Alias, Unalias, Unfunction, Functions, Whence, Trap, Echotc, Echoti,
+    Jobs, Fg, Bg, Disown, Wait, Kill, Suspend,
 }
 
 /// How a builtin takes its options.
@@ -29,7 +30,7 @@ priv struct Style {
     most: u64 = 1000000000,
 }
 
-priv const TABLE: [(str, Builtin, Style); 56] = [
+priv const TABLE: [(str, Builtin, Style); 63] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),

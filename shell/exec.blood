@@ -123,7 +123,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         status: 0, output_status: 0, pipe_status: [], last_background: 0, line: 0, subshell: 0, fork_level: 0,
         breaks: 0, continuing: false, loops: 0, returning: false, sourcing: 0, evals: 0, file: name.to_vec(), started: seconds_now(), look: .{}, screen: Screen.new(), exiting: false, failed: false,
         quiet: false, quiet_until_command: false, item_quiet: false,
-        history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, trace: [], own_output: false, given_fds: [], functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
+        jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, trace: [], own_output: false, given_fds: [], functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(),
     }
 }
@@ -301,9 +301,7 @@ priv fn run_background(mut sh: Shell, c: base.ast.Chain) needs { bzsys.Posix, bz
     let .Some(n) = sh.jobs.begin() else { sh.fail_with(jobs.TABLE_FULL); return }
     let began = bzsys.clock_us()
     let side = sh.fork_into(if monitor { .New } else { .Same }, false) catch { std.os.Errno { code } => {
-        let out = jobs.Outcome {}
-        let _ = sh.jobs.delete(n, false, sh.options, mut out)
-        sh.jobs.this = outer
+        sh.drop_job(n, outer)
         sh.fork_failed(code)
         return
     } }
@@ -327,18 +325,28 @@ priv fn run_background(mut sh: Shell, c: base.ast.Chain) needs { bzsys.Posix, bz
             let _ = run_chain(mut sh, c, false, true)
             sh.leave_child(true)
         },
-        .Parent { pid } => {
-            sh.last_background = pid
-            sh.status = 0
-            let text = syntax.job_text(base.ast.List { items: [base.ast.Item { run: .Wait, chain: c.clone() }] })
-            sh.jobs.add(n, pid, move text, began, .None)
-            let out = jobs.Outcome {}
-            sh.jobs.send_back(sh.options, mut out)
-            let fd = report_fd(sh)
-            sh.apply_jobs(move out, [], fd)
-            sh.jobs.this = outer
-        },
+        .Parent { pid } => { sh.join_background(n, pid, c.clone(), began, outer) },
     }
+}
+
+/// Puts a process that was just started in the background into job `n`. `outer` is the job from before.
+fn Shell.join_background(mut sh: Shell, n: u64, pid: i32, move c: base.ast.Chain, began: i64, outer: Option<u64>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.last_background = pid
+    sh.status = 0
+    let text = syntax.job_text(base.ast.List { items: [base.ast.Item { run: .Wait, chain: move c }] })
+    sh.jobs.add(n, pid, move text, began, .None)
+    let out = jobs.Outcome {}
+    sh.jobs.send_back(sh.options, mut out)
+    let fd = report_fd(sh)
+    sh.apply_jobs(move out, [], fd)
+    sh.jobs.this = outer
+}
+
+/// Gives up job `n`, which has no process yet.
+fn Shell.drop_job(mut sh: Shell, n: u64, outer: Option<u64>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out = jobs.Outcome {}
+    let _ = sh.jobs.delete(n, false, sh.options, mut out)
+    sh.jobs.this = outer
 }
 
 // ---- processes ----
