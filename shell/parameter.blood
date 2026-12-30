@@ -398,6 +398,7 @@ priv fn find_command(sh: Shell, name: [u8]) -> Option<Vec<u8>> needs { bzsys.Pos
     for dir in hash_dirs(sh) {
         let path = joined(dir, "/")
         path.push_bytes(name)
+        if sh.options.is_on(.HashExecutablesOnly) && !is_command(path) { continue }
         if try { let _ = bzsys.stat_full(base.tok.unmetafy(path), false)?; true } catch { std.os.Errno { .. } => false } { return .Some(path) }
     }
     .None
@@ -420,9 +421,11 @@ priv fn all_commands(sh: Shell) -> Vec<(Vec<u8>, Vec<u8>)> needs { bzsys.Posix, 
             let all = bzsys.Entries.new()
             while all.next(buf, used) is .Some(e) {
                 let name = base.tok.metafy(buf[e.from..e.to])
-                if !seen.insert(name.clone()) { continue }
+                if seen.contains(name) { continue }
                 let full = joined(dir, "/")
                 full.push_bytes(name)
+                if sh.options.is_on(.HashExecutablesOnly) && !is_command(full) { continue }
+                let _ = seen.insert(name.clone())
                 out.push((move name, move full))
             }
         }

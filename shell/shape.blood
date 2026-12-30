@@ -3,7 +3,7 @@
 namespace shell
 
 fn Shell.text_env(sh: Shell) -> text.Env {
-    text.Env.new(sh.env.classes.clone(), if sh.params.get(b"IFS") is .None { base.tok.metafy(base.tok.DEFAULT_IFS) } else { sh.ifs() }, '!', sh.utf8_locale)
+    text.Env.new(sh.env.classes.clone(), split_ifs(sh), '!', sh.utf8_locale)
 }
 
 /// Reshapes the text, or each item of a list.

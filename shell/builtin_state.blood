@@ -5,7 +5,7 @@ namespace shell
 // ---- options ----
 
 /// Changes an option for a running script. False if it can't be changed. (C: `dosetopt`)
-fn Shell.change_option(mut sh: Shell, s: base.Setting, on: bool) -> bool needs { bzsys.Posix } {
+fn Shell.change_option(mut sh: Shell, s: base.Setting, on: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let value = s.on == on
     match s.opt {
         .Restricted => { if sh.options.is_on(.Restricted) { return value } },
@@ -14,8 +14,18 @@ fn Shell.change_option(mut sh: Shell, s: base.Setting, on: bool) -> bool needs {
         .Interactive | .ShinStdin | .SingleCommand => { return sh.options.is_on(s.opt) == value },
         .Monitor => { if value && !sh.options.is_on(s.opt) && (sh.subshell > 0 || !sh.take_terminal()) { return false } },
         .Zle => { if value && !sh.options.is_on(.Interactive) { return sh.options.is_on(s.opt) } },
-        .Emacs => { if value { sh.options.set(.Vi, false) } },
-        .Vi => { if value { sh.options.set(.Emacs, false) } },
+        .Exec => { if !value && sh.options.is_on(.Interactive) { return false } },
+        .Emacs | .Vi => {
+            if value {
+                if sh.sticky is .Some(_) { return false }
+                sh.options.set(if s.opt == .Vi { .Emacs } else { .Vi }, false)
+                sh.need_editor()
+                if std.mem.replace(mut sh.editor, .None) is .Some(e) {
+                    e.keymaps.use_main(s.opt == .Vi)
+                    sh.editor = .Some(move e)
+                }
+            }
+        },
         .SunKeyboardHack => { let _ = try { sh.params.set_scalar("KEYBOARD_HACK", if value { b"`".to_vec() } else { [] })?; true } catch { Refused { .. } => false } },
         _ => {},
     }
@@ -47,6 +57,7 @@ priv fn all_options() -> Vec<base.Opt> {
 /// One option by name (`o`) or letter. The message says which.
 priv fn option_by(mut sh: Shell, name: [u8], s: Option<base.Setting>, what: str, shown: [u8], on: bool, fatal: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let before = if s is .Some(_) { "can't change option: " } else if what == "-" { "bad option: " } else { "no such option: " }
+    if sh.failed { return false }
     if s is .Some(found) && sh.change_option(found, on) { return true }
     let m = joined(before, std.bytes.of_str(what))
     m.push_bytes(shown)

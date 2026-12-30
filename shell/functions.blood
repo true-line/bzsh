@@ -181,7 +181,13 @@ priv fn run_function_def(mut sh: Shell, def: base.ast.Function, redirects: Vec<b
     for i in 0..names.len() {
         let name = names[i]
         let own = if i + 1 == names.len() { std.mem.replace(mut moved, .None) } else { moved.clone() }
-        define_function(mut sh, name, FuncEntry { body: 0, redirects: redirects.clone(), traced_local: def.traced, file: sh.file.clone(), sticky: sh.sticky.clone() }, own ?? def.clone())
+        let body = own ?? def.clone()
+        // The text of an `eval` has lines of its own, and `%I` counts those of the file.
+        let depth = sh.calls.len()
+        if depth > 0 && sh.calls[depth - 1].kind == .Eval {
+            body.line += sh.calls[depth - 1].file_line - (if sh.options.is_on(.EvalLineno) || sh.calls[depth - 1].file_line == 0 { 0 } else { 1 })
+        }
+        define_function(mut sh, name, FuncEntry { body: 0, redirects: redirects.clone(), traced_local: def.traced, file: sh.file.clone(), sticky: sh.sticky.clone() }, move body)
     }
     sh.status = 0
 }
@@ -208,7 +214,7 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
     let old_name = std.mem.replace(mut sh.name, name.to_vec())
     let old_arg0 = sh.arg0.clone()
     let called_as = std.mem.replace(mut sh.specials.called_as, .None)
-    if sh.options.is_on(.FunctionArgzero) { sh.arg0 = called_as ?? name.to_vec() }
+    if sh.options.is_on(.FunctionArgzero) && !sh.options.is_on(.PosixArgzero) { sh.arg0 = called_as ?? name.to_vec() }
     let old_line = sh.line
     let old_loops = sh.loops
     let around = std.mem.replace(mut sh.around, [])
@@ -285,8 +291,11 @@ priv fn call(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, body: Shared<ba
     // Without `localloops`, `break` in a function also ends the loop that called it.
     sh.line = old_line
     if old_options.is_on(.LocalLoops) {
+        // The caller gives these warnings.
+        let inner = std.mem.replace(mut sh.name, old_name.clone())
         if sh.continuing { sh.warn("`continue' active at end of function scope") }
         if sh.breaks > 0 { sh.warn("`break' active at end of function scope") }
+        sh.name = move inner
         sh.breaks = 0
         sh.continuing = false
         sh.loops = old_loops

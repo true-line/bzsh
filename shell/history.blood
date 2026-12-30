@@ -202,6 +202,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
     // A recalled event may hold more commands than one. None runs unless all make sense.
     let programs: Vec<base.ast.Program> = []
     let wrong = false
+    let spaced = false
     let depth = sh.around.len()
     loop {
         let (_, _, comment) = sh.hist_chars()
@@ -209,6 +210,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
         let e = parser.event(sh.names, sh.options) catch {
             syntax.SyntaxError { messages } => { sh.bad_syntax(messages); wrong = true; break },
         }
+        if parser.alias_space { spaced = true }
         match e {
             .Program { program } => { programs.push(program.clone()) },
             .Blank => { if programs.len() == 0 { break } },
@@ -232,6 +234,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
                             break
                         },
                     }
+                    if !lines.edits { show_input(sh, line) }
                     if line.len() == 0 { ended = true; parser.close_input(); break }
                     drop_slip(sh, mut line)
                     // The list is out of the shell meanwhile, because the answers need the shell.
@@ -280,8 +283,8 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
     let now_file = history_file(sh, .None)
     opts = sh.options.clone()
     let entered = match now_file {
-        .Some(f) => sh.history.enter_shared(move typed, keep, parser.alias_space, f, opts) { text => is_ignored(prog, text, env) },
-        .None => sh.history.enter(move typed, keep, parser.alias_space, opts, bzsys.now()),
+        .Some(f) => sh.history.enter_shared(move typed, keep, spaced, f, opts) { text => is_ignored(prog, text, env) },
+        .None => sh.history.enter(move typed, keep, spaced, opts, bzsys.now()),
     }
     sh.typed_event = if entered.stored { sh.history.current() } else { sh.history.current() + 1 }
     if entered.show {

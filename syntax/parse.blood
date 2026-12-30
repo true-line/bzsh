@@ -29,6 +29,14 @@ pub fn Parser.close_input(mut p: Parser) { if p.source == .Lines { p.source = .F
 /// How many bytes of the text in hand are used. In a `File` that is where the next event starts.
 pub fn Parser.offset(p: Parser) -> u64 { if p.top > 0 { p.levels[0].pos } else { p.pos } }
 
+/// The lines read since `from`, an earlier `offset`, up to the end of the one that is in use.
+pub fn Parser.lines_since(p: Parser, from: u64) -> Vec<u8> {
+    let text: [u8] = if p.top > 0 { p.levels[0].buf } else { p.buf }
+    let end = p.offset()
+    while end > from && end < text.len() && text[end - 1] != '\n' { end += 1 }
+    text[from..end].to_vec()
+}
+
 /// The line the next event starts on.
 pub fn Parser.line(p: Parser) -> u64 { p.line }
 

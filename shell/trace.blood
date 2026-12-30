@@ -11,9 +11,10 @@ fn Shell.traces(sh: Shell) -> bool { sh.options.is_on(.Xtrace) }
 fn Shell.trace_start(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if sh.trace.len() > 0 { return }
     let text = match sh.params.get("PS4") { .Some(p) => p.text(), .None => [] }
+    let traces = sh.traces()
     sh.options.set(.Xtrace, false)
     let line = sh.expand_prompt(text)
-    sh.options.set(.Xtrace, true)
+    sh.options.set(.Xtrace, traces)
     // Even an empty prompt counts as a start.
     sh.trace = if line.len() > 0 { line } else { b"\0".to_vec() }
 }
@@ -61,7 +62,7 @@ priv fn trace_fd(io: Io) -> i32 {
 
 priv fn trace_assign(mut sh: Shell, name: [u8], append: bool, value: New) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.trace_start()
-    sh.trace_text(base.tok.unmetafy(name))
+    sh.trace_text(base.tok.unmetafy(base.tok.untokenize(name)))
     if append { sh.trace_text(b"+") }
     sh.trace_text(b"=")
     match value {

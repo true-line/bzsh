@@ -76,6 +76,9 @@ pub fn Shell.ifs(sh: Shell) -> Vec<u8> {
     match sh.params.get(b"IFS") { .Some(p) => p.text(), .None => [] }
 }
 
+/// What splits words: `$IFS`, or its usual value while it is unset.
+priv fn split_ifs(sh: Shell) -> Vec<u8> { if sh.params.get(b"IFS") is .None { base.tok.metafy(base.tok.DEFAULT_IFS) } else { sh.ifs() } }
+
 /// What `$IFS` joins with: a space while it is unset, nothing while it is empty.
 pub fn Shell.join_ifs(sh: Shell) -> Vec<u8> { if sh.params.get(b"IFS") is .None { [' '] } else { sh.ifs() } }
 
@@ -86,7 +89,7 @@ fn Shell.refresh_env(mut sh: Shell) {
     let same = true
     if sh.params.get(b"IFS") is .Some(p) {
         same = p.data is .Scalar { text } && text == sh.env_ifs
-    } else { same = sh.env_ifs.len() == 0 }
+    } else { same = sh.env_ifs == split_ifs(sh) }
     if sh.params.get(b"WORDCHARS") is .Some(p) {
         if !(p.data is .Scalar { text } && text == sh.env_chars) { same = false }
     } else if sh.env_chars.len() > 0 { same = false }
@@ -95,7 +98,7 @@ fn Shell.refresh_env(mut sh: Shell) {
 
 /// The same after an option changed that patterns keep.
 fn Shell.renew_env(mut sh: Shell) {
-    let ifs = sh.ifs()
+    let ifs = split_ifs(sh)
     let chars: Vec<u8> = []
     if sh.params.get(b"WORDCHARS") is .Some(p) { chars = p.text() }
     sh.env = pattern.Env.new(base.tok.unmetafy(ifs), base.tok.unmetafy(chars), sh.options)
@@ -493,7 +496,7 @@ priv fn plain_param(sh: Shell, s: [u8], at: u64) -> Option<(Vec<u8>, u64)> {
     if p.attrs.live || p.attrs.pad != .None || p.attrs.case != .Asis { return .None }
     let text: Vec<u8> = match p.data {
         .Scalar { text: own } => own.clone(),
-        .Int { value } => int_text(value, p.attrs.base, .{}),
+        .Int { value } => int_text(value, p.attrs.base, sh.int_style(0)),
         _ => { return .None },
     }
     if text.len() == 0 { return .None }

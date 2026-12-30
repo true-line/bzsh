@@ -170,7 +170,8 @@ fn Shell.int_style(sh: Shell, group: i32) -> IntStyle {
     IntStyle { c_bases: sh.options.is_on(.CBases), octal_zeroes: sh.options.is_on(.OctalZeroes), group: std.num.max(group, 0).to_u32() }
 }
 
-priv fn write_place(mut sh: Shell, name: [u8], p: Place, n: math.Number) -> math.Kind needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { math.Error } {
+/// `known` is set when the expression has used the old value: then only a new parameter gets a warning.
+priv fn write_place(mut sh: Shell, name: [u8], p: Place, n: math.Number, known: bool) -> math.Kind needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { math.Error } {
     let radix = sh.math.radix
     let style = sh.int_style(sh.math.group)
     let posix = sh.options.is_on(.PosixIdentifiers)
@@ -189,7 +190,8 @@ priv fn write_place(mut sh: Shell, name: [u8], p: Place, n: math.Number) -> math
             .None => { sh.params.set_number(name, n, radix, style, last_base, posix)? },
         }
     } catch { Refused { message } => { fail math.Error { message: message.clone() } } }
-    if p.at is .None { sh.check_scope(name, "numeric", is_new) }
+    if p.at is .None && (is_new || !known) { sh.check_scope(name, "numeric", is_new) }
+    export_new(mut sh, base_of(name), p.at is .Some(_))
     kind
 }
 
@@ -204,7 +206,7 @@ priv fn answer(mut sh: Shell, move ask: math.Ask<Place>, name: [u8]) -> math.Ans
             }
         },
         .Write { place, value } => {
-            let _ = write_place(mut sh, name, place, value)?
+            let _ = write_place(mut sh, name, place, value, true)?
             sh.wrote(base_of(name))
             if name.len() > 9 && base_of(name) == b"compstate" && sh.is_live(b"compstate") { compstate_wrote(mut sh) }
             .Done
@@ -219,7 +221,7 @@ priv fn answer(mut sh: Shell, move ask: math.Ask<Place>, name: [u8]) -> math.Ans
                 return .Assigned { kind: .Other }
             }
             let place = resolve(mut sh, name)?
-            let kind = write_place(mut sh, name, place, value)?
+            let kind = write_place(mut sh, name, place, value, false)?
             sh.wrote(base_of(name))
             if name.len() > 9 && base_of(name) == b"compstate" && sh.is_live(b"compstate") { compstate_wrote(mut sh) }
             .Assigned { kind }
