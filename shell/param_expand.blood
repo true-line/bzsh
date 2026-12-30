@@ -595,7 +595,7 @@ priv fn metafied(move raw: Vec<u8>) -> Vec<u8> {
 /// The text of a parameter that is a plain string, when its name is at `at` and no subscript
 /// follows, and where the name ends.
 priv fn plain_value(sh: Shell, s: [u8], at: u64) -> Option<(Vec<u8>, u64)> {
-    let end = name_end(s, at)
+    let end = name_end(s, at, sh.wide_names())
     if end == at || is_digit(s[at]) || s[at..end] == b"argv" || (end < s.len() && is_open(s[end])) { return .None }
     let .Some(p) = sh.params.get(s[at..end]) else { return .None }
     if p.attrs.live || p.attrs.pad != .None || p.attrs.case != .Asis { return .None }
