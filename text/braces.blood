@@ -1,0 +1,380 @@
+// Ported from zsh 5.9 `Src/glob.c` (`hasbraces`, `bracechardots`, `xpandbraces`) and `zstrtol` in
+// `Src/utils.c`. See LICENSE-zsh.
+namespace text
+
+/// Expands `{a,b}`, `{1..10..2}`, `{a..z}` and, with the `braceccl` option, `{a-z}`. The braces and
+/// commas must still be tokens. Ones that expand to nothing become plain characters. `warnings`
+/// gets the messages zsh prints without stopping.
+pub fn expand_braces(
+    word: [u8], e: Env, o: base.Options, mut warnings: Vec<Vec<u8>>,
+) -> Vec<Vec<u8>> {
+    let done: Vec<Vec<u8>> = []
+    // The last one is next, so words come out in order.
+    let waiting: Vec<Vec<u8>> = [word.to_vec()]
+    loop {
+        let w = waiting.pop() catch { NotFound => return done }
+        if !has_braces(mut w, e, o) {
+            done.push(move w)
+            continue
+        }
+        let more = expand_first(w, e, o, mut warnings)
+        more.reverse()
+        waiting.append_move(move more)
+    }
+}
+
+priv fn is_dash(c: u8) -> bool { c == '-' || c == base.tok.DASH }
+
+/// Moves past a number such as `-12`.
+priv fn skip_number(s: [u8], mut i: u64) {
+    if is_dash(byte_at(s, i)) { i += 1 }
+    while is_digit(byte_at(s, i)) { i += 1 }
+}
+
+priv fn has_dots(s: [u8], i: u64) -> bool { byte_at(s, i) == '.' && byte_at(s, i + 1) == '.' }
+
+/// Whether there is something to expand. Turns braces and commas that don't count into plain ones,
+/// up to where it finds that out.
+priv fn has_braces(mut s: Vec<u8>, e: Env, o: base.Options) -> bool {
+    if o.is_on(.BraceCcl) { return has_brace_set(mut s) }
+    // The first open brace, the second one, and the first comma directly inside the first.
+    let open: Option<u64> = .None
+    let inner: Option<u64> = .None
+    let comma: Option<u64> = .None
+    let i: u64 = 0
+    loop {
+        if i >= s.len() {
+            if open is .Some(at) { s[at] = '{' }
+            // Look again after the brace that led nowhere.
+            i = earlier(inner, comma) ?? return false
+            open = .None
+            inner = .None
+            comma = .None
+            continue
+        }
+        let c = s[i]
+        i += 1
+        if c == base.tok.INBRACE {
+            if open is .Some(at) {
+                let end = matching(s, i - 1)
+                if end is .Some(after) {
+                    if inner is .None { inner = .Some(i - 1) }
+                    i = after
+                } else {
+                    s[at] = '{'
+                    s[i - 1] = '{'
+                    // zsh gives up here if there is nothing to go back to.
+                    i = earlier(inner, comma) ?? s.len()
+                    open = .None
+                    inner = .None
+                    comma = .None
+                }
+                continue
+            }
+            if char_range(s, i - 1, e, o) is .Some(_) { return true }
+            let at = i - 1
+            open = .Some(at)
+            skip_number(s, mut i)
+            // `{1..2}` or `{1..2..3}`, where either number may be missing its digits but not both.
+            for _ in 0..2u64 {
+                if !has_dots(s, i) { break }
+                i += 2
+                skip_number(s, mut i)
+                if byte_at(s, i) == base.tok.OUTBRACE && (is_digit(s[at + 1]) || is_digit(s[i - 1])) { return true }
+            }
+        } else if c == base.tok.OUTBRACE {
+            if open is .Some(at) {
+                if comma is .Some(_) { return true }
+                s[at] = '{'
+                s[i - 1] = '}'
+                i = inner ?? i
+                open = .None
+                inner = .None
+            } else {
+                s[i - 1] = '}'
+            }
+        } else if c == base.tok.COMMA {
+            if open is .None { s[i - 1] = ',' } else if comma is .None { comma = .Some(i - 1) }
+        }
+    }
+}
+
+priv fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y)),
+        (.Some(x), .None) => .Some(x),
+        (.None, y) => y,
+    }
+}
+
+/// With `braceccl` on, anything between braces counts, except nothing at all.
+priv fn has_brace_set(mut s: Vec<u8>) -> bool {
+    let level: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == base.tok.INBRACE {
+            if level == 0 && byte_at(s, i + 1) == base.tok.OUTBRACE {
+                s[i] = '{'
+                s[i + 1] = '}'
+                i += 1
+            } else {
+                level += 1
+            }
+        } else if s[i] == base.tok.OUTBRACE {
+            if level == 1 { return true }
+            if level == 0 { s[i] = '}' } else { level -= 1 }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Just past the brace that closes the one at `at`.
+priv fn matching(s: [u8], at: u64) -> Option<u64> {
+    let level: u64 = 0
+    for i in at..s.len() {
+        if s[i] == base.tok.INBRACE { level += 1 }
+        if s[i] == base.tok.OUTBRACE {
+            level -= 1
+            if level == 0 { return .Some(i + 1) }
+        }
+    }
+    .None
+}
+
+/// The two ends of `{a..z}`, if that is what starts at `at`.
+priv fn char_range(s: [u8], at: u64, e: Env, o: base.Options) -> Option<(u32, u32)> {
+    let i = at + 1
+    let first = range_end(s, mut i, e, o) ?? return .None
+    if !has_dots(s, i) { return .None }
+    i += 2
+    let last = range_end(s, mut i, e, o) ?? return .None
+    if byte_at(s, i) == base.tok.OUTBRACE { .Some((first, last)) } else { .None }
+}
+
+priv fn range_end(s: [u8], mut i: u64, e: Env, o: base.Options) -> Option<u32> {
+    if i >= s.len() || s[i] == base.tok.INBRACE { return .None }
+    if base.tok.is_token(s[i]) {
+        i += 1
+        return .Some(base.tok.typed(s[i - 1]).to_u32())
+    }
+    let m = mode_of(e, o)
+    let c = char_at(s, i, m)
+    if is_stray(c.code) && m != .Bytes { return .None }
+    i += c.len
+    .Some(if is_stray(c.code) { c.code - STRAY } else { c.code })
+}
+
+/// Expands the first brace of a word that `has_braces` said yes to.
+priv fn expand_first(s: [u8], e: Env, o: base.Options, mut warnings: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let open = std.bytes.find_byte(s, 0, s.len(), base.tok.INBRACE)
+    let level: u64 = 0
+    let commas: u64 = 0
+    let dots: u64 = 0
+    let close = open
+    while close < s.len() {
+        let c = s[close]
+        if c == base.tok.INBRACE {
+            level += 1
+        } else if c == base.tok.OUTBRACE {
+            level -= 1
+            if level == 0 { break }
+        } else if level == 1 && c == base.tok.COMMA {
+            commas += 1
+        } else if level == 1 && has_dots(s, close) {
+            dots += 1
+            close += 1
+        }
+        close += 1
+    }
+    let before = s[..open]
+    let after = s[close + 1..]
+    let out: Vec<Vec<u8>> = []
+    if commas == 0 && dots > 0 {
+        if char_range(s, open, e, o) is .Some((first, last)) {
+            let eight_bit = o.is_on(.PrintEightBit)
+            let bytes = mode_of(e, o) == .Bytes
+            let c = first
+            loop {
+                let w = before.to_vec()
+                if bytes && c >= 128 { base.tok.push_meta(mut w, c.to_u8()) } else { push_visible_wide(mut w, c, eight_bit, false) }
+                w.push_bytes(after)
+                out.push(move w)
+                if c == last { return out }
+                c = if first < last { c + 1 } else { c - 1 }
+            }
+        }
+        if number_range(s, open, close, dots, mut warnings) is .Some(r) {
+            r.each { n =>
+                let w = before.to_vec()
+                push_number(mut w, n, r.width)
+                w.push_bytes(after)
+                out.push(move w)
+            }
+            return out
+        }
+    }
+    if commas == 0 && o.is_on(.BraceCcl) {
+        let set = brace_set(s[open + 1..close])
+        for c in 0..256u64 {
+            if !set[c] { continue }
+            let w = before.to_vec()
+            base.tok.push_meta(mut w, c.to_u8())
+            w.push_bytes(after)
+            out.push(move w)
+        }
+        return out
+    }
+    let from = open + 1
+    level = 0
+    for i in from..close + 1 {
+        let c = s[i]
+        if level == 0 && (c == base.tok.COMMA || i == close) {
+            let w = Vec.with_capacity<u8>(before.len() + (i - from) + after.len())
+            w.push_bytes(before)
+            w.push_bytes(s[from..i])
+            w.push_bytes(after)
+            out.push(move w)
+            from = i + 1
+        } else if c == base.tok.INBRACE {
+            level += 1
+        } else if c == base.tok.OUTBRACE {
+            level -= 1
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Range {
+    low: i64,
+    high: i64,
+    step: u64,
+    down: bool,
+    /// Numbers are filled up to this with zeros.
+    width: u64,
+}
+
+priv fn number_range(
+    s: [u8], open: u64, close: u64, dots: u64, mut warnings: Vec<Vec<u8>>,
+) -> Option<Range> {
+    let a = open + 1
+    let i = a
+    let first = read_number(s, mut i, mut warnings)
+    if i == a || !has_dots(s, i) { return .None }
+    let a_width = i - a
+    let b = i + 2
+    i = b
+    let last = read_number(s, mut i, mut warnings)
+    if i == b { return .None }
+    let b_width = i - b
+    let step: i64 = 1
+    let c = i
+    if i != close {
+        if dots != 2 || !has_dots(s, i) { return .None }
+        c = i + 2
+        i = c
+        step = read_number(s, mut i, mut warnings)
+        if i != close || step == 0 { return .None }
+    }
+    let width = if zero_first(s, a) { a_width }
+        else if zero_first(s, b) { b_width }
+        else if c != close && zero_first(s, c) { close - c }
+        else { 0 }
+    let r = Range {
+        low: std.num.min(first, last),
+        high: std.num.max(first, last),
+        step: distance(std.num.min(step, 0), std.num.max(step, 0)),
+        down: (step < 0) != (first > last),
+        width,
+    }
+    // Steps are counted from the first number, which is the low one here.
+    if first <= last { r.high = back(r.high, distance(r.low, r.high) % r.step) }
+    .Some(r)
+}
+
+/// `high - low`, which may not fit an `i64`.
+@overflow(wrap)
+priv fn distance(low: i64, high: i64) -> u64 { high.cast_unsigned() - low.cast_unsigned() }
+
+@overflow(wrap)
+priv fn back(n: i64, by: u64) -> i64 { (n.cast_unsigned() - by).cast_signed() }
+
+/// `high` is always one of the numbers.
+priv fn Range.each(r: Range, f: (i64) -> ()) {
+    let count = distance(r.low, r.high) / r.step
+    let k: u64 = 0
+    loop {
+        f(back(r.high, (if r.down { k } else { count - k }) * r.step))
+        if k == count { return }
+        k += 1
+    }
+}
+
+priv fn zero_first(s: [u8], i: u64) -> bool {
+    byte_at(s, i) == '0' || (is_dash(byte_at(s, i)) && byte_at(s, i + 1) == '0')
+}
+
+priv fn push_number(mut out: Vec<u8>, n: i64, width: u64) {
+    let text: Vec<u8> = []
+    text.push_u64(distance(std.num.min(n, 0), std.num.max(n, 0)))
+    let size = text.len()
+    if n < 0 { out.push('-'); size += 1 }
+    while size < width { out.push('0'); size += 1 }
+    out.push_bytes(text)
+}
+
+/// `zstrtol` in base 10. Moves to the end of the digits.
+priv fn read_number(s: [u8], mut i: u64, mut warnings: Vec<Vec<u8>>) -> i64 {
+    while i < s.len() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n') { i += 1 }
+    let negative = is_dash(byte_at(s, i))
+    if negative || byte_at(s, i) == '+' { i += 1 }
+    let from = i
+    let limit: u64 = if negative { 1u64 << 63 } else { (1u64 << 63) - 1 }
+    let n: u64 = 0
+    let cut: Option<u64> = .None
+    while is_digit(byte_at(s, i)) {
+        let digit = (s[i] - '0').to_u64()
+        if cut is .None {
+            if n > (limit - digit) / 10 { cut = .Some(i - from) } else { n = n * 10 + digit }
+        }
+        i += 1
+    }
+    if cut is .Some(digits) {
+        let text = b"number truncated after ".to_vec()
+        text.push_u64(digits)
+        text.push_bytes(b" digits: ")
+        text.push_bytes(base.tok.untokenize(s[from..]))
+        warnings.push(move text)
+    }
+    if negative { back(0, n) } else { n.to_i64() }
+}
+
+/// A real byte, or what a token was typed as.
+priv fn typed_byte(s: [u8], mut i: u64) -> u8 {
+    if !base.tok.is_token(s[i]) { return next_real(s, mut i) }
+    i += 1
+    base.tok.typed(s[i - 1])
+}
+
+/// The bytes that `{...}` names with `braceccl` on.
+priv fn brace_set(s: [u8]) -> [bool; 256] {
+    let set: [bool; 256] = [false; 256]
+    let last: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.len() {
+        let c = typed_byte(s, mut i).to_u64()
+        if c == '-' && last is .Some(low) && i < s.len() {
+            let peek = i
+            let high = typed_byte(s, mut peek).to_u64()
+            if low <= high {
+                for k in low..high { set[k] = true }
+                last = .None
+                continue
+            }
+        }
+        set[c] = true
+        last = .Some(c)
+    }
+    set
+}
