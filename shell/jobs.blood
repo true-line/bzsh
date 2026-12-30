@@ -162,6 +162,8 @@ priv fn run_jobs(mut sh: Shell, which: JobCommand, name: [u8], flags: format.Fla
     while sh.reap_child(false) {}
     if !sh.options.is_on(.Notify) { sh.check_jobs() }
     if which != .Jobs || sh.options.is_on(.Monitor) || !sh.jobs.shows_saved() { sh.jobs.settle_current() }
+    // An `exit` right after this doesn't mention stopped jobs.
+    if which == .Jobs { sh.leave_warned = 2 }
     sh.status = 0
 
     let how = jobs.How {

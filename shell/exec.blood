@@ -105,6 +105,8 @@ pub linear struct Shell {
     priv tty_mode: Option<bzsys.TtyMode>,
     /// Above 0 after a warning about jobs, when the next try to leave succeeds. (C: `stopmsg`)
     priv leave_warned: u32,
+    /// A line is being typed. `editor` and `desk` are out of the shell then.
+    priv editing: bool,
     /// Collects news about jobs while a line is being edited, instead of printing it.
     priv held_news: Option<Vec<u8>>,
     /// `.None` until lines are read from a terminal.
@@ -176,7 +178,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, trace: [], own_output: false, given_fds: [], functions: Map.new(), moving: .None, bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, contents: [], commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
         assist: Assist {},
-        editor: .None, desk: .None, tty_mode: .None, leave_warned: 0, held_news: .None,
+        editor: .None, desk: .None, tty_mode: .None, leave_warned: 0, editing: false, held_news: .None,
     }
 }
 

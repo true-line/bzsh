@@ -161,7 +161,9 @@ fn Shell.edit_line(mut sh: Shell, first: bool) -> Entry needs { bzsys.Posix, bzs
     if !sh.options.is_on(.Zle) { return unedited_line(mut sh, first) }
     let .Some(e) = std.mem.replace(mut sh.editor, .None) else { return .End }
     let .Some(d) = std.mem.replace(mut sh.desk, .None) else { return .End }
+    sh.editing = true
     let entry = type_line(mut sh, mut e, mut d, first)
+    sh.editing = false
     sh.editor = .Some(move e)
     sh.desk = .Some(move d)
     entry
@@ -508,4 +510,29 @@ priv fn run_bindkey(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Ve
     for m in listing.errors { sh.warn_from(name, m) }
     say(mut sh, name, 1, listing.out)
     if listing.status != 0 { sh.status = listing.status }
+}
+
+/// The `zle` builtin. While a line is being edited the editor is not in the shell, and only a trap
+/// can get here.
+priv fn run_zle(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let op: u8 = match zle.zle_operation(flags, args.len()) { .Ok(op) => op, .Err(m) => { sh.warn_from(name, m); return } }
+    match op {
+        'l' | 'D' | 'A' | 'N' | 'C' => {
+            if sh.editing { sh.warn_from(name, "can't change widgets while a line is being edited"); return }
+            sh.need_editor()
+            let .Some(e) = std.mem.replace(mut sh.editor, .None) else { return }
+            e.rules = editor_rules(sh)
+            let listing = e.define_widgets(op, flags, args)
+            sh.editor = .Some(move e)
+            for m in listing.errors { sh.warn_from(name, m) }
+            say(mut sh, name, 1, listing.out)
+            if listing.status != 0 { sh.status = listing.status }
+        },
+        'M' | 'U' | 'K' => sh.warn_from(name, "can only be called from widget function"),
+        'R' | 'I' => {},
+        'f' => sh.warn_from(name, "can only set flags from a widget"),
+        'F' | 'T' => sh.warn_from(name, if op == 'F' { "-F isn't supported yet" } else { "-T isn't supported yet" }),
+        _ => if args.len() > 0 { sh.warn_from(name, "widgets can only be called when ZLE is active") },
+    }
 }
