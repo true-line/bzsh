@@ -2,14 +2,16 @@ namespace bzsys
 
 /// The raw file operations; `main` provides this. Shell code should call the functions below.
 pub extern service Files {
-    priv fn private_open(@ptr path: [u8], how: i32) -> i32 fails { std.os.Errno } = "bzsys_private_open";
+    priv fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    priv fn openat(at: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
+    priv fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
     priv fn stat(@ptr path: [u8], mut out: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat";
     priv fn lstat(@ptr path: [u8], mut out: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat";
     priv fn fstat(fd: i32, mut out: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
     priv fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown";
     priv fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
     priv fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
-    priv fn try_lock(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_try_lock";
+    priv fn fcntl_lock(fd: i32, cmd: i32, ...mut lock: LockWords) -> i32 fails { std.os.Errno } = "fcntl";
     /// `whence` is 0 for the start, 1 for the current place and 2 for the end, on every system.
     priv fn lseek(fd: i32, to: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
     priv fn pread(fd: i32, mut out: [u8], from: i64) -> i64 fails { std.os.Errno } = "pread";
@@ -50,8 +52,6 @@ pub extern service Files {
     priv fn rand() -> i32 = "rand";
     priv fn fact(which: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_fact";
     priv fn tty_idle() -> i64 = "bzsys_tty_idle";
-    priv fn sys_open(@ptr path: [u8], bits: i32, mode: i32) -> i32 fails { std.os.Errno } = "bzsys_sys_open";
-    priv fn lock_file(fd: i32, shared: i32, wait: i32) -> i32 fails { std.os.Errno } = "bzsys_lock_file";
     priv fn error_name(code: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_error_name";
     priv fn error_count() -> i32 = "bzsys_error_count";
     priv fn acos(a: f64) -> f64 = "acos";
@@ -99,7 +99,6 @@ pub extern service Files {
     priv fn ilogb(a: f64) -> i32 = "ilogb";
     priv fn signgam() -> i64 = "bzsys_signgam";
     priv fn erand48(@ptr mut seed: [u16]) -> f64 = "erand48";
-    priv fn has_noatime() -> i32 = "bzsys_has_noatime";
     priv fn fresh_seed(mut seed: [i64]) = "bzsys_fresh_seed";
     priv fn limit_count() -> i32 = "bzsys_limit_count";
     priv fn limit_kind(which: i32) -> i32 = "bzsys_limit_kind";
@@ -151,7 +150,6 @@ pub extern service Files {
     priv fn curses_place(window: i64, mut out: [i64]) -> i32 = "bzsys_curses_place";
     priv fn curses_look(window: i64, mut out: [u8], mut facts: [i64]) -> i64 = "bzsys_curses_look";
     // See fileops.blood.
-    priv fn enter_real(at: i32, @ptr path: [u8], strict: i32) -> i32 fails { std.os.Errno } = "bzsys_enter_real";
     priv fn unlinkat(at: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat";
     priv fn fchmodat(at: i32, @ptr path: [u8], mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat";
     priv fn fchownat(at: i32, @ptr path: [u8], uid: u32, gid: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchownat";
@@ -161,14 +159,12 @@ pub extern service Files {
     priv fn link(@ptr old: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "link";
     priv fn sync() = "sync";
     priv fn main_group(uid: i64) -> i64 = "bzsys_main_group";
-    priv fn open_regular(@ptr path: [u8], write: i32, mut size: [i64]) -> i32 fails { std.os.Errno } = "bzsys_open_regular";
     priv fn cut_file(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate";
     priv fn language_fact(which: i32, @ptr names: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_language_fact";
     priv fn wait_many(mut items: [i64], ms: i64) -> i32 fails { std.os.Errno } = "bzsys_wait_many";
 }
 
-/// In the order `bzsys_private_open` in `files.c` numbers them.
-@derive(Copy, Eq, Show, std.arena.Ordinal)
+@derive(Copy, Eq, Show)
 pub enum PrivateOpen {
     Read,
     ReadWrite,
@@ -188,10 +184,41 @@ priv fn c_bytes(path: [u8]) -> Vec<u8> fails { std.os.Errno } {
     out
 }
 
-/// Opens a file on a close-on-exec descriptor. A new file can only be read by its owner.
+/// Opens a file on a close-on-exec descriptor. A new file can only be read by its owner. `Append` and
+/// `Truncate` fail with `EPERM` on a file of another user, who could read what is written, unless that
+/// user is root, or root is the one who opens it.
 pub fn private_open(path: [u8], how: PrivateOpen) -> i32 needs { Files } fails { std.os.Errno } {
-    Files.private_open(c_bytes(path)?, std.arena.Ordinal.index(how).to_i32())?
+    let p = c_bytes(path)?
+    let base = O_NOCTTY | std.os.O_CLOEXEC
+    let new = std.os.O_WRONLY | std.os.O_CREAT
+    match how {
+        .Read => Files.open(p, std.os.O_RDONLY | base, 0o600)?,
+        .ReadWrite => Files.open(p, std.os.O_RDWR | base, 0o600)?,
+        .Fresh => Files.open(p, new | std.os.O_EXCL | base, 0o600)?,
+        .Append => {
+            let fd = Files.open(p, new | std.os.O_APPEND | std.os.O_NONBLOCK | base, 0o600)?
+            own_file(fd, false)?
+        },
+        .Truncate => {
+            let fd = Files.open(p, new | std.os.O_NONBLOCK | base, 0o600)?
+            own_file(fd, true)?
+        },
+    }
 }
+
+/// Checks who owns an open file and makes it blocking again. Closes it if that fails.
+priv fn own_file(fd: i32, empty: bool) -> i32 needs { Files } fails { std.os.Errno } {
+    errdefer drop_fd(fd)
+    let s = status_of(raw_fd_status(fd)?)
+    let me = effective_user()
+    if s.uid != 0 && s.uid != me && me != 0 { fail std.os.Errno { code: std.os.EPERM } }
+    if empty && s.kind() == .Regular { let _ = Files.cut_file(fd, 0)? }
+    let flags = Files.fcntl(fd, std.os.F_GETFL, 0)?
+    let _ = Files.fcntl(fd, std.os.F_SETFL, flags & ~std.os.O_NONBLOCK)?
+    fd
+}
+
+priv fn drop_fd(fd: i32) needs { Files } { let _ = try { Files.close(fd)? } catch { std.os.Errno { .. } => 0 } }
 
 @derive(Copy, Eq, Show)
 pub struct FileInfo {
@@ -244,7 +271,7 @@ priv fn c_id(id: i64) -> u32 { (id & 0xffffffff).to_u32() }
 priv fn c_mode(mode: i64) -> u32 { (mode & 0xffff).to_u32() }
 
 /// Locks a whole file for writing, or fails with `EAGAIN` or `EACCES` if another process has it.
-pub fn try_lock(fd: i32) needs { Files } fails { std.os.Errno } { let _ = Files.try_lock(fd)? }
+pub fn try_lock(fd: i32) needs { Files } fails { std.os.Errno } { lock_file(fd, .Exclusive, false)? }
 
 pub fn seek(fd: i32, to: i64) needs { Files } fails { std.os.Errno } { let _ = Files.lseek(fd, to, 0)? }
 

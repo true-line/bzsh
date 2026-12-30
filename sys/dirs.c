@@ -32,18 +32,6 @@ static int base_fd(int at) {
 
 /* ---- directories ---- */
 
-int bzsys_enter_real(int at, const char *path, int strict); /* fileops.c */
-
-/* Makes `path` the current directory if no part of it is a symbolic link. */
-int bzsys_chdir_strict(const char *path) {
-    int at = bzsys_enter_real(-1, path, 1);
-    if (at < 0) return -1;
-    int r = fchdir(at), e = errno;
-    close(at);
-    errno = e;
-    return r;
-}
-
 struct bz_dir {
     DIR *dir;
 #ifdef __APPLE__
@@ -140,18 +128,6 @@ int bzsys_dir_close(int64_t handle) {
 #endif
     free(d);
     return rc;
-}
-
-/* A descriptor to use as `at`. It needs permission to search the directory, not to read it. */
-int bzsys_dir_enter(int at, const char *path) {
-#if defined(O_PATH)
-    int how = O_PATH;
-#elif defined(O_SEARCH)
-    int how = O_SEARCH;
-#else
-    int how = O_RDONLY;
-#endif
-    return openat(base_fd(at), path, how | O_DIRECTORY | O_CLOEXEC);
 }
 
 /* ---- users ---- */

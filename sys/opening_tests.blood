@@ -1,0 +1,114 @@
+namespace bzsys
+
+priv fn at_dir(t: str, name: str) -> Vec<u8> { std.bytes.of_str("$t/$name") }
+
+priv fn code_of(r: Result<i32, std.os.Errno>) -> i32 {
+    match r { .Ok(_) => 0, .Err(e) => e.code }
+}
+
+test "ways to open a file" {
+    provide { std.sys.Host, Posix, Files, Dirs } {
+        let t = std.r#test.TempDir.with_prefix("bzopen")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = at_dir(t.path(), "file")
+        let was = umask(0o22)
+        assert code_of(try open(file, .AppendExisting)) == std.os.ENOENT
+        let fd = open(file, .FreshOrEmpty)?
+        assert is_private(fd) && fd_info(fd)?.mode & 0o777 == 0o644
+        close(fd)?
+        // An empty file counts as new for one of them only.
+        assert code_of(try open(file, .Fresh)) == std.os.EEXIST
+        let again = open(file, .FreshOrEmpty)?
+        write_all(again, b"one")?
+        close(again)?
+        assert code_of(try open(file, .FreshOrEmpty)) == std.os.EEXIST
+        let more = open(file, .Append)?
+        write_all(more, b" two")?
+        close(more)?
+        assert read_regular(file)? == b"one two".to_vec()
+        let short = open(file, .Truncate)?
+        close(short)?
+        assert read_regular(file)?.len() == 0
+        write_regular(file, b"whole")?
+        assert read_regular(file)? == b"whole".to_vec()
+        for how in [Open.Fresh, .FreshOrEmpty, .Truncate, .Append] { let n = open(b"/dev/null", how)?; close(n)? }
+        assert code_of(try open(b"/", .Fresh)) != 0 && (try read_regular(b"/")).is_err() && (try read_regular(b"/dev/null")).is_err()
+
+        let own = private_open(at_dir(t.path(), "own"), .Append)?
+        assert fd_info(own)?.mode & 0o777 == 0o600 && Posix.fcntl(own, std.os.F_GETFL, 0)? & std.os.O_NONBLOCK == 0
+        write_all(own, b"abc")?
+        let emptied = private_open(at_dir(t.path(), "own"), .Truncate)?
+        assert fd_info(emptied)?.size == 0 && code_of(try private_open(at_dir(t.path(), "own"), .Fresh)) == std.os.EEXIST
+        close(own)?
+        close(emptied)?
+        let _ = umask(was)
+    }
+}
+
+test "each flag of an open, and links on the way" {
+    provide { std.sys.Host, Posix, Files, Dirs } {
+        let t = std.r#test.TempDir.with_prefix("bzflags")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = at_dir(t.path(), "file")
+        let link = at_dir(t.path(), "link")
+        let fd = sys_open(file, [.ReadWrite, .Create, .Exclusive, .CloseOnExec, .Sync, .NonBlock], 0o600)?
+        assert Posix.fcntl(fd, F_GETFD, 0)? & 1 == 1 && Posix.fcntl(fd, std.os.F_GETFL, 0)? & std.os.O_NONBLOCK != 0
+        assert write_some(fd, b"12345")? == 5
+        close(fd)?
+        assert code_of(try sys_open(file, [.Write, .Create, .Exclusive], 0o600)) == std.os.EEXIST
+        transfer(.Symlink, b"file", link)?
+        assert code_of(try sys_open(link, [.NoFollow], 0)) == std.os.ELOOP
+        let end = sys_open(link, [.Write, .Append], 0)?
+        assert write_some(end, b"6")? == 1 && fd_info(end)?.size == 6
+        close(end)?
+        let none = sys_open(file, [.Write, .Truncate], 0)?
+        assert fd_info(none)?.size == 0
+        close(none)?
+        if !has_noatime() { assert code_of(try sys_open(file, [.NoAtime], 0)) == std.os.EINVAL }
+
+        make_dir(at_dir(t.path(), "a"), 0o700)?
+        make_dir(at_dir(t.path(), "a/b"), 0o300)?
+        transfer(.Symlink, b"a", at_dir(t.path(), "to_a"))?
+        let top = At.enter(At.here(), std.bytes.of_str(t.path()))?
+        let deep = top.enter_real(b"a//b/", true)?
+        assert status(deep, b".", true)?.ino == status(top, b"a/b", false)?.ino
+        deep.leave()
+        let through = top.enter(b"to_a/b")?
+        through.leave()
+        for (path, strict) in [(b"to_a/b".to_vec(), true), (b"to_a".to_vec(), false), (b"a/none".to_vec(), true), (b"file".to_vec(), true)] {
+            assert (try top.enter_real(path, strict)).is_err()
+        }
+        let half = top.enter_real(b"to_a/b", false)?
+        half.leave()
+        top.leave()
+        assert (try chdir_strict(at_dir(t.path(), "to_a"))).is_err()
+        // So that the folder can be removed.
+        chmod_at(At.here(), at_dir(t.path(), "a/b"), 0o700, true)?
+    }
+}
+
+test "a lock keeps another process out" {
+    provide { std.sys.Host, Posix, Files } {
+        let t = std.r#test.TempDir.with_prefix("bzlock")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = at_dir(t.path(), "file")
+        for (mine, theirs, free) in [(Lock.Exclusive, Lock.Exclusive, false), (.Exclusive, .Shared, false), (.Shared, .Exclusive, false), (.Shared, .Shared, true)] {
+            let fd = private_open(file, .Append)?
+            close(fd)?
+            let held = private_open(file, .ReadWrite)?
+            lock_file(held, mine, false)?
+            match fork(.Same, .None)? {
+                .Child => {
+                    let code = try {
+                        let other = private_open(file, .ReadWrite)?
+                        lock_file(other, theirs, false)?
+                        0
+                    } catch { std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EACCES { 7 } else { 1 } }
+                    exit_now(code)
+                },
+                .Parent { pid } => { assert wait(pid)?.change == Change.Exited { status: if free { 0 } else { 7 } } },
+            }
+            close(held)?
+        }
+    }
+}

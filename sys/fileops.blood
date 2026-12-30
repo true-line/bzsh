@@ -4,7 +4,28 @@ namespace bzsys
 /// Opens a directory to start paths from, unless it is a symbolic link. With `strict` no part of the
 /// path may be one. The caller must `leave` it.
 pub fn At.enter_real(at: At, path: [u8], strict: bool) -> At needs { Files } fails { std.os.Errno } {
-    At { fd: Files.enter_real(at.fd, c_bytes(path)?, if strict { 1 } else { 0 })? }
+    let p = c_bytes(path)?
+    if !strict { return At { fd: real_dir(base_of(at), p)? } }
+    let fd = real_dir(base_of(at), if p[0] == '/' { b"/\0" } else { b".\0" })?
+    let i: u64 = 0
+    // Each part is opened from the one before, so nothing can be swapped in on the way.
+    while i < path.len() {
+        let end = std.bytes.find_byte(path, i, path.len(), '/')
+        if end > i {
+            let next = real_dir(fd, c_bytes(path[i..end])?) catch { std.os.Errno { code } => { drop_fd(fd); fail std.os.Errno { code } } }
+            drop_fd(fd)
+            fd = next
+        }
+        i = end + 1
+    }
+    At { fd }
+}
+
+/// Opens a folder that isn't a symbolic link. `path` ends in NUL.
+priv fn real_dir(at: i32, path: [u8]) -> i32 needs { Files } fails { std.os.Errno } {
+    Files.openat(at, path, walk_flags() | std.os.o_nofollow(), 0) catch {
+        std.os.Errno { code } => fail std.os.Errno { code: if code == std.os.ELOOP { std.os.ENOTDIR } else { code } },
+    }
 }
 
 pub fn remove_at(at: At, path: [u8], is_dir: bool) needs { Files } fails { std.os.Errno } {
@@ -55,11 +76,21 @@ pub fn main_group(uid: i64) -> Option<i64> needs { Files } {
 
 priv fn shut(fd: i32) needs { Posix } { let _ = try { Posix.close(fd)? } catch { std.os.Errno { .. } => 0 } }
 
+/// A descriptor and the size, but only for a regular file. FIFOs and terminals don't hold it up.
+priv fn open_regular(path: [u8], flags: i32) -> (i32, u64) needs { Files } fails { std.os.Errno } {
+    let fd = Files.open(c_bytes(path)?, flags | O_NOCTTY | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0o666)?
+    let s = status_of(raw_fd_status(fd) catch { std.os.Errno { .. } => std.sys.zero_stat() })
+    if s.kind() != .Regular {
+        drop_fd(fd)
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    (fd, s.size.to_u64())
+}
+
 /// All of a regular file. Anything else fails.
 pub fn read_regular(path: [u8]) -> Vec<u8> needs { Files, Posix } fails { std.os.Errno } {
-    let size: Vec<i64> = [0]
-    let fd = Files.open_regular(c_bytes(path)?, 0, mut size)?
-    let out: Vec<u8> = Vec.filled(size[0].to_u64(), 0)
+    let (fd, size) = open_regular(path, std.os.O_RDONLY)?
+    let out: Vec<u8> = Vec.filled(size, 0)
     let used: u64 = 0
     let problem: i32 = 0
     while used < out.len() {
@@ -75,8 +106,7 @@ pub fn read_regular(path: [u8]) -> Vec<u8> needs { Files, Posix } fails { std.os
 
 /// Gives a regular file new contents, in place.
 pub fn write_regular(path: [u8], bytes: [u8]) needs { Files, Posix } fails { std.os.Errno } {
-    let size: Vec<i64> = [0]
-    let fd = Files.open_regular(c_bytes(path)?, 1, mut size)?
+    let (fd, _) = open_regular(path, std.os.O_RDWR | std.os.O_CREAT)?
     let problem = try { write_all(fd, bytes)?; let _ = Files.cut_file(fd, bytes.len().to_i64())?; 0 } catch { std.os.Errno { code } => code }
     shut(fd)
     if problem != 0 { fail std.os.Errno { code: problem } }
