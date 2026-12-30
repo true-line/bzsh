@@ -58,6 +58,8 @@ pub struct Param {
     pub level: u32,
     /// The other half of a `typeset -T` pair.
     pub tied: Option<Vec<u8>>,
+    /// What joins the array into the scalar of such a pair; 0 for nothing.
+    pub join: u8,
     /// The one this hides until its function returns.
     priv hidden: Option<Box<Param>>,
 }
@@ -88,11 +90,127 @@ pub fn Params.leave(mut p: Params) {
         if p.table.remove(name) is .Some(old) {
             let Param { hidden, .. } = move old
             match move hidden {
-                .Some(back) => { p.table.insert(move name, back.take()) },
+                .Some(back) => {
+                    p.table.insert(name.clone(), back.take())
+                    p.follow(name)
+                },
                 .None => {},
             }
         }
     }
+}
+
+/// Brings the other half of a tied pair up to date with `name`, which has just changed. Both halves
+/// keep their own copy of the value.
+pub fn Params.follow(mut p: Params, name: [u8]) {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return }
+    let all: [Param] = p.table.values_view()
+    let .Some(other) = all[i].tied else { return }
+    let .Some(j) = p.table.index_of_slice_opt(other) else { return }
+    let is_set = all[i].is_set
+    let join = all[i].join
+    let to_array = all[j].data is .Array { .. }
+    let items: Vec<Vec<u8>> = []
+    match all[i].data {
+        .Array { items: from } => { items = from.clone() },
+        _ => { if is_set { items = split_tied(all[i].text(), join) } },
+    }
+    let unique = all[i].attrs.unique || all[j].attrs.unique
+    if unique { keep_first(mut items) }
+    let q = p.table.values_view_mut()
+    if unique {
+        // The scalar loses its repeats as well.
+        if q[i].data is .Array { .. } { q[i].data = .Array { items: items.clone() } } else if is_set { q[i].data = .Scalar { text: join_tied(items, join) } }
+    }
+    q[j].is_set = is_set
+    q[j].data = if to_array { .Array { items: move items } } else { .Scalar { text: join_tied(items, join) } }
+}
+
+priv fn join_tied(items: Vec<Vec<u8>>, join: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..items.len() {
+        if i > 0 && join != 0 { out.push_bytes(base.tok.metafy([join])) }
+        out.push_bytes(items[i])
+    }
+    out
+}
+
+/// C: `colonsplit`. Nothing at all is no element.
+priv fn split_tied(text: [u8], join: u8) -> Vec<Vec<u8>> {
+    if text.len() == 0 { return [] }
+    let out: Vec<Vec<u8>> = [[]]
+    let real = base.tok.unmetafy(text)
+    for c in real {
+        if c == join && join != 0 { out.push([]) } else { let n = out.len() - 1; out[n].push(c) }
+    }
+    for i in 0..out.len() { out[i] = base.tok.metafy(out[i]) }
+    out
+}
+
+/// Ties two parameters that exist, a scalar and an array. The scalar follows the array.
+pub fn Params.tie(mut p: Params, scalar: [u8], array: [u8], join: u8) {
+    let .Some(i) = p.table.index_of_slice_opt(scalar) else { return }
+    let .Some(j) = p.table.index_of_slice_opt(array) else { return }
+    let q = p.table.values_view_mut()
+    q[i].tied = .Some(array.to_vec())
+    q[i].join = join
+    q[j].tied = .Some(scalar.to_vec())
+    q[j].join = join
+}
+
+/// Ties one half only, for a local copy of a special parameter.
+pub fn Params.tie_one(mut p: Params, name: [u8], other: [u8], join: u8) {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return }
+    let q = p.table.values_view_mut()
+    q[i].tied = .Some(other.to_vec())
+    q[i].join = join
+}
+
+/// Gives a parameter another kind of value at the level it has.
+pub fn Params.remake(mut p: Params, name: [u8], move data: Data, attrs: Attrs, is_set: bool, level: u32) {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return }
+    let q = p.table.values_view_mut()
+    q[i].data = move data
+    q[i].attrs = attrs
+    q[i].is_set = is_set
+    q[i].level = level
+    q[i].tied = .None
+}
+
+/// Changes how a float prints.
+pub fn Params.set_exponent(mut p: Params, name: [u8], on: bool) {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return }
+    let q = p.table.values_view_mut()
+    q[i].data = match q[i].data { .Float { value, .. } => .Float { value, exp: on }, other => other.clone() }
+}
+
+/// `typeset -U` on a parameter that has a value.
+pub fn Params.drop_repeats(mut p: Params, name: [u8]) {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return }
+    let q = p.table.values_view_mut()
+    if q[i].data is .Array { items } {
+        let left = items.clone()
+        keep_first(mut left)
+        q[i].data = .Array { items: move left }
+    }
+    p.follow(name)
+}
+
+/// Changes how a parameter is, without looking whether it may.
+pub fn Params.set_attrs(mut p: Params, name: [u8], attrs: Attrs) {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return }
+    let q = p.table.values_view_mut()
+    q[i].attrs = attrs
+}
+
+/// Takes a parameter away with whatever it hides, to put it back later.
+pub fn Params.save(mut p: Params, name: [u8]) -> Option<Param> { p.table.remove(name.to_vec()) }
+
+/// Puts back what `save` took; `.None` means there was nothing.
+pub fn Params.put_back(mut p: Params, name: [u8], move old: Option<Param>) {
+    let _ = p.table.remove(name.to_vec())
+    if move old is .Some(q) { p.table.insert(name.to_vec(), move q) }
+    p.follow(name)
 }
 
 /// The parameter as declared, set or not.
@@ -100,6 +218,14 @@ pub fn Params.find(p: Params, name: [u8]) -> Option<view Param> {
     let .Some(i) = p.table.index_of_slice_opt(name) else { return .None }
     let all: [Param] = p.table.values_view()
     .Some(all[i])
+}
+
+/// Every parameter that has a value, in the order zsh lists them.
+pub fn Params.names(p: Params) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    p.table.for_each { name, q => { if q.is_set { out.push(name.clone()) } } }
+    out.sort()
+    out
 }
 
 /// `find`, but only when it has a value.
@@ -132,7 +258,7 @@ pub fn Params.declare_local(mut p: Params, name: [u8], move data: Data, attrs: A
         if p.table.remove(name.to_vec()) is .Some(old) { hidden = .Some(Box.new(move old)) }
     }
     if level > 0 { p.locals[level.to_u64() - 1].push(name.to_vec()) }
-    p.table.insert(name.to_vec(), Param { data: move data, attrs, is_set, level, tied: .None, hidden: move hidden })
+    p.table.insert(name.to_vec(), Param { data: move data, attrs, is_set, level, tied: .None, join: ':', hidden: move hidden })
 }
 
 /// Gives an existing parameter a new type and attributes where it stands, or creates a global one.
@@ -148,7 +274,7 @@ pub fn Params.declare(mut p: Params, name: [u8], move data: Data, attrs: Attrs, 
         },
         .None => {
             p.table.insert(name.to_vec(), Param {
-                data: move data, attrs, is_set, level: 0, tied: .None, hidden: .None,
+                data: move data, attrs, is_set, level: 0, tied: .None, join: ':', hidden: .None,
             })
         },
     }
@@ -171,21 +297,26 @@ pub fn Params.set_scalar(mut p: Params, name: [u8], move text: Vec<u8>) fails { 
     if q[i].attrs.pad != .None && q[i].attrs.width == 0 { q[i].attrs.width = text.len().to_u32() }
     q[i].data = .Scalar { text: move text }
     q[i].is_set = true
+    p.follow(name)
 }
 
 pub fn Params.set_int(mut p: Params, name: [u8], value: i64) fails { Refused } {
-    p.set_number(name, .Int { value }, 0, 0)?
+    p.set_number(name, .Int { value }, 0, .{}, -1, false)?
 }
 
-/// Sets a number, keeping the type of a parameter that holds one value. `radix` and `group` are how
-/// arithmetic asked for its result to look. (C: `setnparam`)
-pub fn Params.set_number(mut p: Params, name: [u8], n: math.Number, radix: i32, group: i32) fails { Refused } {
+/// Sets a number, keeping the type of a parameter that holds one value. `radix` and `style` are how
+/// arithmetic asked for its result to look, `last_base` is that of its last constant, and `as_text`
+/// makes a new parameter a scalar. (C: `setnparam`)
+pub fn Params.set_number(mut p: Params, name: [u8], n: math.Number, radix: i32, style: IntStyle, last_base: i32, as_text: bool) fails { Refused } {
     let fresh: Data = match n {
         .Int { value } => .Int { value },
         .Float { value } => .Float { value, exp: false },
     }
+    let whole = n is .Int { .. }
+    let kept = if radix == 0 && last_base > 0 { last_base } else { radix }
     let .Some(i) = p.table.index_of_slice_opt(name) else {
-        p.declare(name, move fresh, Attrs { base: if n is .Int { .. } { radix } else { 0 } }, true)?
+        if as_text { p.declare(name, .Scalar { text: number_text(n, radix, style) }, Attrs {}, true)? }
+        else { p.declare(name, move fresh, Attrs { base: if whole { kept } else { 0 } }, true)? }
         return
     }
     p.check(name, p.table.values_view()[i])?
@@ -193,19 +324,20 @@ pub fn Params.set_number(mut p: Params, name: [u8], n: math.Number, radix: i32, 
     q[i].data = match q[i].data {
         .Float { exp, .. } => .Float { value: n.to_float(), exp },
         .Int { .. } => .Int { value: n.to_int() },
-        .Scalar { .. } => .Scalar { text: number_text(n, radix, group) },
+        .Scalar { .. } => .Scalar { text: number_text(n, radix, style) },
         _ => move fresh,
     }
+    if q[i].data is .Int { .. } && q[i].attrs.base == 0 && last_base > 0 { q[i].attrs.base = last_base }
     q[i].is_set = true
+    p.follow(name)
 }
 
 /// How a result of arithmetic is written. A `radix` of 0 means it didn't ask for one.
-pub fn number_text(n: math.Number, radix: i32, group: i32) -> Vec<u8> {
-    let style = IntStyle { group: std.num.max(group, 0).to_u32() }
+pub fn number_text(n: math.Number, radix: i32, style: IntStyle) -> Vec<u8> {
     match n {
         .Int { value } => int_text(value, radix, style),
         .Float { value } => if radix != 0 { int_text(n.to_int(), radix, style) } else {
-            math.group_float(math.float_text(value, .Plain), group)
+            math.group_float(math.float_text(value, .Plain), style.group.to_i32())
         },
     }
 }
@@ -229,6 +361,8 @@ pub fn Param.element(p: Param, at: Index) -> Option<Vec<u8>> {
                 let i = if n < 0 { n + items.len().to_i64() } else { n - 1 }
                 if i >= 0 && i < items.len().to_i64() { .Some(items[i.to_u64()].clone()) } else { .None }
             },
+            // A number has no characters to pick from.
+            .Int { .. } | .Float { .. } => .Some(p.text()),
             _ => {
                 // Of a string: one character. Its bytes are not characters outside ASCII; that comes
                 // with the rest of `getindex`.
@@ -278,6 +412,7 @@ pub fn Params.set_element(mut p: Params, name: [u8], at: Index, move text: Vec<u
         },
     }
     q[i].is_set = true
+    p.follow(name)
 }
 
 /// The whole value as one string; elements are joined with spaces.
@@ -302,6 +437,20 @@ pub fn Param.text(p: Param) -> Vec<u8> {
             map.for_each { _, v => { out.push_bytes(v); out.push(' ') } }
             let _ = out.pop() ?? 0
             out
+        },
+    }
+}
+
+/// Takes the elements out of an array to change them. `set_array` has to follow.
+pub fn Params.take_items(mut p: Params, name: [u8]) -> Vec<Vec<u8>> fails { Refused } {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return [] }
+    p.check(name, p.table.values_view()[i])?
+    let q = p.table.values_view_mut()
+    match move std.mem.replace(mut q[i].data, .Array { items: [] }) {
+        .Array { items } => items,
+        other => {
+            q[i].data = move other
+            []
         },
     }
 }
@@ -333,6 +482,7 @@ pub fn Params.set_array(mut p: Params, name: [u8], move items: Vec<Vec<u8>>) fai
         q[i].data = .Array { items: move items }
     }
     q[i].is_set = true
+    p.follow(name)
 }
 
 /// Removes a value. A local stays behind as unset, so the outer one does not show through.
@@ -340,6 +490,18 @@ pub fn Params.unset(mut p: Params, name: [u8]) fails { Refused } {
     let .Some(i) = p.table.index_of_slice_opt(name) else { return }
     let level = p.table.values_view()[i].level
     p.check(name, p.table.values_view()[i])?
+    if p.table.values_view()[i].tied is .Some(other) {
+        let partner = other.clone()
+        let mine = p.table.values_view_mut()
+        mine[i].tied = .None
+        if p.table.index_of_slice_opt(partner) is .Some(j) {
+            let theirs = p.table.values_view_mut()
+            theirs[j].tied = .None
+            p.unset(partner)?
+        }
+        p.unset(name)?
+        return
+    }
     if level > 0 || p.table.values_view()[i].attrs.special {
         let q = p.table.values_view_mut()
         q[i].is_set = false
@@ -347,6 +509,20 @@ pub fn Params.unset(mut p: Params, name: [u8]) fails { Refused } {
         return
     }
     let _ = p.table.remove(name.to_vec())
+}
+
+/// Removes one key of an associative array.
+pub fn Params.remove_key(mut p: Params, name: [u8], key: [u8]) fails { Refused } {
+    let .Some(i) = p.table.index_of_slice_opt(name) else { return }
+    p.check(name, p.table.values_view()[i])?
+    let q = p.table.values_view_mut()
+    q[i].data = match move std.mem.replace(mut q[i].data, .Int { value: 0 }) {
+        .Hash { map } => {
+            let _ = map.remove(key.to_vec())
+            .Hash { map: move map }
+        },
+        other => other,
+    }
 }
 
 /// Every exported scalar or number, as the environment shows it.

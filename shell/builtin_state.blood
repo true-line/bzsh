@@ -1,0 +1,433 @@
+// Ported from `bin_set`, `bin_shift`, `bin_emulate` and `bin_unset` in zsh 5.9 `Src/builtin.c`, and
+// `bin_setopt` and `dosetopt` in `Src/options.c`. See LICENSE-zsh.
+namespace shell
+
+// ---- options ----
+
+/// Changes an option for a running script. False if it can't be changed. (C: `dosetopt`)
+fn Shell.change_option(mut sh: Shell, s: base.Setting, on: bool) -> bool {
+    let value = s.on == on
+    match s.opt {
+        .Restricted => { if sh.options.is_on(.Restricted) { return value } },
+        .Interactive | .ShinStdin | .SingleCommand => { return sh.options.is_on(s.opt) == value },
+        // These need a terminal, which nothing here has yet.
+        .Monitor | .Zle => { if value { return sh.options.is_on(s.opt) } },
+        .Emacs => { if value { sh.options.set(.Vi, false) } },
+        .Vi => { if value { sh.options.set(.Emacs, false) } },
+        _ => {},
+    }
+    sh.options.set(s.opt, value)
+    if s.opt == .Restricted && value { sh.params.restricted = true }
+    // Patterns and splitting keep some options with them.
+    if s.opt == .Multibyte || s.opt == .PosixIdentifiers { sh.renew_env() }
+    true
+}
+
+priv fn option_line(o: base.Options, opt: base.Opt) -> Vec<u8> {
+    let usual = o.default_of(opt)
+    let line: Vec<u8> = []
+    if usual { line.push_bytes("no") }
+    line.push_bytes(opt.name())
+    for _ in line.len()..21 { line.push(' ') }
+    line.push_bytes(if o.is_on(opt) == usual { " off\n" } else { " on\n" })
+    line
+}
+
+/// Every option in the order zsh lists them.
+priv fn all_options() -> Vec<base.Opt> {
+    let out = Vec.new<base.Opt>()
+    for i in 0..185 { out.push(std.arena.Ordinal.of(i)) }
+    out.sort_by_key { o => std.bytes.of_str(o.name()) }
+    out
+}
+
+/// One option by name (`o`) or letter. The message says which.
+priv fn option_by(mut sh: Shell, name: [u8], s: Option<base.Setting>, what: str, shown: [u8], on: bool, fatal: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let before = if s is .Some(_) { "can't change option: " } else if what == "-" { "bad option: " } else { "no such option: " }
+    if s is .Some(found) && sh.change_option(found, on) { return true }
+    let m = joined(before, std.bytes.of_str(what))
+    m.push_bytes(shown)
+    sh.warn_from(name, m)
+    if fatal { sh.failed = true }
+    false
+}
+
+priv fn run_setopt(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>, on: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if args.len() == 0 {
+        let out: Vec<u8> = []
+        for opt in all_options() {
+            let set = sh.options.is_on(opt)
+            if sh.options.is_on(.KshOptionPrint) { out.push_bytes(option_line(sh.options, opt)); continue }
+            if on == (set != sh.options.default_of(opt)) {
+                if on != set { out.push_bytes("no") }
+                out.push_bytes(opt.name())
+                out.push('\n')
+            }
+        }
+        say(mut sh, name, 1, out)
+        return
+    }
+    let ok = true
+    let by_pattern = false
+    let at: u64 = 0
+    let ended = false
+    while !ended && at < args.len() && (at_or_0(args[at], 0) == '-' || at_or_0(args[at], 0) == '+') {
+        let arg = args[at].clone()
+        let action = (arg[0] == '-') == on
+        if arg.len() == 1 { ended = true }
+        let i: u64 = 1
+        while i < arg.len() {
+            let c = arg[i]
+            if c == '-' { ended = true; break }
+            if c == 'm' { by_pattern = true } else if c == 'o' {
+                let long = arg[i + 1..].to_vec()
+                if long.len() == 0 {
+                    at += 1
+                    if at >= args.len() {
+                        sh.warn_from(name, "string expected after -o")
+                        sh.status = 1
+                        return
+                    }
+                    long = args[at].clone()
+                }
+                if !option_by(mut sh, name, base.Setting.from_name(long), "", long, action, false) { ok = false }
+                break
+            } else {
+                let s = base.Setting.from_letter(c, sh.options.is_on(.ShOptionLetters))
+                if !option_by(mut sh, name, s, "-", [c], action, false) { ok = false }
+            }
+            i += 1
+        }
+        at += 1
+    }
+    while at < args.len() {
+        let word = args[at].clone()
+        at += 1
+        if !by_pattern {
+            if !option_by(mut sh, name, base.Setting.from_name(word), "", word, on, false) { ok = false }
+            continue
+        }
+        let low: Vec<u8> = []
+        for c in word { if c != '_' { low.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) } }
+        sh.make_pattern(mut low)
+        let .Some(prog) = quiet_compile(mut sh, low) else {
+            sh.warn_from(name, joined("bad pattern: ", word))
+            ok = false
+            break
+        }
+        for opt in all_options() {
+            if prog.matches(std.bytes.of_str(opt.name()), sh.env) { let _ = sh.change_option(base.Setting { opt, on: true }, on) }
+        }
+    }
+    sh.status = if ok { 0 } else { 1 }
+}
+
+/// `compile` for callers with a message of their own.
+priv fn quiet_compile(mut sh: Shell, text: [u8]) -> Option<pattern.Prog> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let failed = std.mem.replace(mut sh.failed, true)
+    let prog = sh.compile(text)
+    sh.failed = failed
+    prog
+}
+
+priv fn run_emulate(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let local = flags.has('L')
+    let fully = flags.has('R')
+    if args.len() == 0 {
+        if local || fully { sh.warn_from(name, "not enough arguments"); sh.status = 1; return }
+        say(mut sh, name, 1, match sh.options.emulation { .Csh => "csh\n", .Ksh => "ksh\n", .Sh => "sh\n", .Zsh => "zsh\n" })
+        return
+    }
+    let e = base.Emulation.from_name(args[0])
+    if flags.has('l') {
+        if args.len() > 1 { sh.warn_from(name, "too many arguments for -l"); sh.status = 1; return }
+        sh.unported("emulate -l")
+        return
+    }
+    if args.len() > 1 { sh.unported("emulate with options or a command"); return }
+    sh.options.emulate(e, fully)
+    if local { for opt in [base.Opt.LocalOptions, .LocalTraps, .LocalPatterns] { sh.options.set(opt, true) } }
+    sh.renew_env()
+    sh.status = 0
+}
+
+// ---- positional parameters ----
+
+priv fn run_set(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let at: u64 = 0
+    if sh.options.emulation != .Zsh && args.len() > 0 && args[0] == b"-" {
+        sh.options.set(.Verbose, false)
+        sh.options.set(.Xtrace, false)
+        if args.len() == 1 { sh.status = 0; return }
+    }
+    let had_option = false
+    let had_plus = false
+    let had_end = false
+    // 1 for `-A`, -1 for `+A`; the same for `-s`.
+    let array: i32 = 0
+    let sort: i32 = 0
+    let target: Option<Vec<u8>> = .None
+    while !had_end && at < args.len() && (at_or_0(args[at], 0) == '-' || at_or_0(args[at], 0) == '+') {
+        let arg = args[at].clone()
+        let on = arg[0] == '-'
+        if !on { had_plus = true }
+        if arg.len() == 1 { arg = b"--".to_vec() }
+        let i: u64 = 1
+        while i < arg.len() {
+            let c = arg[i]
+            if c != '-' || on { had_option = true }
+            if c == '-' { had_end = true; break }
+            if c == 'o' {
+                let long = arg[i + 1..].to_vec()
+                if long.len() == 0 {
+                    at += 1
+                    if at >= args.len() { show_options(mut sh, name, had_plus); return }
+                    long = args[at].clone()
+                }
+                let _ = option_by(mut sh, name, base.Setting.from_name(long), "", long, on, true)
+                break
+            }
+            if c == 'A' {
+                let into = arg[i + 1..].to_vec()
+                if into.len() == 0 {
+                    at += 1
+                    if at < args.len() { into = args[at].clone() }
+                }
+                array = if on { 1 } else { -1 }
+                if into.len() > 0 { target = .Some(move into) }
+                if target is .None || !sh.options.is_on(.KshArrays) { had_end = true }
+                break
+            }
+            if c == 's' { sort = if on { 1 } else { -1 } } else {
+                let s = base.Setting.from_letter(c, sh.options.is_on(.ShOptionLetters))
+                let _ = option_by(mut sh, name, s, "-", [c], on, true)
+            }
+            i += 1
+        }
+        at += 1
+    }
+    if sh.failed { sh.status = 1; return }
+    let rest = if at < args.len() { args.view_of()[at..].to_vec() } else { Vec.new<Vec<u8>>() }
+    sh.status = 0
+    if target is .None {
+        if (!had_option && rest.len() == 0) || array != 0 { list_params(mut sh, name, array != 0, had_plus) }
+        if rest.len() == 0 && (!had_end || array != 0) { return }
+    }
+    if sort != 0 { rest.sort() }
+    if sort < 0 { rest.reverse() }
+    match move target {
+        .Some(into) => {
+            if array < 0 && sh.params.get(into) is .Some(p) && p.data is .Array { items } {
+                for i in rest.len()..items.len() { rest.push(items[i].clone()) }
+            }
+            sh.store(into, .Items { items: move rest }, false)
+            if sh.failed { sh.status = 1 }
+        },
+        .None => { sh.args = move rest },
+    }
+}
+
+/// `set -o` and `set +o`
+priv fn show_options(mut sh: Shell, name: [u8], as_commands: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<u8> = []
+    for opt in all_options() {
+        if !as_commands { out.push_bytes(option_line(sh.options, opt)); continue }
+        let usual = sh.options.default_of(opt)
+        out.push_bytes(if usual != sh.options.is_on(opt) { "set -o " } else { "set +o " })
+        if usual { out.push_bytes("no") }
+        out.push_bytes(opt.name())
+        out.push('\n')
+    }
+    say(mut sh, name, 1, out)
+}
+
+/// `set` without arguments.
+priv fn list_params(mut sh: Shell, name: [u8], arrays: bool, only_names: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<u8> = []
+    for var in sh.params.names() {
+        if sh.params.get(var) is .Some(p) {
+            if arrays && !(p.data is .Array { .. }) { continue }
+            out.push_bytes(var)
+            if !only_names && !p.attrs.hide_value { out.push('='); out.push_bytes(value_text(sh, p, false)) }
+            out.push('\n')
+        }
+    }
+    say(mut sh, name, 1, out)
+}
+
+/// Quotes a word so that reading it back gives the same word, as real bytes. (C: `quotedzputs`)
+fn Shell.quoted(sh: Shell, s: [u8]) -> Vec<u8> {
+    base.tok.unmetafy(text.quote_value(s, sh.text_env(), sh.options))
+}
+
+/// The right side of `name=value` as `typeset` prints it. `lines` puts each element on its own line.
+priv fn value_text(sh: Shell, p: Param, lines: bool) -> Vec<u8> {
+    match p.data {
+        .Scalar { text } => sh.quoted(text),
+        .Int { value } => int_text(value, 10, .{}),
+        .Float { .. } => p.text(),
+        .Array { items } => {
+            let out = b"(".to_vec()
+            if !lines { out.push(' ') }
+            for i in 0..items.len() {
+                if lines { out.push_bytes("\n  ") } else if i > 0 { out.push(' ') }
+                out.push_bytes(sh.quoted(items[i]))
+            }
+            if lines { if items.len() > 0 { out.push('\n') } } else { out.push(' ') }
+            out.push(')')
+            out
+        },
+        .Hash { map } => {
+            let out = b"(".to_vec()
+            if !lines { out.push(' ') }
+            let any = false
+            map.for_each { k, v => {
+                any = true
+                if lines { out.push_bytes("\n  ") }
+                out.push('[')
+                out.push_bytes(sh.quoted(k))
+                out.push_bytes("]=")
+                out.push_bytes(sh.quoted(v))
+                if !lines { out.push(' ') }
+            } }
+            if any && lines { out.push('\n') }
+            out.push(')')
+            out
+        },
+    }
+}
+
+priv fn drop_items(mut items: Vec<Vec<u8>>, n: u64, from_end: bool) {
+    if from_end { items.truncate(items.len() - n) } else {
+        let old = std.mem.take(mut items)
+        let i: u64 = 0
+        for item in move old { if i >= n { items.push(move item) }; i += 1 }
+    }
+}
+
+priv fn holds_array(sh: Shell, name: [u8]) -> bool {
+    if name == b"argv" || name == b"@" || name == b"*" { return true }
+    sh.params.get(name) is .Some(p) && p.data is .Array { .. }
+}
+
+priv fn run_shift(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let n: i64 = 1
+    if args.len() > 0 && !holds_array(sh, args[0]) {
+        n = sh.arith_int(args[0]) ?? 0
+        if sh.failed { sh.status = 1; return }
+        let _ = args.remove(0) ?? []
+    }
+    if n < 0 {
+        sh.warn_from(name, "argument to shift must be non-negative")
+        sh.status = 1
+        return
+    }
+    let bad: i32 = 0
+    let count = n.to_u64()
+    if args.len() == 0 { args.push(b"argv".to_vec()) }
+    for var in args {
+        if !holds_array(sh, var) { continue }
+        let own = sh.params.get(var) is .None
+        let items: Vec<Vec<u8>> = if own { sh.args.clone() } else {
+            match sh.params.get(var) { .Some(p) => data_items(p.data, whole(var)), .None => [] }
+        }
+        if count > items.len() {
+            sh.warn_from(name, "shift count must be <= $$#")
+            bad += 1
+            continue
+        }
+        drop_items(mut items, count, flags.has('p'))
+        if own { sh.args = move items } else { sh.store(var, .Items { items: move items }, false) }
+    }
+    sh.status = bad
+}
+
+// ---- unset ----
+
+priv fn is_identifier(s: [u8]) -> bool {
+    if s.len() == 0 { return false }
+    if is_digit(s[0]) { for c in s { if !is_digit(c) { return false } }; return true }
+    name_end(s, 0) == s.len()
+}
+
+priv fn forget(mut sh: Shell, name: [u8], var: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let problem = try { sh.params.unset(var)?; Option<Vec<u8>>.None } catch { Refused { message } => .Some(message.clone()) }
+    if problem is .Some(m) { sh.fail_with(m); return false }
+    let _ = name
+    true
+}
+
+priv fn run_unset(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let bad = false
+    if flags.has('f') {
+        for a in args {
+            if flags.has('m') { sh.unported("unset -fm"); return }
+            if sh.functions.remove(a.clone()) is .None {
+                sh.warn_from(name, joined("no such hash table element: ", a))
+                bad = true
+            }
+        }
+        sh.status = if bad { 1 } else { 0 }
+        return
+    }
+    if flags.has('m') {
+        let any = false
+        for a in args {
+            let text = a.clone()
+            sh.make_pattern(mut text)
+            let .Some(prog) = quiet_compile(mut sh, text) else {
+                sh.warn_from(name, joined("bad pattern : ", a))
+                bad = true
+                continue
+            }
+            for var in sh.params.names() {
+                if prog.matches(var, sh.env) { any = true; if !forget(mut sh, name, var) { bad = true } }
+            }
+        }
+        sh.status = if bad || !any { 1 } else { 0 }
+        return
+    }
+    for a in args {
+        let open: u64 = 0
+        while open < a.len() && a[open] != '[' { open += 1 }
+        let var = a[..open].to_vec()
+        let has_index = open < a.len()
+        if !is_identifier(var) || (has_index && a[a.len() - 1] != ']') {
+            sh.warn_from(name, joined(a, ": invalid parameter name"))
+            sh.failed = true
+            bad = true
+            continue
+        }
+        if sh.params.get(var) is .None { continue }
+        if !has_index { if !forget(mut sh, name, var) { bad = true }; continue }
+        if !unset_part(mut sh, name, a, var, a[open + 1..a.len() - 1]) { bad = true }
+    }
+    sh.status = if bad { 1 } else { 0 }
+}
+
+/// `unset 'name[subscript]'`
+priv fn unset_part(mut sh: Shell, name: [u8], target: [u8], var: [u8], inside: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let place = whole(var)
+    if is_hash(sh, place) {
+        let r = try { sh.params.remove_key(var, inside)?; Option<Vec<u8>>.None } catch { Refused { message } => .Some(message.clone()) }
+        if r is .Some(m) { sh.fail_with(m); return false }
+        return true
+    }
+    if !is_array(sh, place) && !(sh.params.get(var) is .Some(p) && p.data is .Scalar { .. }) {
+        sh.warn_from(name, joined(var, ": invalid element for unset"))
+        sh.failed = true
+        return false
+    }
+    if is_array(sh, place) {
+        let at: u64 = 0
+        let got = fetch(mut sh, target, mut at, 1, Want { assigning: true }, false)
+        if sh.failed { sh.failed = false; return false }
+        let .Some(v) = move got else { return true }
+        let n = arr_value(sh, place).len().to_i64()
+        if (if v.inverse { v.start - 1 } else { v.start }) >= n { return true }
+        sh.store(target, .Items { items: [[]] }, false)
+    } else { sh.store(target, .Text { text: [] }, false) }
+    let ok = !sh.failed
+    sh.failed = false
+    ok
+}
