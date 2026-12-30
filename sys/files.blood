@@ -1,0 +1,116 @@
+namespace bzsys
+
+/// The raw file operations; `main` provides this. Shell code should call the functions below.
+pub extern service Files {
+    fn private_open(@ptr path: [u8], how: i32) -> i32 fails { std.os.Errno } = "bzsys_private_open";
+    fn stat(@ptr path: [u8], follow: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_stat";
+    fn fstat(fd: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_fstat";
+    fn give_owner(fd: i32, uid: i64, gid: i64, mode: i64) -> i32 fails { std.os.Errno } = "bzsys_give_owner";
+    fn try_lock(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_try_lock";
+    fn seek(fd: i32, to: i64) -> i32 fails { std.os.Errno } = "bzsys_seek";
+    fn now() -> i64 = "bzsys_now";
+    fn nap(ms: i64) = "bzsys_nap";
+    fn cwd(mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_cwd";
+    fn real_path(@ptr path: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_real_path";
+    fn geteuid() -> u32 = "geteuid";
+    fn symlink(@ptr target: [u8], @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlink";
+    fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink";
+    fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename";
+}
+
+/// In the order `bzsys_private_open` in `files.c` numbers them.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum PrivateOpen {
+    Read,
+    ReadWrite,
+    Append,
+    Truncate,
+    /// Fails with `EEXIST` if there is anything at the path, even a dangling link.
+    Fresh,
+}
+
+/// A path as C takes it. Fails on a NUL inside.
+priv fn c_bytes(path: [u8]) -> Vec<u8> fails { std.os.Errno } {
+    let out = Vec.with_capacity<u8>(path.len() + 1)
+    for c in path {
+        if c == 0 { fail std.os.Errno { code: std.os.EINVAL } }
+        out.push(c)
+    }
+    out.push(0)
+    out
+}
+
+/// Opens a file on a close-on-exec descriptor. A new file can only be read by its owner.
+pub fn private_open(path: [u8], how: PrivateOpen) -> i32 needs { Files } fails { std.os.Errno } {
+    Files.private_open(c_bytes(path)?, std.arena.Ordinal.index(how).to_i32())?
+}
+
+@derive(Copy, Eq, Show)
+pub struct FileInfo {
+    pub size: i64,
+    /// Seconds since 1970.
+    pub mtime: i64,
+    pub uid: i64,
+    pub gid: i64,
+    pub mode: i64,
+}
+
+priv fn info_of(raw: [i64]) -> FileInfo {
+    FileInfo { size: raw[0], mtime: raw[1], uid: raw[2], gid: raw[3], mode: raw[4] }
+}
+
+/// `follow` looks at what a symbolic link points to.
+pub fn file_info(path: [u8], follow: bool) -> FileInfo needs { Files } fails { std.os.Errno } {
+    let raw: Vec<i64> = Vec.filled(5, 0)
+    let _ = Files.stat(c_bytes(path)?, if follow { 1 } else { 0 }, mut raw)?
+    info_of(raw)
+}
+
+pub fn fd_info(fd: i32) -> FileInfo needs { Files } fails { std.os.Errno } {
+    let raw: Vec<i64> = Vec.filled(5, 0)
+    let _ = Files.fstat(fd, mut raw)?
+    info_of(raw)
+}
+
+/// Gives an open file the owner and the permissions of another.
+pub fn give_owner(fd: i32, like: FileInfo) needs { Files } fails { std.os.Errno } {
+    let _ = Files.give_owner(fd, like.uid, like.gid, like.mode)?
+}
+
+/// Locks a whole file for writing, or fails with `EAGAIN` or `EACCES` if another process has it.
+pub fn try_lock(fd: i32) needs { Files } fails { std.os.Errno } { let _ = Files.try_lock(fd)? }
+
+pub fn seek(fd: i32, to: i64) needs { Files } fails { std.os.Errno } { let _ = Files.seek(fd, to)? }
+
+/// Seconds since 1970.
+pub fn now() -> i64 needs { Files } { Files.now() }
+
+/// Sleeps for between half of `ms` and all of it.
+pub fn nap(ms: i64) needs { Files } { Files.nap(ms) }
+
+pub fn effective_user() -> i64 needs { Files } { Files.geteuid().to_i64() }
+
+pub fn cwd() -> Vec<u8> needs { Files } fails { std.os.Errno } {
+    let out: Vec<u8> = Vec.filled(16384, 0)
+    let n = Files.cwd(mut out)?
+    out.truncate(n.to_u64())
+    out
+}
+
+/// A path from the root with every symbolic link followed. The path must exist.
+pub fn real_path(path: [u8]) -> Vec<u8> needs { Files } fails { std.os.Errno } {
+    let out: Vec<u8> = Vec.filled(16384, 0)
+    let n = Files.real_path(c_bytes(path)?, mut out)?
+    out.truncate(n.to_u64())
+    out
+}
+
+pub fn symlink(target: [u8], path: [u8]) needs { Files } fails { std.os.Errno } {
+    let _ = Files.symlink(c_bytes(target)?, c_bytes(path)?)?
+}
+
+pub fn unlink(path: [u8]) needs { Files } fails { std.os.Errno } { let _ = Files.unlink(c_bytes(path)?)? }
+
+pub fn rename(from: [u8], to: [u8]) needs { Files } fails { std.os.Errno } {
+    let _ = Files.rename(c_bytes(from)?, c_bytes(to)?)?
+}
