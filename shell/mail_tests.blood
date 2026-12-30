@@ -34,6 +34,7 @@ test "hooks before a prompt" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         assert prompted("precmd() { print pre }; periodic() { print per }; periodic_functions=(g); g() { print g }; PERIOD=100")? == "pre\nper\ng\npre\n"
         assert prompted("precmd() { print pre }; periodic() { print per }")? == "pre\npre\n"
+        assert prompted("precmd() { print $$HISTCMD $$history[$$HISTCMD]; fc -ln -1 }; print -s one; print -s two")? == "3\ntwo\n3\ntwo\n"
     }
 }
 

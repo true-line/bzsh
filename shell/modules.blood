@@ -73,6 +73,8 @@ pub struct Modules {
     priv locks: Vec<i32>,
     /// The `$PATH` that the commands in the hash table were found along.
     priv hashed_path: Vec<u8>,
+    /// The commands that were given a path with `hash name=path`.
+    priv hashed: Set<Vec<u8>>,
     /// The seed of `rand48()`.
     priv seed: Vec<i64>,
     /// The rules of each style, the most specific first and older before newer.
@@ -97,7 +99,7 @@ pub struct Modules {
 }
 
 pub fn Modules.new() -> Modules {
-    let m = Modules { table: Map.new(), on: Map.new(), stubs: Map.new(), opt_at: 0, locks: [], hashed_path: [], seed: [], styles: Map.new(), events: [], tty_frozen: false, watching: Watching {}, ptys: [], sessions: [], ftp: Ftp {}, curses: Curses {}, profile: Profile {} }
+    let m = Modules { table: Map.new(), on: Map.new(), stubs: Map.new(), opt_at: 0, locks: [], hashed_path: [], hashed: Set.new(), seed: [], styles: Map.new(), events: [], tty_frozen: false, watching: Watching {}, ptys: [], sessions: [], ftp: Ftp {}, curses: Curses {}, profile: Profile {} }
     m.table.insert(b"zsh/main".to_vec(), Module { loaded: true })
     for (name, features) in MODULES {
         let loads = false

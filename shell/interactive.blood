@@ -380,7 +380,7 @@ priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, how: Typing) ->
     e.init_hook(how.init) { x, q => answer_editor(mut sh, mut d, mut x, q) }
     let paste = paste_codes(sh)
     send(d, paste.0)
-    if e.line.len() > 0 { draw(mut sh, mut d, mut e, false) }
+    if e.line.len() > 0 || d.screen.keep_below { draw(mut sh, mut d, mut e, false) }
     watch_signals(sh, .Catch)
     note_children(mut sh, mut d, mut e)
     let turn: zle.Turn = .Go

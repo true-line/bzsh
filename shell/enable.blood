@@ -56,7 +56,7 @@ priv fn table_remove(mut sh: Shell, t: Table, name: [u8]) needs { bzsys.Posix, b
         .Functions => { let _ = drop_function(mut sh, name) },
         .Suffixes => { let _ = sh.names.suffixes.remove(name.to_vec()) },
         .Aliases => { let _ = sh.names.aliases.remove(name.to_vec()) },
-        .Commands => { let _ = sh.commands.remove(name.to_vec()) },
+        .Commands => { let _ = sh.commands.remove(name.to_vec()); let _ = sh.modules.hashed.remove(name.to_vec()) },
         .Dirs => { let _ = sh.named_dirs.remove(name.to_vec()) },
         .Builtins | .Words => {},
     }
@@ -135,9 +135,20 @@ priv fn enable_patterns(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>, on: bool)
 
 // ---- hash ----
 
+priv fn forget_commands(mut sh: Shell) {
+    sh.commands = Map.new()
+    sh.modules.hashed = Set.new()
+}
+
+/// `hash name=path`. Unlike a command that was found in `$PATH`, `whence` calls it hashed. (C: `HASHED`)
+priv fn hash_as(mut sh: Shell, name: [u8], move path: Vec<u8>) {
+    let _ = sh.modules.hashed.insert(name.to_vec())
+    sh.commands.insert(name.to_vec(), move path)
+}
+
 /// Fills the table of commands, or of named directories with every user's home.
 priv fn rehash(mut sh: Shell, dirs: bool, empty: bool, fill: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    if empty { if dirs { sh.named_dirs = Map.new() } else { sh.commands = Map.new() } }
+    if empty { if dirs { sh.named_dirs = Map.new() } else { forget_commands(mut sh) } }
     if !fill { return }
     // Homes are looked up when they are needed, so there is nothing to fill in for them.
     if !dirs { for (k, path) in all_commands(sh) { sh.commands.insert(k.clone(), path.clone()) } }
@@ -152,7 +163,7 @@ priv fn is_user_name(s: [u8]) -> bool {
 priv fn check_hash(mut sh: Shell) {
     let path: Vec<u8> = if sh.params.get("PATH") is .Some(p) { p.text() } else { [] }
     if path == sh.modules.hashed_path { return }
-    sh.commands = Map.new()
+    forget_commands(mut sh)
     sh.modules.hashed_path = move path
 }
 
@@ -182,7 +193,7 @@ priv fn run_hash(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u
             let value = a[eq + 1..].to_vec()
             if sh.options.is_on(.Restricted) { sh.warn_from(name, joined("restricted: ", value)); bad = true; continue }
             if dirs && !is_user_name(key) { sh.warn_from(name, joined("invalid character in directory name: ", key)); bad = true; continue }
-            if dirs { sh.named_dirs.insert(key.clone(), move value) } else { sh.commands.insert(key.clone(), move value) }
+            if dirs { sh.named_dirs.insert(key.clone(), move value) } else { hash_as(mut sh, key, move value) }
         } else if dirs {
             if sh.named_dirs.index_of_slice_opt(key) is .None && !learn_dir(mut sh, key) {
                 sh.warn_from(name, joined("no such directory name: ", key))
