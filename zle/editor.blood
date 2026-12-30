@@ -110,6 +110,11 @@ pub struct Editor {
     pub inserting: bool = true,
     /// The number of the history event being edited.
     pub event: i64 = 0,
+    /// The one of the line that is being typed.
+    pub newest: i64 = 0,
+    /// `set-local-history`: commands from other shells don't count.
+    pub skips_foreign: bool = false,
+    pub searches: Searches = .{},
     /// The line is finished.
     pub done: bool = false,
     /// The line is given up. `send-break` sets it, and so must the caller if a function fails.
