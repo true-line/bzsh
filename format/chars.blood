@@ -34,7 +34,9 @@ pub fn push_nice(mut out: Vec<u8>, s: [u8], plain: Visible) {
     while i < s.len() {
         let ch = char_at(s, i, plain.utf8)
         let shown = if ch.code is .Some(c) { is_printable(c) } else { false }
-        if shown || (plain.eight_bit && s[i] >= 128) {
+        // In UTF-8, 0x80 to 0x9f are control characters, also as single bytes.
+        let c1 = plain.utf8 && (if ch.code is .Some(c) { c >= 128 && c < 160 } else { s[i] < 160 })
+        if shown || (plain.eight_bit && s[i] >= 128 && !c1) {
             out.push_bytes(s[i..i + ch.len])
         } else if ch.code is .Some(c) && c >= 0x10000 {
             out.push_bytes("\\U")

@@ -61,6 +61,12 @@ priv fn ran(line: str, on: Setting) -> str fails { std.Malformed } {
 
 priv fn did(line: str) -> str fails { std.Malformed } { ran(line, setting())? }
 
+test "eight bits and control characters" {
+    let out: Vec<u8> = []
+    push_nice(mut out, b"\xc3\xa9\xe9\x9b\xc2\x9bx", .{ utf8: true, eight_bit: true })
+    assert out == b"\xc3\xa9\xe9\\M-^[\\M-^[x"
+}
+
 test "echo" {
     assert did("echo|a|b")? == "a b\n"
     assert did("echo")? == "\n"

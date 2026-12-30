@@ -62,7 +62,7 @@ Package {
             "kill",
             "ldexp",
             "lgamma",
-            "link",
+            "linkat", "renameat", "symlinkat",
             "listen",
             "log",
             "log10",

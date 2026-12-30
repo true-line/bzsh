@@ -22,6 +22,12 @@ test "ways to open a file" {
         write_all(again, b"one")?
         close(again)?
         assert code_of(try open(file, .FreshOrEmpty)) == std.os.EEXIST
+        // An empty file behind a link doesn't, but what isn't a file still opens.
+        close(open(at_dir(t.path(), "empty"), .Fresh)?)?
+        transfer(.Symlink, b"empty", at_dir(t.path(), "to_empty"))?
+        assert code_of(try open(at_dir(t.path(), "to_empty"), .FreshOrEmpty)) == std.os.EEXIST
+        transfer(.Symlink, b"/dev/null", at_dir(t.path(), "to_null"))?
+        close(open(at_dir(t.path(), "to_null"), .FreshOrEmpty)?)?
         let more = open(file, .Append)?
         write_all(more, b" two")?
         close(more)?
@@ -42,6 +48,47 @@ test "ways to open a file" {
         close(own)?
         close(emptied)?
         let _ = umask(was)
+    }
+}
+
+test "a private file behind a link" {
+    provide { std.sys.Host, Posix, Files, Dirs } {
+        let t = std.r#test.TempDir.with_prefix("bzlink")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = at_dir(t.path(), "file")
+        let link = at_dir(t.path(), "link")
+        let new = at_dir(t.path(), "new")
+        transfer(.Symlink, b"file", link)?
+        transfer(.Symlink, b"new", at_dir(t.path(), "to_new"))?
+        let fd = private_open(link, .Append)?
+        write_all(fd, b"abc")?
+        close(fd)?
+        assert read_regular(file)? == b"abc".to_vec()
+        if effective_user() == 0 {
+            // A stranger's link may only lead to the stranger's own file.
+            chown_at(At.here(), link, 12345, -1, false)?
+            chown_at(At.here(), at_dir(t.path(), "to_new"), 12345, -1, false)?
+            for how in [PrivateOpen.Append, .Truncate] {
+                assert code_of(try private_open(link, how)) == std.os.EPERM && code_of(try private_open(at_dir(t.path(), "to_new"), how)) == std.os.EPERM
+            }
+            assert read_regular(file)? == b"abc".to_vec() && (try file_info(new, false)).is_err()
+            chown_at(At.here(), file, 12345, -1, false)?
+            close(private_open(link, .Append)?)?
+        }
+    }
+}
+
+test "a file too large to be text" {
+    provide { std.sys.Host, Posix, Files, Dirs } {
+        let t = std.r#test.TempDir.with_prefix("bzlarge")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = at_dir(t.path(), "file")
+        let fd = open(file, .Fresh)?
+        let _ = Files.cut_file(fd, 3 << 20)?
+        assert read_regular(file)?.len() == 3 << 20
+        let _ = Files.cut_file(fd, MOST_TEXT + 1)?
+        close(fd)?
+        assert (match try read_regular(file) { .Ok(_) => 0, .Err(e) => e.code }) == std.os.EFBIG
     }
 }
 

@@ -167,12 +167,15 @@ pub fn set_id(which: Id, id: i64) needs { Files } fails { std.os.Errno } {
 pub enum UserStep { Done, Group, User }
 
 /// Changes to a user with their groups. Gives the step that failed and its error. The one that
-/// runs already changes nothing, and nor does an unknown one unless this is root.
+/// runs already changes nothing.
 pub fn become_user(name: [u8]) -> (UserStep, i32) needs { Files } fails { std.os.Errno } {
     // The group's error is positive, the user's negative.
     let r = Files.become_user(c_bytes(name)?)
     if r == 0 { (.Done, 0) } else if r > 0 { (.Group, r) } else { (.User, -r) }
 }
+
+/// Whether this process could act as another user than the one it runs as, or already does.
+pub fn has_rights_to_lose() -> bool needs { Files, Posix } { Files.getuid() == 0 || effective_user() == 0 || is_elevated() }
 
 /// Starts `next_random` from a seed, or from one nobody can guess.
 pub fn seed_random(seed: Option<i64>) needs { Files } {
