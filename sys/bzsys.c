@@ -9,7 +9,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
@@ -20,12 +19,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
-#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -599,158 +595,6 @@ int bzsys_set_foreground(int tty, int pgid) {
     return rc;
 }
 
-static int set_attrs(int tty, const struct termios *t) {
-    sigset_t block, old;
-    sigemptyset(&block);
-    sigaddset(&block, SIGTTOU);
-    sigprocmask(SIG_BLOCK, &block, &old);
-    int rc;
-    do {
-        rc = tcsetattr(tty, TCSADRAIN, t);
-    } while (rc != 0 && errno == EINTR);
-    int saved = errno;
-    sigprocmask(SIG_SETMASK, &old, NULL);
-    errno = saved;
-    return rc;
-}
-
-int bzsys_tty_save(int tty, uint8_t *buf, size_t len) {
-    struct termios t;
-    if (len < sizeof t) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (tcgetattr(tty, &t) != 0) return -1;
-    memcpy(buf, &t, sizeof t);
-    return 0;
-}
-
-int bzsys_tty_make_usable(uint8_t *buf, size_t len) {
-    struct termios t;
-    if (len < sizeof t) {
-        errno = EINVAL;
-        return -1;
-    }
-    memcpy(&t, buf, sizeof t);
-    t.c_lflag |= ICANON | ECHO;
-#ifdef FLUSHO
-    t.c_lflag &= (tcflag_t)~FLUSHO;
-#endif
-    memcpy(buf, &t, sizeof t);
-    return 0;
-}
-
-int bzsys_tty_restore(int tty, const uint8_t *buf, size_t len) {
-    struct termios t;
-    if (len < sizeof t) {
-        errno = EINVAL;
-        return -1;
-    }
-    memcpy(&t, buf, sizeof t);
-    return set_attrs(tty, &t);
-}
-
-/* Line-editor mode: no echo, no line buffering, no keyboard signals. Output processing stays on. */
-int bzsys_tty_raw(int tty) {
-    struct termios t;
-    if (tcgetattr(tty, &t) != 0) return -1;
-    t.c_iflag &= (tcflag_t) ~(ICRNL | INLCR | IXON);
-    t.c_lflag &= (tcflag_t) ~(ECHO | ICANON | ISIG | IEXTEN);
-    t.c_cc[VMIN] = 1;
-    t.c_cc[VTIME] = 0;
-    return set_attrs(tty, &t);
-}
-
-/* For `read`: no line buffering if `by_key`, no echo if `quiet`. The rest stays as it is. */
-int bzsys_tty_keys(int tty, int by_key, int quiet) {
-    struct termios t;
-    if (tcgetattr(tty, &t) != 0) return -1;
-    if (by_key) {
-        t.c_lflag &= (tcflag_t)~ICANON;
-        t.c_cc[VMIN] = 1;
-        t.c_cc[VTIME] = 0;
-    }
-    if (quiet) t.c_lflag &= (tcflag_t)~ECHO;
-    return set_attrs(tty, &t);
-}
-
-static int reads_and_writes(int fd) {
-    int flags = fcntl(fd, F_GETFL);
-    return flags >= 0 && (flags & O_ACCMODE) == O_RDWR;
-}
-
-/* zsh's `init_io`: the terminal of standard input, of standard output, or /dev/tty. */
-int bzsys_tty_open(void) {
-    const int flags = O_RDWR | O_NOCTTY | O_CLOEXEC;
-    int fd = -1;
-    if (isatty(0)) {
-        const char *name = ttyname(0);
-        if (name != NULL) fd = open(name, flags);
-        if (fd < 0 && reads_and_writes(0)) fd = bzsys_dup_high(0);
-    }
-    if (fd < 0 && isatty(1) && reads_and_writes(1)) fd = bzsys_dup_high(1);
-    if (fd < 0) fd = open("/dev/tty", flags);
-    return lift(fd);
-}
-
-#if defined(TAB3)
-#define EXPAND_TABS TAB3
-#elif defined(OXTABS)
-#define EXPAND_TABS OXTABS
-#else
-#define EXPAND_TABS XTABS
-#endif
-
-/* zsh's `zsetterm`. `out` gets the end-of-file character and whether tabs are expanded. */
-int bzsys_tty_edit(int tty, const uint8_t *buf, size_t len, int flow, int *out, size_t n) {
-    struct termios t;
-    if (len < sizeof t || n < 2) {
-        errno = EINVAL;
-        return -1;
-    }
-    memcpy(&t, buf, sizeof t);
-    out[0] = t.c_cc[VEOF] == _POSIX_VDISABLE ? 0 : t.c_cc[VEOF];
-    out[1] = (t.c_oflag & EXPAND_TABS) == EXPAND_TABS;
-    t.c_iflag |= INLCR | ICRNL;
-    t.c_lflag &= (tcflag_t) ~(ICANON | ECHO);
-#ifdef FLUSHO
-    t.c_lflag &= (tcflag_t)~FLUSHO;
-#endif
-    t.c_oflag &= (tcflag_t)~EXPAND_TABS;
-    t.c_oflag |= ONLCR;
-    t.c_cc[VQUIT] = t.c_cc[VSUSP] = _POSIX_VDISABLE;
-#ifdef VDISCARD
-    t.c_cc[VDISCARD] = _POSIX_VDISABLE;
-#endif
-#ifdef VDSUSP
-    t.c_cc[VDSUSP] = _POSIX_VDISABLE;
-#endif
-#ifdef VLNEXT
-    t.c_cc[VLNEXT] = _POSIX_VDISABLE;
-#endif
-    if (!flow) {
-        t.c_iflag &= (tcflag_t)~IXON;
-        t.c_cc[VSTART] = t.c_cc[VSTOP] = _POSIX_VDISABLE;
-    }
-    t.c_cc[VMIN] = 1;
-    t.c_cc[VTIME] = 0;
-    return set_attrs(tty, &t);
-}
-
-/* How many typed bytes nobody has read yet. */
-int bzsys_waiting_bytes(int tty) {
-    int n = 0;
-    return ioctl(tty, FIONREAD, &n) == 0 ? n : 0;
-}
-
-int bzsys_tty_size(int tty, int *rows, int *cols) {
-    struct winsize ws;
-    if (ioctl(tty, TIOCGWINSZ, &ws) != 0) return -1;
-    *rows = ws.ws_row;
-    *cols = ws.ws_col;
-    return 0;
-}
-
 /* How many bytes of stack this thread has left, or -1 if the system doesn't say. */
 int64_t bzsys_stack_left(void) {
     static _Thread_local uintptr_t lowest;
@@ -770,60 +614,6 @@ int64_t bzsys_stack_left(void) {
     }
     uintptr_t here = (uintptr_t)__builtin_frame_address(0);
     return here > lowest ? (int64_t)(here - lowest) : 0;
-}
-
-int bzsys_ready(int fd, int64_t ms) {
-    struct pollfd p = {.fd = fd, .events = POLLIN};
-    return poll(&p, 1, ms < 0 ? -1 : ms > INT32_MAX ? INT32_MAX : (int)ms);
-}
-
-#ifdef __APPLE__
-/* poll() on macOS may refuse terminal devices that select() takes. */
-static int wait_select(const int *fds, size_t n, int *found, int ms) {
-    fd_set in;
-    int top = -1, count = 0;
-    struct timeval tv = {.tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000};
-    FD_ZERO(&in);
-    for (size_t i = 0; i < n; i++) {
-        found[i] = 0;
-        if (fds[i] < 0 || fds[i] >= FD_SETSIZE) continue;
-        FD_SET(fds[i], &in);
-        if (fds[i] > top) top = fds[i];
-    }
-    if (select(top + 1, &in, NULL, NULL, ms < 0 ? NULL : &tv) < 0) return -1;
-    for (size_t i = 0; i < n; i++)
-        if (fds[i] >= 0 && fds[i] < FD_SETSIZE && FD_ISSET(fds[i], &in)) {
-            found[i] = 1;
-            count++;
-        }
-    return count;
-}
-#endif
-
-int bzsys_wait_any(const int *fds, size_t n, int *found, size_t room, int64_t ms) {
-    struct pollfd few[16], *p = few;
-    int wait = ms < 0 ? -1 : ms > INT32_MAX ? INT32_MAX : (int)ms;
-    if (room < n) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (n > 16 && !(p = calloc(n, sizeof *p))) return -1;
-    for (size_t i = 0; i < n; i++) p[i] = (struct pollfd){.fd = fds[i], .events = POLLIN};
-    int rc = poll(p, (nfds_t)n, wait);
-    int saved = errno, refused = 0;
-    for (size_t i = 0; i < n; i++) {
-        int r = rc > 0 ? p[i].revents : 0;
-        found[i] = (r & POLLIN ? 1 : 0) | (r & POLLERR ? 2 : 0) | (r & POLLHUP ? 4 : 0) | (r & POLLNVAL ? 8 : 0);
-        if ((r & POLLNVAL) && fcntl(fds[i], F_GETFD) >= 0) refused = 1;
-    }
-    if (p != few) free(p);
-#ifdef __APPLE__
-    if (refused) return wait_select(fds, n, found, wait);
-#else
-    (void)refused;
-#endif
-    errno = saved;
-    return rc;
 }
 
 int bzsys_local_now(int64_t *out, size_t n) {
@@ -878,12 +668,4 @@ int64_t bzsys_user_name(char *buf, size_t len) {
 int64_t bzsys_user_home(const char *name, char *buf, size_t len) {
     struct passwd *p = getpwnam(name);
     return bz_copy(buf, len, p ? p->pw_dir : NULL);
-}
-
-int64_t bzsys_tty_name(char *buf, size_t len) {
-    for (int fd = 0; fd < 3; fd++) {
-        const char *name = isatty(fd) ? ttyname(fd) : NULL;
-        if (name) return bz_copy(buf, len, name);
-    }
-    return 0;
 }

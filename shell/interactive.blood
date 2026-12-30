@@ -324,7 +324,7 @@ priv fn use_editor_mode(mut sh: Shell, mut d: Desk) -> Option<bzsys.EditMode> ne
     d.lost_mode = false
     let .Some(m) = std.mem.replace(mut sh.tty_mode, .None) else { return .None }
     let set: Option<bzsys.EditMode> = try {
-        m.make_usable()?
+        m.make_usable()
         .Some(bzsys.edit_mode(d.tty, m, sh.options.is_on(.FlowControl))?)
     } catch { std.os.Errno { .. } => .None }
     sh.tty_mode = .Some(move m)

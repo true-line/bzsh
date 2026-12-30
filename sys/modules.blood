@@ -193,9 +193,6 @@ pub fn fact(which: Fact) -> Vec<u8> needs { Files } {
     out
 }
 
-/// Seconds since anything was typed at the terminal; -1 without one.
-pub fn tty_idle() -> i64 needs { Files } { Files.tty_idle() }
-
 // ---- descriptors ----
 
 @derive(Copy, Eq, Show)
@@ -259,11 +256,6 @@ priv struct LockWords { words: [i64; 4] }
 
 /// One `write(2)`: how much of `bytes` went out.
 pub fn write_some(fd: i32, bytes: [u8]) -> u64 needs { Posix } fails { std.os.Errno } { Posix.write(fd, bytes)?.to_u64() }
-
-/// Waits until one of several descriptors is ready, for `ms` milliseconds or, if that is negative,
-/// for ever. Each descriptor comes with what to wait for (1 to read, 2 to write, 4 for exceptions),
-/// which becomes what it is ready for. Returns how many are ready.
-pub fn wait_many(mut items: [i64], ms: i64) -> i32 needs { Files } fails { std.os.Errno } { Files.wait_many(mut items, ms)? }
 
 // ---- resource limits ----
 
