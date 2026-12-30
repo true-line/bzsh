@@ -1,0 +1,193 @@
+// Groups of matches: sorting them, and which repeated ones stay. Ported from zsh 5.9
+// `Src/Zle/compcore.c` (`begcmgroup`, `addexpl`, `makearray`, `permmatches`). See LICENSE-zsh.
+//
+// Among unsorted matches that look alike, zsh by mistake also hides the first one from the list.
+// Here it is shown.
+namespace complete
+
+/// Goes back to the group with this name and order, or begins one.
+priv fn begin_group(mut c: Completion, name: [u8], order: Order) {
+    let i = c.new.groups.len()
+    while i > 0 {
+        i -= 1
+        let g: view Group = c.new.groups[i]
+        if g.order == order && g.name == name {
+            c.group = i
+            return
+        }
+    }
+    c.group = c.new.groups.len()
+    c.new.groups.push(Group { name: name.to_vec(), order })
+}
+
+/// Puts the current explanation into the group, or adds to the one that has the same text.
+priv fn add_explanation(mut c: Completion, always: bool) {
+    let g = c.group
+    c.changed = true
+    if always {
+        c.new.messages += 1
+        c.new.groups[g].is_new = true
+    }
+    if c.explain_at is .Some(i) {
+        // It is there already, so this counts its matches twice, as in zsh.
+        let n = c.new.groups[g].explanations[i].count
+        c.new.groups[g].explanations[i].count = n * 2
+        return
+    }
+    let .Some(x) = std.mem.take(mut c.explain) else { return }
+    for i in 0..c.new.groups[g].explanations.len() {
+        if c.new.groups[g].explanations[i].text == x.text {
+            c.new.groups[g].explanations[i].count += x.count
+            if always { c.new.groups[g].explanations[i].always = true }
+            c.explain = .Some(move x)
+            return
+        }
+    }
+    c.explain_at = .Some(c.new.groups[g].explanations.len())
+    c.new.groups[g].explanations.push(move x)
+}
+
+/// Counts one more match for the current explanation.
+priv fn count_match(mut c: Completion) {
+    if c.explain_at is .Some(i) {
+        c.new.groups[c.group].explanations[i].count += 1
+    } else if std.mem.take(mut c.explain) is .Some(x) {
+        c.explain = .Some(Explanation { text: x.text, always: x.always, count: x.count + 1 })
+    }
+}
+
+priv fn add_match(mut c: Completion, move m: Match) {
+    c.added += 1
+    c.shared.count += 1
+    count_match(mut c)
+    c.new.groups[c.group].matches.push(move m)
+    c.new.groups[c.group].is_new = true
+    c.changed = true
+}
+
+/// `matcheq` in C: whether two matches would put the same text on the line.
+priv fn same_match(a: Match, b: Match, common: [Common]) -> bool {
+    if a.text != b.text { return false }
+    if a.common == b.common { return true }
+    let x: view Common = common[a.common]
+    let y: view Common = common[b.common]
+    x.iprefix == y.iprefix && x.prefix == y.prefix && x.path == y.path && x.path_end == y.path_end && x.suffix == y.suffix
+}
+
+priv fn looks_same(a: Match, b: Match) -> bool { a.shown is .None && b.shown is .None && a.text == b.text }
+
+/// Sorts places in the group: those with a line of their own first, then those with something else
+/// to show, then the rest. `matchcmp` in C.
+priv fn sorted_places(mut g: Group, e: Env) -> Vec<u64> {
+    let numeric = g.order.numeric || e.options.is_on(.NumericGlobSort)
+    let how = text.Order {
+        backwards: g.order.reverse, ignore_backslashes: true, numeric: if numeric { .Unsigned } else { .No },
+    }
+    let out: Vec<u64> = []
+    for bucket in 0..3u8 {
+        let places: Vec<u64> = []
+        let words: Vec<Vec<u8>> = []
+        for i in 0..g.matches.len() {
+            let here: u8 = if g.order.by_match || g.matches[i].shown is .None { 2 }
+                else if g.matches[i].traits.own_line { 0 } else { 1 }
+            if here != bucket { continue }
+            places.push(i)
+            if bucket == 2 {
+                words.push(std.mem.take(mut g.matches[i].text))
+            } else {
+                words.push(g.matches[i].shown.clone() ?? [])
+            }
+        }
+        for i in text.sort_order(words, how, e.text, e.options, std.bytes.cmp) { out.push(places[i]) }
+        if bucket == 2 { for i in 0..places.len() { g.matches[places[i]].text = std.mem.take(mut words[i]) } }
+    }
+    out
+}
+
+/// Which matches stay, in order, and how many are listed. `makearray` in C.
+priv fn pick(mut g: Group, common: [Common], e: Env) {
+    let out: Vec<u64> = []
+    let in_order = g.order.unsorted
+    let places: Vec<u64> = if in_order { [i for i in 0..g.matches.len()] } else { sorted_places(mut g, e) }
+    if g.order.keep_all {
+        out = move places
+    } else {
+        // Unsorted matches lose all that are repeated, but have to be sorted to find those.
+        let all = in_order && !g.order.drop_next
+        let look: Vec<u64> = if all { sorted_places(mut g, e) } else { places.clone() }
+        let i: u64 = 0
+        while i < look.len() {
+            let j = i + 1
+            while j < look.len() && same_match(g.matches[look[i]], g.matches[look[j]], common) {
+                g.matches[look[j]].traits.gone = true
+                j += 1
+            }
+            let k = j
+            while k < look.len() && looks_same(g.matches[look[i]], g.matches[look[k]]) {
+                g.matches[look[k]].traits.repeated = true
+                k += 1
+            }
+            if k > j { g.matches[look[i]].traits.repeats = true }
+            i = j
+        }
+        for i in places { if !g.matches[i].traits.gone { out.push(i) } }
+    }
+    g.lines = 0
+    g.listed = 0
+    for i in out {
+        let t = g.matches[i].traits
+        if t.own_line && g.matches[i].shown is .Some(_) { g.lines += 1 }
+        if !t.unlisted && !t.repeated { g.listed += 1 }
+    }
+    g.picked = .Some(move out)
+}
+
+/// Brings the counts of the new list up to date. `permmatches` in C.
+priv fn count_matches(mut c: Completion, e: Env) {
+    if c.sorted && !c.changed { return }
+    c.changed = false
+    c.sorted = true
+    c.new.count = 0
+    c.new.listed = 0
+    c.new.differ = false
+    let first: Option<(u64, u64)> = .None
+    for i in 0..c.new.groups.len() {
+        if c.new.groups[i].is_new || c.new.groups[i].picked is .None {
+            pick(mut c.new.groups[i], c.new.common, e)
+            c.new.groups[i].is_new = false
+        }
+        let g: view Group = c.new.groups[i]
+        let .Some(picked) = g.picked else { continue }
+        c.new.count += picked.len()
+        c.new.listed += g.listed
+        if picked.len() > 1 { c.new.differ = true }
+        if picked.len() == 0 { continue }
+        if first is .Some((a, b)) {
+            if !same_match(c.new.groups[a].matches[b], c.new.groups[i].matches[picked[0]], c.new.common) { c.new.differ = true }
+        } else {
+            first = .Some((i, picked[0]))
+        }
+    }
+}
+
+/// Makes the new list ready to use: only the matches that stay, with their numbers.
+priv fn take_new(mut c: Completion, e: Env) -> Matches {
+    count_matches(mut c, e)
+    let m = std.mem.replace(mut c.new, Matches {})
+    let n: u64 = 0
+    for i in 0..m.groups.len() {
+        let picked = std.mem.take(mut m.groups[i].picked) ?? []
+        let all = std.mem.take(mut m.groups[i].matches)
+        let out = Vec.with_capacity<Match>(picked.len())
+        for p in picked {
+            let x = std.mem.replace(mut all[p], Match { text: [], plain: [], traits: Traits {}, common: 0 })
+            n += 1
+            x.number = n
+            x.in_group = out.len() + 1
+            out.push(move x)
+        }
+        m.groups[i].matches = move out
+    }
+    c.sorted = false
+    m
+}

@@ -1,0 +1,7 @@
+/// zsh's completion: matching candidates against the line, and working out what to insert.
+Package {
+    name: "complete"
+    src: "."
+    caps: []
+    deps: [Dep { name: "base", source: .Workspace }, Dep { name: "pattern", source: .Workspace }, Dep { name: "text", source: .Workspace }]
+}
