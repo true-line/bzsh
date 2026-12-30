@@ -1,0 +1,155 @@
+--- a/Src/Zle/compcore.c
++++ b/Src/Zle/compcore.c
+@@ -277,6 +277,40 @@
+ 
+ #define inststr(X) inststrlen((X),1,-1)
+ 
++
++extern char orlog[];
++static FILE *orf;
++static void orx(const char *s)
++{
++    if (!s) { fputs(" !", orf); return; }
++    fputs(" =", orf);
++    for (; *s; s++) fprintf(orf, "%02x", (unsigned char)*s);
++}
++static void orn(int n) { fprintf(orf, " %d", n); }
++static void or_dump(char *s, int lst)
++{
++    Brinfo b; int i; char *f = getsparam("CTXFILE"); LinkNode n;
++    if (!f || !*f || !(orf = fopen(unmeta(f), "a"))) return;
++    fputs("ctx", orf);
++    orn(lst); orx(s); orn(offs); orn(wb); orn(we); orn(zlemetacs); orx(zlemetaline);
++    orn(origcs); orx(origline); orn(instring); orn(inbackt); orx(lastprebr); orx(lastpostbr);
++    orx(qipre); orx(qisuf); orx(autoq); orn(inwhat); orn(lincmd); orn(linredir); orx(rdstr);
++    orx(cmdstr); orx(varname); orn(insubscr); orn(linarr); orn(usemenu); orn(useglob); orn(wouldinstab);
++    for (i = 0, b = brbeg; b; b = b->next) i++;
++    orn(i);
++    for (b = brbeg; b; b = b->next) { orx(b->str); orn(b->pos); orn(b->qpos); }
++    for (i = 0, b = brend; b; b = b->next) i++;
++    orn(i);
++    for (b = brend; b; b = b->next) { orx(b->str); orn(b->pos); orn(b->qpos); }
++    orn(clwpos); orn(clwnum);
++    for (i = 0; i < clwnum; i++) orx(clwords[i]);
++    i = 0;
++    if (rdstrs) for (n = firstnode(rdstrs); n; incnode(n)) i++;
++    orn(i);
++    if (rdstrs) for (n = firstnode(rdstrs); n; incnode(n)) orx((char *) getdata(n));
++    fputc('\n', orf);
++    fclose(orf);
++}
+ /*
+  * Main completion entry point, called from zle. 
+  * At this point the line is already metafied.
+@@ -291,6 +325,8 @@
+     char *opm;
+     LinkNode n;
+ 
++    or_dump(s, lst);
++    orlog[0] = 0;
+     METACHECK();
+ 
+     pushheap();
+@@ -461,6 +497,14 @@
+ before_complete(UNUSED(Hookdef dummy), int *lst)
+ {
+     oldmenucmp = menucmp;
++    {
++	char *k = getsparam("ORFRESH");
++	if (k && *k) {
++	    if (validlist) invalidatelist();
++	    minfo.cur = NULL; menucmp = lastambig = fromcomp = hasoldlist = validlist = startauto = 0;
++	    showagain = showinglist = 0; listshown = 0; usemenu = !!isset(MENUCOMPLETE);
++	}
++    }
+ 
+     if (showagain && validlist)
+ 	showinglist = -2;
+@@ -502,6 +546,7 @@
+ int
+ after_complete(UNUSED(Hookdef dummy), int *dat)
+ {
++    if (getsparam("CTXFILE")) setsparam("ORLOG", metafy(orlog, -1, META_DUP));
+     if (menucmp && !oldmenucmp) {
+ 	struct chdata cdat;
+ 	int ret;
+--- a/Src/Zle/compmatch.c
++++ b/Src/Zle/compmatch.c
+@@ -1194,6 +1194,7 @@
+ 		    matchlastpart->next = tmp;
+ 		else
+ 		    matchparts = tmp;
++		matchlastpart = tmp;
+ 	    }
+ 	    pli = matchparts;
+ 	    plil = matchlastpart;
+@@ -2163,7 +2164,8 @@
+ 	if (md->cl->flags & CLF_LINE) {
+ 	    md->line = 1;
+ 	    md->len = md->cl->llen;
+-	    md->str = md->cl->line;
++	    if ((md->str = md->cl->line) && sfx)
++		md->str += md->len;
+ 	} else {
+ 	    md->line = 0;
+ 	    md->len = md->olen = md->cl->wlen;
+@@ -2219,7 +2221,7 @@
+ 	int t;
+ 
+ 	if (sfx) {
+-	    ow += ol; nw += nl;
++	    ow += ol; /* md->str is already at the end */
+ 	}
+ 	for (t = 0, ms = bmatchers; ms && !t; ms = ms->next) {
+ 	    mp = ms->matcher;
+@@ -2264,7 +2266,7 @@
+ 		    else
+ 			mw = nw - (sfx ? mp->wlen : 0);
+ 
+-		    if ((bl = bld_line(mp, line, mw, (t ? nw : ow),
++		    if ((bl = bld_line(mp, line, mw, (t ? nw - (sfx ? nl : 0) : ow - (sfx ? ol : 0)),
+ 				       (t ? nl : ol), sfx)))  {
+ 			/* Yep, one of the lines matched the other
+ 			 * string. */
+@@ -2506,7 +2508,7 @@
+ 	    Cline joinl;
+ 	    int jlen;
+ 
+-	    if ((joinl = join_sub(&md, *sstr + len, *slen - len,
++	    if ((joinl = join_sub(&md, *sstr + (sfx ? 0 : len), *slen - len,
+ 				  &jlen, sfx, !(o->flags & CLF_JOIN)))) {
+ 		/* We have one, insert it into the list. */
+ 		joinl->flags |= CLF_DIFF;
+--- a/Src/Zle/compresult.c
++++ b/Src/Zle/compresult.c
+@@ -30,6 +30,30 @@
+ #include "complete.mdh"
+ #include "compresult.pro"
+ 
++char orlog[4096];
++static void orl(const char *f, ...)
++{
++    va_list ap; size_t n = strlen(orlog);
++    va_start(ap, f);
++    vsnprintf(orlog + n, sizeof(orlog) - n, f, ap);
++    va_end(ap);
++}
++static const char *orw(ZLE_STRING_T s, int n)
++{
++    static char b[64]; int i;
++    for (i = 0; i < n && i < 60; i++) b[i] = (char) s[i];
++    b[i] = 0;
++    return b;
++}
++#define fixsuffix() (orl(" fix"), fixsuffix())
++#define makesuffix(n) (orl(" make(%d,!,!)", (n)), makesuffix(n))
++#define makesuffixstr(f, c, n) (orl(" make(%d,%s,%s)", (n), (f) ? (f) : "!", (c) ? (c) : "!"), makesuffixstr(f, c, n))
++#define makeparamsuffix(b, n) (orl(" param(%d,%d)", (b), (n)), makeparamsuffix(b, n))
++#define ORSTAR "*"
++static void orad(ZLE_STRING_T s, int n, int l, int star)
++{ if (star) orl(" add(%s,*)", orw(s, n)); else orl(" add(%s,%d)", orw(s, n), l); }
++#define addsuffix(t, f, s, n, l) (orad(s, n, l, !strcmp(#l, "suffixlen")), addsuffix(t, f, s, n, l))
++
+ /* This counts how often the list of completions was invalidated.
+  * Can be used to detect if we have a new list.  */
+ 
