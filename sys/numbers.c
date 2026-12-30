@@ -1,12 +1,14 @@
 /* Nothing here runs. It stops the build if a system's headers disagree with the numbers that
- * terminal.blood, waiting.blood, children.blood, modules.blood and net.blood give it. */
+ * the Blood files of this package give it. */
 
 #define _GNU_SOURCE
 #define _DARWIN_C_SOURCE
 
 #include <errno.h>
+#include <fcntl.h>
 #include <locale.h>
 #include <poll.h>
+#include <regex.h>
 #include <signal.h>
 #include <stddef.h>
 #include <netinet/in.h>
@@ -161,3 +163,13 @@ ORDER(RLIMIT_NOFILE, RLIMIT_MEMLOCK, RLIMIT_AS, RLIMIT_LOCKS);
 ORDER(RLIMIT_LOCKS, RLIMIT_SIGPENDING, RLIMIT_MSGQUEUE, RLIMIT_NICE);
 ORDER(RLIMIT_NICE, RLIMIT_RTPRIO, RLIMIT_RTTIME, 16);
 #endif
+
+/* Regular expressions, as regex.blood reads them, and the pseudo terminals of pty.blood. */
+_Static_assert(sizeof(regex_t) <= 64 && offsetof(regex_t, re_nsub) == EITHER(48, 8), "regex_t");
+_Static_assert(sizeof(regmatch_t) == EITHER(8, 16) && offsetof(regmatch_t, rm_eo) == EITHER(4, 8), "regmatch_t");
+SAME(REG_EXTENDED, 1);
+SAME(REG_ICASE, 2);
+SAME(REG_NOMATCH, 1);
+SAME(F_DUPFD_CLOEXEC, EITHER(1030, 67));
+SAME(TIOCSWINSZ, EITHER(0x5414, 0x80087467));
+SAME(TIOCSCTTY, EITHER(0x540e, 0x20007461));
