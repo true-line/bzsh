@@ -93,6 +93,9 @@ pub fn History.edited(h: History) -> Typed { Typed { default: h.offset(h.current
 /// The command so far, for the parser.
 pub fn Typed.text(t: Typed) -> [u8] { t.text }
 
+/// The command with a backslash before each `!` that stays one, as the history has it.
+pub fn Typed.escaped_text(t: Typed) -> Vec<u8> { history_text(t, []) }
+
 /// Whether an expansion changed the command.
 pub fn Typed.is_expanded(t: Typed) -> bool { t.expanded }
 

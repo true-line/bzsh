@@ -24,3 +24,15 @@ test "zsh/curses on a terminal" {
             "0 stdscr\n0 stdscr w s\nf:zcurses: window `w' has subwindows, delete those first\n1\n0 0 3 2 3 5 20\n0 x red/blue bold\nf:zcurses: attribute `odd' not known\n1\nf:zcurses: scroll requires `on', `off' or integer: x\n1\n1\n0 a\n0 UP\nf:zcurses: unrecognised mouse command: foo\n1\n0 stdscr\n0\n=0"
     }
 }
+
+test "zsh/curses gives the terminal back" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bzcurses")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let start = "cd ${t.path()}; zmodload zsh/curses zsh/zpty; export TERM=xterm; e() { [[ \" $$(stty -a) \" = *[[:space:]]echo[[:space:]]* ]]; print -r -- $$1 $$? >>log }"
+        let f = "e start; (zcurses init); e subshell; (zcurses init; exit 3); e exit; (zcurses init; exec true); e exec; zcurses init; e taken; (zmodload -u zsh/curses); e parent; zmodload -u zsh/curses; e unloaded; mv log done"
+        // zsh leaves it as curses had it, except in the first line.
+        assert output("$start; f() { $f }; zpty -e p f; repeat 100; do [[ -e done ]] && break; zpty -r -t p junk; sleep 0.1; done; cat done; zpty -d p")? ==
+            "start 0\nsubshell 0\nexit 0\nexec 0\ntaken 1\nparent 1\nunloaded 0\n=0"
+    }
+}

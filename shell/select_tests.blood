@@ -3,7 +3,8 @@
 namespace shell
 
 /// Goes through a list of ten matches in four columns, then of three more in another group:
-/// a d g j / b e h / c f i, and then x y z. `steps` are letters for moves, `>x` and `<x` search for `x`.
+/// a d g j / b e h / c f i, and then x y z. `steps` are letters for moves, `>x` and `<x` search for `x`,
+/// `+x` adds to the search, and `B` takes its last step back and gives what is left to search for.
 /// Gives the match after each step, and the first line that is visible, with room for `space` lines.
 priv fn walk(steps: str, space: u64) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { syntax.SyntaxError, std.Malformed } {
     let script = "zmodload zsh/complist; fn() { compadd -V one -X first -- a b c d e f g h i j; compadd -V two -X second -- x y z }"
@@ -30,7 +31,14 @@ priv fn walk(steps: str, space: u64) -> str needs { bzsys.Posix, bzsys.Files, bz
                 't' => .Some(.Top), 'b' => .Some(.Bottom), 's' => .Some(.LineStart), 'e' => .Some(.LineEnd), 'n' => .Some(.NextGroup), 'N' => .Some(.LastGroup),
                 _ => .None,
             }
-            if to is .Some(t) { m.go(t, space) } else {
+            if to is .Some(t) { m.go(t, space) } else if all[i] == 'B' {
+                let _ = m.search_back()
+                out.push_bytes(m.searched)
+                out.push(':')
+            } else if all[i] == '+' {
+                i += 1
+                m.search_more(c, [all[i]], false)
+            } else {
                 let back = all[i] == '<'
                 m.search_next(c, back, was_back, [])
                 was_back = .Some(back)
@@ -62,5 +70,12 @@ test "a menu that scrolls" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         assert walk("dddduuuuPPpp", 3)? == "b0c1x3d0x3f3e2d0f1x3e2d0"
         assert walk(">y<b>q", 24)? == "y0y0y0"
+    }
+}
+
+test "taking back a search in a menu" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert walk(">x+qBB", 24)? == "x0x0x:x0:a0"
+        assert walk(">h+q+rBBB>j", 24)? == "h0h0h0hq:h0h:h0:a0j0"
     }
 }

@@ -17,8 +17,10 @@ pub enum Move {
 @derive(Copy, Eq, Show)
 priv struct Found { failed: bool = false, wrapped: bool = false }
 
-/// The state before a character of a search was typed.
-priv struct SearchStep { text: Vec<u8>, line: i64, column: i64, back: bool, found: Found }
+/// The state before a character of a search was typed. A search only grows, so the size of its text then
+/// is enough to get the text back.
+@derive(Copy)
+priv struct SearchStep { size: u64, line: i64, column: i64, back: bool, found: Found }
 
 /// A list on the screen in which one match is selected. Lines and columns are counted from 0.
 pub struct Menu {
@@ -380,9 +382,9 @@ pub fn Menu.search_next(mut m: Menu, c: complete.Completion, back: bool, before:
 pub fn Menu.search_back(mut m: Menu) -> bool {
     if m.search_steps.len() == 0 { return true }
     let last = m.search_steps.len() - 1
-    let s = m.search_steps[last].clone()
+    let s = m.search_steps[last]
     if last > 0 { m.search_steps.truncate(last) }
-    m.searched = s.text.clone()
+    m.searched.truncate(s.size)
     m.line = s.line
     m.column = s.column
     m.found = s.found
@@ -393,7 +395,7 @@ pub fn Menu.search_back(mut m: Menu) -> bool {
 
 /// Whether it found something, and whether it had to begin again at the other end. `msearch` in C.
 priv fn search(mut m: Menu, c: complete.Completion, more: [u8], back: bool, again: bool) -> (bool, bool) {
-    m.search_steps.push(SearchStep { text: m.searched.clone(), line: m.line, column: m.column, back, found: m.found })
+    m.search_steps.push(SearchStep { size: m.searched.len(), line: m.line, column: m.column, back, found: m.found })
     m.searched.push_bytes(more)
     let total = m.columns * m.lines
     let start = m.line * m.columns + m.column

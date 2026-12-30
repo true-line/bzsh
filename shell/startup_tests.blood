@@ -17,3 +17,17 @@ test "the user is looked up only for what the environment lacks" {
         let _ = move plain.close()
     }
 }
+
+test "Homebrew's functions come last, and only for a user with no more rights" {
+    let own = b"/usr/share/zsh/5.9/functions"
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let found = system_functions()
+        assert found.view_of()[..15] == b"/usr/share/zsh/"
+        if !is_dir("/usr/share/zsh", true) { assert found == own }
+    }
+    let usual = b"/usr/local/share/zsh/site-functions:/usr/share/zsh/site-functions:/usr/share/zsh/5.9/functions"
+    // zsh has no Homebrew folder here, and looks in `/usr/local` with more rights, too.
+    assert function_path(own, false, false) == joined(usual, b":/opt/homebrew/share/zsh/site-functions")
+    assert function_path(own, false, true) == usual
+    assert function_path(own, true, true) == b"/usr/share/zsh/site-functions:/usr/share/zsh/5.9/functions"
+}
