@@ -23,10 +23,10 @@ pub fn time_fields(seconds: i64, gmt: bool) -> Vec<i64> needs { Files } fails { 
     out
 }
 
-/// `strftime`. The format ends in NUL. Empty if the result has more than `most` bytes.
+/// `strftime`. Empty if the result has more than `most` bytes.
 pub fn time_text_in(seconds: i64, gmt: bool, format: [u8], most: u64) -> Vec<u8> needs { Files } {
     let buf: Vec<u8> = Vec.filled(most + 1, 0)
-    let n = Files.time_text_in(seconds, if gmt { 1 } else { 0 }, format, mut buf)
+    let n = Files.time_text_in(seconds, if gmt { 1 } else { 0 }, until_nul(format), mut buf)
     buf.truncate(n.to_u64())
     buf
 }

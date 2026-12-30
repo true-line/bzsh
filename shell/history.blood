@@ -580,7 +580,7 @@ priv fn event_time_format(flags: format.Flags) -> Option<Vec<u8>> {
 /// The local time `seconds` as real bytes. `.None` if it is longer than C's buffer.
 priv fn event_time(format: [u8], seconds: i64) -> Option<Vec<u8>> needs { bzsys.Posix } {
     let parts: Vec<i64> = [0]
-    for c in bzsys.time_text(seconds, b"%Y %m %d %H %M %S %w\0") {
+    for c in bzsys.time_text(seconds, b"%Y %m %d %H %M %S %w") {
         if c == ' ' { parts.push(0) } else if !is_digit(c) { return .None } else { let k = parts.len() - 1; parts[k] = parts[k] * 10 + (c - '0').to_i64() }
     }
     if parts.len() != 7 { return .None }
@@ -589,9 +589,7 @@ priv fn event_time(format: [u8], seconds: i64) -> Option<Vec<u8>> needs { bzsys.
         minute: parts[4].to_u8(), second: parts[5].to_u8(), weekday: parts[6].to_u8(),
     }
     let out = prompt.time_text(format, clock) { conversion =>
-        let f = base.tok.unmetafy(conversion)
-        f.push(0)
-        base.tok.metafy(bzsys.time_text(seconds, f))
+        base.tok.metafy(bzsys.time_text(seconds, base.tok.unmetafy(conversion)))
     }
     let real = base.tok.unmetafy(out)
     if real.len() < 256 { .Some(move real) } else { .None }

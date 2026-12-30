@@ -36,9 +36,7 @@ priv fn run_clone(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.P
 }
 
 priv fn move_to_terminal(mut sh: Shell, name: [u8], path: [u8], shown: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let real = path.to_vec()
-    real.push(0)
-    let problem = try { bzsys.enter_pty(real, bzsys.TtySize { rows: 0, cols: 0 }, true)?; 0 } catch { std.os.Errno { code } => code }
+    let problem = try { bzsys.enter_pty(path, bzsys.TtySize { rows: 0, cols: 0 }, true)?; 0 } catch { std.os.Errno { code } => code }
     if problem != 0 { sh.warn_from(name, error_text(problem)) }
     if sh.coproc is .Some(c) { close_quietly(c.r); close_quietly(c.w); sh.coproc = .None }
     // The line editor keeps the number of this one.

@@ -1,10 +1,6 @@
 namespace bzsys
 
-priv fn c(s: str) -> Vec<u8> {
-    let v = std.bytes.of_str(s)
-    v.push(0)
-    v
-}
+priv fn c(s: str) -> Vec<u8> { std.bytes.of_str(s) }
 
 priv fn names(at: At, path: str) -> Vec<str> needs { Dirs } fails { std.os.Errno, std.Malformed } {
     let d = Dir.open(at, c(path))?
@@ -38,6 +34,8 @@ test "directories and status" {
         assert status(at, c("sub/."), true)?.kind() == .Dir
         assert (try status(at, c("none"), false)).is_err()
         assert (try Dir.open(at, c("a file"))).is_err()
+        // A NUL inside would cut the path short in C, and one at the end is no longer needed.
+        assert (try status(at, b"a file\0", false)).is_err() && (try status(at, b"a file\0x", false)).is_err()
         at.leave()
     }
 }
@@ -48,6 +46,7 @@ test "users and order" {
         assert group_id(c("no such group")) == .None
         assert collates_bytes()
         assert collate(c("a"), c("b")) == .Less && collate(c("a"), c("a")) == .Equal
+        assert collate(b"a\0", b"b\0") == .Less && collate(b"b\0", b"a") == .Greater && collate(b"", b"a\0") == .Less
         let long: Vec<u8> = Vec.filled(600, 'x')
         assert collate_text(b"ab", b"b") == .Less && collate_text(long, long) == .Equal && collate_text(long, long[1..]) == .Greater
     }

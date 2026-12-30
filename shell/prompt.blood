@@ -100,9 +100,7 @@ priv fn answer_prompt(mut sh: Shell, ask: prompt.Ask) -> prompt.Answer needs { b
         },
         .Now => match clock_now() { .Some(c) => .Time(c), .None => .None },
         .TimeText { conversion, at } => {
-            let format = base.tok.unmetafy(conversion)
-            format.push(0)
-            .Text(base.tok.metafy(bzsys.time_text(at.seconds, format)))
+            .Text(base.tok.metafy(bzsys.time_text(at.seconds, base.tok.unmetafy(conversion))))
         },
         .SetColor { index, foreground } => {
             let s = sh.screen.caps.color(index, foreground)

@@ -50,7 +50,6 @@ priv fn question(sh: Shell, dir: [u8], n: u64) -> Vec<u8> {
 /// Up to one more than `MANY_FILES`; 0 also if the directory can't be read.
 priv fn count_files(path: [u8], dots: bool) -> u64 needs { bzsys.Dirs } {
     let name = base.tok.unmetafy(base.tok.untokenize(path))
-    name.push(0)
     let d = bzsys.Dir.open(bzsys.At.here(), name) catch { std.os.Errno { .. } => return 0 }
     let buf: Vec<u8> = Vec.filled(8192, 0)
     let n: u64 = 0

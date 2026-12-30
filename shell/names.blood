@@ -311,10 +311,8 @@ priv fn follow_link(path: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Fi
 
 /// A file that can be run.
 priv fn is_command(path: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let raw = base.tok.unmetafy(path)
-    raw.push(0)
     let .Some(s) = stat(path) else { return false }
-    s.mode & KIND == 0x8000 && bzsys.may_access(raw, 1)
+    s.mode & KIND == 0x8000 && bzsys.may_access(base.tok.unmetafy(path), 1)
 }
 
 /// The names of all commands in `$path`.
@@ -325,7 +323,6 @@ priv fn commands_in_path(sh: Shell) -> Vec<(Vec<u8>, Vec<u8>)> needs { bzsys.Pos
     for place in candidates(sh, b"", false, .None) {
         let dir = base.tok.unmetafy(place)
         if dir.len() == 0 { continue }
-        dir.push(0)
         let _ = try {
             let d = bzsys.Dir.open(bzsys.At.here(), dir)?
             defer d.close()

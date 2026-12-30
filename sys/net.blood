@@ -1,14 +1,14 @@
 // Sockets, for zsh/net/socket and zsh/net/tcp. `net.c` has the C side.
 namespace bzsys
 
-/// Where a socket is, or is to be. A path ends in NUL.
+/// Where a socket is, or is to be.
 pub enum Address { Path { path: Vec<u8> }, Inet { host: i64, port: i32 } }
 
 pub fn new_socket(a: Address) -> i32 needs { Files } fails { std.os.Errno } { Files.socket(if a is .Path { .. } { 1 } else { 0 })? }
 
 pub fn bind_socket(fd: i32, a: Address) needs { Files } fails { std.os.Errno } {
     let _ = match a {
-        .Path { path } => Files.bind_unix(fd, path)?,
+        .Path { path } => Files.bind_unix(fd, c_bytes(path)?)?,
         .Inet { host, port } => Files.bind_inet(fd, host, port)?,
     }
 }
@@ -18,7 +18,7 @@ pub fn listen(fd: i32) needs { Files } fails { std.os.Errno } { let _ = Files.li
 /// After `EINTR` the connection is still being made: go on with `end_connect`.
 pub fn connect(fd: i32, a: Address) needs { Files } fails { std.os.Errno } {
     let _ = match a {
-        .Path { path } => Files.connect_unix(fd, path)?,
+        .Path { path } => Files.connect_unix(fd, c_bytes(path)?)?,
         .Inet { host, port } => Files.connect_inet(fd, host, port)?,
     }
 }

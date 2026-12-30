@@ -144,7 +144,6 @@ priv fn names_in_path(sh: Shell) -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.File
 priv fn files_in(dir: [u8]) -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out: Vec<Vec<u8>> = []
     let name = base.tok.unmetafy(dir)
-    name.push(0)
     let d = bzsys.Dir.open(bzsys.At.here(), name) catch { std.os.Errno { .. } => return out }
     let buf: Vec<u8> = Vec.filled(32768, 0)
     while true {
@@ -158,9 +157,7 @@ priv fn files_in(dir: [u8]) -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bz
 }
 
 priv fn exists(path: [u8]) -> bool needs { bzsys.Posix } {
-    let raw = base.tok.unmetafy(path)
-    raw.push(0)
-    bzsys.may_access(raw, 0)
+    bzsys.may_access(base.tok.unmetafy(path), 0)
 }
 
 priv fn pattern_of(mut sh: Shell, name: str) -> Option<pattern.Prog> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {

@@ -91,7 +91,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
 priv fn find_functions(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if is_dir("$ZSH_SHARE/5.9/functions", true) { return }
     let versions: Vec<Vec<u8>> = try {
-        let at = bzsys.At.here().enter("$ZSH_SHARE\0")?
+        let at = bzsys.At.here().enter(ZSH_SHARE)?
         defer at.leave()
         names_in(at)?
     } catch { std.os.Errno { .. } => [] }
@@ -386,9 +386,7 @@ priv fn run_start(mut sh: Shell, start: Start) needs { bzsys.Posix, bzsys.Files,
 
 /// The whole file, metafied.
 priv fn read_file(path: [u8]) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
-    let name = base.tok.unmetafy(path)
-    name.push(0)
-    let fd = bzsys.open(name, .Read)?
+    let fd = bzsys.open(base.tok.unmetafy(path), .Read)?
     let out: Vec<u8> = []
     let buf: Vec<u8> = Vec.filled(65536, 0)
     while true {

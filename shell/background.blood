@@ -119,7 +119,7 @@ priv fn leave_keyboard(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Di
     }
     if !bzsys.is_tty(0) { return }
     try {
-        let null = bzsys.open(b"/dev/null\0", .ReadWrite)?
+        let null = bzsys.open(b"/dev/null", .ReadWrite)?
         if null != 0 { bzsys.dup2(null, 0)?; bzsys.close(null)? }
     } catch { std.os.Errno { code } => {
         sh.warn(joined("can't open /dev/null: ", error_text(code)))

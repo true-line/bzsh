@@ -29,7 +29,6 @@ priv fn time_as(seconds: i64, nanos: u32, gmt: bool, format: [u8]) -> Option<Vec
     let most = format.len() * 64
     let out = prompt.time_text(format, clock, { one =>
         let raw = base.tok.unmetafy(one)
-        raw.push(0)
         let shown = bzsys.time_text_in(seconds, gmt, raw, 256)
         // Nothing, or more than fits.
         if shown.len() == 0 { shown = bzsys.time_text_in(seconds, gmt, raw, 1 << 20) }

@@ -338,7 +338,6 @@ priv fn read_owner(s: [u8], mut i: u64, set: Setup, group: bool) -> i64 needs { 
     i = d.next
     let name = s[d.from..d.to]
     let c_name = base.tok.unmetafy(base.tok.untokenize(name))
-    c_name.push(0)
     if group {
         let .Some(id) = bzsys.group_id(c_name) else { fail error("unknown group", b"") }
         return id

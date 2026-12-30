@@ -7,7 +7,7 @@ test "zsh/clone goes on at another terminal" {
         let t = std.r#test.TempDir.with_prefix("bzclone")?
         defer std.r#test.TempDir.close_quiet(move t)
         let pty = bzsys.open_pty()?
-        let tty = std.text.from_utf8_lossy(pty.name[..pty.name.len() - 1])
+        let tty = std.text.from_utf8_lossy(pty.name)
         let start = "cd ${t.path()}; zmodload zsh/clone; x=5; old=$$sysparams[pid]; clone $tty; r=$$?"
         // The copy ends as another program, or it would go on with the tests.
         let copy = "[[ -t 0 && $$TTY == $tty && $$PPID == $$old ]]; print $$? $$x >|new; mv new done; exec /usr/bin/true"

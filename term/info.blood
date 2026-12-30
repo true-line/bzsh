@@ -71,7 +71,6 @@ pub fn load(name: [u8], places: Places) -> Option<Info> needs { bzsys.Posix } {
             path.push_bytes(sub)
             path.push('/')
             path.push_bytes(name)
-            path.push(0)
             if read_file(path) is .Some(data) && Info.read(data) is .Some(i) { return .Some(move i) }
         }
     }

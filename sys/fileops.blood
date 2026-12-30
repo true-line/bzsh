@@ -1,4 +1,4 @@
-// What zsh/files, zsh/langinfo and zsh/mapfile need; `fileops.c` has the C side. Paths don't end in NUL.
+// What zsh/files, zsh/langinfo and zsh/mapfile need; `fileops.c` has the C side.
 namespace bzsys
 
 /// Opens a directory to start paths from, unless it is a symbolic link. With `strict` no part of the

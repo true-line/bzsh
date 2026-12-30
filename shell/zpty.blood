@@ -144,7 +144,7 @@ priv fn be_pty_command(mut sh: Shell, name: [u8], p: base.ast.Program, pty: bzsy
     sh.pid = bzsys.pid()
     sh.options.set(.Interactive, false)
     sh.options.set(.Zle, false)
-    sh.assign("TTY", base.tok.metafy(pty.name[..pty.name.len() - 1]))
+    sh.assign("TTY", base.tok.metafy(pty.name))
     let _ = try { bzsys.write_all(1, [0])?; true } catch { std.os.Errno { .. } => false }
     sh.loops = 0
     sh.status = 0
