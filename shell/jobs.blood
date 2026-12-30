@@ -44,10 +44,21 @@ fn Shell.apply_jobs(mut sh: Shell, move out: jobs.Outcome, from: [u8], fd: i32) 
 /// Where jobs are reported when no `jobs` command asked: the terminal, or else standard output.
 priv fn report_fd(sh: Shell) -> i32 { sh.jobs.tty ?? 1 }
 
+/// How wide a line of a job may be. A script has no width unless `$COLUMNS` is set, and then each process
+/// gets a line.
+priv fn note_columns(mut sh: Shell) needs { bzsys.Posix } {
+    let set = sh.number_of("COLUMNS") ?? 0
+    sh.jobs.columns = if set > 0 { set.to_u64() } else if sh.jobs.tty is .Some(tty) {
+        let across: i32 = try { bzsys.tty_size(tty)?.cols } catch { std.os.Errno { .. } => 0 }
+        if across > 0 { across.to_u64() } else { 80 }
+    } else { 0 }
+}
+
 /// Takes in one change of a child. With `block`, waits for one. False if there was none.
 fn Shell.reap_child(mut sh: Shell, block: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let got = bzsys.reap(-1, block) catch { std.os.Errno { code } => { return block && code == std.os.EINTR } }
     let .Some(c) = got else { return false }
+    note_columns(mut sh)
     let out = jobs.Outcome {}
     sh.jobs.take(c, sh.options, sh.pwd, mut out)
     let fd = report_fd(sh)
@@ -108,6 +119,7 @@ fn Shell.run_child_trap(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.D
 /// Takes in what happened to children and reports what is due. Call it before a prompt.
 fn Shell.check_jobs(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     while sh.reap_child(false) {}
+    note_columns(mut sh)
     let out = jobs.Outcome {}
     sh.jobs.report(sh.options, sh.pwd, mut out)
     let fd = report_fd(sh)
@@ -175,6 +187,7 @@ priv fn run_jobs(mut sh: Shell, which: JobCommand, name: [u8], flags: format.Fla
 }
 
 priv fn list_job(mut sh: Shell, name: [u8], n: u64, how: jobs.How) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    note_columns(mut sh)
     let out = jobs.Outcome {}
     let _ = sh.jobs.print(n, how, sh.options, sh.pwd, mut out)
     sh.apply_jobs(move out, name, 1)

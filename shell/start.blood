@@ -27,7 +27,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     sh.options.set(.ShinStdin, true)
     add_defaults(mut sh)
     for e in env { import(mut sh, e) }
-    sh.find_locale()
+    sh.find_encoding()
     bzsys.use_locale()
     sh.options.set(.HashDirs, false)
     start_pwd(mut sh)
@@ -375,6 +375,8 @@ priv fn run_eval(mut sh: Shell, args: [Vec<u8>]) needs { bzsys.Posix, bzsys.File
             return
         },
     }
+    // What it starts comes after its own job.
+    if !sh.need_number() { sh.name = move name; return }
     sh.keeps_line = !renames
     sh.evals = sh.evals + 1
     let file = name.clone()
@@ -429,6 +431,7 @@ priv fn run_source(mut sh: Shell, command: [u8], args: [Vec<u8>]) needs { bzsys.
         if sh.options.is_on(.PosixBuiltins) { sh.failed = true }
         return
     }
+    if !sh.need_number() { return }
     let own = args.len() > 1
     let old_args: Vec<Vec<u8>> = if own { std.mem.replace(mut sh.args, args[1..].to_vec()) } else { [] }
     let arg0 = sh.arg0.clone()
