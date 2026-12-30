@@ -1,0 +1,79 @@
+// Ported from `bufferwords` in zsh 5.9 `Src/hist.c`. See LICENSE-zsh.
+namespace syntax
+
+/// What `(Z)` can change about splitting.
+@derive(Copy)
+pub struct WordRules {
+    /// A comment is one word. Without this or `strip_comments`, `#` is an ordinary character.
+    pub keep_comments: bool = false,
+    pub strip_comments: bool = false,
+    /// Newlines are white space; otherwise each becomes `;`.
+    pub newlines: bool = false,
+}
+
+/// Splits `text` as a command line, for `${(z)...}`. Words keep their quotes, and text that is not
+/// finished, such as an open quote, becomes the last word. Aliases are left alone.
+pub fn words_of<N: Names>(text: [u8], rules: WordRules, names: N, o: base.Options) -> Vec<Vec<u8>> {
+    let line = base.tok.untokenize(text)
+    // The lexer reads one character past most words, so the last word needs something after it.
+    line.push(' ')
+    let p = Parser.new(move line, .Text, 0)
+    p.opts = Flags.of(o, .Text)
+    // Otherwise `'a''b'` would lose a quote.
+    p.opts.rc_quotes = false
+    p.no_comments = !rules.keep_comments && !rules.strip_comments
+    p.m.no_aliases = true
+    p.m.lex_flags = LEX_ACTIVE | (if rules.keep_comments { LEX_KEEP_COMMENTS } else { 0 })
+        | (if rules.strip_comments { LEX_STRIP_COMMENTS } else { 0 }) | (if rules.newlines { LEX_NEWLINE } else { 0 })
+    let out: Vec<Vec<u8>> = []
+    let in_array = false
+    // `for ((a; b; c))` comes as `((`, then `a` and `b` as `DoubleInPar`, then `c` as `DoubleOutPar`.
+    let loop_part: u32 = 0
+    while true {
+        if p.m.cond > 0 { p.m.cond = if p.m.tok is .DoubleInBrack | .InPar | .OrOr | .AndAnd | .Bang { 1 } else { 2 } }
+        p.lex_alone(names)
+        let t = p.m.tok
+        if t == .End || t == .Bad { break }
+        if t == .OutPar && in_array {
+            p.m.cmd_pos = true
+            in_array = false
+        }
+        if t == .For { loop_part = 5 } else if loop_part == 1 { if t != .DoubleOutPar { loop_part = 0 } } else if loop_part > 1 && loop_part < 5 {
+            if t != .DoubleInPar { loop_part = 0 }
+        }
+        if p.m.has_word {
+            let w: Vec<u8> = []
+            if t == .DoubleInPar && loop_part == 0 { w.push_bytes(b"((") }
+            w.push_bytes(base.tok.untokenize(p.word))
+            if t == .AssignArray {
+                w.push_bytes(b"=(")
+                in_array = true
+            } else if t == .DoubleInPar { if loop_part > 0 { w.push(';') } else { w.push_bytes(b"))") } }
+            if w.len() > 0 {
+                if p.top == 0 && p.pos >= p.buf.len() { drop_added_space(mut w) }
+                out.push(move w)
+            }
+        } else if t != .Newline {
+            let w: Vec<u8> = []
+            if t.is_redirect() && p.m.fd >= 0 { w.push('0' + p.m.fd.to_u8()) }
+            w.push_bytes(std.bytes.of_str(t.text()))
+            out.push(move w)
+        }
+        if loop_part > 0 {
+            if loop_part == 1 { out.push(b"))".to_vec()) }
+            loop_part -= 1
+        }
+    }
+    if p.m.tok == .Bad && p.m.has_word && p.word.len() > 0 {
+        let w = base.tok.untokenize(p.word)
+        drop_added_space(mut w)
+        out.push(move w)
+    }
+    out
+}
+
+/// Unfinished text runs to the very end and so takes in the space that `words_of` added.
+priv fn drop_added_space(mut w: Vec<u8>) {
+    let n = w.len()
+    if n > 0 && w[n - 1] == ' ' && (n == 1 || w[n - 2] != base.tok.META) { w.truncate(n - 1) }
+}

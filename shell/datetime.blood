@@ -1,0 +1,127 @@
+// Ported from zsh 5.9 `Src/Modules/datetime.c`. See LICENSE-zsh.
+namespace shell
+
+/// Makes local times follow `$TZ`, and names of months the locale. With `any` a `TZ` that is not
+/// exported counts too.
+priv fn sync_time(mut sh: Shell, any: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let zone: Option<Vec<u8>> = .None
+    if sh.params.get("TZ") is .Some(p) {
+        let text = base.tok.unmetafy(p.text())
+        if p.attrs.exported || (any && text.len() > 0) { zone = .Some(move text) }
+    }
+    let language: Vec<u8> = []
+    for name in ["LC_ALL", "LC_TIME", "LANG"] {
+        if language.len() == 0 && sh.params.get(name) is .Some(p) { language = base.tok.unmetafy(p.text()) }
+    }
+    // The system may not have them; then the old ones stay, as in C.
+    let _ = try { bzsys.set_zone(zone)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { bzsys.set_time_locale(language)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// `strftime` with zsh's additions. Takes metafied text and gives metafied text. `.None` if there is
+/// no such time, or the result is far longer than the format.
+priv fn time_as(seconds: i64, nanos: u32, gmt: bool, format: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let t = bzsys.time_fields(seconds, gmt) catch { std.os.Errno { .. } => return .None }
+    let clock = prompt.Clock {
+        seconds, nanos, year: t[2], month: t[3].to_u8(), day: t[4].to_u8(), hour: t[5].to_u8(),
+        minute: t[6].to_u8(), second: t[7].to_u8(), weekday: t[8].to_u8(),
+    }
+    let most = format.len() * 64
+    let out = prompt.time_text(format, clock, { one =>
+        let raw = base.tok.unmetafy(one)
+        raw.push(0)
+        let shown = bzsys.time_text_in(seconds, gmt, raw, 256)
+        // Nothing, or more than fits.
+        if shown.len() == 0 { shown = bzsys.time_text_in(seconds, gmt, raw, 1 << 20) }
+        base.tok.metafy(shown)
+    })
+    if format.len() > 0 && out.len() >= most { return .None }
+    .Some(out)
+}
+
+priv fn is_target(name: [u8]) -> bool {
+    let open = std.bytes.find_byte(name, 0, name.len(), '[')
+    is_identifier(name[..open]) && (open == name.len() || name[name.len() - 1] == ']')
+}
+
+/// `name=number`, creating an integer if it is new. (C: `setiparam`)
+fn Shell.assign_int(mut sh: Shell, name: [u8], value: i64) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.params.find(name) is .Some(_) || std.bytes.find_byte(name, 0, name.len(), '[') < name.len() {
+        sh.assign(name, int_text(value, 0, .{}))
+        return
+    }
+    let problem = try { sh.params.set_int(name, value)?; Option<Vec<u8>>.None } catch { Refused { message } => .Some(message.clone()) }
+    if problem is .Some(m) { sh.fail_with(m) }
+}
+
+/// Whole text as an unsigned number, as `strtoul` reads it. `.None` for anything else; false with
+/// it when the number is too big.
+priv fn unsigned_number(s: [u8]) -> Option<(i64, bool)> {
+    let i: u64 = 0
+    while i < s.len() && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+    let minus = at_or_0(s, i) == '-'
+    if minus || at_or_0(s, i) == '+' { i += 1 }
+    if i == s.len() { return .None }
+    let n: u64 = 0
+    let fits = true
+    while i < s.len() {
+        if !is_digit(s[i]) { return .None }
+        let d = (s[i] - '0').to_u64()
+        if n > (18446744073709551615 - d) / 10 { fits = false } else { n = n * 10 + d }
+        i += 1
+    }
+    let v = n.to_i64()
+    .Some((if minus { (0i64).wrapping_sub(v) } else { v }, fits))
+}
+
+priv fn run_strftime(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let into = flags.value('s')
+    if into is .Some(var) && !is_target(var) { sh.warn_from(name, joined("not an identifier: ", var)); return }
+    if flags.has('r') {
+        if args.len() < 2 { sh.warn_from(name, "timestring expected"); return }
+        sync_time(mut sh, true)
+        read_time(mut sh, name, into, args, flags.has('q'))
+        sync_time(mut sh, false)
+        return
+    }
+    let seconds: i64 = 0
+    let nanos: i64 = 0
+    if args.len() < 2 { let (s, n) = bzsys.time_now() catch { std.os.Errno { .. } => (0i64, 0i64) }; seconds = s; nanos = n } else {
+        let .Some((n, fits)) = unsigned_number(args[1]) else { sh.warn_from(name, joined(args[1], ": invalid decimal number")); return }
+        if !fits { sh.warn_from(name, joined(args[1], joined(": ", error_text(std.os.ERANGE)))); return }
+        seconds = n
+        if args.len() > 2 {
+            let .Some((m, small)) = unsigned_number(args[2]) else { sh.warn_from(name, joined(args[2], ": invalid decimal number")); return }
+            if !small || m < 0 || m > 999999999 { sh.warn_from(name, joined(args[2], ": invalid nanosecond value")); return }
+            nanos = m
+        }
+    }
+    sync_time(mut sh, true)
+    let known = try { let _ = bzsys.time_fields(seconds, false)?; true } catch { std.os.Errno { .. } => false }
+    let text: Option<Vec<u8>> = if known { time_as(seconds, nanos.to_u32(), false, args[0]) } else { .None }
+    sync_time(mut sh, false)
+    let .Some(out) = move text else {
+        sh.warn_from(name, if known { about("bad/unsupported format: '", args[0], "'", [], "") } else { joined(args[1], ": unable to convert to time") })
+        return
+    }
+    if into is .Some(var) {
+        sh.assign(var, move out)
+        sh.status = if sh.failed { 1 } else { 0 }
+        return
+    }
+    if !flags.has('n') { out.push('\n') }
+    say(mut sh, name, 1, base.tok.unmetafy(out))
+}
+
+/// `strftime -r`
+priv fn read_time(mut sh: Shell, name: [u8], into: Option<Vec<u8>>, args: Vec<Vec<u8>>, quiet: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let text = base.tok.unmetafy(args[1])
+    let (seconds, used) = bzsys.parse_time(text, base.tok.unmetafy(args[0])) catch { std.os.Errno { .. } => {
+        if !quiet { sh.warn_from(name, "format not matched") }
+        return
+    } }
+    sh.status = 0
+    if into is .Some(var) { sh.assign_int(var, seconds) } else { say(mut sh, name, 1, std.bytes.of_str("$seconds\n")) }
+    if used < text.len() && !quiet { sh.warn_from(name, "warning: input string not completely matched") }
+}

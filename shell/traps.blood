@@ -271,7 +271,9 @@ priv fn run_trap(mut sh: Shell, at: u64, t: Trap, function: Option<(Vec<u8>, Fun
     } else {
         sh.traps.in_code = true
         sh.traps.result = -2
+        sh.enter_context("trap")
         run_list(mut sh, t.code, false)
+        sh.leave_context()
     }
     let new_state = sh.traps.state
     let new_result = sh.traps.result

@@ -1,0 +1,294 @@
+// Ported from the special parameters in zsh 5.9 `Src/params.c`. See LICENSE-zsh.
+//
+// There are two kinds. Those a script may change are in the parameter table with `Attrs.live`, so that
+// `Shell.freshen` fills them in and `Shell.wrote` acts on a new value. Those it may only read are not in
+// the table; `Shell.computed` works them out.
+namespace shell
+
+/// What the shell keeps for its special parameters.
+priv struct Specials {
+    /// What `$SECONDS` counts from: seconds since 1970 and microseconds.
+    clock: (i64, i64),
+    /// Values to go back to when a function with a local `SECONDS` or `RANDOM` ends.
+    hidden: Vec<HiddenValue>,
+    /// The first word of `$zsh_eval_context`: `toplevel` or `cmdarg`, and none in startup files.
+    origin: Option<str>,
+    /// What `$zsh_eval_context` has besides the calls: how many calls each comes after, and its word.
+    contexts: Vec<(u64, str)>,
+    /// The depth of subshells at which nothing is left to do for the shell outside: a program that takes
+    /// the place of such a shell takes over its `$SHLVL`.
+    tail: u32,
+    /// What the last arithmetic gave, which is what a math function gives.
+    last_math: math.Number,
+    /// The math function that the next call is for: it gets that name as `$0`.
+    called_as: Option<Vec<u8>>,
+}
+
+priv struct HiddenValue { name: Vec<u8>, level: u32, value: (i64, i64) }
+
+fn Specials.new() -> Specials needs { bzsys.Files } {
+    // C takes the seed from the time, which is easy to guess.
+    bzsys.seed_random(.None)
+    Specials { clock: clock_us(), hidden: [], origin: .Some("toplevel"), contexts: [], tail: 0, last_math: .Int { value: 0 }, called_as: .None }
+}
+
+priv fn clock_us() -> (i64, i64) needs { bzsys.Files } {
+    let (seconds, nanos) = bzsys.time_now() catch { std.os.Errno { .. } => (0i64, 0i64) }
+    (seconds, nanos / 1000)
+}
+
+priv const LIVE: [str; 6] = ["SECONDS", "RANDOM", "UID", "EUID", "GID", "EGID"]
+
+/// Those with a fixed place in the table. `$SHLVL` and the terminal's size come later.
+priv fn add_numbers(mut params: Params) {
+    for name in LIVE {
+        let is_id = name != "SECONDS" && name != "RANDOM"
+        declare_quietly(mut params, name, 0, Attrs { special: true, live: true, base: 10, restricted: is_id }, true)
+    }
+    let plain = Attrs { special: true, base: 10 }
+    declare_quietly(mut params, "OPTIND", 1, plain, true)
+    declare_quietly(mut params, "ERRNO", 0, plain, false)
+    declare_quietly(mut params, "SHLVL", 0, plain, true)
+    declare_quietly(mut params, "COLUMNS", 0, plain, true)
+    declare_quietly(mut params, "LINES", 0, plain, true)
+    declare_quietly(mut params, "TRY_BLOCK_ERROR", -1, plain, true)
+    declare_quietly(mut params, "TRY_BLOCK_INTERRUPT", -1, plain, true)
+    let _ = try {
+        params.declare("OPTARG", .Scalar { text: [] }, Attrs { special: true }, true)?
+        params.declare("USERNAME", .Scalar { text: [] }, Attrs { special: true, live: true, restricted: true }, true)?
+        true
+    } catch { Refused { .. } => false }
+}
+
+priv fn declare_quietly(mut params: Params, name: str, value: i64, attrs: Attrs, is_set: bool) {
+    let _ = try { params.declare(std.bytes.of_str(name), .Int { value }, attrs, is_set)?; true } catch { Refused { .. } => false }
+}
+
+/// Parameters that are never taken from the environment. (C: `PM_DONTIMPORT`)
+priv fn is_private(name: [u8]) -> bool {
+    match word_str(name) {
+        "MODULE_PATH" | "IFS" | "UID" | "EUID" | "GID" | "EGID" | "USERNAME" | "OPTIND" | "TRY_BLOCK_ERROR"
+        | "TRY_BLOCK_INTERRUPT" | "histchars" | "HISTCHARS" | "KEYBOARD_HACK" | "_" => true,
+        _ => false,
+    }
+}
+
+/// A number from the environment. Unlike in an assignment it is no expression, which could run commands.
+priv fn plain_number(text: [u8]) -> i64 {
+    let negative = at_or_0(text, 0) == '-'
+    let n = as_level(if negative { text[1..] } else { text })
+    if negative { -n } else { n }
+}
+
+/// What the environment may replace.
+priv fn add_defaults(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    for (name, n) in [("MAILCHECK", 60i64), ("KEYTIMEOUT", 40), ("LISTMAX", 100)] {
+        let _ = try { sh.params.set_int(std.bytes.of_str(name), n)?; true } catch { Refused { .. } => false }
+    }
+    sh.assign("TMPPREFIX", b"/tmp/zsh".to_vec())
+    sh.assign("LOGNAME", base.tok.metafy(bzsys.user_name()))
+}
+
+/// What the environment can't replace: the machine, the terminal and this shell.
+priv fn add_facts(mut sh: Shell, move name: Vec<u8>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.params.find("LOGNAME") is .Some(p) {
+        let attrs = p.attrs
+        attrs.exported = true
+        sh.params.set_attrs("LOGNAME", attrs)
+    }
+    for (fact, which) in [("CPUTYPE", bzsys.Fact.Cpu), ("MACHTYPE", .Machine), ("OSTYPE", .System), ("VENDOR", .Vendor)] {
+        sh.assign(std.bytes.of_str(fact), base.tok.metafy(bzsys.fact(which)))
+    }
+    sh.assign("TTY", base.tok.metafy(bzsys.tty_name()))
+    sh.assign("ZSH_NAME", move name)
+    sh.assign("ZSH_VERSION", b"5.9".to_vec())
+    sh.assign("ZSH_PATCHLEVEL", b"zsh-5.9-0-g73d3173".to_vec())
+    sh.store("signals", .Items { items: [trap_name(at) for at in 0..signal_places() + 2] }, false)
+}
+
+/// The terminal's size, unless the environment has one, and one more level of shells.
+priv fn start_specials(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let level = match sh.params.get("SHLVL") { .Some(p) => plain_number(p.text()), .None => 0 }
+    note(mut sh, "SHLVL", level + 1)
+    if sh.params.find("SHLVL") is .Some(p) {
+        let attrs = p.attrs
+        attrs.exported = true
+        sh.params.set_attrs("SHLVL", attrs)
+    }
+    let size = bzsys.tty_size(0) catch { std.os.Errno { .. } => return }
+    for (name, n) in [("COLUMNS", size.cols), ("LINES", size.rows)] {
+        if sh.params.get(name) is .Some(p) && p.data is .Int { value } && value == 0 { note(mut sh, name, n.to_i64()) }
+    }
+}
+
+// ---- reading ----
+
+/// The value now of a live parameter that isn't a module's.
+priv fn special_value(sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match word_str(name) {
+        "SECONDS" => {
+            let (s, us) = clock_us()
+            let (s0, us0) = sh.specials.clock
+            let seconds = s.wrapping_sub(s0)
+            if sh.params.find(name) is .Some(p) && p.data is .Float { exp, .. } {
+                return .Some(.Float { value: seconds.to_f64() + (us - us0).to_f64() / 1000000.0, exp })
+            }
+            .Some(.Int { value: if us < us0 { seconds.wrapping_sub(1) } else { seconds } })
+        },
+        "RANDOM" => .Some(.Int { value: bzsys.next_random() }),
+        "UID" => .Some(.Int { value: bzsys.id(.User) }),
+        "EUID" => .Some(.Int { value: bzsys.id(.EffectiveUser) }),
+        "GID" => .Some(.Int { value: bzsys.id(.Group) }),
+        "EGID" => .Some(.Int { value: bzsys.id(.EffectiveGroup) }),
+        "USERNAME" => .Some(.Scalar { text: base.tok.metafy(bzsys.user_name()) }),
+        _ => .None,
+    }
+}
+
+/// Parameters whose value the shell computes, and which can't be set.
+fn Shell.computed(sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if name.len() == 1 {
+        return match name[0] {
+            '?' => .Some(.Int { value: sh.status.to_i64() }),
+            '$' => .Some(.Int { value: sh.pid.to_i64() }),
+            '!' => .Some(.Int { value: sh.last_background.to_i64() }),
+            '#' => .Some(.Int { value: sh.args.len().to_i64() }),
+            '0' => .Some(.Scalar { text: sh.arg0.clone() }),
+            '-' => .Some(.Scalar { text: option_letters(sh.options) }),
+            _ => .None,
+        }
+    }
+    match word_str(name) {
+        "status" => .Some(.Int { value: sh.status.to_i64() }),
+        "ARGC" => .Some(.Int { value: sh.args.len().to_i64() }),
+        "LINENO" => .Some(.Int { value: sh.line.to_i64() }),
+        "HISTCMD" => .Some(.Int { value: sh.history.current() }),
+        "PPID" => .Some(.Int { value: bzsys.ppid().to_i64() }),
+        "ZSH_SUBSHELL" => .Some(.Int { value: sh.subshell.to_i64() }),
+        "TTYIDLE" => .Some(.Int { value: bzsys.tty_idle() }),
+        "pipestatus" => .Some(.Array { items: [int_text(n.to_i64(), 0, .{}) for n in sh.pipe_status] }),
+        "zsh_eval_context" => .Some(.Array { items: eval_context(sh) }),
+        "ZSH_EVAL_CONTEXT" => .Some(.Scalar { text: join_tied(eval_context(sh), ':') }),
+        _ => .None,
+    }
+}
+
+/// How a computed parameter looks in listings and to `${(t)..}`.
+priv fn computed_attrs(name: [u8]) -> Attrs {
+    let known = word_str(name)
+    let number = known != "-" && known != "0" && known != "pipestatus" && known != "zsh_eval_context" && known != "ZSH_EVAL_CONTEXT"
+    Attrs { special: true, readonly: known != "0" && known != "pipestatus", base: if number { 10 } else { 0 } }
+}
+
+/// The other half of `$ZSH_EVAL_CONTEXT`.
+priv fn computed_peer(name: [u8]) -> Option<Vec<u8>> {
+    match word_str(name) {
+        "zsh_eval_context" => .Some(b"ZSH_EVAL_CONTEXT".to_vec()),
+        "ZSH_EVAL_CONTEXT" => .Some(b"zsh_eval_context".to_vec()),
+        _ => .None,
+    }
+}
+
+/// A computed parameter as if it were in the table, to list it.
+priv fn computed_param(sh: Shell, name: [u8]) -> Option<Param> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let data: Data = if name == b"argv" || name == b"*" || name == b"@" { .Array { items: sh.args.clone() } } else {
+        match sh.computed(name) { .Some(d) => d, .None => return .None }
+    }
+    let attrs = if name == b"argv" { Attrs { special: true } } else if data is .Array { .. } && name.len() == 1 { Attrs { special: true, readonly: true } } else { computed_attrs(name) }
+    .Some(Param { data: move data, attrs, is_set: true, level: 0, tied: computed_peer(name), join: ':', hidden: .None })
+}
+
+// ---- what is running ----
+
+/// Starts something that `$zsh_eval_context` shows. `Shell.leave_context` ends it, or the process does.
+fn Shell.enter_context(mut sh: Shell, word: str) { sh.specials.contexts.push((sh.calls.len(), word.clone())) }
+
+fn Shell.leave_context(mut sh: Shell) { let _ = sh.specials.contexts.try_pop() }
+
+priv fn eval_context(sh: Shell) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if sh.specials.origin is .Some(word) { out.push(std.bytes.of_str(word)) }
+    let n = sh.calls.len()
+    for i in 0..=n {
+        for (depth, word) in sh.specials.contexts { if depth == i { out.push(std.bytes.of_str(word)) } }
+        if i < n { out.push(match sh.calls[i].kind { .Function => b"shfunc".to_vec(), .Eval => b"eval".to_vec(), .Source => b"file".to_vec() }) }
+    }
+    out
+}
+
+// ---- changing ----
+
+/// Acts on the value that `name` has just got.
+fn Shell.wrote(mut sh: Shell, name: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(p) = sh.params.find(name) else { return }
+    if !p.attrs.live || !p.is_set { return }
+    let known = word_str(name)
+    let n: math.Number = match p.data {
+        .Int { value } => .Int { value },
+        .Float { value, .. } => .Float { value },
+        .Scalar { text } => {
+            if known == "USERNAME" { let user = text.clone(); become_user(mut sh, user) }
+            return
+        },
+        _ => return,
+    }
+    match known {
+        "SECONDS" => { set_clock(mut sh, n) },
+        "RANDOM" => { bzsys.seed_random(.Some(n.to_int())) },
+        "UID" => { change_id(mut sh, .User, n.to_int(), "failed to change user ID: ") },
+        "EUID" => { change_id(mut sh, .EffectiveUser, n.to_int(), "failed to change effective user ID: ") },
+        "GID" => { change_id(mut sh, .Group, n.to_int(), "failed to change group ID: ") },
+        "EGID" => { change_id(mut sh, .EffectiveGroup, n.to_int(), "failed to change effective group ID: ") },
+        _ => {},
+    }
+}
+
+priv fn set_clock(mut sh: Shell, n: math.Number) needs { bzsys.Files } {
+    let (s, us) = clock_us()
+    match n {
+        .Int { value } => { sh.specials.clock = (s.wrapping_sub(value), us) },
+        .Float { value } => {
+            let back = n.to_int()
+            let part = math.Number.Float { value: (value - back.to_f64()) * 1000000.0 }.to_int()
+            sh.specials.clock = (s.wrapping_sub(back), us.wrapping_sub(part))
+        },
+    }
+}
+
+priv fn change_id(mut sh: Shell, which: bzsys.Id, n: i64, message: str) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let problem: i32 = try { bzsys.set_id(which, n)?; 0 } catch { std.os.Errno { code } => code }
+    if problem != 0 { sh.fail_with(joined(message, error_text(problem))) }
+}
+
+/// `USERNAME=name`: a user that doesn't exist, or is this one already, changes nothing.
+priv fn become_user(mut sh: Shell, name: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let (step, problem) = bzsys.become_user(base.tok.unmetafy(name)) catch { std.os.Errno { .. } => return }
+    if step == .Group { sh.warn(joined("failed to change group ID: ", error_text(problem))) }
+    if step == .User { sh.warn(joined("failed to change user ID: ", error_text(problem))) }
+}
+
+// ---- local ones ----
+
+/// What a local `SECONDS` or `RANDOM` is about to hide.
+priv fn value_to_hide(sh: Shell, name: [u8]) -> Option<(i64, i64)> needs { bzsys.Files } {
+    if name == b"SECONDS" { return .Some(sh.specials.clock) }
+    if name == b"RANDOM" { return .Some((bzsys.next_random(), 0)) }
+    .None
+}
+
+/// A special parameter became local, and gets a value of its own. `old` is from `value_to_hide`.
+priv fn start_local(mut sh: Shell, name: [u8], old: Option<(i64, i64)>, has_value: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(value) = old else { sh.freshen(name); return }
+    let level = sh.params.level()
+    if level > 0 { sh.specials.hidden.push(HiddenValue { name: name.to_vec(), level, value }) }
+    if !has_value { sh.wrote(name) }
+}
+
+/// A function has ended.
+priv fn end_locals(mut sh: Shell) needs { bzsys.Files } {
+    let level = sh.params.level()
+    while sh.specials.hidden.len() > 0 && sh.specials.hidden[sh.specials.hidden.len() - 1].level > level {
+        let .Some(old) = sh.specials.hidden.try_pop() else { return }
+        if old.name == b"SECONDS" { sh.specials.clock = old.value } else { bzsys.seed_random(.Some(old.value.0)) }
+    }
+}

@@ -55,8 +55,7 @@ pub linear struct Shell {
     priv evals: u32,
     /// The script or `source`d file that is running.
     priv file: Vec<u8>,
-    /// When the shell started, in seconds since 1970.
-    priv started: i64,
+    priv specials: Specials,
     /// What prompts have set the terminal to.
     priv look: prompt.Look,
     /// What the terminal can do.
@@ -122,6 +121,9 @@ pub linear struct Shell {
     /// What `hash` knows: commands, and directories for `~name`.
     priv commands: Map<Vec<u8>, Vec<u8>>,
     priv named_dirs: Map<Vec<u8>, Vec<u8>>,
+    /// Pattern characters turned off with `disable -p`.
+    priv off_patterns: pattern.Disabled,
+    priv modules: Modules,
 }
 
 pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
@@ -139,11 +141,11 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         env: pattern.Env.new(base.tok.DEFAULT_IFS, base.tok.DEFAULT_WORDCHARS, options), env_ifs: move ifs, env_chars: std.bytes.of_str(base.tok.DEFAULT_WORDCHARS), patterns: pattern.Cache.new(), pwd: [], old_pwd: [], dirs: [], last_from: .None, last_to: [], options: options.clone(), pid: bzsys.pid(),
         quiet_return: false, keeps_line: false, nested_here: false, trace_to: -1, warned_off: false, math: math.State.new(), name: name.to_vec(), arg0: name.to_vec(), args: [],
         status: 0, output_status: 0, pipe_status: [], last_background: 0, line: 0, subshell: 0, fork_level: 0,
-        breaks: 0, continuing: false, loops: 0, returning: false, sourcing: 0, evals: 0, file: name.to_vec(), started: seconds_now(), look: .{}, screen: Screen.new(), exiting: false, failed: false,
+        breaks: 0, continuing: false, loops: 0, returning: false, sourcing: 0, evals: 0, file: name.to_vec(), specials: Specials.new(), look: .{}, screen: Screen.new(), exiting: false, failed: false,
         quiet: false, quiet_until_command: false, item_quiet: false,
         started_us: bzsys.clock_us(), timing: false, front_text: .None, child_due: false,
         jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, trace: [], own_output: false, given_fds: [], functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
-        calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(),
+        calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
     }
 }
 
@@ -167,8 +169,9 @@ priv fn add_specials(mut params: Params, o: base.Options) {
         } catch { Refused { .. } => false }
     }
     let _ = try { params.set_scalar("PATH", b"/bin:/usr/bin:/usr/ucb:/usr/local/bin".to_vec())?; true } catch { Refused { .. } => false }
-    for (name, value) in [("HISTSIZE", DEFAULT_HISTSIZE), ("SAVEHIST", 0i64), ("FUNCNEST", MAX_DEPTH), ("TRY_BLOCK_ERROR", -1i64)] {
-        let attrs = Attrs { special: true, restricted: name == "HISTSIZE" || name == "SAVEHIST" || name == "FUNCNEST" }
+    add_numbers(mut params)
+    for (name, value) in [("HISTSIZE", DEFAULT_HISTSIZE), ("SAVEHIST", 0i64), ("FUNCNEST", MAX_DEPTH)] {
+        let attrs = Attrs { special: true, restricted: name != "FUNCNEST", base: 10 }
         let _ = try { params.declare(std.bytes.of_str(name), .Int { value }, attrs, true)?; true } catch { Refused { .. } => false }
     }
 }
@@ -577,9 +580,11 @@ priv fn run_command(mut sh: Shell, c: base.ast.Command, ends: Ends, last: bool) 
 }
 
 priv fn run_subshell(mut sh: Shell, body: base.ast.List, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let in_tail = last && sh.subshell == sh.specials.tail
     // A subshell that ends right after this one needs no process of its own.
     if last && sh.subshell > 0 && sh.traps.count == 0 {
         sh.subshell = sh.subshell + 1
+        if in_tail { sh.specials.tail = sh.subshell }
         run_list(mut sh, body, true)
         sh.exiting = true
         return
@@ -591,6 +596,7 @@ priv fn run_subshell(mut sh: Shell, body: base.ast.List, last: bool) needs { bzs
     match side {
         .Child => {
             sh.loops = 0
+            if in_tail { sh.specials.tail = sh.subshell }
             run_list(mut sh, body, true)
             sh.leave_child(true)
         },
@@ -598,11 +604,11 @@ priv fn run_subshell(mut sh: Shell, body: base.ast.List, last: bool) needs { bzs
     }
 }
 
-/// `{ body } always { after }`
 priv fn set_number(mut sh: Shell, name: str, value: i64) {
     let _ = try { sh.params.set_int(std.bytes.of_str(name), value)?; true } catch { Refused { .. } => false }
 }
 
+/// `{ body } always { after }`
 priv fn run_always(mut sh: Shell, body: base.ast.List, after: base.ast.List) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     run_list(mut sh, body, false)
     let status = if sh.status != 0 { sh.status } else if sh.failed { 1 } else { 0 }
@@ -618,6 +624,8 @@ priv fn run_always(mut sh: Shell, body: base.ast.List, after: base.ast.List) nee
     // The second part may look at the error and reset it.
     let outer_error = sh.number_of("TRY_BLOCK_ERROR") ?? -1
     set_number(mut sh, "TRY_BLOCK_ERROR", if failed { 1 } else { 0 })
+    let outer_interrupt = sh.number_of("TRY_BLOCK_INTERRUPT") ?? -1
+    set_number(mut sh, "TRY_BLOCK_INTERRUPT", 0)
     // `exit` leaves at once, except that functions unwind first and so do run this.
     if !exiting || sh.params.level() > sh.fork_level {
         sh.exiting = false
@@ -626,6 +634,7 @@ priv fn run_always(mut sh: Shell, body: base.ast.List, after: base.ast.List) nee
     }
     sh.failed = (sh.number_of("TRY_BLOCK_ERROR") ?? 0) != 0
     set_number(mut sh, "TRY_BLOCK_ERROR", outer_error)
+    set_number(mut sh, "TRY_BLOCK_INTERRUPT", outer_interrupt)
     sh.returning = sh.returning || returning
     if sh.breaks == 0 { sh.breaks = breaks }
     sh.continuing = sh.continuing || continuing
@@ -887,7 +896,7 @@ priv fn run_simple(mut sh: Shell, assigns: Vec<base.ast.Assign>, typed: Vec<Vec<
     if pulled.next < typed.len() {
         // `name=~/x` counts as an assignment for these.
         let assigning = sh.options.is_on(.MagicEqualSubst)
-        if argv.len() > 0 && !how.command && sh.find_builtin(argv[0]) is .Some(at) && (TABLE[at].1 == .Typeset || TABLE[at].1 == .Alias) { assigning = true }
+        if argv.len() > 0 && !how.command && sh.find_builtin(argv[0]) is .Some(at) && (TABLE[at].1 == .Typeset || TABLE[at].1 == .Alias || TABLE[at].1 == .Hash) { assigning = true }
         let glob = sh.options.is_on(.Glob)
         if how.no_glob { sh.options.set(.Glob, false) }
         let got = expand_words(mut sh, typed[pulled.next..].to_vec(), assigning)
@@ -1001,7 +1010,7 @@ priv fn run_words(mut sh: Shell, assigns: Vec<base.ast.Assign>, move argv: Vec<V
         if how.exec { leave_shell(mut sh) }
         return false
     }
-    if (!how.command || sh.options.is_on(.PosixBuiltins)) && sh.find_builtin(argv[0]) is .Some(b) {
+    if (!how.command || sh.options.is_on(.PosixBuiltins)) && sh.load_builtin(argv[0]) is .Some(b) {
         let saved_params = assign_for_now(mut sh, assigns)
         let keep = false
         if sh.traces() { trace_words(mut sh, argv, io) }
@@ -1113,6 +1122,7 @@ priv fn push_env(mut out: Vec<u8>, name: [u8], text: [u8]) {
 priv fn run_program(mut sh: Shell, assigns: Vec<base.ast.Assign>, argv: Vec<Vec<u8>>, last: bool, how: How, trace_to: i32)
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let name = argv[0]
+    check_hash(mut sh)
     let own = own_values(mut sh, assigns)
     if sh.failed { sh.trace_end(trace_to); sh.status = 1; return }
     if sh.traces() {
@@ -1138,6 +1148,9 @@ priv fn run_program(mut sh: Shell, assigns: Vec<base.ast.Assign>, argv: Vec<Vec<
             if i == 0 && how.dash { args.push('-') }
             if i == 0 && how.shown is .Some(other) { args.push_bytes(c_string(other)?) } else { args.push_bytes(c_string(argv[i])?) }
         }
+        // The new program takes this shell's place.
+        if last && sh.subshell == sh.specials.tail && (how.exec || !sh.trapped(EXIT)) { set_number(mut sh, "SHLVL", (sh.number_of("SHLVL") ?? 1) - 1) }
+        let own_path = own.index_of_slice_opt(b"PATH") is .Some(_)
         let env: Vec<u8> = if how.clear_env { Vec.new<u8>() } else { environment(sh, own) }
         for path in candidates(sh, name, how.usual_path, own.get_cloned(b"PATH".to_vec())) {
             let p = c_string(path)?
@@ -1162,7 +1175,14 @@ priv fn run_program(mut sh: Shell, assigns: Vec<base.ast.Assign>, argv: Vec<Vec<
                 if code != std.os.ENOENT && code != std.os.ENOTDIR { problem = .Some(code) }
                 false
             } }
-            if ran { return }
+            if ran {
+                if !last && !how.usual_path && !own_path && at_or_0(path, 0) == '/' && at_or_0(name, 0) != '/' && sh.options.is_on(.HashCmds)
+                    && sh.commands.index_of_slice_opt(name) is .None {
+                    for c in name { if c == '/' { return } }
+                    sh.commands.insert(name.clone(), path.clone())
+                }
+                return
+            }
         }
     } catch { std.os.Errno { code } => { problem = .Some(code) } }
     let has_slash = false
@@ -1223,7 +1243,7 @@ priv fn reader_of(mut sh: Shell, path: [u8], args: [u8], code: i32) -> Launch ne
         if code == std.os.ENOENT {
             if at_or_0(name, 0) == '/' { return .Bad { name } }
             let found = false
-            for place in candidates(sh, base.tok.metafy(name), false, .None) {
+            for place in in_path(sh, base.tok.metafy(name), false, .None) {
                 if !found && bzsys.may_access(c_string(place) catch { std.os.Errno { .. } => { continue } }, 1) { program = base.tok.unmetafy(place); found = true }
             }
             if !found { return .Bad { name } }
@@ -1270,8 +1290,16 @@ priv fn not_found(mut sh: Shell, at: u64, argv: Vec<Vec<u8>>) needs { bzsys.Posi
     }
 }
 
-/// Where a command may live: itself if it has a slash, otherwise each directory of `$PATH`.
+/// Where a command may live: itself if it has a slash, otherwise what `hash` knows and each directory
+/// of `$PATH`, or of `own`, which is only for this command.
 priv fn candidates(sh: Shell, name: [u8], usual: bool, own: Option<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if !usual && own is .None && sh.commands.get_cloned(name.to_vec()) is .Some(known) { out.push(move known) }
+    out.append_move(in_path(sh, name, usual, own))
+    out
+}
+
+priv fn in_path(sh: Shell, name: [u8], usual: bool, own: Option<Vec<u8>>) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = []
     for c in name {
         if c != '/' { continue }

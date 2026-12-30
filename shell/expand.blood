@@ -82,12 +82,12 @@ fn Shell.renew_env(mut sh: Shell) {
 
 /// Makes plain text a pattern.
 pub fn Shell.make_pattern(sh: Shell, mut s: Vec<u8>) {
-    pattern.tokenize(mut s, .{ sh_glob: sh.options.is_on(.ShGlob), keep_backslash: false })
+    pattern.tokenize(mut s, .{ sh_glob: sh.options.is_on(.ShGlob), keep_backslash: true })
 }
 
 /// `.None`, with a message, if `text` is no pattern.
 pub fn Shell.compile(mut sh: Shell, text: [u8]) -> Option<pattern.Prog> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let rules = pattern.Rules.new(sh.options, pattern.Disabled.new(), sh.utf8())
+    let rules = pattern.Rules.new(sh.options, sh.off_patterns, sh.utf8())
     sh.refresh_env()
     if sh.patterns.take(text, rules) is .Some(known) { return .Some(move known) }
     try { .Some(pattern.compile(text, rules, .{})?) } catch { pattern.BadPattern { .. } => {
@@ -399,7 +399,7 @@ priv fn plain_param(sh: Shell, s: [u8], at: u64) -> Option<(Vec<u8>, u64)> {
     } else if to < s.len() && (s[to] == ':' || is_open(s[to])) { return .None }
     if s[from..to] == b"argv" { return .None }
     let .Some(p) = sh.params.get(s[from..to]) else { return .None }
-    if p.attrs.pad != .None || p.attrs.case != .Asis { return .None }
+    if p.attrs.live || p.attrs.pad != .None || p.attrs.case != .Asis { return .None }
     let text: Vec<u8> = match p.data {
         .Scalar { text: own } => own.clone(),
         .Int { value } => int_text(value, p.attrs.base, .{}),
@@ -450,6 +450,7 @@ priv fn output_of(mut sh: Shell, cmd: [u8]) -> Option<Vec<u8>> needs { bzsys.Pos
                     if pipe.w != 1 { bzsys.dup2(pipe.w, 1)?; bzsys.close(pipe.w)? }
                 } catch { std.os.Errno { .. } => { bzsys.exit_now(1) } }
                 sh.loops = 0
+                sh.enter_context("cmdsubst")
                 sh.run(p, true)
                 sh.leave_child(true)
                 .None
@@ -637,7 +638,9 @@ priv fn put(mut w: Vec<u8>, from: u64, to: u64, text: [u8]) {
     w.push_bytes(rest)
 }
 
+/// Whether `path` is a file that can be run; a directory isn't. (C: `iscom`)
 priv fn runs(path: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !(stat(path) is .Some(s) && s.mode & KIND == 0x8000) { return false }
     let p = std.text.from_utf8_lossy(base.tok.unmetafy(path))
     bzsys.is_executable(p)
 }
