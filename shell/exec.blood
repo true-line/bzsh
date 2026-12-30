@@ -110,7 +110,7 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
         breaks: 0, continuing: false, loops: 0, returning: false, sourcing: 0, evals: 0, file: name.to_vec(), started: seconds_now(), look: .{}, exiting: false, failed: false,
         quiet: false, quiet_until_command: false, item_quiet: false,
         history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, names: NameTable.new(), traps: Traps.new(), sticky: .None, functions: Map.new(), bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
-        calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
+        calls: [], traced_here: false, commands: Map.new(), named_dirs: Map.new(),
     }
 }
 
@@ -134,12 +134,6 @@ priv fn add_specials(mut params: Params, o: base.Options) {
         } catch { Refused { .. } => false }
     }
     let _ = try { params.set_scalar("PATH", b"/bin:/usr/bin:/usr/ucb:/usr/local/bin".to_vec())?; true } catch { Refused { .. } => false }
-    let _ = try {
-        params.declare("OPTIND", .Int { value: 1 }, Attrs { special: true, base: 10 }, true)?
-        params.declare("OPTARG", .Scalar { text: [] }, Attrs { special: true }, true)?
-        params.declare("ERRNO", .Int { value: 0 }, Attrs { special: true, base: 10 }, true)?
-        true
-    } catch { Refused { .. } => false }
     for (name, value) in [("HISTSIZE", DEFAULT_HISTSIZE), ("SAVEHIST", 0i64), ("FUNCNEST", MAX_DEPTH)] {
         let attrs = Attrs { special: true, restricted: true }
         let _ = try { params.declare(std.bytes.of_str(name), .Int { value }, attrs, true)?; true } catch { Refused { .. } => false }
@@ -1079,7 +1073,6 @@ priv fn push_env(mut out: Vec<u8>, name: [u8], text: [u8]) {
 priv fn run_program(mut sh: Shell, assigns: Vec<base.ast.Assign>, argv: Vec<Vec<u8>>, last: bool, how: How)
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let name = argv[0]
-    check_hash(mut sh)
     // What the last directory that has the file said, if none of them could run it.
     let problem: Option<i32> = .None
     try {
@@ -1124,16 +1117,8 @@ priv fn run_program(mut sh: Shell, assigns: Vec<base.ast.Assign>, argv: Vec<Vec<
     if last { sh.exiting = true }
 }
 
-/// Where a command may live: itself if it has a slash, otherwise what `hash` knows and each directory
-/// of `$PATH`.
+/// Where a command may live: itself if it has a slash, otherwise each directory of `$PATH`.
 priv fn candidates(sh: Shell, name: [u8], usual: bool) -> Vec<Vec<u8>> {
-    let out: Vec<Vec<u8>> = []
-    if !usual && sh.commands.get_cloned(name.to_vec()) is .Some(known) { out.push(move known) }
-    out.append_move(in_path(sh, name, usual))
-    out
-}
-
-priv fn in_path(sh: Shell, name: [u8], usual: bool) -> Vec<Vec<u8>> {
     for c in name { if c == '/' { return [name.to_vec()] } }
     let out: Vec<Vec<u8>> = []
     let path: Vec<u8> = match sh.params.get("PATH") {

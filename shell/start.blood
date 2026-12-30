@@ -352,7 +352,7 @@ priv fn run_source(mut sh: Shell, command: [u8], args: [Vec<u8>]) needs { bzsys.
     let error: i32 = std.os.ENOENT
     let places: Vec<Vec<u8>> = []
     if has_slash || command == b"source" { places.push(path.clone()) }
-    if !has_slash { for c in move in_path(sh, path, false) { places.push(move c) } }
+    if !has_slash { for c in move candidates(sh, path, false) { places.push(move c) } }
     for place in places {
         if text is .None {
             text = try { .Some(read_file(place)?) } catch { std.os.Errno { code } => {

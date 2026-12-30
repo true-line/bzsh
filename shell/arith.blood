@@ -41,10 +41,6 @@ priv fn resolve(mut sh: Shell, name: [u8]) -> Place needs { bzsys.Posix, bzsys.F
     let open: u64 = 0
     while open < name.len() && name[open] != '[' { open = open + 1 }
     let base_name = name[..open].to_vec()
-    match sh.params.find(base_name) {
-        .Some(p) => { if p.attrs.live { sh.freshen(base_name) } },
-        .None => { if sh.load_param(base_name) { sh.freshen(base_name) } },
-    }
     if open == name.len() { return Place { name: move base_name, at: .None } }
     let inside = name[open + 1..name.len() - 1]
     let is_hash = match sh.params.find(base_name) {
