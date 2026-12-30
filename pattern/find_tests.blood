@@ -93,3 +93,18 @@ test "looking in long texts" {
     let hits = m.find(prog("/", options([]))?, long, EVERY, env(options([])))
     assert hits.len() == 20000
 }
+
+test "what $$match and $$MATCH get" {
+    let o = options([.ExtendedGlob])
+    let m = Matcher.new()
+    let text = "é=1,b=2"
+    let p = prog("(#m)?=", o)?
+    let hits = m.find(p, text, EVERY, env(o))
+    assert hits.len() == 2 && p.refs(text, hits[1], 1).groups.len() == 0
+    assert p.refs(text, hits[1], 1).whole == .Some(Ref { text: b"b=".to_vec(), begin: 5, end: 6 })
+    let q = prog("(#b)*(b)(=2|(x))", o)?
+    assert m.run(q, text, How {}, env(o))
+    let r = q.refs(text, m.hit(q), 0)
+    assert r.whole is .None && r.groups[0] == Ref { text: b"b".to_vec(), begin: 4, end: 4 }
+    assert r.groups[1] == Ref { text: b"=2".to_vec(), begin: 5, end: 6 } && r.groups[2] == Ref { text: [], begin: -1, end: -1 }
+}

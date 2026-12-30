@@ -328,11 +328,62 @@ pub fn cut_each(p: Prog, values: [Vec<u8>], look: Look, want: Want, env: Env) ->
     let m = Matcher.new()
     let out: Vec<Vec<u8>> = []
     for text in values {
-        let hits = m.find(p, text, look, env)
-        let new = want.show(text, hits, p.utf8)
-        // `${array:#pat}` leaves out what matches, and `(M)` what doesn't.
-        let gone = if hits.len() > 0 { want.rest || !(want.matched || want.begin || want.end || want.length) } else { want.matched }
-        if !(look.whole && new.len() == 0 && gone) { out.push(move new) }
+        if want.keep(text, m.find(p, text, look, env), look, p.utf8) is .Some(new) { out.push(move new) }
     }
     out
+}
+
+/// One element of `cut_each`; `.None` if it is left out. For callers that also set `$match`.
+pub fn Want.keep(w: Want, text: [u8], hits: [Hit], look: Look, utf8: bool) -> Option<Vec<u8>> {
+    let new = w.show(text, hits, utf8)
+    // `${array:#pat}` leaves out what matches, and `(M)` what doesn't.
+    let gone = if hits.len() > 0 { w.rest || !(w.matched || w.begin || w.end || w.length) } else { w.matched }
+    if look.whole && new.len() == 0 && gone { .None } else { .Some(move new) }
+}
+
+// ---- $match and $MATCH ----
+
+/// The text and place of a match, or of a group in it. `begin` and `end` are the first and the last
+/// character, or -1 for a group that took no part.
+@derive(Eq, Show)
+pub struct Ref {
+    pub text: Vec<u8>
+    pub begin: i64
+    pub end: i64
+}
+
+/// The parameters a match sets.
+@derive(Eq, Show)
+pub struct Refs {
+    /// `$MATCH`, `$MBEGIN` and `$MEND`, with `(#m)`.
+    pub whole: Option<Ref> = .None
+    /// `$match`, `$mbegin` and `$mend`, with `(#b)`. Leave them as they are if it is empty.
+    pub groups: Vec<Ref> = []
+}
+
+/// What a successful `run` matched.
+pub fn Matcher.hit(m: Matcher, p: Prog) -> Hit {
+    let groups: Vec<Option<Span>> = []
+    for i in 0..p.groups { groups.push(m.group(i)) }
+    Hit { from: 0, to: m.end, groups }
+}
+
+/// The parameters to set for `hit`, in the same text. Characters count from `first`: 0 with
+/// `ksh_arrays`, otherwise 1.
+pub fn Prog.refs(p: Prog, text: [u8], hit: Hit, first: i64) -> Refs {
+    let out = Refs {}
+    if p.flags.whole { out.whole = .Some(ref_at(p, text, hit, Span { from: hit.from, to: hit.to }, first)) }
+    for g in hit.groups {
+        out.groups.push(match g {
+            .Some(span) => ref_at(p, text, hit, span, first),
+            .None => Ref { text: [], begin: -1, end: -1 },
+        })
+    }
+    out
+}
+
+priv fn ref_at(p: Prog, text: [u8], hit: Hit, span: Span, first: i64) -> Ref {
+    let begin = (hit.chars + count_chars(text[hit.from..span.from], p.utf8)).to_i64() + first
+    let part = text[span.from..span.to]
+    Ref { text: part.to_vec(), begin, end: begin + count_chars(part, p.utf8).to_i64() - 1 }
 }
