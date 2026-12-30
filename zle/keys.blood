@@ -114,11 +114,19 @@ priv fn full_char(mut e: Editor, timed: bool, ask: (mut Editor, Ask) -> Answer) 
 
 /// `getrestchar`: reads what follows the first byte of a character. Gives the bytes it read.
 priv fn rest_of_char(mut e: Editor, first: Option<u8>, ask: (mut Editor, Ask) -> Answer) -> Vec<u8> {
+    let begun: Vec<u8> = if first is .Some(b) { [b] } else { [] }
+    finish_char(mut e, begun, ask)
+}
+
+/// `getrestchar_keybuf`: the same, when more of the character may have been read.
+priv fn finish_char(mut e: Editor, begun: [u8], ask: (mut Editor, Ask) -> Answer) -> Vec<u8> {
     let more: Vec<u8> = []
     let c: Option<u32> = .None
-    if first is .Some(b) {
+    if begun.len() > 0 {
         let d = prompt.Decoder.new(e.rules.utf8)
-        let step = d.feed(b)
+        let step = d.feed(begun[0])
+        let i: u64 = 1
+        while step is .More && i < begun.len() { step = d.feed(begun[i]); i += 1 }
         while step is .More {
             match next_byte(mut e, true, ask) {
                 .Byte(x) => { more.push(x); step = d.feed(x) },
@@ -126,7 +134,7 @@ priv fn rest_of_char(mut e: Editor, first: Option<u8>, ask: (mut Editor, Ask) ->
                 .End => step = .Bad,
             }
         }
-        if step is .Char(x) { c = .Some(x) } else if !e.rules.utf8 { c = .Some(STRAY + b.to_u32()) }
+        if step is .Char(x) { c = .Some(x) } else if !e.rules.utf8 { c = .Some(STRAY + begun[0].to_u32()) }
     }
     e.input.char = c
     e.input.is_whole = true
@@ -161,7 +169,7 @@ priv fn read_bind(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> Bind {
                 if e.vi.operator is .None && e.selection is .None && flags_of(e, t) & OPERATOR != 0 { timed = false }
                 let types = t == Command.SelfInsert.thingy() || t == Command.SelfInsertUnmeta.thingy()
                 if types && !starts {
-                    let more = rest_of_char(mut e, .Some(b), ask)
+                    let more = finish_char(mut e, keys, ask)
                     e.input.keys.push_bytes(more)
                     used = e.input.keys.len()
                     last = e.input.byte

@@ -218,16 +218,16 @@ priv fn watch_signals(sh: Shell, a: bzsys.Action) needs { bzsys.Posix } {
 }
 
 /// Takes in what happened to children, and shows what is to be told at once above a new prompt.
-priv fn note_children(mut sh: Shell, mut d: Desk, e: zle.Editor) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn note_children(mut sh: Shell, mut d: Desk, mut e: zle.Editor) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.held_news = .Some([])
     while sh.reap_child(false) {}
     let news = std.mem.replace(mut sh.held_news, .None) ?? []
     if news.len() == 0 { return }
-    draw(mut sh, mut d, e, true)
+    draw(mut sh, mut d, mut e, true)
     send(d, news)
     d.screen.reset = true
     show_prompts(mut sh, mut d)
-    draw(mut sh, mut d, e, false)
+    draw(mut sh, mut d, mut e, false)
 }
 
 /// With `unsetopt zle`, the terminal does the editing. Ctrl-C has no effect until Return, which then
@@ -297,7 +297,7 @@ priv fn watched_ready(mut sh: Shell, mut d: Desk, mut e: zle.Editor, fd: i32, st
     let args: Vec<Vec<u8>> = [int_text(fd.to_i64(), 0, .{})]
     if is_widget {
         e.run_hook_with(function, args[0]) { x, q => answer_editor(mut sh, mut d, mut x, q) }
-        if d.screen.reset { draw(mut sh, mut d, e, false) }
+        if d.screen.reset { draw(mut sh, mut d, mut e, false) }
     } else {
         if state & bzsys.ERROR != 0 { args.push(b"err".to_vec()) }
         if state & bzsys.HANGUP != 0 { args.push(b"hup".to_vec()) }
@@ -336,25 +336,29 @@ priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, first: bool) ->
     e.begin(event, text, cursor) { x, q => answer_editor(mut sh, mut d, mut x, q) }
     if sh.options.is_on(.PromptCr) { send(d, b"\r") }
     d.screen.reset = true
+    d.screen.list = .None
+    d.screen.list_place = .None
+    d.screen.clear_list = false
+    e.clear_list = false
     show_prompts(mut sh, mut d)
-    draw(mut sh, mut d, e, false)
+    draw(mut sh, mut d, mut e, false)
     e.init_hook("zle-line-init") { x, q => answer_editor(mut sh, mut d, mut x, q) }
     let paste = paste_codes(sh)
     send(d, paste.0)
-    if e.line.len() > 0 { draw(mut sh, mut d, e, false) }
+    if e.line.len() > 0 { draw(mut sh, mut d, mut e, false) }
     watch_signals(sh, .Catch)
-    note_children(mut sh, mut d, e)
+    note_children(mut sh, mut d, mut e)
     let turn: zle.Turn = .Go
     while turn == .Go {
         turn = e.step { x, q => answer_editor(mut sh, mut d, mut x, q) }
         if sh.exiting { turn = .Broken }
         // An error message needs the line again below it, even if this was the last key.
-        if turn != .Go && d.screen.needs_prompt() { draw(mut sh, mut d, e, false) }
-        if turn == .Go && !e.input.has_pushed() { draw(mut sh, mut d, e, false) }
+        if turn != .Go && d.screen.needs_prompt() { draw(mut sh, mut d, mut e, false) }
+        if turn == .Go && !e.input.has_pushed() { draw(mut sh, mut d, mut e, false) }
     }
     send(d, paste.1)
     if turn == .Done { e.run_hook("zle-line-finish") { x, q => answer_editor(mut sh, mut d, mut x, q) } }
-    draw(mut sh, mut d, e, true)
+    draw(mut sh, mut d, mut e, true)
     match turn {
         .Done => {
             let line = zle.encode(e.line)
@@ -389,7 +393,17 @@ priv fn show_prompts(mut sh: Shell, mut d: Desk) needs { bzsys.Posix, bzsys.File
 }
 
 /// Brings the screen up to date. `last` leaves the cursor below the text.
-priv fn draw(mut sh: Shell, mut d: Desk, e: zle.Editor, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn draw(mut sh: Shell, mut d: Desk, mut e: zle.Editor, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if e.clear_list { d.screen.clear_list = true; e.clear_list = false }
+    if paint_line(mut sh, mut d, e, last) {
+        show_matches_below(mut sh, mut d, mut e)
+        d.screen.list_done()
+        let _ = paint_line(mut sh, mut d, e, false)
+    }
+}
+
+/// Draws the line. True if the list of matches has to be shown now.
+priv fn paint_line(mut sh: Shell, mut d: Desk, e: zle.Editor, last: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !last && d.screen.needs_prompt() { show_prompts(mut sh, mut d) }
     sh.find_terminal()
     let columns = d.size.cols.to_u64()
@@ -406,23 +420,18 @@ priv fn draw(mut sh: Shell, mut d: Desk, e: zle.Editor, last: bool) needs { bzsy
         right_indent: sh.number_of("ZLE_RPROMPT_INDENT") ?? 1, expands_tabs: d.expands_tabs, post_edit: false,
     }
     d.screen.note_uses = sh.modules.rewriter is .Some(_)
-    if last { d.screen.finish(sh.screen.caps, look, palette, frame, []) } else {
-        // True asks for a completion list. There is none yet.
-        if d.screen.refresh(sh.screen.caps, look, palette, frame) {
-            d.screen.list = .None
-            d.screen.list_done()
-            let _ = d.screen.refresh(sh.screen.caps, look, palette, frame)
-        }
-    }
+    let wants_list = false
+    if last { d.screen.finish(sh.screen.caps, look, palette, frame, []) } else { wants_list = d.screen.refresh(sh.screen.caps, look, palette, frame) }
     let out = std.mem.replace(mut d.screen.out, [])
     let uses = std.mem.replace(mut d.screen.uses, [])
     send(d, rewrite_codes(mut sh, out, uses))
+    wants_list
 }
 
 /// Prints a message below the text. The next `draw` goes back up if the terminal can, and the message
 /// stays until the line ends or something else needs the room. (C: `showmsg`)
-priv fn show_message(mut sh: Shell, mut d: Desk, e: zle.Editor, message: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    draw(mut sh, mut d, e, true)
+priv fn show_message(mut sh: Shell, mut d: Desk, mut e: zle.Editor, message: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    draw(mut sh, mut d, mut e, true)
     let out: Vec<u8> = []
     let up = d.screen.lines
     let columns = d.size.cols.to_u64()
@@ -443,6 +452,7 @@ priv fn show_message(mut sh: Shell, mut d: Desk, e: zle.Editor, message: [u8]) n
         if up > 0 { let _ = caps.put_many(mut out, .Up, .MultUp, up) }
     } else { out.push('\n') }
     send(d, out)
+    d.screen.list = .None
 }
 
 priv fn span(r: Option<zle.Range>) -> Option<screen.Span> {
@@ -461,9 +471,9 @@ priv fn answer_editor(mut sh: Shell, mut d: Desk, mut e: zle.Editor, q: zle.Ask)
             .None => .Missing,
         },
         .Edited { event, text } => { d.edits.insert(event, text.clone()); .Done },
-        .Message(m) => { show_message(mut sh, mut d, e, m); .Done },
+        .Message(m) => { show_message(mut sh, mut d, mut e, m); .Done },
         .Beep => { if sh.options.is_on(.Beep) { send(d, b"\x07") }; .Done },
-        .Refresh => { draw(mut sh, mut d, e, false); .Done },
+        .Refresh => { draw(mut sh, mut d, mut e, false); .Done },
         .SetParam { name, value } => { sh.assign(name, value.clone()); .Done },
         .Words => {
             let text = e.text()
@@ -477,8 +487,18 @@ priv fn answer_editor(mut sh: Shell, mut d: Desk, mut e: zle.Editor, q: zle.Ask)
         },
         .Function { name, args, kind } => call_widget(mut sh, mut d, mut e, name, args, kind),
         .Complete { like, function, args } => .Status(complete_typed(mut sh, mut d, mut e, like, .Some(function.clone()), args)),
-        .ForgetList => { sh.forget_completion(); .Done },
-        .Hold { .. } | .List { .. } => .Done,
+        .ForgetList => {
+            if d.screen.list == .Wanted { draw(mut sh, mut d, mut e, false) }
+            sh.forget_completion()
+            d.screen.list = .None
+            if d.screen.list_place == .Above { d.screen.list_place = .None }
+            .Done
+        },
+        .List { names } => {
+            show_names_below(mut sh, mut d, mut e, names.clone(), e.modifier.count)
+            .Done
+        },
+        .Hold { .. } => .Done,
     }
 }
 
@@ -515,11 +535,11 @@ priv fn next_key(mut sh: Shell, mut d: Desk, mut e: zle.Editor, timed: bool) -> 
                     d.screen.resized = true
                     d.screen.reset = true
                     show_prompts(mut sh, mut d)
-                    draw(mut sh, mut d, e, false)
+                    draw(mut sh, mut d, mut e, false)
                 }
                 if set.has(.Hup) { hang_up(mut sh) }
                 if sh.hung_up { d.gone = true; return .End }
-                if set.has(.Chld) { note_children(mut sh, mut d, e) }
+                if set.has(.Chld) { note_children(mut sh, mut d, mut e) }
                 let trapped = sh.trapped((bzsys.signal_number("INT") ?? 2).to_u64())
                 // Without traps nobody takes these, and the next trap to be set would run for them.
                 if sh.traps.count > 0 { while_typing(mut sh, mut d, mut e, .Traps) } else { let _ = bzsys.take_traps() }
@@ -630,11 +650,18 @@ priv fn complete_typed(mut sh: Shell, mut d: Desk, mut e: zle.Editor, c: zle.Com
     let request = Completing {
         tab: tab_of(c), text: t.text.clone(), cursor: t.cursor, before: d.before.clone(), function: function.clone(), args: args.to_vec(),
         count: e.modifier.count, is_plain_tab: e.input.keys == b"\t" && only_blanks_before(e), prefix_only: c == .ExpandOrCompletePrefix,
+        list_on_screen: d.screen.list_place != .None,
         shown: if function is .Some(f) { shown_values(e, d, t, f, c.name()) } else { [] },
     }
     let (remove, space) = (text_if_set(sh, "ZLE_REMOVE_SUFFIX_CHARS"), text_if_set(sh, "ZLE_SPACE_SUFFIX_CHARS"))
     let done = sh.complete_line(request) { a => answer_suffix(mut e, a, remove, space) }
     if done.text != t.text || done.cursor != t.cursor { e.set_text(done.text, done.cursor) }
+    if done.show_list { d.screen.list = .Wanted }
+    if done.clear_list { d.screen.clear_list = true }
+    if done.words is .Some(w) {
+        show_names_below(mut sh, mut d, mut e, w.clone(), e.modifier.count)
+        d.screen.list_place = .None
+    }
     if done.insert_key {
         let key = zle.decode(base.tok.metafy(e.input.keys), sh.utf8())
         if !(e.type_text(key) { x, q => answer_editor(mut sh, mut d, mut x, q) }) { return 1 }
