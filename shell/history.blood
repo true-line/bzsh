@@ -267,7 +267,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
                     let list = std.mem.replace(mut sh.history, history.History.new(1, 0))
                     let refused: Option<Vec<u8>> = .None
                     let (first_char, second, _) = sh.hist_chars()
-                    let bang = history.Bang { bang: first_char, hat: second }
+                    let bang = history.Bang { bang: first_char, hat: second, utf8: sh.utf8_locale }
                     again = list.read_line(mut typed, line, bang, opts) { ask => answer_history(mut sh, ask) } catch {
                         history.Refused { message } => { refused = .Some(message.clone()); false },
                     }

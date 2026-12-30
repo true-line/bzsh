@@ -547,7 +547,7 @@ pub fn Shell.expand_typed(mut sh: Shell, line: [u8], cursor: u64) -> Option<(Vec
     let list = std.mem.replace(mut sh.history, history.History.new(1, 0))
     let typed = list.edited()
     let (first, second, _) = sh.hist_chars()
-    let bang = history.Bang { bang: first, hat: second }
+    let bang = history.Bang { bang: first, hat: second, utf8: sh.utf8_locale }
     let worked = try {
         !list.read_line(mut typed, line, bang, opts) { ask => answer_history(mut sh, ask) }?
     } catch { history.Refused { .. } => false }
