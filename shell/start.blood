@@ -1,0 +1,382 @@
+// Ported from zsh 5.9 `Src/init.c`. See LICENSE-zsh.
+namespace shell
+
+/// What the command line asked for.
+priv struct Start {
+    /// The text after `-c`.
+    command: Option<Vec<u8>>,
+    script: Option<Vec<u8>>,
+    /// Standard input was asked for with `-s`, or there was nothing else to run.
+    stdin: bool,
+}
+
+/// Runs the shell as a program: `args` is the command line, with the program's name first, and
+/// `env` the environment as `NAME=value`. Returns the exit status. Raw bytes, not metafied.
+pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let typed = [base.tok.metafy(a) for a in args]
+    let arg0 = if typed.len() > 0 { typed[0].clone() } else { b"zsh".to_vec() }
+    let base_name = file_name(arg0)
+    // By zsh's first-letter rule our own name would mean bash.
+    let e = if base_name == b"bzsh" { base.Emulation.Zsh } else { base.Emulation.from_name(base_name) }
+    let sh = Shell.new(b"zsh", base.Options.new(e))
+    // Messages about the command line have no line number and always start with "zsh: ".
+    sh.options.set(.ShinStdin, true)
+    for e in env { import(mut sh, e) }
+    sh.find_locale()
+    bzsys.use_locale()
+    sh.options.set(.HashDirs, false)
+    start_pwd(mut sh)
+    set_identity(mut sh)
+    for (name, value) in [("NULLCMD", "cat"), ("READNULLCMD", "more")] {
+        if sh.params.get(name) is .None { sh.assign(std.bytes.of_str(name), std.bytes.of_str(value)) }
+    }
+    sh.arg0 = []
+    if read_command_line(mut sh, typed) is .Some(start) {
+        if start.stdin && arg0.len() > 0 { sh.name = arg0.clone() }
+        if sh.arg0.len() == 0 { sh.arg0 = move arg0 }
+        run_start(mut sh, start)
+    }
+    sh.close()
+}
+
+priv fn file_name(path: [u8]) -> Vec<u8> {
+    let from: u64 = 0
+    for i in 0..path.len() { if path[i] == '/' { from = i + 1 } }
+    if from == 0 && path.len() > 0 && path[0] == '-' { from = 1 }
+    path[from..].to_vec()
+}
+
+priv fn is_name(c: u8) -> bool {
+    c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+/// Takes one variable from the environment, if its name can be a parameter.
+priv fn import(mut sh: Shell, entry: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let eq: u64 = 0
+    while eq < entry.len() && entry[eq] != '=' { eq += 1 }
+    if eq == 0 || eq == entry.len() || (entry[0] >= '0' && entry[0] <= '9') { return }
+    for c in entry[..eq] { if !is_name(c) { return } }
+    let text = base.tok.metafy(entry[eq + 1..])
+    let name = entry[..eq].to_vec()
+    // Not taken from outside, for safety.
+    if name == b"MODULE_PATH" || name == b"IFS" { return }
+    try {
+        sh.params.set_scalar(name, move text)?
+        if sh.params.find(name) is .Some(p) {
+            let attrs = p.attrs
+            attrs.exported = true
+            sh.params.set_attrs(name, attrs)
+        }
+    } catch {
+        Refused { message } => { sh.warn(message) },
+    }
+}
+
+/// `parseargs` and `parseopts`. `.None` means there is nothing to run and `$?` is set.
+priv fn read_command_line(mut sh: Shell, args: Vec<Vec<u8>>) -> Option<Start> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let wants_command = false
+    let stdin = false
+    let at: u64 = 1
+    let ended = false
+    while !ended && at < args.len() && args[at].len() > 0 && (args[at][0] == '-' || args[at][0] == '+') {
+        let arg = args[at].clone()
+        let on = arg[0] == '-'
+        // A lone `-` ends the options, as `--` does.
+        if arg.len() == 1 || arg == b"--" { at += 1; break }
+        let i: u64 = 1
+        while i < arg.len() {
+            let c = arg[i]
+            if c == '-' {
+                if i != 1 { return bad_start(mut sh, "bad option string: '", arg, "'") }
+                let long = arg[2..].to_vec()
+                if long == b"version" { return show_version(mut sh) }
+                if long == b"emulate" {
+                    at += 1
+                    if at >= args.len() { return bad_start(mut sh, "--emulate: argument required", [], "") }
+                    if at > 2 { return bad_start(mut sh, "--emulate: must precede other options", [], "") }
+                    sh.options.emulate(base.Emulation.from_name(args[at]), true)
+                    sh.options.set(.ShinStdin, true)
+                    break
+                }
+                for j in 0..long.len() { if long[j] == '-' { long[j] = '_' } }
+                if !start_option(mut sh, base.Setting.from_name(long), on, mut stdin) {
+                    return bad_start(mut sh, "no such option: ", long, "")
+                }
+                break
+            } else if c == 'c' {
+                wants_command = true
+            } else if c == 'b' && !sh.options.is_on(.ShOptionLetters) {
+                ended = true
+            } else if c == 'o' {
+                let name = arg[i + 1..].to_vec()
+                if name.len() == 0 {
+                    at += 1
+                    if at >= args.len() { return bad_start(mut sh, "string expected after -o", [], "") }
+                    name = args[at].clone()
+                }
+                if !start_option(mut sh, base.Setting.from_name(name), on, mut stdin) {
+                    return bad_start(mut sh, "no such option: ", name, "")
+                }
+                break
+            } else if c == ' ' || (c >= '\t' && c <= '\r') {
+                for d in arg[i..] {
+                    if d != ' ' && (d < '\t' || d > '\r') { return bad_start(mut sh, "bad option string: '", arg, "'") }
+                }
+                break
+            } else {
+                let s = base.Setting.from_letter(c, sh.options.is_on(.ShOptionLetters))
+                if !start_option(mut sh, s, on, mut stdin) { return bad_start(mut sh, "bad option: -", [c], "") }
+            }
+            i += 1
+        }
+        at += 1
+    }
+    let start = Start { command: .None, script: .None, stdin }
+    if wants_command {
+        if at >= args.len() { return bad_start(mut sh, "string expected after -c", [], "") }
+        start.command = .Some(args[at].clone())
+        at += 1
+    }
+    if at < args.len() {
+        if !stdin {
+            if wants_command { sh.arg0 = args[at].clone() } else { start.script = .Some(args[at].clone()) }
+            at += 1
+        }
+        while at < args.len() { sh.args.push(args[at].clone()); at += 1 }
+    } else if !wants_command { start.stdin = true }
+    .Some(move start)
+}
+
+/// Sets one option from the command line. False if there is no such option.
+priv fn start_option(mut sh: Shell, setting: Option<base.Setting>, on: bool, mut stdin: bool) -> bool {
+    let .Some(s) = setting else { return false }
+    let value = s.on == on
+    // Kept apart until it is known what will run: messages look at the option.
+    if s.opt == .ShinStdin { stdin = value } else { sh.options.set(s.opt, value) }
+    true
+}
+
+priv fn bad_start(mut sh: Shell, before: str, name: [u8], after: str) -> Option<Start> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let m = joined(before, name)
+    m.push_bytes(after)
+    sh.warn(m)
+    sh.status = 1
+    .None
+}
+
+priv fn show_version(mut sh: Shell) -> Option<Start> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = write_out(mut sh, "bzsh 0.1.0 (a port of zsh 5.9)\n")
+    .None
+}
+
+priv fn write_out(mut sh: Shell, text: [u8]) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    try { bzsys.write_all(1, text)?; 0 } catch { std.os.Errno { code } => {
+        sh.warn(joined("write error: ", error_text(code)))
+        1
+    } }
+}
+
+priv fn run_start(mut sh: Shell, start: Start) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let interactive = start.command is .None && start.script is .None && bzsys.is_tty(0) && bzsys.is_tty(2)
+    if interactive || (sh.options.is_on(.Interactive) && start.command is .None && start.script is .None && bzsys.is_tty(0)) {
+        sh.warn("interactive use on a terminal is not ported yet; give -c or a script")
+        sh.status = 1
+        return
+    }
+    if start.command is .Some(text) {
+        sh.options.set(.ShinStdin, start.stdin)
+        run_text(mut sh, text, true)
+        return
+    }
+    if start.script is .Some(path) {
+        let text = read_file(path) catch { std.os.Errno { .. } => {
+            sh.warn(joined("can't open input file: ", path))
+            sh.status = 127
+            return
+        } }
+        sh.options.set(.ShinStdin, false)
+        sh.name = path.clone()
+        sh.arg0 = path.clone()
+        sh.file = path.clone()
+        run_file(mut sh, move text)
+        return
+    }
+    if sh.options.is_on(.Interactive) { run_interactive(mut sh) } else { run_input(mut sh) }
+}
+
+/// The whole file, metafied.
+priv fn read_file(path: [u8]) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let name = base.tok.unmetafy(path)
+    name.push(0)
+    let fd = bzsys.open(name, .Read)?
+    let out: Vec<u8> = []
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    while true {
+        let n = try { bzsys.read(fd, mut buf)? } catch { std.os.Errno { code } => {
+            if code == std.os.EINTR { continue }
+            close_quietly(fd)
+            fail std.os.Errno { code }
+        } }
+        if n == 0 { break }
+        out.push_bytes(buf[..n])
+    }
+    close_quietly(fd)
+    base.tok.metafy(out)
+}
+
+/// Prints why text did not parse, and gives up on what is running.
+fn Shell.bad_syntax(mut sh: Shell, messages: Vec<syntax.Message>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let line = sh.line
+    for m in messages {
+        sh.line = m.line.to_u32()
+        sh.warn(m.text)
+    }
+    sh.line = line
+    sh.failed = true
+    sh.status = 1
+}
+
+/// Parses and runs a string, as `-c` and `eval` do.
+priv fn run_text(mut sh: Shell, text: [u8], last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let p = syntax.parse(text, syntax.NoNames {}, sh.options, 1) catch {
+        syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return },
+    }
+    if sh.options.is_on(.Exec) { sh.run(p, last) }
+}
+
+/// Runs a script. Each command runs before the next is parsed, so options it sets take effect.
+/// Returns false if the script stopped at a syntax error.
+priv fn run_file(mut sh: Shell, move text: Vec<u8>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let parser = syntax.Parser.new(move text, .File, 1)
+    while !sh.stops() {
+        let e = parser.event(syntax.NoNames {}, sh.options) catch {
+            syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return false },
+        }
+        match e {
+            .Program { program } => { if sh.options.is_on(.Exec) { sh.run(program, false) } },
+            .Blank => {},
+            .End | .More { .. } => { break },
+        }
+    }
+    true
+}
+
+/// Runs standard input, which the commands read too: no byte is taken before it is needed.
+priv fn run_input(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let parser = syntax.Parser.new([], .Lines, 1)
+    let ended = false
+    while !sh.stops() {
+        let e = parser.event(syntax.NoNames {}, sh.options) catch {
+            syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return },
+        }
+        match e {
+            .Program { program } => { if sh.options.is_on(.Exec) { sh.run(program, false) } },
+            .Blank => {},
+            .End | .More { .. } => {
+                if ended { return }
+                let line = read_line(0)
+                if line.len() == 0 { ended = true; parser.close_input() } else { parser.feed(line) }
+            },
+        }
+    }
+}
+
+/// One line with its newline, byte by byte. Empty at the end of the input.
+priv fn read_line(fd: i32) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let line: Vec<u8> = []
+    let one: Vec<u8> = [0]
+    while true {
+        let n = try { bzsys.read(fd, mut one)? } catch {
+            std.os.Errno { code } => { if code == std.os.EINTR { continue } else { break } },
+        }
+        if n == 0 { break }
+        base.tok.push_meta(mut line, one[0])
+        if one[0] == '\n' { break }
+    }
+    line
+}
+
+// ---- eval and source ----
+
+priv fn run_eval(mut sh: Shell, args: [Vec<u8>]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let text: Vec<u8> = []
+    for i in 0..args.len() {
+        if i > 0 { text.push(' ') }
+        text.push_bytes(args[i])
+    }
+    if text.len() == 0 { sh.status = 0; return }
+    let name = std.mem.replace(mut sh.name, b"(eval)".to_vec())
+    let line = sh.line
+    let p = syntax.parse(text, syntax.NoNames {}, sh.options, 1) catch {
+        syntax.SyntaxError { messages } => {
+            sh.bad_syntax(messages)
+            // A syntax error in `eval` is its status, not the end of the caller.
+            sh.failed = false
+            sh.name = move name
+            return
+        },
+    }
+    sh.evals = sh.evals + 1
+    if p.body.items.len() == 0 { sh.status = 0 } else { sh.run(p, false) }
+    sh.evals = sh.evals - 1
+    // An error ends the text, not the command line that `eval` is on.
+    if sh.failed && sh.status == 0 { sh.status = 1 }
+    sh.failed = false
+    sh.name = move name
+    sh.line = line
+}
+
+/// `.` and `source`.
+priv fn run_source(mut sh: Shell, command: [u8], args: [Vec<u8>]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if args.len() == 0 {
+        sh.warn_from(command, "not enough arguments")
+        sh.status = 1
+        return
+    }
+    let path = args[0].clone()
+    let has_slash = std.bytes.find_byte(path, 0, path.len(), '/') < path.len()
+    // `source` looks here first, `.` only in `$path` unless the name has a slash.
+    let text: Option<Vec<u8>> = .None
+    let error: i32 = std.os.ENOENT
+    let places: Vec<Vec<u8>> = []
+    if has_slash || command == b"source" { places.push(path.clone()) }
+    if !has_slash { for c in move candidates(sh, path, false) { places.push(move c) } }
+    for place in places {
+        if text is .None {
+            text = try { .Some(read_file(place)?) } catch { std.os.Errno { code } => {
+                if has_slash { error = code }
+                .None
+            } }
+        }
+    }
+    let .Some(found) = move text else {
+        let m = joined(error_text(error), ": ")
+        m.push_bytes(path)
+        sh.warn_from(command, m)
+        sh.status = 127
+        return
+    }
+    let name = std.mem.replace(mut sh.name, path.clone())
+    let file = std.mem.replace(mut sh.file, path.clone())
+    let arg0 = sh.arg0.clone()
+    if sh.options.is_on(.FunctionArgzero) { sh.arg0 = move path }
+    let line = sh.line
+    let loops = std.mem.replace(mut sh.loops, 0)
+    let own = args.len() > 1
+    let old_args: Vec<Vec<u8>> = if own { std.mem.replace(mut sh.args, args[1..].to_vec()) } else { [] }
+    sh.status = 0
+    sh.sourcing = sh.sourcing + 1
+    let parsed = run_file(mut sh, move found)
+    sh.sourcing = sh.sourcing - 1
+    sh.file = move file
+    sh.returning = false
+    if !parsed {
+        sh.failed = false
+        sh.status = 126
+    }
+    if own { sh.args = move old_args }
+    sh.loops = loops
+    sh.arg0 = move arg0
+    sh.name = move name
+    sh.line = line
+}
