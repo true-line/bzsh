@@ -28,6 +28,14 @@ pub extern service Posix {
     fn euid() -> u32 = "bzsys_euid";
     fn egid() -> u32 = "bzsys_egid";
 
+    fn reap(pid: i32, nohang: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_reap";
+    fn usage(children: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_usage";
+    fn clock_us(mut us: i64) -> i32 fails { std.os.Errno } = "bzsys_clock_us";
+    fn child_max() -> i64 = "bzsys_child_max";
+    fn signal_count() -> i32 = "bzsys_signal_count";
+    fn signal_name(signo: i32, mut out: [u8]) -> i64 = "bzsys_signal_name";
+    fn signal_number(name: [u8]) -> i32 = "bzsys_signal_number";
+
     fn signo(tag: i32) -> i32 fails { std.os.Errno } = "bzsys_signo";
     fn signal(tag: i32, action: i32) -> i32 fails { std.os.Errno } = "bzsys_signal";
     fn signals_take() -> u32 = "bzsys_signals_take";
