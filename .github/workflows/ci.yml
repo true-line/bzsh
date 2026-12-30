@@ -18,6 +18,11 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
+      - name: Print the character classes of /bin/zsh
+        if: runner.os == 'macOS'
+        env:
+          LC_ALL: en_US.UTF-8
+        run: /bin/zsh -f tests/classes.zsh
       - name: Install the pinned Blood toolchain
         run: |
           ver=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)
