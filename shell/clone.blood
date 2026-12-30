@@ -1,0 +1,49 @@
+// Ported from zsh 5.9 `Src/Modules/clone.c`. See LICENSE-zsh.
+namespace shell
+
+/// `clone TTY`: a copy of this shell goes on at another terminal.
+priv fn run_clone(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let path = base.tok.unmetafy(args[0])
+    let probe = bzsys.sys_open(path, [.ReadWrite], 0) catch { std.os.Errno { code } => {
+        sh.warn_from(name, about("", args[0], ": ", error_text(code), ""))
+        return
+    } }
+    close_quietly(probe)
+    let monitor = sh.options.is_on(.Monitor)
+    let level = sh.fork_level
+    let side = sh.fork_into(.Same, .None, true) catch { std.os.Errno { code } => {
+        sh.warn_from(name, joined("fork failed: ", error_text(code)))
+        sh.failed = true
+        return
+    } }
+    sh.status = 0
+    match side {
+        .Parent { pid } => { sh.last_background = pid },
+        .Child => {
+            // It is a shell of its own, not a subshell.
+            sh.subshell = sh.subshell - 1
+            sh.fork_level = level
+            sh.pid = bzsys.pid()
+            sh.specials.parent = bzsys.ppid()
+            sh.last_background = 0
+            move_to_terminal(mut sh, name, path, args[0])
+            sh.jobs = jobs.Table.new(bzsys.process_group(), sh.jobs.tty)
+            if sh.options.is_on(.Interactive) && sh.jobs.tty is .Some(_) { sh.options.set(.Monitor, monitor && sh.take_terminal()) }
+            sh.assign("TTY", args[0].clone())
+        },
+    }
+}
+
+priv fn move_to_terminal(mut sh: Shell, name: [u8], path: [u8], shown: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let real = path.to_vec()
+    real.push(0)
+    let problem = try { bzsys.enter_pty(real, bzsys.TtySize { rows: 0, cols: 0 }, true)?; 0 } catch { std.os.Errno { code } => code }
+    if problem != 0 { sh.warn_from(name, error_text(problem)) }
+    if sh.coproc is .Some(c) { close_quietly(c.r); close_quietly(c.w); sh.coproc = .None }
+    // The line editor keeps the number of this one.
+    if sh.jobs.tty is .Some(fd) { let _ = try { bzsys.dup2(0, fd)?; bzsys.close_on_exec(fd, true)?; true } catch { std.os.Errno { .. } => false } }
+    try { bzsys.close(bzsys.open_terminal()?)? } catch { std.os.Errno { .. } => {
+        sh.warn_from(name, about("could not make ", shown, " my controlling tty, job control disabled", [], ""))
+    } }
+}

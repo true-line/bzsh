@@ -1,0 +1,24 @@
+// Every expected value here is what zsh 5.9 prints for the script.
+namespace shell
+
+test "zsh/clone goes on at another terminal" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {
+        assert output("zmodload zsh/clone; clone /nonexist/t; print $$?")? == "zsh:clone:1: /nonexist/t: no such file or directory\n1\n=0"
+        let t = std.r#test.TempDir.with_prefix("bzclone")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let pty = bzsys.open_pty()?
+        let tty = std.text.from_utf8_lossy(pty.name[..pty.name.len() - 1])
+        let start = "cd ${t.path()}; zmodload zsh/clone; x=5; old=$$sysparams[pid]; clone $tty; r=$$?"
+        // The copy ends as another program, or it would go on with the tests.
+        let copy = "[[ -t 0 && $$TTY == $tty && $$PPID == $$old ]]; print $$? $$x >|new; mv new done; exec /usr/bin/true"
+        let wait = "repeat 100; do [[ -e done ]] && break; sleep 0.1; done; print $$r; cat done"
+        assert output("zmodload zsh/system; $start; if [[ $$! == 0 ]]; then $copy; fi; $wait")? == "0\n0 5\n=0"
+        bzsys.close(pty.fd)?
+    }
+}
+
+test "$$PPID stays the same in subshells" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("a=$$PPID; (sleep 0; print $$(( PPID == a ))); print $$(sleep 0; print $$(( PPID == a )))")? == "1\n1\n=0"
+    }
+}

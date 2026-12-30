@@ -10,7 +10,7 @@ priv enum Builtin {
     Echotc, Echoti, Compadd, Compset, Computil, Zcompile,
     Jobs, Fg, Bg, Disown, Wait, Kill, Suspend,
     Zpty, Zsocket, Ztcp,
-    NotHere, Zprof, Zdelattr, Zgetattr, Zlistattr, Zsetattr,
+    NotHere, Clone, Zprof, Zdelattr, Zgetattr, Zlistattr, Zsetattr,
 }
 
 /// How a builtin takes its options.
@@ -36,7 +36,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 138] = [
+priv const TABLE: [(str, Builtin, Style); 139] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -134,6 +134,7 @@ priv const TABLE: [(str, Builtin, Style); 138] = [
     ("ulimit", .Ulimit, Style { own: true, in_module: true }),
     ("sched", .Sched, Style { own: true, in_module: true }),
     ("cap", .NotHere, Style { most: 1, in_module: true }),
+    ("clone", .Clone, Style { least: 1, most: 1, in_module: true }),
     ("getcap", .NotHere, Style { least: 1, in_module: true }),
     ("setcap", .NotHere, Style { least: 2, in_module: true }),
     ("zdelattr", .Zdelattr, Style { letters: "h", least: 2, in_module: true }),
@@ -369,6 +370,7 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Sysseek => { run_sysseek(mut sh, name, flags, args) },
         .Syserror => { run_syserror(mut sh, name, flags, args) },
         .Zsystem => { run_zsystem(mut sh, name, move args) },
+        .Clone => { run_clone(mut sh, name, args) },
         .NotHere => { sh.warn_from(name, "not available on this system"); sh.status = 1 },
         .Zdelattr => { run_attr(mut sh, name, .Drop, flags, args) },
         .Zgetattr => { run_attr(mut sh, name, .Get, flags, args) },
