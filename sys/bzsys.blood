@@ -24,10 +24,8 @@ pub extern service Posix {
     priv fn stat(@ptr path: [u8], mut out: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat";
     priv fn lstat(@ptr path: [u8], mut out: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat";
     priv fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir";
-    priv fn ready(fd: i32, ms: i64) -> i32 = "bzsys_ready";
     priv fn umask(mask: u32) -> u32 = "umask";
     priv fn stack_left() -> i64 = "bzsys_stack_left";
-    priv fn waiting_bytes(tty: i32) -> i32 = "bzsys_waiting_bytes";
     priv fn euid() -> u32 = "geteuid";
     priv fn egid() -> u32 = "getegid";
     priv fn is_elevated() -> i32 = "bzsys_is_elevated";
@@ -68,24 +66,21 @@ pub extern service Posix {
     priv fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
 
     priv fn isatty(fd: i32) -> i32 = "isatty";
+    priv fn ttyname_r(fd: i32, mut buf: [u8]) -> i32 = "ttyname_r";
+    priv fn tcgetattr(tty: i32, mut mode: std.sys.TtyMode) -> i32 fails { std.os.Errno } = "tcgetattr";
+    priv fn tcsetattr(tty: i32, when: i32, mode: std.sys.TtyMode) -> i32 fails { std.os.Errno } = "tcsetattr";
+    priv fn ioctl(fd: i32, request: u64, ...mut value: std.os.SockValue) -> i32 fails { std.os.Errno } = "ioctl";
+    priv fn sigprocmask(how: i32, set: std.sys.SigSet, mut old: std.sys.SigSet) -> i32 = "sigprocmask";
+    priv fn poll(@ptr mut fds: [std.os.PollFd], n: std.ffi.CNfds, ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    priv fn select(top: i32, @ptr mut read: [u64], @ptr write: Option<[u64]>, @ptr except: Option<[u64]>, @ptr time: Option<[i64]>) -> i32 fails { std.os.Errno } = "select";
     priv fn tcgetpgrp(tty: i32) -> i32 fails { std.os.Errno } = "tcgetpgrp";
     priv fn set_foreground(tty: i32, pgid: i32) -> i32 fails { std.os.Errno } = "bzsys_set_foreground";
     priv fn be_nice(more: i32) -> i32 fails { std.os.Errno } = "bzsys_be_nice";
-    priv fn tty_save(tty: i32, mut buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_save";
-    priv fn tty_make_usable(mut buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_make_usable";
-    priv fn tty_restore(tty: i32, buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_restore";
-    priv fn tty_edit(tty: i32, saved: [u8], flow: i32, mut out: [i32]) -> i32 fails { std.os.Errno } = "bzsys_tty_edit";
-    priv fn wait_any(fds: [i32], mut found: [i32], ms: i64) -> i32 fails { std.os.Errno } = "bzsys_wait_any";
-    priv fn tty_keys(tty: i32, by_key: i32, quiet: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_keys";
-    priv fn tty_open() -> i32 fails { std.os.Errno } = "bzsys_tty_open";
-    priv fn tty_raw(tty: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_raw";
     priv fn local_now(mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_local_now";
     priv fn time_text(seconds: i64, @ptr format: [u8], mut buf: [u8]) -> i64 = "bzsys_time_text";
     priv fn host_name(mut buf: [u8]) -> i64 = "bzsys_host_name";
     priv fn user_name(mut buf: [u8]) -> i64 = "bzsys_user_name";
     priv fn user_home(@ptr name: [u8], mut buf: [u8]) -> i64 = "bzsys_user_home";
-    priv fn tty_name(mut buf: [u8]) -> i64 = "bzsys_tty_name";
-    priv fn tty_size(tty: i32, mut rows: i32, mut cols: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_size";
 }
 
 // ---- processes ----
@@ -285,13 +280,6 @@ pub fn look_at(path: [u8], follow: bool, mut out: [i64]) -> bool needs { Posix }
 }
 
 pub fn chdir(path: [u8]) needs { Posix } fails { std.os.Errno } { let _ = Posix.chdir(c_bytes(path)?)? }
-
-/// Waits until `fd` has something to read or is at its end, for at most `ms` milliseconds; -1 waits
-/// for ever. False if the time ran out.
-pub fn ready(fd: i32, ms: i64) -> bool needs { Posix } { Posix.ready(fd, ms) > 0 }
-
-/// How many typed bytes nobody has read yet. (C: `noquery`)
-pub fn waiting_bytes(tty: i32) -> i64 needs { Posix } { Posix.waiting_bytes(tty).to_i64() }
 
 /// Sets the mask for new files and returns the old one.
 pub fn umask(mask: i32) -> i32 needs { Posix } {
@@ -566,93 +554,10 @@ pub fn take_terminal(tty: i32) -> i32 needs { Posix } fails { std.os.Errno } {
     me
 }
 
-/// Saved terminal settings, in the platform's own layout.
-pub struct TtyMode {
-    priv raw: Vec<u8>
-}
-
-pub fn save_mode(tty: i32) -> TtyMode needs { Posix } fails { std.os.Errno } {
-    let raw: Vec<u8> = Vec.filled(256, 0)
-    let _ = Posix.tty_save(tty, mut raw)?
-    TtyMode { raw }
-}
-
-pub fn restore_mode(tty: i32, m: TtyMode) needs { Posix } fails { std.os.Errno } {
-    let _ = Posix.tty_restore(tty, m.raw)?
-}
-
-/// Turns line input and echo back on in saved settings, in case a program left them off.
-pub fn TtyMode.make_usable(mut m: TtyMode) needs { Posix } fails { std.os.Errno } {
-    let _ = Posix.tty_make_usable(mut m.raw)?
-}
-
-/// Opens the terminal for reading and writing: that of standard input or output, or else the one that
-/// controls the process. The descriptor closes on exec and is numbered 10 or higher.
-pub fn open_terminal() -> i32 needs { Posix } fails { std.os.Errno } { Posix.tty_open()? }
-
-/// Input comes byte by byte, not line by line.
-pub fn by_key_mode(tty: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.tty_keys(tty, 1, 0)? }
-
-/// What is typed doesn't show.
-pub fn quiet_mode(tty: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.tty_keys(tty, 0, 1)? }
-
-/// Line-editor mode: no echo, input byte by byte, Ctrl-C and Ctrl-Z as ordinary bytes.
-pub fn raw_mode(tty: i32) needs { Posix } fails { std.os.Errno } {
-    let _ = Posix.tty_raw(tty)?
-}
-
-/// What the line editor has to know about the terminal's settings.
-@derive(Copy, Eq, Show)
-pub struct EditMode {
-    /// The end-of-file character, or 0 if there is none.
-    pub eof: u8,
-    /// The terminal driver turns tabs into spaces.
-    pub expands_tabs: bool,
-}
-
-/// zsh's line-editor mode, made from the settings that commands get. No echo, input byte by byte with
-/// carriage return and newline exchanged, and Ctrl-C as the only keyboard signal. Ctrl-S and Ctrl-Q
-/// stop and start output only if `flow`.
-pub fn edit_mode(tty: i32, saved: TtyMode, flow: bool) -> EditMode needs { Posix } fails { std.os.Errno } {
-    let out: Vec<i32> = [0, 0]
-    let _ = Posix.tty_edit(tty, saved.raw, if flow { 1 } else { 0 }, mut out)?
-    EditMode { eof: out[0].to_u8(), expands_tabs: out[1] != 0 }
-}
-
-/// What `wait_any` finds.
-pub const READY: i32 = 1
-pub const ERROR: i32 = 2
-pub const HANGUP: i32 = 4
-pub const NOT_OPEN: i32 = 8
-
-/// Waits until one of `fds` has something to read or is broken, for at most `ms` milliseconds; below 0
-/// waits for ever. Gives how many there are, and what each of them has. Fails with `EINTR` when a caught
-/// signal arrives.
-pub fn wait_any(fds: [i32], mut found: [i32], ms: i64) -> i32 needs { Posix } fails { std.os.Errno } {
-    if found.len() < fds.len() { fail std.os.Errno { code: std.os.EINVAL } }
-    Posix.wait_any(fds, mut found, ms)?
-}
-
-/// Sleeps, unless a caught signal arrives.
-pub fn pause(ms: u64) needs { Posix } { let _ = Posix.ready(-1, std.num.min(ms, 1000000).to_i64()) }
-
 /// Undoes non-blocking mode, which other programs may leave on a shared terminal.
 pub fn make_blocking(fd: i32) needs { Posix } fails { std.os.Errno } {
     let flags = Posix.fcntl(fd, std.os.F_GETFL, 0)?
     let _ = Posix.fcntl(fd, std.os.F_SETFL, flags & ~std.os.O_NONBLOCK)?
-}
-
-@derive(Copy, Eq, Show)
-pub struct TtySize {
-    rows: i32
-    cols: i32
-}
-
-pub fn tty_size(tty: i32) -> TtySize needs { Posix } fails { std.os.Errno } {
-    let rows: i32 = 0
-    let cols: i32 = 0
-    let _ = Posix.tty_size(tty, mut rows, mut cols)?
-    TtySize { rows, cols }
 }
 
 // ---- what prompts show ----
@@ -696,12 +601,4 @@ pub fn home_of_user(name: [u8]) -> Option<Vec<u8>> needs { Posix } {
     if n <= 0 { return .None }
     buf.truncate(n.to_u64())
     .Some(buf)
-}
-
-/// The path of the terminal on standard input, output or error, or nothing.
-pub fn tty_name() -> Vec<u8> needs { Posix } {
-    let buf: Vec<u8> = Vec.filled(256, 0)
-    let n = Posix.tty_name(mut buf)
-    buf.truncate(n.to_u64())
-    buf
 }

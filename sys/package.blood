@@ -54,6 +54,7 @@ Package {
             "getuid",
             "hypot",
             "ilogb",
+            "ioctl",
             "isatty",
             "j0",
             "j1",
@@ -75,6 +76,7 @@ Package {
             "nextafter",
             "open",
             "openat",
+            "poll",
             "pread",
             "rand",
             "read",
@@ -82,11 +84,13 @@ Package {
             "rename",
             "rint",
             "scalbn",
+            "select",
             "setegid",
             "seteuid",
             "setgid",
             "setpgid",
             "setuid",
+            "sigprocmask",
             "sin",
             "sinh",
             "sqrt",
@@ -95,9 +99,12 @@ Package {
             "sync",
             "tan",
             "tanh",
+            "tcgetattr",
             "tcgetpgrp",
+            "tcsetattr",
             "tgamma",
             "time",
+            "ttyname_r",
             "umask",
             "unlink",
             "unlinkat",
@@ -107,12 +114,12 @@ Package {
             "yn",
         ]
         macos: Link {
-            c_sources: ["bzsys.c", "files.c", "dirs.c", "children.c", "modules.c", "fileops.c", "regex.c", "pcre.c", "pty.c", "net.c", "ftp.c", "curses.c", "attr.c"]
+            c_sources: ["bzsys.c", "files.c", "dirs.c", "children.c", "modules.c", "fileops.c", "regex.c", "pcre.c", "pty.c", "net.c", "ftp.c", "curses.c", "attr.c", "numbers.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
             libs: ["iconv"]
         }
         linux: Link {
-            c_sources: ["bzsys.c", "files.c", "dirs.c", "children.c", "modules.c", "fileops.c", "regex.c", "pcre.c", "pty.c", "net.c", "ftp.c", "curses.c", "attr.c"]
+            c_sources: ["bzsys.c", "files.c", "dirs.c", "children.c", "modules.c", "fileops.c", "regex.c", "pcre.c", "pty.c", "net.c", "ftp.c", "curses.c", "attr.c", "numbers.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
             libs: ["m"]
         }
