@@ -57,6 +57,10 @@ CASES = {
     "select and type": ([b"ls \t\t", b"b", b"a", b"\x7f", b"\x7f", b"ch", b"\t", DOWN, b"\r", b"\r"], MANY + MENU + "MENUMODE=interactive\n"),
     "select and type nothing": ([b"ls a\t\t", b"q", b"r", b"\x7f", b"\x7f", b"\x7f", b"\r"], MANY + MENU + "MENUMODE=interactive\n"),
     "type after a move": ([b"ls \t\t", DOWN, b"\x16", b"f", b"\x16", RIGHT, b"\r", b"\r"], MANY + MENU),
+    "status after interrupts": ([b"(exit 3)\r", b"ls \t\t", C, b"\x15echo $?\r", b"(exit 3)\r", b"ls \t\t", DOWN, b"\x13", b"a", C, b"\x15echo $?\r"], FILES + MENU),
+    "status after typing": ([b"(exit 3)\r", b"ls \t\t", b"d", C, b"\x15echo $?\r"], FILES + MENU + "MENUMODE=interactive\n"),
+    "status after a stopped list": ([(9, 50), b"(exit 3)\r", b"ls \t\t", C, b"\x15echo $?\r", b"(exit 3)\r", b"ls \t\t", b" ", C, b"\x15echo $?\r"], MANY + "zmodload zsh/complist; LISTPROMPT='%l'\n"),
+    "status after a question": ([b"(exit 3)\r", b"ls \t\t", C, b"\x15echo $?\r"], MANY + "LISTMAX=3\n"),
     "select in color": ([b"ls \t\t", RIGHT, DOWN, b"\r"], FILES + MENU + "ZLS_COLORS='di=34:ma=41;33:fi=32'\n"),
     "select with functions": ([b"ls \t\t", RIGHT, DOWN, b"\r", b"\r", b"kill -\t\t", DOWN, b"\r", C, (8, 40), b"kill -\t", b"y", b"\t", DOWN, b"\x07", C], FILES + COMPINIT + "zmodload zsh/complist; zstyle ':completion:*' menu select; zstyle ':completion:*' group-name ''; zstyle ':completion:*:descriptions' format '%B%d%b'\n" + MENU),
     "select and change group": ([b"typeset -\t\t", b"\x19", b"\x11", b"\r", C, b"wh\t\t", b"\x19", b"\x19", b"\x11", b"\r"], COMPINIT + "zstyle ':completion:*' menu select; zstyle ':completion:*' group-name ''; zstyle ':completion:*:descriptions' format '%d'\n" + MENU),
@@ -274,12 +278,12 @@ a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=
     "login shell": ([b"logout\r"], ""),
     "stop and fg": ([b"sleep 2\r", Z, b"jobs\r", b"fg\r", *WAIT, b"", b"echo $?\r"], ""),
     "stop and bg": ([b"sleep 1\r", Z, b"bg\r", *WAIT, b"echo $?\r"], ""),
-    "stop a subshell": ([b"(sleep 9; echo x)\r", Z, b"jobs\r", b"kill %1\r", b"\r"], ""),
+    "stop a subshell": ([b"(sleep 9; echo x)\r", Z, b"jobs\r", b"kill %1; sleep .2\r", b"\r"], ""),
     "stop a function": ([b"f() { sleep 9; echo no }\r", b"f\r", Z, b"jobs\r", b"echo $?\r"], ""),
     "fg a function": ([b"f() { sleep 1; echo end }\r", b"f\r", Z, b"jobs -l | wc -l\r", b"fg\r", *WAIT, b"echo $?\r", b"jobs\r"], ""),
     "bg a loop": ([b"for i in 1 2; do sleep 1; echo $i; done\r", Z, b"bg\r", *WAIT * 2, b"jobs\r"], ""),
     "fg a group": ([b"{ sleep 2; sleep 1; echo end }; echo rest\r", Z, b"fg\r", Z, b"echo $?\r", b"fg\r", *WAIT * 2, b"jobs\r"], ""),
-    "kill a group": ([b"{ sleep 9; echo end }\r", Z, b"kill %1\r", b"", b"jobs\r"], ""),
+    "kill a group": ([b"{ sleep 9; echo end }\r", Z, b"kill %1; sleep .2\r", b"", b"jobs\r"], ""),
     "stop a loop in a pipeline": ([b"print -l a b | while read x; do sleep 1; echo $x; done\r", Z, b"jobs\r", b"fg\r", *WAIT * 2, b"jobs\r"], ""),
     "stop a condition": ([b"if sleep 1; then echo yes; fi\r", Z, b"fg\r", *WAIT, b"echo $?\r"], ""),
     "jobs of a subshell": ([b"sleep 9 &\r", b"(sleep 8 & jobs; print ${#jobstates})\r", b"(jobs)\r"], ""),
@@ -465,7 +469,7 @@ def main():
     shells = [os.path.abspath(p) for p in sys.argv[1:3]]
     # A zsh in its build directory doesn't know where its functions are.
     source = os.path.dirname(os.path.dirname(shells[1]))
-    FPATH = ":".join(d for part in ("Completion", "Functions") for d, _, _ in os.walk(source + "/" + part))
+    FPATH = ":".join(d for part in ("Completion", "Functions") for d, _, _ in os.walk(source + "/" + part)) or os.environ.get("FPATH", "")
     # macOS's zsh loses everything that is pasted if some of it isn't UTF-8. Ours keeps it, as zsh does on Linux.
     known = {"paste invalid bytes"} if sys.platform == "darwin" else set()
     names = sys.argv[3:] or [n for n in CASES if n not in known]

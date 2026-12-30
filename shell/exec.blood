@@ -1326,17 +1326,24 @@ priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, la
     if has_slash && problem is .None { problem = .Some(std.os.ENOENT) }
     match problem {
         .Some(code) => {
-            if !told { sh.warn_errno(code, name) }
+            if !told { say_as_copy(mut sh, joined(error_text(code), joined(": ", name))) }
             sh.status = if code == std.os.EACCES || code == ENOEXEC { 126 } else { 127 }
         },
         .None => {
             if told { sh.status = 127; if ends { sh.exiting = true }; return }
             if !has_slash && sh.find_function(b"command_not_found_handler") is .Some(i) { not_found(mut sh, i, argv); return }
-            sh.warn(joined("command not found: ", name))
+            say_as_copy(mut sh, joined("command not found: ", name))
             sh.status = 127
         },
     }
     if ends { sh.exiting = true }
+}
+
+/// zsh finds these errors in a copy of itself, which doesn't move away from the line being typed.
+priv fn say_as_copy(mut sh: Shell, message: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let editing = std.mem.replace(mut sh.editing, false)
+    sh.warn(message)
+    sh.editing = editing
 }
 
 /// Runs a program in place of this shell, or waits for it.

@@ -38,7 +38,7 @@ jobs:
   # How far bzsh is, and how fast, next to the shell it has to beat.
   zsh-suite:
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - name: Install the pinned Blood toolchain

@@ -186,10 +186,13 @@ priv fn plain_wildcards(mut s: Vec<u8>) {
     }
 }
 
-/// In an expression, only the name at the cursor counts, unless it is the key of a hash. The second
+/// In an expression, only the name at the cursor counts, unless it is the key of a hash. In `((hash[$name`,
+/// that is a parameter as elsewhere in an expression. The second
 /// half of `get_comp_string` in C.
 priv fn narrow_word(sh: Shell, mut f: complete.Found) {
-    if f.word.place != .Math || is_hash_key(sh, f.word) { return }
+    if f.word.place != .Math { return }
+    let key = is_hash_key(sh, f.word)
+    if key && !f.word.in_expression { return }
     let line = f.line.text.clone()
     let at = f.line.cursor
     let from: u64 = 0
@@ -200,6 +203,10 @@ priv fn narrow_word(sh: Shell, mut f: complete.Found) {
         if end == i { i += if i < line.len() { char_size(sh, line, i) } else { 1 }; end = i }
         if end >= at { from = std.num.min(i, at); break }
         i = end
+    }
+    if key {
+        if !(line[..from].ends_with(b"$") || line[..from].ends_with(b"${")) { return }
+        f.word.in_subscript = false
     }
     let to = at
     while to < line.len() && is_ident_at(sh, line, to) { to += char_size(sh, line, to) }
