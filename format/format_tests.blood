@@ -1,0 +1,194 @@
+// Expected values come from zsh 5.9 itself and from its `Test/B03print.ztst`.
+namespace format
+
+priv fn setting() -> Setting {
+    Setting {
+        options: base.Options.new(.Zsh), classes: base.tok.Classes.new(b" \t\n\0", b"", .None), utf8: true,
+        point: b".", separator: b"", columns: 80, into_array: false,
+    }
+}
+
+/// A stand-in for the shell: `count` is 7, and the only arithmetic it knows is in this list.
+priv fn answer(a: Ask) -> Answer {
+    match a {
+        .Int { expr } | .Float { expr } => if expr == b"count" { .Int(7) } else if expr == b"123.45" { .Int(123) }
+            else if expr == b"90.1" { .Int(90) } else if expr == b"1/2." { .Float(0.5) } else { .Failed },
+        .Store { name, count } => if name == b"n" && count == 5 { .Done } else { .Failed },
+        .Matching { pattern, words } => if pattern == b"[" { .Failed } else { .Keep([w.len() == 1 for w in words]) },
+        .Prompt { text } => if text == b"%%" { .Text(b"%".to_vec()) } else { .Done },
+        .Directory { text } => if text == b"/home/me/x" { .Text(b"~/x".to_vec()) } else { .Done },
+    }
+}
+
+/// Runs a command line split at `|`. Options come first, each as `-x` or, with a value, `-x=value`.
+/// Returns the text, then `!` and the message if there is one, then `?` if it failed.
+priv fn ran(line: str, on: Setting) -> str fails { std.Malformed } {
+    let words = line.split("|")
+    let flags = Flags.new()
+    let args: Vec<Vec<u8>> = []
+    let options = true
+    for w in words[1..] {
+        if options && w == "--" { options = false; continue }
+        if options && w.len() > 2 && w.byte(0) == '-' && w.byte(2) == '=' {
+            flags.set_value(w.byte(1), base.tok.metafy(w[3..]))
+        } else if options && w.len() == 2 && w.byte(0) == '-' { flags.set(w.byte(1)) } else {
+            options = false
+            args.push(base.tok.metafy(w))
+        }
+    }
+    let builtin: Builtin = if words[0] == "echo" { .Echo } else if words[0] == "print" { .Print } else { .Printf }
+    let r = run(builtin, move flags, move args, on, answer)
+    let out: Vec<u8> = []
+    match r.output {
+        .Nothing => {},
+        .Text(t) => out.push_bytes(t),
+        .Array(items) | .Words(items) => for i in items { out.push('('); out.push_bytes(base.tok.unmetafy(i)); out.push(')') },
+    }
+    if r.message is .Some(m) { out.push('!'); out.push_bytes(base.tok.unmetafy(m)) }
+    if r.status != 0 { out.push('?') }
+    std.text.from_utf8(out)?
+}
+
+priv fn did(line: str) -> str fails { std.Malformed } { ran(line, setting())? }
+
+test "echo" {
+    assert did("echo|a|b")? == "a b\n"
+    assert did("echo")? == "\n"
+    assert did("echo|-n|a")? == "a"
+    assert did(r"echo|1\t2|\x41|\0101|\101")? == "1\t2 A A \\101\n"
+    assert did(r"echo|-E|\t")? == "\\t\n"
+    assert did(r"echo|a|1 2?\c5|c")? == "a 1 2?"
+    let bsd = setting()
+    bsd.options.set(.BsdEcho, true)
+    assert ran(r"echo|\t", bsd)? == "\\t\n"
+    assert ran(r"echo|-e|\t", bsd)? == "\t\n"
+}
+
+test "print" {
+    assert did(r"print|a\qb\101|\\")? == "aqbA \\\n"
+    assert did(r"print|-r|a\t")? == "a\\t\n"
+    assert did("print|-l|a|b")? == "a\nb\n"
+    assert did("print|-N|a|b")? == "a\0b\0"
+    assert did("print|-o|foo|bar|Baz")? == "Baz bar foo\n"
+    assert did("print|-o|-i|a|B|c")? == "a B c\n"
+    assert did("print|-O|a|B|c")? == "c a B\n"
+    assert did(r"print|-l|-O|a|a\0|a\0b|a\0b\0|a\0b\0a|a\0b\0b|a\0c")? ==
+        "a\0c\na\0b\0b\na\0b\0a\na\0b\0\na\0b\na\0\na\n"
+    assert did("print|-m|[0-9]|one|2|4")? == "2 4\n"
+    assert did("print|-m|[|one")? == "!bad pattern: [?"
+    assert did("print|-m")? == "!no pattern specified?"
+    assert did("print|-m|-f=%s.|z|abc")? == ""
+    assert did("print|-P|%%")? == "%\n"
+    assert did("print|-D|/home/me/x|/y")? == "~/x /y\n"
+    assert did("print|-z|a b|c")? == "(a b)(c)"
+    assert did("print|-z|-s|a")? == "!only one of -s, -S, -v, or -z allowed?"
+    assert did("print|-S|a|b")? == "!option -S takes a single argument?"
+    assert did("print|-u=x|b")? == "!number expected after -u: x?"
+}
+
+test "columns and tabs" {
+    assert did("print|-C=2|a|bbb|cc")? == "a    cc\nbbb\n"
+    assert did("print|-a|-C=2|a|bbb|cc")? == "a   bbb\ncc  \n"
+    assert did("print|-c|日本|e")? == "日本  e\n"
+    assert did("print|-C=0|a")? == "!invalid number of columns: 0?"
+    assert did("print|-C=2x|a")? == "!number expected after -C: 2x?"
+    let text = "one\ttwo\tthree\tfour\n\tone\ttwo\tthree\tfour\n\t\tone\t\ttwo"
+    assert did("print|-x=4|$text")? == "one\ttwo\tthree\tfour\n    one\ttwo\tthree\tfour\n        one\t\ttwo\n"
+    assert did("print|-X=4|$text")? == "one two three   four\n    one two three   four\n        one     two\n"
+    assert did("print|-X=0|a")? == "!positive integer expected after -x: 0?"
+}
+
+test "printf text" {
+    assert did("printf|%s\\n|string")? == "string\n"
+    assert did(r"printf|%b|\t\\\n")? == "\t\\\n"
+    assert did(r"printf|%b\n|\0123")? == "S\n"
+    assert did(r"printf|\x25s\n|arg")? == "%s\n"
+    assert did("printf|%s!%5b!|abc")? == "abc!     !"
+    assert did("printf|%c%3c|char|c")? == "c  c"
+    assert did("printf|%5s,%-5s,%.2s|é|é|ééé")? == "    é,é    ,éé"
+    assert did("printf|%*s.|-5|good")? == "good ."
+    assert did(r"printf|%q %q %q %q|=a=b \ c!||~x|a~")? == r"\=a=b\ \\\ c! '' \~x a~"
+    assert did(r"printf|%s %b!\c%s|1|2|3")? == "1 2!"
+    assert did(r"printf|%s %b!|1\c|2\n\c|3|4")? == "1\\c 2\n"
+    assert did(r"printf|%b %b.|1|2|3\c|4")? == "1 2.3"
+    assert did("printf|--|%s|str")? == "str"
+    assert did("printf|--")? == "!not enough arguments?"
+    assert did("printf|%'d")? == "0"
+}
+
+test "printf numbers" {
+    assert did("printf|%d %d.|123.45|678|90.1")? == "123 678.90 0."
+    assert did("printf|%d|3a")? == "0?"
+    assert did("printf|%d %x %.1E|'A|\"é|'B")? == "65 e9 6.6E+01"
+    assert did("printf|%05d,%+d,% d,%#o,%#x,%#X|42|5|5|8|255|255")? == "00042,+5, 5,010,0xff,0XFF"
+    assert did("printf|%1$0'+- #-08.5dx|123")? == "+00123  x"
+    assert did("printf|%x %u %o|0x1f|1_000|0b101")? == "1f 1000 5"
+    assert did("printf|%*.*f|6|2|10.2")? == " 10.20"
+    assert did("printf|%.*g|-1|.1")? == "0.1"
+    assert did("printf|%.0f %.0f %.0f|0.5|1.5|2.5")? == "0 2 2"
+    assert did("printf|%.2e %g %g %g %G|9.999|1e-5|123456789|0.0001|1e-10")? == "1.00e+01 1e-05 1.23457e+08 0.0001 1E-10"
+    assert did("printf|%.30g|0.1")? == "0.100000000000000005551115123126"
+    assert did("printf|%.0f|1e23")? == "99999999999999991611392"
+    assert did("printf|%g|5e-324")? == "4.94066e-324"
+    assert did("printf|%.3f|1/2.")? == "0.500"
+    assert did("printf|%f %g|0x1.8p1|1e400")? == "3.000000 inf"
+    assert did("printf|%.1f |-inf|Infinity|nan|-0.0")? == "-inf inf nan -0.0 "
+    let here = setting()
+    here.point = b","
+    here.separator = b"."
+    assert ran("printf|%'d %'.1f %g|1234567|1234,5|1,5", here)? == "1.234.567 1.234,5 1,5"
+}
+
+test "printf arguments" {
+    assert did(r"printf|%2$s %1$d|1|2")? == "2 1"
+    assert did(r"printf|%3$.*1$d|4|0|3")? == "0003"
+    assert did(r"printf|%2$d%1$d.|1|2|3|4")? == "21.43."
+    assert did(r"printf|%1$*2$d|1|2|3|4|5|6|7|8|9|10")? == " 1   3     5       7         9"
+    assert did(r"printf|%2$s %s %3$s|Morning|Good|World")? == "Good Morning World"
+    assert did(r"print|-f=%*.*1$d.|1|2|3")? == "2.000."
+    assert did("print|-r|-f=%d.|1|2")? == "1."
+    assert did("printf|%5b%n|abc|n")? == "  abc"
+    assert did(r"printf|%12$s|1|2|3")? == "!12: argument specifier out of range?"
+    assert did(r"printf|%2$s.|1|2|3")? == "2.!2: argument specifier out of range?"
+    assert did(r"printf|%*0$d")? == "!0: argument specifier out of range?"
+    assert did("printf|a%z")? == "a!%z: invalid directive?"
+    assert did("printf|%")? == "!%: invalid directive?"
+    assert did("printf|%\0")? == "!%: invalid directive?"
+    assert did("printf|%\t")? == "!%\\t: invalid directive?"
+}
+
+test "print into a parameter" {
+    assert did("print|-v=foo|once|more")? == "once more"
+    assert did("printf|-v=foo|a%z")? == "!%z: invalid directive?"
+    let array = setting()
+    array.into_array = true
+    assert ran(r"print|-v=foo|-f=%2$d %4s|one|1|two|2|three|3", array)? == "(1  one)(2  two)(3 three)"
+    assert ran("print|-v=foo|-f=%s|string", array)? == "string"
+}
+
+priv fn dollars(s: [u8], posix: bool) -> Vec<u8> { unescape(s, .Dollars { posix }, true).text.clone() }
+
+test "dollar quotes" {
+    assert dollars(r"\M-a\M-\C-b\C-\M-b\C-?", false) == b"\xe1\x82\x82\x7f"
+    assert dollars(r"a\u00e9\x41\101\e\q", false) == b"a\xc3\xa9AA\x1bq"
+    // The NUL is stored in its metafied form.
+    assert dollars(r"a\0b", false) == b"a\x83 b"
+    assert dollars(r"a\0b", true) == b"a"
+    let s: Vec<u8> = ['a', base.tok.BNULL, '\'', base.tok.SNULL, 'z']
+    let u = unescape(s, .Dollars { posix: false }, true)
+    assert u.used == 4
+    assert u.text == ['a', base.tok.BNULL, '\'']
+}
+
+test "escapes that the locale can't show" {
+    let ascii = setting()
+    ascii.utf8 = false
+    assert ran(r"print|a\u00e9b|c", ascii)? == "a c\n!character not in range"
+    let r = run(.Print, Flags.new(), [b"\\u00e9".to_vec()], ascii, answer)
+    assert r.fatal
+}
+
+test "binary keys" {
+    let u = unescape(r"^A\M-x^?", .Bindkey, true)
+    assert u.text == b"\x01\xf8\x7f"
+}

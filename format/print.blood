@@ -1,0 +1,433 @@
+// Ported from `bin_print` in zsh 5.9 `Src/builtin.c` and `zexpandtabs` in `Src/utils.c`. See
+// LICENSE-zsh.
+namespace format
+
+/// `pushln` is `print -nz`.
+@derive(Copy, Eq, Show)
+pub enum Builtin { Echo, Print, Printf }
+
+/// The option letters a builtin was given. Whoever splits the command line decides which are allowed.
+pub struct Flags {
+    priv on: [bool; 128],
+    priv values: Vec<(u8, Vec<u8>)>,
+}
+
+pub fn Flags.new() -> Flags { Flags { on: [false; 128], values: [] } }
+
+pub fn Flags.set(mut f: Flags, letter: u8) { f.on[letter.to_u64()] = true }
+
+/// An option with an argument, such as `-u2`. The last one wins.
+pub fn Flags.set_value(mut f: Flags, letter: u8, move value: Vec<u8>) {
+    f.set(letter)
+    f.values.push((letter, move value))
+}
+
+pub fn Flags.has(f: Flags, letter: u8) -> bool { f.on[letter.to_u64()] }
+
+pub fn Flags.value(f: Flags, letter: u8) -> Option<Vec<u8>> {
+    let i = f.values.len()
+    while i > 0 {
+        i -= 1
+        if f.values[i].0 == letter { return .Some(f.values[i].1.clone()) }
+    }
+    .None
+}
+
+/// The parts of the shell's state that change how text looks.
+pub struct Setting {
+    pub options: base.Options,
+    pub classes: base.tok.Classes,
+    /// The locale's encoding is UTF-8. Otherwise only ASCII has a meaning.
+    pub utf8: bool,
+    /// The locale's decimal point, and what `%'d` puts between thousands (often nothing).
+    pub point: Vec<u8>,
+    pub separator: Vec<u8>,
+    /// The width of the terminal, for `-c`.
+    pub columns: u64,
+    /// The parameter that `-v` names is an array, so each reuse of the format fills one element.
+    pub into_array: bool,
+}
+
+/// What only the shell can do. All text in it is metafied.
+pub enum Ask {
+    /// Evaluate arithmetic, for `Int` or `Float`. Print the error, if any, and answer `Failed`.
+    Int { expr: Vec<u8> },
+    Float { expr: Vec<u8> },
+    /// `%n`: give the parameter `name` this value.
+    Store { name: Vec<u8>, count: i64 },
+    /// `-m`: which words match, as `Keep`. `Failed` if the pattern is bad; don't print that.
+    Matching { pattern: Vec<u8>, words: Vec<Vec<u8>> },
+    /// `-P`: expand as a prompt, as `Text`.
+    Prompt { text: Vec<u8> },
+    /// `-D`: shorten to `~name`, as `Text`, or `Done` if it isn't in a named directory.
+    Directory { text: Vec<u8> },
+}
+
+pub enum Answer { Failed, Done, Int(i64), Float(f64), Text(Vec<u8>), Keep(Vec<bool>) }
+
+/// Where the text goes.
+@derive(Copy, Eq, Show)
+pub enum Target {
+    /// Standard output.
+    Out,
+    /// `-u`, still to be checked: "bad file number: N".
+    Fd(i32),
+    /// `-p`; without one it's "-p: no coprocess".
+    Coproc,
+    /// `-v`
+    Parameter,
+    /// `-z`: the stack that the line editor reads from.
+    Buffer,
+    /// `-s`: one history entry.
+    History,
+    /// `-S`: the same, split into words as the shell would.
+    HistoryLine,
+}
+
+pub enum Output {
+    Nothing,
+    /// Real bytes. Metafy them for anything but a descriptor.
+    Text(Vec<u8>),
+    /// The new elements of the array that `-v` names, metafied.
+    Array(Vec<Vec<u8>>),
+    /// For `-z`, `-s` and `-S` without a format: the words, metafied and not yet joined.
+    Words(Vec<Vec<u8>>),
+}
+
+pub struct Printed {
+    pub status: i32,
+    pub target: Target,
+    pub output: Output,
+    /// To show before `output`, without the usual `name:line: ` in front. Metafied.
+    pub message: Option<Vec<u8>>,
+    /// The message is the shell's own, not the builtin's, and ends the current command line.
+    pub fatal: bool,
+}
+
+priv struct Refused { message: Vec<u8> }
+
+priv fn refusal(setting: Setting, before: str, what: [u8], after: str) -> Refused {
+    let m = std.bytes.of_str(before)
+    // C stops at a NUL.
+    let end = what.find_byte(0, what.len(), 0)
+    push_nice(mut m, what[..end], setting.utf8 && setting.options.is_on(.Multibyte),
+        setting.options.is_on(.PrintEightBit))
+    m.push_bytes(after)
+    Refused { message: base.tok.metafy(m) }
+}
+
+/// One run of a builtin, as it goes along.
+priv struct Run {
+    builtin: Builtin,
+    flags: Flags,
+    /// Metafied at first, then real bytes.
+    args: Vec<Vec<u8>>,
+    format: Option<Vec<u8>>,
+    /// The format had a `\c`, so it's used only once.
+    once: bool,
+    /// An argument had a `\c`, so no newline follows.
+    stopped: bool,
+    grid: u64,
+    out: Vec<u8>,
+    /// Where each reuse of the format began, for `-v` with an array.
+    splits: Vec<u64>,
+    status: i32,
+    out_of_range: bool,
+}
+
+/// Runs `echo`, `print` or `printf`. `args` come after the options and are metafied, with no tokens.
+pub fn run(builtin: Builtin, move flags: Flags, move args: Vec<Vec<u8>>, setting: Setting, ask: Ask -> Answer) -> Printed {
+    let r = Run {
+        builtin, flags: move flags, args: move args, format: .None, once: false, stopped: false, grid: 0,
+        out: [], splits: [], status: 0, out_of_range: false,
+    }
+    let target: Target = .Out
+    let output: Output = .Nothing
+    let message: Option<Vec<u8>> = .None
+    try {
+        r.check(setting)?
+        r.read_format(setting)?
+        if r.flags.has('m') { r.select(setting, ask)? }
+        if !(r.format.is_some() && r.args.len() == 0 && r.flags.has('m')) {
+            r.interpret(setting, ask)
+            if r.flags.has('o') || r.flags.has('O') { r.sort(setting) }
+            if !(r.format.is_some() && r.args.len() == 0 && (r.flags.has('o') || r.flags.has('O'))) {
+                target = r.target(setting)?
+                output = r.produce(setting, target, ask)?
+            }
+        }
+    } catch { Refused { message: m } => {
+        r.status = 1
+        message = .Some(move m)
+        // A descriptor has already been sent what came before the mistake.
+        output = match target {
+            .Out | .Fd(_) | .Coproc => .Text(std.mem.take(mut r.out)),
+            .Parameter | .Buffer | .History | .HistoryLine => .Nothing,
+        }
+    } }
+    let fatal = r.out_of_range && message.is_none()
+    if fatal { message = .Some(std.bytes.of_str(OUT_OF_RANGE)) }
+    Printed { status: r.status, target, output: move output, message: move message, fatal }
+}
+
+/// Any of the options that keep the output in the shell, apart from `-v`.
+priv fn Run.is_stacked(r: Run) -> bool { r.flags.has('z') || r.flags.has('s') || r.flags.has('S') }
+
+priv fn Run.in_columns(r: Run) -> bool { r.format.is_none() && (r.flags.has('c') || r.flags.has('C')) }
+
+/// Refuses options that don't go together.
+priv fn Run.check(mut r: Run, setting: Setting) fails { Refused } {
+    let kinds: u64 = 0
+    for c in b"zsSv" { if r.flags.has(c) { kinds += 1 } }
+    if kinds > 1 { fail refusal(setting, "only one of -s, -S, -v, or -z allowed", [], "") }
+    if r.is_stacked() && (r.flags.has('c') || r.flags.has('C')) {
+        fail refusal(setting, "-c or -C not allowed with -s, -S, or -z", [], "")
+    }
+    if (r.is_stacked() || r.flags.has('v')) && (r.flags.has('p') || r.flags.has('u')) {
+        fail refusal(setting, "-p or -u not allowed with -s, -S, -v, or -z", [], "")
+    }
+    if r.flags.value('C') is .Some(text) {
+        let n = number(text, 10)
+        if n.used < text.len() { fail refusal(setting, "number expected after -C: ", text, "") }
+        if n.value.to_i32() <= 0 { fail refusal(setting, "invalid number of columns: ", text, "") }
+        r.grid = n.value.to_i32().to_u64()
+    }
+}
+
+priv fn Run.read_format(mut r: Run, setting: Setting) fails { Refused } {
+    let text: Vec<u8> = []
+    if r.builtin is .Printf {
+        if r.args.len() > 0 && r.args[0] == b"--" { let _ = r.args.remove(0) ?? [] }
+        if r.args.len() == 0 { fail refusal(setting, "not enough arguments", [], "") }
+        text = r.args.remove(0) ?? []
+    } else if r.flags.value('f') is .Some(f) { text = move f } else { return }
+    let u = unescape(text, if r.flags.has('b') { .Bindkey } else { .Format }, setting.utf8)
+    r.once = u.stopped
+    r.out_of_range = u.out_of_range
+    r.format = .Some(move u.text)
+}
+
+/// `-m`: the first argument is a pattern, and only what matches it stays.
+priv fn Run.select(mut r: Run, setting: Setting, ask: Ask -> Answer) fails { Refused } {
+    if r.args.len() == 0 { fail refusal(setting, "no pattern specified", [], "") }
+    let pattern = r.args.remove(0) ?? []
+    match ask(.Matching { pattern: pattern.clone(), words: r.args.clone() }) {
+        .Keep(keep) => {
+            let words = std.mem.take(mut r.args)
+            for i in 0..words.len() { if i < keep.len() && keep[i] { r.args.push(words[i].clone()) } }
+        },
+        _ => { fail refusal(setting, "bad pattern: ", base.tok.unmetafy(pattern), "") },
+    }
+}
+
+/// Turns the arguments into real bytes, and applies escapes, `-P` and `-D`.
+priv fn Run.interpret(mut r: Run, setting: Setting, ask: Ask -> Answer) {
+    let raw = r.flags.has('R') || r.flags.has('r') || r.flags.has('E') ||
+        (r.builtin is .Echo && setting.options.is_on(.BsdEcho))
+    let literal = r.format.is_some() || (raw && !r.flags.has('e'))
+    let how: Escapes = if r.flags.has('b') { .Bindkey }
+        else if !(r.builtin is .Echo) && !r.flags.has('e') { .Print } else { .Echo }
+    for i in 0..r.args.len() {
+        if literal { r.args[i] = base.tok.unmetafy(r.args[i]) } else {
+            let u = unescape(r.args[i], how, setting.utf8)
+            if u.stopped { r.stopped = true }
+            if u.out_of_range { r.out_of_range = true }
+            r.args[i] = move u.text
+        }
+        if r.flags.has('P') {
+            if ask(.Prompt { text: base.tok.metafy(r.args[i]) }) is .Text(t) { r.args[i] = base.tok.unmetafy(t) }
+        }
+        if r.flags.has('D') {
+            if ask(.Directory { text: base.tok.metafy(r.args[i]) }) is .Text(t) { r.args[i] = base.tok.unmetafy(t) }
+        }
+        if r.stopped {
+            r.args.truncate(i + 1)
+            return
+        }
+    }
+}
+
+/// By byte value, which is how macOS collates text in its UTF-8 locales.
+priv fn Run.sort(mut r: Run, setting: Setting) {
+    let down = r.flags.has('O')
+    let fold = r.flags.has('i')
+    let wide = setting.utf8 && setting.options.is_on(.Multibyte)
+    let keyed: Vec<(Vec<u8>, Vec<u8>)> = []
+    for a in move std.mem.take(mut r.args) {
+        let key: Vec<u8> = if fold { lower(a, wide) } else { [] }
+        keyed.push((move key, move a))
+    }
+    keyed.sort_by { x, y => {
+        let order = if fold { std.bytes.cmp(x.0, y.0) } else { std.bytes.cmp(x.1, y.1) }
+        if down { order.reverse() } else { order }
+    } }
+    for k in move keyed { r.args.push(move k.1) }
+}
+
+priv fn lower(s: [u8], wide: bool) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = char_at(s, i, wide)
+        if ch.code is .Some(c) { push_utf8(mut out, std.text.lower_char(c)) } else { out.push(s[i]) }
+        i += ch.len
+    }
+    out
+}
+
+priv fn Run.target(r: Run, setting: Setting) -> Target fails { Refused } {
+    // `-u` and `-p` give way to `-z` and the like only when there is a format or no columns, but
+    // `check` has already refused such mixtures.
+    if r.flags.has('p') { return .Coproc }
+    if r.flags.value('u') is .Some(text) {
+        if text == b"p" { return .Coproc }
+        let n = number(text, 10)
+        if n.used < text.len() { fail refusal(setting, "number expected after -u: ", text, "") }
+        return .Fd(n.value.to_i32())
+    }
+    if r.flags.has('v') { return .Parameter }
+    if r.flags.has('z') { return .Buffer }
+    if r.flags.has('s') { return .History }
+    if r.flags.has('S') { return .HistoryLine }
+    .Out
+}
+
+priv fn Run.produce(mut r: Run, setting: Setting, target: Target, ask: Ask -> Answer) -> Output fails { Refused } {
+    if r.format.is_some() {
+        print_format(mut r, setting, ask)?
+        if r.splits.len() > 0 {
+            let items: Vec<Vec<u8>> = []
+            let from: u64 = 0
+            r.splits.push(r.out.len())
+            for to in r.splits {
+                items.push(base.tok.metafy(r.out.view_of()[from..to]))
+                from = to
+            }
+            return .Array(items)
+        }
+    } else if r.in_columns() { r.print_columns(setting) } else if r.is_stacked() {
+        if target is .HistoryLine && r.args.len() > 1 {
+            fail refusal(setting, "option -S takes a single argument", [], "")
+        }
+        return .Words([base.tok.metafy(a) for a in r.args])
+    } else { r.print_plain(setting)? }
+    .Text(std.mem.take(mut r.out))
+}
+
+priv fn Run.print_plain(mut r: Run, setting: Setting) fails { Refused } {
+    let all = r.flags.value('X')
+    let tabs: Option<Vec<u8>> = if all.is_some() { all.clone() } else { r.flags.value('x') }
+    let between: u8 = if r.flags.has('l') { '\n' } else if r.flags.has('N') { 0 } else { ' ' }
+    let width: u64 = 0
+    if tabs is .Some(text) {
+        let n = number(text, 10)
+        // zsh says -x here for -X too.
+        if n.used < text.len() || n.value.to_i32() <= 0 {
+            fail refusal(setting, "positive integer expected after -x: ", text, "")
+        }
+        width = n.value.to_i32().to_u64()
+    }
+    let column: u64 = 0
+    for i in 0..r.args.len() {
+        if i > 0 {
+            r.out.push(between)
+            if between == '\n' { column = 0 } else if between == ' ' { column += 1 }
+        }
+        if width == 0 { r.out.push_bytes(r.args[i]) } else {
+            column = expand_tabs(mut r.out, r.args[i], width, column, all.is_some(), setting)
+        }
+    }
+    if !(r.flags.has('n') || r.stopped || (r.flags.has('v') && !r.flags.has('l'))) {
+        r.out.push(if r.flags.has('N') { 0 } else { '\n' })
+    }
+}
+
+/// Appends `s` with leading tabs, or all of them, as spaces. Returns the column it ends in.
+priv fn expand_tabs(mut out: Vec<u8>, s: [u8], width: u64, from: u64, all: bool, setting: Setting) -> u64 {
+    let column = from
+    let leading = true
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == '\t' {
+            let stop = column + width - column % width
+            if all || leading { push_many(mut out, ' ', stop - column) } else { out.push('\t') }
+            column = stop
+            i += 1
+        } else if c == '\n' || c == '\r' {
+            out.push(c)
+            column = 0
+            leading = true
+            i += 1
+        } else {
+            leading = false
+            if setting.options.is_on(.Multibyte) {
+                let ch = char_at(s, i, setting.utf8)
+                column += if ch.code is .Some(code) { std.text.char_width(code) } else { 1 }
+                out.push_bytes(s[i..i + ch.len])
+                i += ch.len
+            } else {
+                out.push(c)
+                column += 1
+                i += 1
+            }
+        }
+    }
+    column
+}
+
+/// How many columns `s` takes, not counting terminal escape sequences.
+priv fn screen_width(s: [u8], setting: Setting) -> u64 {
+    if !setting.options.is_on(.Multibyte) { return s.len() }
+    let width: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == 0x1b || s[i] == 0x9b {
+            i += 1
+            while i < s.len() && !((s[i] | 32) >= 'a' && (s[i] | 32) <= 'z') { i += 1 }
+            i += 1
+            continue
+        }
+        let ch = char_at(s, i, setting.utf8)
+        let .Some(c) = ch.code else { return width + s.len() - i }
+        width += std.text.char_width(c)
+        i += ch.len
+    }
+    width
+}
+
+/// `-c` and `-C`
+priv fn Run.print_columns(mut r: Run, setting: Setting) {
+    let count = r.args.len()
+    let widths = [screen_width(a, setting) for a in r.args]
+    let across = r.flags.has('a')
+    let columns = r.grid
+    let longest: u64 = 0
+    if columns > 0 {
+        let rows = (count + columns - 1) / columns
+        // The last column needs no space after it, so its width doesn't matter.
+        for i in 0..count {
+            let last = if across { i % columns == columns - 1 } else { i >= rows * (columns - 1) }
+            if !last { longest = std.num.max(longest, widths[i]) }
+        }
+    } else {
+        for w in widths { longest = std.num.max(longest, w) }
+        columns = std.num.max((setting.columns + 1) / (longest + 2), 1)
+    }
+    let rows = (count + columns - 1) / columns
+    let cell = longest + 2
+    for row in 0..rows {
+        let i = if across { row * columns } else { row }
+        let placed: u64 = 0
+        while i < count && placed < columns {
+            r.out.push_bytes(r.args[i])
+            let next = i + (if across { 1 } else { rows })
+            // Across, zsh pads the last item of a short row as well.
+            let pad = if across { placed + 1 < columns } else { next < count }
+            if pad && widths[i] < cell { push_many(mut r.out, ' ', cell - widths[i]) }
+            i = next
+            placed += 1
+        }
+        r.out.push(if r.flags.has('N') { 0 } else { '\n' })
+    }
+}

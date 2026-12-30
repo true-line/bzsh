@@ -1,0 +1,267 @@
+// Ported from the second half of `bin_print` in zsh 5.9 `Src/builtin.c`. See LICENSE-zsh.
+namespace format
+
+/// A place in a format, and which arguments it has used.
+priv struct Cursor {
+    format: Vec<u8>,
+    at: u64,
+    /// The next argument. Arguments are counted from the first one of all.
+    next: u64,
+    /// The argument that `%1$` means. It moves on each time the format is reused.
+    first: u64,
+    /// The highest argument that this pass has used, counted from `first`, if it used `%N$` at all.
+    highest: u64,
+}
+
+/// The byte at `i`, or NUL past the end, as in C.
+priv fn byte_at(s: [u8], i: u64) -> u8 { if i < s.len() { s[i] } else { 0 } }
+
+priv fn Cursor.peek(c: Cursor) -> u8 { byte_at(c.format, c.at) }
+
+/// The part of an argument that C sees as a number or a name: it ends at a NUL.
+priv fn until_nul(s: [u8]) -> [u8] { s[..s.find_byte(0, s.len(), 0)] }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// `strtoul` with base 0, cut down to a C int. So `010` is eight.
+priv fn Cursor.count(mut c: Cursor) -> i64 {
+    let radix: u64 = 10
+    if c.peek() == '0' {
+        radix = 8
+        if byte_at(c.format, c.at + 1) | 32 == 'x' && digit(byte_at(c.format, c.at + 2), 16).is_some() {
+            radix = 16
+            c.at += 2
+        }
+    }
+    let n = number(c.format.view_of()[c.at..], radix)
+    c.at += n.used
+    n.value.to_i32().to_i64()
+}
+
+/// `N$`: which argument to use, counted from the start. Without the `$`, nothing is read.
+priv fn Cursor.position(mut c: Cursor, args: u64, setting: Setting) -> Option<u64> fails { Refused } {
+    let start = c.at
+    let n = c.count()
+    if c.peek() != '$' {
+        c.at = start
+        return .None
+    }
+    c.at += 1
+    if n <= 0 || n > (args - c.first).to_i64() {
+        fail refusal(setting, "$n: argument specifier out of range", [], "")
+    }
+    c.highest = std.num.max(c.highest, n.to_u64())
+    .Some(c.first + n.to_u64() - 1)
+}
+
+/// A width or precision given as `*` or `*N$`.
+priv fn star(mut r: Run, mut c: Cursor, setting: Setting, ask: Ask -> Answer) -> Option<i64> fails { Refused } {
+    c.at += 1
+    if is_digit(c.peek()) {
+        if c.position(r.args.len(), setting)? is .Some(i) { c.next = i }
+    }
+    if c.next >= r.args.len() { return .None }
+    c.next += 1
+    .Some(integer(mut r, c.next - 1, ask).to_i32().to_i64())
+}
+
+/// An argument as arithmetic. An error counts as 0 and fails the command.
+priv fn integer(mut r: Run, i: u64, ask: Ask -> Answer) -> i64 {
+    if plain_integer(until_nul(r.args[i])) is .Some(n) { return n }
+    match ask(.Int { expr: base.tok.metafy(until_nul(r.args[i])) }) {
+        .Int(n) => n,
+        _ => { r.status = 1; 0 },
+    }
+}
+
+/// A short decimal number, which needs no arithmetic.
+priv fn plain_integer(s: [u8]) -> Option<i64> {
+    let from: u64 = if s.len() > 1 && s[0] == '-' { 1 } else { 0 }
+    let size = s.len() - from
+    if size == 0 || size > 18 || (s[from] == '0' && size > 1) { return .None }
+    for c in s[from..] { if !is_digit(c) { return .None } }
+    .Some(number(s, 10).value)
+}
+
+/// `zstrtoul_underscore`: a whole unsigned number, possibly with a base. `.None` means arithmetic.
+priv fn plain_unsigned(s: [u8], octal: bool) -> Option<u64> {
+    let i: u64 = if byte_at(s, 0) == '+' { 1 } else { 0 }
+    let radix: u64 = 10
+    if byte_at(s, i) == '0' {
+        i += 1
+        let letter = byte_at(s, i) | 32
+        if letter == 'x' { radix = 16; i += 1 } else if letter == 'b' { radix = 2; i += 1 } else if octal { radix = 8 }
+    }
+    let n: u64 = 0
+    while i < s.len() {
+        if s[i] != '_' {
+            let .Some(d) = digit(s[i], radix) else { return .None }
+            if n > (std.u64.MAX - d) / radix { return .None }
+            n = n * radix + d
+        }
+        i += 1
+    }
+    .Some(n)
+}
+
+/// `'A` and `"A` stand for the code of the character.
+priv fn quoted_code(s: [u8], setting: Setting) -> Option<u32> {
+    if s.len() == 0 || (s[0] != '\'' && s[0] != '"') { return .None }
+    if s.len() == 1 { return .Some(0) }
+    let ch = char_at(s, 1, setting.utf8 && setting.options.is_on(.Multibyte))
+    if ch.code is .Some(c) { .Some(c) } else { .Some(s[1].to_u32()) }
+}
+
+priv fn print_format(mut r: Run, setting: Setting, ask: Ask -> Answer) fails { Refused } {
+    let c = Cursor { format: r.format.clone() ?? [], at: 0, next: 0, first: 0, highest: 0 }
+    loop {
+        let start = r.out.len()
+        if c.next > 0 && setting.into_array && r.flags.has('v') { r.splits.push(start) }
+        c.first += c.highest
+        c.highest = 0
+        c.at = 0
+        while c.at < c.format.len() {
+            let b = c.format[c.at]
+            if b != '%' {
+                r.out.push(b)
+                c.at += 1
+            } else if byte_at(c.format, c.at + 1) == '%' {
+                r.out.push('%')
+                c.at += 2
+            } else {
+                directive(mut r, mut c, start, setting, ask)?
+            }
+        }
+        if c.highest > 0 { c.next = c.first + c.highest }
+        // Reuse the format while there are arguments left and it uses any.
+        if c.next >= r.args.len() || c.next == c.first || r.once || r.flags.has('r') { return }
+    }
+}
+
+priv fn directive(mut r: Run, mut c: Cursor, start: u64, setting: Setting, ask: Ask -> Answer) fails { Refused } {
+    let from = c.at
+    c.at += 1
+    let arg: Option<u64> = .None
+    if c.peek() >= '1' && c.peek() <= '9' { arg = c.position(r.args.len(), setting)? }
+    let spec = Spec {}
+    loop {
+        match c.peek() {
+            '\'' => { spec.group = true },
+            '0' => { spec.zero = true },
+            '+' => { spec.plus = true },
+            '-' => { spec.left = true },
+            ' ' => { spec.space = true },
+            '#' => { spec.alt = true },
+            _ => { break },
+        }
+        c.at += 1
+    }
+    if is_digit(c.peek()) { spec.width = c.count() } else if c.peek() == '*' {
+        spec.width = star(mut r, mut c, setting, ask)? ?? 0
+    }
+    if c.peek() == '.' {
+        c.at += 1
+        if c.peek() == '*' { spec.precision = star(mut r, mut c, setting, ask)? ?? -1 }
+        else if is_digit(c.peek()) { spec.precision = c.count() } else { spec.precision = 0 }
+    }
+    if c.peek() == 'l' || c.peek() == 'L' || c.peek() == 'h' { c.at += 1 }
+    if arg.is_none() && c.next < r.args.len() {
+        arg = .Some(c.next)
+        c.next += 1
+    }
+    let letter = c.peek()
+    match letter {
+        'c' => {
+            let b: u8 = if arg is .Some(i) { byte_at(r.args[i], 0) } else { 0 }
+            push_field(mut r.out, "", [b], spec, true)
+        },
+        's' | 'b' => print_text(mut r, arg, letter == 'b', spec, setting),
+        'q' => {
+            let text: Vec<u8> = if arg is .Some(i) { quote(r.args[i], setting.options, setting.classes, setting.utf8) } else { [] }
+            // Counted in bytes, as C does.
+            if spec.precision >= 0 { text.truncate(std.num.min(text.len(), spec.precision.to_u64())) }
+            push_field(mut r.out, "", text, spec, true)
+        },
+        'n' => {
+            if arg is .Some(i) {
+                let name = base.tok.metafy(until_nul(r.args[i]))
+                if ask(.Store { name, count: (r.out.len() - start).to_i64() }) is .Failed { r.status = 1 }
+            }
+        },
+        'd' | 'i' | 'o' | 'u' | 'x' | 'X' => {
+            let value: u64 = match arg {
+                .None => 0,
+                .Some(i) => if quoted_code(r.args[i], setting) is .Some(code) { code.to_u64() } else {
+                    let plain: Option<u64> = if letter == 'd' || letter == 'i' { .None }
+                        else { plain_unsigned(until_nul(r.args[i]), setting.options.is_on(.OctalZeroes)) }
+                    if plain is .Some(n) { n } else { integer(mut r, i, ask).to_u64() }
+                },
+            }
+            push_integer(mut r.out, value, letter, spec, setting.separator)
+        },
+        'e' | 'E' | 'f' | 'g' | 'G' => {
+            let value: f64 = match arg {
+                .None => 0.0,
+                .Some(i) => if quoted_code(r.args[i], setting) is .Some(code) { code.to_f64() } else { float(mut r, i, setting, ask) },
+            }
+            if value.is_nan() { r.out.push_bytes("nan") }
+            else if value == std.f64.INFINITY { r.out.push_bytes("inf") }
+            else if value == std.f64.NEG_INFINITY { r.out.push_bytes("-inf") }
+            else { push_float(mut r.out, value, letter, spec, setting.point, setting.separator) }
+        },
+        _ => {
+            // The end of the format may come first, and a NUL looks like the end.
+            fail refusal(setting, "", c.format.view_of()[from..std.num.min(c.at + 1, c.format.len())], ": invalid directive")
+        },
+    }
+    c.at += 1
+    if letter == 'b' && r.stopped { c.at = c.format.len() }
+    // Plain directives after a numbered one use up arguments too.
+    if c.highest > 0 && c.next > c.first + c.highest { c.highest = c.next - c.first }
+}
+
+priv fn float(mut r: Run, i: u64, setting: Setting, ask: Ask -> Answer) -> f64 {
+    if constant(until_nul(r.args[i]), setting.point) is .Some(x) { return x }
+    match ask(.Float { expr: base.tok.metafy(until_nul(r.args[i])) }) {
+        .Float(x) => x,
+        .Int(n) => n.to_f64(),
+        _ => { r.status = 1; 0.0 },
+    }
+}
+
+/// `%s` and `%b`. Width and precision count characters, not bytes.
+priv fn print_text(mut r: Run, arg: Option<u64>, escapes: bool, spec: Spec, setting: Setting) {
+    let text: Vec<u8> = []
+    if arg is .Some(i) {
+        if escapes {
+            let u = unescape(base.tok.metafy(r.args[i]), if r.flags.has('b') { .Bindkey } else { .Argument }, setting.utf8)
+            if u.stopped {
+                r.stopped = true
+                r.once = true
+            }
+            if u.out_of_range { r.out_of_range = true }
+            text = move u.text
+        } else { text = r.args[i].clone() }
+    }
+    let wide = setting.utf8 && setting.options.is_on(.Multibyte)
+    let limit = if spec.precision < 0 { std.u64.MAX } else { spec.precision.to_u64() }
+    let chars: u64 = 0
+    let end: u64 = 0
+    while end < text.len() && chars < limit {
+        let ch = char_at(text, end, wide)
+        // Once a byte makes no sense, zsh gives up and takes all the rest.
+        if wide && ch.code.is_none() {
+            chars += text.len() - end
+            end = text.len()
+        } else {
+            chars += 1
+            end += ch.len
+        }
+    }
+    let left = spec.left || spec.width < 0
+    let width = spec.width.abs().to_u64()
+    let pad = if width > chars { width - chars } else { 0 }
+    if !left { push_many(mut r.out, ' ', pad) }
+    r.out.push_bytes(text.view_of()[..end])
+    if left { push_many(mut r.out, ' ', pad) }
+}
