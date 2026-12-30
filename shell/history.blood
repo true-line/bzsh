@@ -72,7 +72,7 @@ priv fn write_history(mut sh: Shell, path: Option<Vec<u8>>, how: history.Writing
 priv fn leave_history(mut sh: Shell, through: i64) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let n = sh.history.how_many_back(through, sh.params.level().to_i32())
     for _ in 0..n {
-        write_history(mut sh, .None, .{ own_file: true })
+        write_history(mut sh, .None, .{ own_file: true, no_rewrite: sh.hung_up, typing: sh.hung_up })
         let .Some(file) = sh.history.bring_back() else { return false }
         set_history_file(mut sh, move file)
         show_history_sizes(mut sh)
@@ -152,7 +152,7 @@ priv struct Lines {
     edits: bool = false,
 }
 
-priv fn Lines.next(mut l: Lines) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn Lines.next(mut l: Lines, mut sh: Shell) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if l.ready is .Some(text) {
         let end: u64 = 0
         while end < text.len() && text[end] != '\n' { end += 1 }
@@ -161,7 +161,7 @@ priv fn Lines.next(mut l: Lines) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bz
         l.ready = .Some(text[end..].to_vec())
         return line
     }
-    read_line(l.fd)
+    read_line(mut sh, l.fd)
 }
 
 /// `$PS1`, or `$PS2` in the middle of a command. (C: `inputline`)
@@ -208,7 +208,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
                         }
                     } else {
                         if lines.ready is .None { show_prompt(mut sh, typed.text().len() == 0) }
-                        lines.next()
+                        lines.next(mut sh)
                     }
                     if line.len() == 0 { ended = true; parser.close_input(); break }
                     // The list is out of the shell meanwhile, because the answers need the shell.
@@ -296,7 +296,7 @@ priv fn save_history(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs
     if !sh.options.is_on(.Rcs) { return }
     sh.failed = false
     let _ = leave_history(mut sh, 1)
-    write_history(mut sh, .None, .{ own_file: true })
+    write_history(mut sh, .None, .{ own_file: true, no_rewrite: sh.hung_up, typing: sh.hung_up })
 }
 
 // ---- builtins ----

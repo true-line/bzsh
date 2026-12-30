@@ -187,13 +187,11 @@ fn Shell.leave_editing(mut sh: Shell) needs { bzsys.Posix } {
     sh.desk = .Some(move d)
 }
 
-/// Only the editor needs to hear about children and the end of the terminal. Commands would be
-/// interrupted by the first, and should end from the second. A trap has set these up its own way.
+/// Only the editor needs to hear about children: commands would be interrupted. A trap has set this up
+/// its own way.
 priv fn watch_signals(sh: Shell, a: bzsys.Action) needs { bzsys.Posix } {
-    for (s, name) in [(bzsys.Signal.Chld, "CHLD"), (bzsys.Signal.Hup, "HUP")] {
-        if bzsys.signal_number(name) is .Some(n) && sh.trapped(n.to_u64()) { continue }
-        let _ = try { bzsys.on_signal(s, a)?; true } catch { std.os.Errno { .. } => false }
-    }
+    if bzsys.signal_number("CHLD") is .Some(n) && sh.trapped(n.to_u64()) { return }
+    let _ = try { bzsys.on_signal(.Chld, a)?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// Takes in what happened to children, and shows what is to be told at once above a new prompt.
@@ -214,6 +212,8 @@ priv fn note_children(mut sh: Shell, mut d: Desk, e: zle.Editor) needs { bzsys.P
 priv fn unedited_line(mut sh: Shell, first: bool) -> Entry needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.leave_editing()
     show_prompt(mut sh, first)
+    sh.note_hangup()
+    if sh.hung_up { return .End }
     let _ = bzsys.take_signals()
     let line: Vec<u8> = []
     let one: Vec<u8> = [0]
@@ -221,6 +221,8 @@ priv fn unedited_line(mut sh: Shell, first: bool) -> Entry needs { bzsys.Posix, 
     loop {
         let n = try { bzsys.read(0, mut one)? } catch { std.os.Errno { code } => {
             if code != std.os.EINTR { return .End }
+            sh.note_hangup()
+            if sh.hung_up { return .End }
             if bzsys.take_signals().has(.Int) { sh.status = 130; broken = true }
             continue
         } }
@@ -244,6 +246,8 @@ priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, first: bool) ->
         d.expands_tabs = mode.expands_tabs
         e.eof = if mode.eof == 0 { .None } else { .Some(mode.eof) }
     }
+    sh.note_hangup()
+    if sh.hung_up { return .End }
     let _ = bzsys.take_signals()
     e.rules = editor_rules(sh)
     e.first_line = first
@@ -394,11 +398,11 @@ priv fn answer_editor(mut sh: Shell, mut d: Desk, mut e: zle.Editor, q: zle.Ask)
 priv fn next_key(mut sh: Shell, mut d: Desk, e: zle.Editor, timed: bool) -> zle.Answer needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let wait = if timed { std.num.clamp(sh.number_of("KEYTIMEOUT") ?? 40, 0, 1000000) * 10 } else { -1 }
     loop {
-        let event = d.keys.next(wait, [d.signals]) catch { std.os.Errno { .. } => { d.gone = true; return .End } }
+        let event = d.keys.next(wait, [d.signals]) catch { std.os.Errno { .. } => { sh.note_hangup(); d.gone = true; return .End } }
         match event {
             .Byte(b) => return .Byte(b),
             .TimedOut => return .TimedOut,
-            .End => { d.gone = true; return .End },
+            .End => { sh.note_hangup(); d.gone = true; return .End },
             .Interrupted | .Watched { .. } => {
                 let set = bzsys.take_signals()
                 if set.has(.Winch) {
@@ -408,7 +412,8 @@ priv fn next_key(mut sh: Shell, mut d: Desk, e: zle.Editor, timed: bool) -> zle.
                     show_prompts(mut sh, mut d)
                     draw(mut sh, mut d, e, false)
                 }
-                if set.has(.Hup) { d.gone = true; sh.status = 129; return .End }
+                if set.has(.Hup) { hang_up(mut sh) }
+                if sh.hung_up { d.gone = true; return .End }
                 if set.has(.Chld) { note_children(mut sh, mut d, e) }
                 let trapped = sh.trapped((bzsys.signal_number("INT") ?? 2).to_u64())
                 if sh.traps.count > 0 { run_pending_traps(mut sh) }

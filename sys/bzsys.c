@@ -84,6 +84,9 @@ int bzsys_signo(int tag) {
     return SIGNALS[tag];
 }
 
+/* Whether a signal was ignored when this process started, as by nohup. */
+int bzsys_signal_ignored(int tag) { return tag >= 0 && tag < NSIGNALS && ((ignored_on_entry >> tag) & 1u) != 0; }
+
 /* action: 0 default, 1 ignore, 2 catch. No SA_RESTART: a caught signal interrupts reads. */
 int bzsys_signal(int tag, int action) {
     int signo = bzsys_signo(tag);
