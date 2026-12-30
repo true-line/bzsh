@@ -45,6 +45,8 @@ the definitions, `shell/older.blood` finds what they offer, and `complete/older.
 
 - **Strings are metafied bytes**, as in zsh: `[u8]` to read, `Vec<u8>` to own. `base.tok` explains
   the encoding. Convert at the edges only: input, output, `argv`, file names.
+- **`bzsys` takes plain bytes.** Turn a path into real bytes with `base.tok.unmetafy`, and add no NUL: the
+  library does, and a path with one inside fails with `EINVAL`. Only `argv` and `env` blocks hold NULs.
 - **The tree replaces word code.** `base.ast` is the contract between `syntax` and `shell`. It is
   plain data with no hidden state, so a function body can be shared while it runs.
 - **No global state.** What C keeps in globals is a field of a struct passed as `mut`. A package that
