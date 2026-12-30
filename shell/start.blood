@@ -56,6 +56,8 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
         run_logout_files(mut sh)
         sh.run_exit_trap()
     }
+    // The system frees memory faster than we would.
+    bzsys.exit_now(sh.status & 255)
     sh.close()
 }
 
@@ -294,7 +296,7 @@ priv fn run_text(mut sh: Shell, text: [u8], last: bool) needs { bzsys.Posix, bzs
     let p = syntax.parse(text, sh.names, sh.options, 1) catch {
         syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return },
     }
-    if sh.options.is_on(.Exec) { sh.run(p, last) }
+    if sh.options.is_on(.Exec) { sh.run_owned(move p, last) }
 }
 
 /// Runs a script. Each command runs before the next is parsed, so options it sets take effect.
@@ -307,7 +309,7 @@ priv fn run_file(mut sh: Shell, move text: Vec<u8>) -> Option<bool> needs { bzsy
             syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return .None },
         }
         match e {
-            .Program { program } => { ran = true; if sh.options.is_on(.Exec) { sh.run(program, false) } },
+            .Program { program } => { ran = true; if sh.options.is_on(.Exec) { sh.run_owned(move program, false) } },
             .Blank => {},
             .End | .More { .. } => { break },
         }

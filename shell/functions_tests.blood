@@ -1,0 +1,23 @@
+// What zsh 5.9 prints for each script.
+namespace shell
+
+/// Runs a script line by line, as from a file. Gives what it left in `out`.
+priv fn file_said(script: str) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let sh = Shell.new("zsh", base.Options.new(.Zsh))
+    let _ = run_file(mut sh, std.bytes.of_str(script))
+    let out = match sh.params.get(b"out") { .Some(x) => std.text.from_utf8_lossy(base.tok.unmetafy(x.text())), .None => "" }
+    let _ = move sh.close()
+    out
+}
+
+test "function bodies move into the table" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert file_said("f() { out+=1; }\nf() { f() { out+=3; }; out+=2; }\nf\nf") == "23"
+        // Each name gets a body of its own.
+        assert file_said("a b() { out+=$$0; }\nunfunction a\nb") == "b"
+        // The body isn't given to a function that expanding the name defines on the way.
+        assert file_said("n=x\n$$n$${:-$$(q() { :; }; print y)}() { out+=body; }\nxy") == "body"
+        assert file_said("f() { out+=a; } && f\n! g() { :; }\nout+=$$?") == "a1"
+        assert file_said("trap 'out+=.' DEBUG\nf() { out+=x; }\ntrap - DEBUG\nf") == "..x"
+    }
+}
