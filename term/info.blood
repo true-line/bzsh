@@ -230,9 +230,9 @@ priv fn plain_text(i: Info) -> Vec<u8> {
 
 /// Fills in the old termcap codes that `tgetent` derives from others.
 priv fn Info.add_old(mut i: Info) {
-    while i.flags.len() < 44 { i.flags.push(false) }
-    while i.numbers.len() < 39 { i.numbers.push(-1) }
-    while i.texts.len() < 414 { i.texts.push([]) }
+    for _ in i.flags.len()..44 { i.flags.push(false) }
+    for _ in i.numbers.len()..39 { i.numbers.push(-1) }
+    for _ in i.texts.len()..414 { i.texts.push([]) }
     let left = i.text(b"cub1")
     if left.len() > 0 {
         i.set_flag(b"OTbs", left == b"\x08")

@@ -61,7 +61,7 @@ priv fn put_number(mut out: Vec<u8>, f: Shape, n: i32, kind: u8) {
         digits.push(if d < 10 { '0' + d } else if kind == 'x' { 'a' + d - 10 } else { 'A' + d - 10 })
         left = left / base
     }
-    if f.exact is .Some(e) { while digits.len() < e { digits.push('0') } }
+    if f.exact is .Some(e) { if e > digits.len() { digits.resize_u8(e, '0') } }
     let body: Vec<u8> = []
     for k in 0..digits.len() { body.push(digits[digits.len() - 1 - k]) }
     let before: [u8] = if kind == 'd' {
