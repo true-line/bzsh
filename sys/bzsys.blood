@@ -64,6 +64,8 @@ pub extern service Posix {
     fn wait_any(fds: [i32], mut found: [i32], ms: i64) -> i32 fails { std.os.Errno } = "bzsys_wait_any";
     fn share(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_share";
     fn make_blocking(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_make_blocking";
+    fn tty_keys(tty: i32, by_key: i32, quiet: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_keys";
+    fn tty_open() -> i32 fails { std.os.Errno } = "bzsys_tty_open";
     fn tty_raw(tty: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_raw";
     fn local_now(mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_local_now";
     fn time_text(seconds: i64, @ptr format: [u8], mut buf: [u8]) -> i64 = "bzsys_time_text";
@@ -471,6 +473,16 @@ pub fn save_mode(tty: i32) -> TtyMode needs { Posix } fails { std.os.Errno } {
 pub fn restore_mode(tty: i32, m: TtyMode) needs { Posix } fails { std.os.Errno } {
     let _ = Posix.tty_restore(tty, m.raw)?
 }
+
+/// Opens the terminal for reading and writing: that of standard input or output, or else the one that
+/// controls the process. The descriptor closes on exec and is numbered 10 or higher.
+pub fn open_terminal() -> i32 needs { Posix } fails { std.os.Errno } { Posix.tty_open()? }
+
+/// Input comes byte by byte, not line by line.
+pub fn by_key_mode(tty: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.tty_keys(tty, 1, 0)? }
+
+/// What is typed doesn't show.
+pub fn quiet_mode(tty: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.tty_keys(tty, 0, 1)? }
 
 /// Line-editor mode: no echo, input byte by byte, Ctrl-C and Ctrl-Z as ordinary bytes.
 pub fn raw_mode(tty: i32) needs { Posix } fails { std.os.Errno } {
