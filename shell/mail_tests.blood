@@ -1,0 +1,63 @@
+// Every expected value here is what zsh 5.9 prints.
+namespace shell
+
+/// Runs a script in one shell, then twice what happens before a prompt. Gives what all of it prints.
+priv fn prompted(script: str) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno, syntax.SyntaxError } {
+    let parsed = syntax.parse(std.bytes.of_str(script), NameTable.new(), base.Options.new(.Zsh), 1)?
+    let p = bzsys.pipe()?
+    let out = bzsys.dup_high(1)?
+    let err = bzsys.dup_high(2)?
+    bzsys.dup2(p.w, 1)?
+    bzsys.dup2(p.w, 2)?
+    bzsys.close(p.w)?
+    let sh = Shell.new("zsh", base.Options.new(.Zsh))
+    sh.run(program(parsed.body.items), false)
+    sh.run_prompt_hooks()
+    sh.run_prompt_hooks()
+    let _ = move sh.close()
+    bzsys.dup2(out, 1)?
+    bzsys.dup2(err, 2)?
+    bzsys.close(out)?
+    bzsys.close(err)?
+    let all: Vec<u8> = []
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    loop {
+        let n = bzsys.read(p.r, mut buf)?
+        if n == 0 { break }
+        all.push_bytes(buf[..n])
+    }
+    bzsys.close(p.r)?
+    std.text.from_utf8_lossy(all)
+}
+
+test "hooks before a prompt" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert prompted("precmd() { print pre }; periodic() { print per }; periodic_functions=(g); g() { print g }; PERIOD=100")? == "pre\nper\ng\npre\n"
+        assert prompted("precmd() { print pre }; periodic() { print per }")? == "pre\npre\n"
+    }
+}
+
+test "each hook function sees the status of the last command" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert prompted("precmd() { true }; precmd_functions=(a b); a() { print $$? $$pipestatus; (exit 7) }; b() { print $$? $$pipestatus }; false | (exit 3)")? == "3 1 3\n3 1 3\n3 1 3\n3 1 3\n"
+    }
+}
+
+test "jobs in prompts" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert prompted("print -P '%j %(1j.yes.no)'; sleep 0.2 & sleep 0.2 & print -P '%j %(1j.yes.no) %(3j.yes.no)'; wait; print -P %j")? == "0 no\n2 yes no\n0\n"
+    }
+}
+
+test "news about mail" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bzmail")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let start = "cd ${t.path()}; print -n x >|new; : >|empty; MAILCHECK=100; "
+        assert prompted("$start MAIL=new")? == "You have new mail.\n"
+        assert prompted("$start MAIL=empty")? == ""
+        assert prompted("$start MAIL=new; MAILCHECK=0")? == ""
+        assert prompted("$start mailpath=('none?a' 'new?in $$_ $$((1+2))' new)")? == "in new 3\nYou have new mail.\n"
+        assert prompted("$start mkdir d; print -n x >|d/one; mailpath=('d?in $$_')")? == "in d/one\n"
+    }
+}

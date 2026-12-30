@@ -1,0 +1,63 @@
+// The builtins of `zsh/computil`, which zsh's own completion functions are made of. What they do is in
+// `complete/help.blood`. Ported from zsh 5.9 `Src/Zle/computil.c`. See LICENSE-zsh.
+namespace shell
+
+priv fn helper_of(name: [u8]) -> Option<complete.Helper> {
+    match word_str(name) {
+        "comparguments" => .Some(.Arguments),
+        "compdescribe" => .Some(.Describe),
+        "compfiles" => .Some(.Files),
+        "compgroups" => .Some(.Groups),
+        "comptags" => .Some(.Tags),
+        "comptry" => .Some(.Try),
+        "compvalues" => .Some(.Values),
+        _ => .None,
+    }
+}
+
+priv fn run_completion_helper(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>, flags: format.Flags) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.assist.running || sh.assist.system is .None {
+        sh.warn_from(name, "can only be called from completion function")
+        sh.status = 1
+        return
+    }
+    let .Some(which) = helper_of(name) else { return quote_parameters(mut sh, name, args, flags.has('p')) }
+    let columns = match sh.params.get("COLUMNS") { .Some(p) => as_columns(p.text()), .None => 80 }
+    let level = sh.params.level().to_u64()
+    let s = completion_setting(mut sh)
+    let c = take_system(mut sh)
+    load_vars(sh, mut c)
+    let later: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
+    let done = c.help(which, args, level, columns, view_setting(s), { a => answer_completion(mut sh, a, mut later) })
+    if which is .Arguments | .Values { store_vars(mut sh, c) }
+    put_system(mut sh, move c)
+    for m in done.messages { if m.len() > 0 { sh.warn_from(name, m) } }
+    for (target, value) in done.sets {
+        match value {
+            .Text(t) => set_named(mut sh, target, .Text { text: t.clone() }),
+            .Number(n) => sh.assign_int(target, n),
+            .Words(w) => set_named(mut sh, target, .Items { items: w.clone() }),
+            .Pairs(w) => sh.store_hash(target, w.clone()),
+        }
+    }
+    sh.status = done.status
+}
+
+/// `compquote`: quotes the values of parameters the way the word at the cursor is quoted.
+priv fn quote_parameters(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>, prefix: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let s = completion_setting(mut sh)
+    for target in args {
+        let .Some(v) = named_value(mut sh, target) else { sh.warn_from(name, joined("unknown parameter: ", target)); continue }
+        let many = is_array(sh, v)
+        if is_hash(sh, v) || (sh.params.get(target) is .Some(p) && !(p.data is .Scalar { .. } | .Array { .. })) {
+            sh.warn_from(name, joined("invalid parameter type: ", target))
+            continue
+        }
+        let values: Vec<Vec<u8>> = if many { arr_value(sh, v) } else { [str_value(sh, v)] }
+        let c = take_system(mut sh)
+        let quoted: Vec<Vec<u8>> = [c.quoted(w, prefix, view_setting(s)) for w in values]
+        put_system(mut sh, move c)
+        sh.store(target, if many { .Items { items: move quoted } } else { .Text { text: quoted[0].clone() } }, false)
+    }
+    sh.status = 0
+}

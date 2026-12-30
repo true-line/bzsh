@@ -1,0 +1,33 @@
+// Every expected value here is what zsh 5.9 prints for the script, except where a comment says so.
+namespace shell
+
+test "special strings stay special" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("HOME=/x; LANG=C; RPS1=a; print $${(t)HOME} $${(t)LANG} $${(t)RPS1} $${(t)IFS} $${(t)histchars} $${(t)RPS2}")? ==
+            "scalar-special scalar-special scalar-special scalar-special scalar-special\n=0"
+        assert output("typeset -i TERM; print no")? == "zsh:typeset:1: TERM: can't change type of a special parameter\n=1"
+        assert output("typeset -T HOME home; print no")? == "zsh:typeset:1: HOME: can't change type of a special parameter\n=1"
+        assert output("f() { local IFS=:; set -- $$=1; print $${(t)IFS} $$# }; f a:b; print $${(t)IFS}; unset IFS; print $${(t)IFS}; IFS=x; print $${(t)IFS}")? ==
+            "scalar-local-special 2\nscalar-special\n\nscalar-special\n=0"
+    }
+}
+
+test "prompts with several names" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("PS1=a; prompt=a; PROMPT=b; print $$PS1 $$prompt; f() { local PS1=x; print $$PROMPT; }; f; print $$PROMPT; g() { typeset -h PS1=y; print $$PS1 $$PROMPT }; g; unset PS1; print \"[$$PROMPT]\" $${+PS1}")? ==
+            "b b\nx\nb\ny b\n[] 0\n=0"
+        assert output("RPS1=a; print $${+RPROMPT}; RPROMPT=b; print $$RPS1")? == "0\nb\n=0"
+        // zsh leaves `x` in both.
+        assert output("PROMPT=a; PS1=out; f() { local PS1=x PROMPT=y }; f; print $$PS1 $$PROMPT")? == "out out\n=0"
+    }
+}
+
+test "history characters" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("print -r $$histchars; histchars=abcd; print $$HISTCHARS; histchars+=x; print $$histchars; histchars=\u{e9}; print $$histchars; unset histchars; print -r $$HISTCHARS")? ==
+            "!^#\nabc\nabc\nzsh:1: HISTCHARS can only contain ASCII characters\nabc\n!^#\n=0"
+        assert output("setopt interactivecomments; histchars='!^%'; eval 'print a # b % c'; histchars='!^'; eval 'print a # b % c'")? == "a # b\na # b % c\n=0"
+        assert output("KEYBOARD_HACK=ab; print $$KEYBOARD_HACK; setopt sunkeyboardhack; print -r $$KEYBOARD_HACK")? ==
+            "zsh:1: Only one KEYBOARD_HACK character can be defined\na\n`\n=0"
+    }
+}

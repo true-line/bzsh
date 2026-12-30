@@ -2,9 +2,15 @@
 
 Blood Z-Shell: a zsh-compatible shell for macOS, written in [Blood](https://blood-lang.org/).
 
-Early work. There is no usable shell yet, only the layer it will stand on:
+`bzsh` runs scripts and interactive sessions, with zsh's line editor, completion, history, job control
+and startup files. Still missing: `menu select`, spelling correction, zsh/curses and the old `compctl`
+completion.
 
+- `bzsh/`: the program. `shell/` is what it runs: parameters, expansion, execution and builtins.
 - `base/`: options, token bytes, character classes and the syntax tree, ported from zsh.
+- `syntax/`, `pattern/`, `glob/`, `math/`, `text/`, `format/`, `prompt/`, `history/`,
+  `term/`, `zle/`, `screen/`, `listing/`, `complete/`: parts of zsh that work on their own.
+- `jobs/`: the job table, for scripts and terminals. `tools/jobcheck/` is a tiny shell that tests it.
 - `sys/` (`bzsys`): processes, job control, signals, descriptors and terminals. The rest of the shell
   goes through it and never calls the OS for these directly. `bzsys.c` holds the parts that need C
   headers or run between `fork` and `exec`.
@@ -13,12 +19,28 @@ Early work. There is no usable shell yet, only the layer it will stand on:
 [docs/architecture.md](docs/architecture.md) has the plan and the rules the port follows. Code ported
 from zsh is under [its licence](LICENSE-zsh).
 
+## Install
+
+On a Mac with Apple silicon and macOS 15 or later:
+
+```sh
+brew tap true-line/bzsh https://github.com/true-line/bzsh
+brew install --HEAD true-line/bzsh/bzsh
+```
+
+This builds from source. CI also keeps the program of each run as `bzsh-macos-arm64`.
+
 ## Build and test
 
 Needs the Blood version pinned in `workspace.blood`, and on macOS the Xcode Command Line Tools.
 
 ```sh
 blood check && blood lint && blood test
+blood build bzsh -o ./bzsh
 blood build bzdemo.main -o ./bzdemo
 python3 tests/demo_jobs.py ./bzdemo   # Python 3.11 or later
+blood build jobcheck.main -o ./jobcheck
+python3 tests/compare_jobs.py ./jobcheck /bin/zsh
+python3 tests/compare_interactive.py ./bzsh /bin/zsh   # needs `pyte`
+python3 tests/compare_sessions.py ./bzsh /bin/zsh      # history files
 ```

@@ -1,0 +1,7 @@
+/// Shows the list of matches that completion found: how it is laid out, and what to print.
+Package {
+    name: "listing"
+    src: "."
+    caps: []
+    deps: [Dep { name: "base" }, Dep { name: "complete" }, Dep { name: "format" }, Dep { name: "pattern" }, Dep { name: "prompt" }, Dep { name: "term" }]
+}

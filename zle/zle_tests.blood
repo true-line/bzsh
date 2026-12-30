@@ -1,0 +1,398 @@
+namespace zle
+
+// The tables of keys have what zsh 5.9 with Apple's patches gives. The other tests follow its source.
+// `tests/compare_zle.py` compares many more keys and `bindkey` commands with real zsh.
+
+/// The keys in zsh's `Test/X02zlevi.ztst`, and the text and cursor after them.
+priv const VI: [(str, str, i64); 94] = [
+    ("goox\x1bcld", "good", 4),
+    ("{ ({[}]) }\x1b0c%chg", "chg", 3),
+    ("s( match )\x1bd%", "s", 0),
+    ("one\x1bo\x1bdd", "one", 0),
+    ("1\x1bo\x1byya2\x1bpa3", "1\n2\n3", 5),
+    ("\x1b~aI\x1b~o\x1b~", "i\n", 2),
+    ("\x1bOword\x1bO\x1braok\x1bjrxj.rae", "ok\nwxrd\ne", 9),
+    ("two\x1bOone\x1bhRreplace", "oreplace\ntwo", 8),
+    (" four\x1bO\x16\tthree\x1bO  two\x1bOone\x1b3J", "one two three\n four", 7),
+    ("two\x1bOone\x1b3J", "one two", 3),
+    ("fi\x1bO\x1bOif\x1b2>j", "\tif\n\n\tfi", 1),
+    ("\x16\ti\x1b>>", "\t\ti", 2),
+    ("one\x1box\x1b>k", "\tone\n\tx", 1),
+    ("one two\x1byb", "one two", 4),
+    ("one two\x1b0ye", "one two", 0),
+    ("short\x1boand longer\x1byk", "short\nand longer", 4),
+    ("one\x1botwo\x1bkyj", "one\ntwo", 2),
+    ("long\x1bo  s\x1bolong\x1bkjy-k", "long\n  s\nlong", 2),
+    ("long\x1bos\x1bklljyk", "long\ns", 2),
+    ("long\x1bolong\x1bo  s\x1bolong\x1bkjd-k", "long\nlong", 0),
+    ("one two\x1b03rX$$.", "XXX two", 6),
+    ("one two three\x1b02rxw3.w.", "xxe xxx xxxee", 10),
+    ("one two three four five six seven eight\x1b.03d2wk.1.", "eight\nseven eight", 0),
+    ("yankee doodle\x1bbhDyy0\"1P", " doodleyankee", 6),
+    ("yankee\x1byyodoodle\x1bdd\"0p", "yankee\nyankee", 7),
+    ("err\x1bddahello\x1b\"hddP", "hello\n", 0),
+    ("first\x1b\"ay0ddasecond\x1b\"Add\"aP", "firs\nsecond\n", 0),
+    ("word\x1b\"a\"byy\"bp", "word\nword", 5),
+    ("i\x1bxaar\x1b0\"a\"_cewn\x1bP", "win", 1),
+    ("double\x1byy\"_\"0P", "double\ndouble", 0),
+    ("first\x1b\"addasecond\x1bddP", "second\n", 0),
+    ("123456789\x1bxxxxxxxxx\"1P.........", "9987654321", 0),
+    ("Z\x1bxayankee doodle\x1b\"_db0\"_yeP", "Zyankee e", 0),
+    ("foo\x1bddabar\x1b\"_p..", "bar", 2),
+    ("start\x1bFa\"ac2lnew\x1bX\"ap..", "stnwararart", 9),
+    ("word\x17line\x1bddiSE\x1bP\x10", "line\nSE", 0),
+    ("line\x1bddiword\x17\x1biSE\x1bP\x10", "SwordE", 4),
+    ("one two three\x17\x17\x17SE\x1b0p\x10\x10", "Sone E", 4),
+    ("word\x17line\x1bddiSE\x1bhp\x10", "SE\nline", 3),
+    ("line\x1bddiword\x17\x1biSE\x1bhp\x10", "SwordE", 4),
+    ("word\x1buaend", "end", 3),
+    ("text\x1b.", "text\ntext", 8),
+    ("after\x1b.", "after\nafter", 10),
+    ("ing\x1b2|.", "ing\ning", 6),
+    ("worm\x1brdhd..", "wodd", 2),
+    ("undoc\x1fe", "undoc\x1fe", 7),
+    ("one\x1buatwo\x1b0clthree", "threewo", 5),
+    ("xxx\x1buiyyy\x1buAz", "z", 1),
+    ("123\x1f\x1b\x0b", "123\x1f", 3),
+    ("pre\x1bA123\x1f\x19\x1bu", "pre", 2),
+    ("two\x1bOone\x1bo\x1buo\x1bu", "one\ntwo", 2),
+    ("one\x07utwo\x1bu", "", 0),
+    ("one two\x1bbmt3|`tx``", "one wo", 2),
+    ("keepnot\x1bo  unwanted\x1bkhhcvj ", "keep wanted", 5),
+    ("}\x1bOkeep{del\x1bF{dvj", "keep\n}", 3),
+    ("keep\x1bOdel\x1bdVh", "keep", 0),
+    ("one two three\x1bFwdVawaX", "X", 1),
+    ("one two\x1bvbcx", "one x", 5),
+    ("four\x1bOthree\x1bOtwo\x1bOone\x1bvjjhCnew", "new\nfour", 3),
+    ("x testing\x1bhvbx", "x g", 2),
+    ("line end\x1bOstart 1 back new\x1b0verawvrbwevbrcwvj0erdwv$$re", "aaaaa b cccc dddddddd eee", 24),
+    ("one two\x1byb0vep", "tw two", 1),
+    ("hello\x17bye\x1bvhp", "bhello", 5),
+    ("old\x17\x1bvyvP", "old", 2),
+    ("old\x17\x1bvdvP", "old", 2),
+    ("one\x1botwo\x1byykVp", "two\ntwo", 0),
+    ("one\x1botwo\x1bothree\x1byykVp", "one\nthree\nthree", 4),
+    ("two\x1bOone\x1byyjVp", "one\none", 4),
+    ("one\x1byhVp", "n", 0),
+    ("one\x1botwo\x1byy0kvlp", "two\ne\ntwo", 0),
+    ("one\x1byyhvp", "o\none\ne", 2),
+    ("two\x1bOone\x1byyjvhp", "one\nt\none", 6),
+    ("abc123456789\x1bxxxxxxxxxhv\"9p0P", "ba9c", 0),
+    ("one\x1bo\x1bo\x1botwo\x1bkkVdvd", "one\ntwo", 4),
+    ("One Two Three\x1b2bvw~", "One tWO three", 4),
+    (" --ww  ww--\x1bo\x1boww\x1bo\x1bo--\x1bo\x1bo  ww\x1bbia\x1bbib\x1bbic\x1bbid\x1bbie\x1bbif\x1bbig\x1bbih\x1bbii\x1bbij\x1bbik\x1b", "k j--iww  hwwg--\nf\neww\nd\nc--\nb\n  aww", 0),
+    (" --ww  ww--\x1bo\x1boww\x1bo\x1bo--\x1bo\x1bo  ww\x1bBia\x1bBib\x1bBic\x1bBid\x1bBie\x1bBif\x1bBig\x1bBih\x1bBii\x1b", "i h--ww  gww--\nf\neww\nd\nc--\nb\n  aww", 0),
+    (" --ww  ww--\x1bo\x1boww\x1bo\x1bo--\x1bo\x1bo  ww\x1bgeia\x1bgei=\x1bgeib\x1bgeic\x1bgeid\x1bgei=\x1bgeie\x1bgeif\x1bgei=\x1bgeig\x1b", "g -=-wfw  wew-=-\nd\nwcw\nb\n-=-\na\n  ww", 0),
+    (" --ww  ww--\x1bo\x1boww\x1bo\x1bo--\x1bo\x1bo  ww\x1bgEi=\x1bgEib\x1bgEi=\x1bgEid\x1bgEie\x1b", "e --wdw  ww-=-\n\nwbw\n\n-=-\n\n  ww", 0),
+    ("  ww\x1bO\x1bO--\x1bO\x1bOww\x1bO\x1bO --ww  ww--\x1b0wi=\x1bwia\x1bwib\x1bwi=\x1bwic\x1bwid\x1bwie\x1bwi=\x1bwif\x1bwig\x1b", " =--aww  bww=--\nc\ndww\ne\n=--\nf\n  gww", 32),
+    ("  ww\x1bO\x1bO--\x1bO\x1bOww\x1bO\x1bO --ww  ww--\x1b0Wi=\x1bWia\x1bWib\x1bWic\x1bWid\x1bWi=\x1bWie\x1bWif\x1b", " =--ww  aww--\nb\ncww\nd\n=--\ne\n  fww", 30),
+    ("  ww\x1bO\x1bO--\x1bO\x1bOww\x1bO\x1bO --ww  ww--\x1b0eaa\x1beab\x1beac\x1bead\x1beae\x1beaf\x1beag\x1b", " --awwb  wwc--d\n\nwwe\n\n--f\n\n  wwg", 31),
+    ("  ww\x1bO\x1bO--\x1bO\x1bOww\x1bO\x1bO --ww  ww--\x1b0Eaa\x1bEab\x1bEac\x1bEad\x1bEae\x1b", " --wwa  ww--b\n\nwwc\n\n--d\n\n  wwe", 29),
+    ("/あいう/えお/かき\x1bbxgegex0wxex", "/い/え/き", 2),
+    ("    ----word    ----    word    word----    ----\x1b42|daw30|daw22|daw14|daw2|daw", "word", 0),
+    ("    word----word    word----word    word    \x1b38|daw30|daw22|daw14|daw6|daw", "    --------", 4),
+    ("    ----word----    ----word----    ----    \x1b38|daw30|daw22|daw14|daw6|daw", "    wordword", 4),
+    ("- word word\x1b4|2daw", "-", 0),
+    ("----    word    ----word\x1bo    \x1bo----\x1bodone\x1bh ", "----    word    ----word\n    \n----\ndone", 38),
+    ("----    word    word----\x1b0lvlawmaawmbawmcawvrd`ara`brb`crc", "----   aword   bworc---d", 19),
+    (" --ww  ww---\x1bo\x1boww\x1bvhiwiwmaiwmbiwmciwmdiwmeiwvrE`ar.`br.`cr.`dr.`er.", "E.-.w. .w.--\n\nww", 1),
+    ("  --ww  ww--\x1bO  \x1bv0omaiwmbiwmciwmdiwmeiwvrE`ar.`br.`cr.`dr.`er.", " .\n .-.w. .wE--", 10),
+    ("  `one`  $$(echo two) \" three \" $$'four'\x16\tfive $${six:-6}\x1b ", "  `one`  $$(echo two) \" three \" $$'four'\tfive $${six:-6}", 52),
+    ("{ls `echo x`  $$((3+4)) \"a b\" $$'\\t\\n' $${d%/}\x1b ", "{ls `echo x`  $$((3+4)) \"a b\" $$'\\t\\n' $${d%/}", 42),
+]
+
+priv const EMACS_KEYS: [(str, str, i64); 10] = [
+    ("foo bar baz\x1bb\x1bb\x14\x1bt", "ar foob baz", 7),
+    ("foo bar\x17\x17\x19\x1by", "foo bar", 7),
+    ("a b c\x01\x1b2\x0b\x1by", "", 0),
+    ("it's\x1b\"", "'it'\\''s'", 9),
+    ("foo bar\x1bb\x1bu\x1bl\x01\x1bc", "Foo BAR", 3),
+    ("one two three\x17\x1bb\x17\x05\x19\x1by\x1by", "two one ", 8),
+    ("ab\x1b3x\x1b-\x1b2\x06\x0b\x1f\x1f", "ab", 2),
+    ("foo\x1b[200~p a\x0d\x1b[201~", "foop a\n", 7),
+    ("foo bar\x1b\x1f", "foo barbar", 10),
+    ("x\x1b1\x1b2-", "x------------", 13),
+]
+
+priv fn editor(vi: bool) -> Editor {
+    Editor.new(Rules.new(b"*?_-.[]~=/&;!#$%^(){}<>", '!', base.Options.new(.Zsh), true), .{}, vi)
+}
+
+/// Answers for a shell without history or functions. Notes what it was asked in `log`.
+priv fn reply(mut e: Editor, q: Ask, mut log: Vec<Vec<u8>>) -> Answer {
+    match q {
+        .Byte { timed } => if timed { .TimedOut } else { .End },
+        .Run { command, .. } => { log.push(std.bytes.of_str(command.name())); .Status(1) },
+        .Function { name, .. } => {
+            log.push(name.clone())
+            if name == b"missing" { return .Missing }
+            if name == b"broken" { return .Failed }
+            if name == b"twice" { let _ = e.type_text(['t', 't']) { x, r => reply(mut x, r, mut log) } }
+            .Status(0)
+        },
+        .Message(m) => { log.push(m.clone()); .Done },
+        .SetParam { name, value } => { log.push(name.clone()); log.push(value.clone()); .Done },
+        .Words => .Words { words: [b"echo".to_vec(), b"'a b'".to_vec()], at: 1 },
+        _ => .Done,
+    }
+}
+
+/// Types keys on a new line, and gives what the caller was asked and how the last turn ended.
+priv fn typing(mut e: Editor, keys: [u8]) -> (Vec<Vec<u8>>, Turn) {
+    let log: Vec<Vec<u8>> = []
+    e.begin(1, .None, .None) { x, q => reply(mut x, q, mut log) }
+    e.input = Input.new()
+    e.input.push_back(keys)
+    let turn: Turn = .Go
+    while turn is .Go && e.input.has_pushed() { turn = e.step { x, q => reply(mut x, q, mut log) } }
+    (log, turn)
+}
+
+priv fn line(e: Editor) -> str { std.text.from_utf8_lossy(base.tok.unmetafy(e.text().text)) }
+
+priv fn joined(log: [Vec<u8>]) -> str { std.text.from_utf8_lossy(text.join(log, "|")) }
+
+priv fn bound(mut e: Editor, options: str, args: [Vec<u8>]) -> (str, str, i32) {
+    let f = format.Flags.new()
+    for c in std.bytes.of_str(options) { f.set(c) }
+    let l = e.bindkey(f, args)
+    (std.text.from_utf8_lossy(l.out), joined(l.errors), l.status)
+}
+
+test "keys in vi mode" {
+    for (keys, want, cursor) in VI {
+        let e = editor(true)
+        let _ = typing(mut e, std.bytes.of_str(keys))
+        assert line(e) == want
+        assert e.cursor == cursor
+    }
+}
+
+test "keys in emacs mode" {
+    for (keys, want, cursor) in EMACS_KEYS {
+        let e = editor(false)
+        let _ = typing(mut e, std.bytes.of_str(keys))
+        assert line(e) == want
+        assert e.cursor == cursor
+    }
+}
+
+test "how a line ends" {
+    let e = editor(false)
+    assert typing(mut e, b"ls\r").1 == .Done
+    assert typing(mut e, b"ls\x07").1 == .Broken
+    assert typing(mut e, b"\x04").1 == .Eof
+    e.ignore_eof = true
+    let (log, turn) = typing(mut e, b"\x04")
+    assert turn == .Eof
+    assert joined(log) == "zsh: use 'exit' to exit."
+    let (more, _) = typing(mut e, b"ls\x1bg\x0e")
+    assert joined(more) == "get-line|down-history"
+}
+
+/// Answers with a small history. The line being typed is event 5.
+priv fn recall(mut e: Editor, q: Ask) -> Answer {
+    let events: [str; 4] = ["echo one", "ls One", "echo two", "echo one two"]
+    match q {
+        .Past { from, by, .. } => {
+            let n = from + by
+            if n < 1 || n > 5 { return .Missing }
+            .Past { number: n, text: if n == 5 { [] } else { std.bytes.of_str(events[(n - 1).to_u64()]) }, repeated: false }
+        },
+        .Event { number } => .Text(if number == 5 { [] } else { std.bytes.of_str(events[(number - 1).to_u64()]) }),
+        .Byte { .. } => .End,
+        .Run { .. } => .Status(1),
+        _ => .Done,
+    }
+}
+
+/// Keys, and the line and cursor that zsh ends with.
+priv const SEARCHES: [(str, str, i64); 9] = [
+    ("\x12one\x1b[D", "echo one two", 4),
+    ("\x12one\x12\x12\x1b[D", "echo one", 4),
+    ("\x12one\x12\x12\x7f\x1b[D", "ls One", 2),
+    ("\x12one\x12\x12\x13\x1b[C", "echo one", 8),
+    ("\x12^ls\x1b[C", "ls One", 1),
+    ("\x12zz\x07", "", 0),
+    ("ec\x1bp\x1bp", "echo two", 8),
+    ("echo t\x18b", "echo two", 6),
+    ("\x12Two\x1b[D", "", 0),
+]
+
+test "searches in the history" {
+    for (keys, want, cursor) in SEARCHES {
+        let e = editor(false)
+        let _ = bound(mut e, "", [b"^Xb".to_vec(), b"history-beginning-search-backward".to_vec()])
+        e.begin(5, .None, .None) { x, q => recall(mut x, q) }
+        e.input = Input.new()
+        e.input.push_back(std.bytes.of_str(keys))
+        while e.input.has_pushed() { let _ = e.step { x, q => recall(mut x, q) } }
+        assert line(e) == want
+        assert e.cursor == cursor
+    }
+}
+
+test "edges that go to the history" {
+    let e = editor(false)
+    assert joined(typing(mut e, b"ab\x1b<\x1b<").0) == "beginning-of-history|beginning-of-history"
+    assert joined(typing(mut e, b"a\x10").0) == "up-history"
+}
+
+test "undo when the text of an event changed" {
+    // An event can come back with less text than the changes were made in.
+    let e = editor(false)
+    let _ = typing(mut e, b"abc")
+    assert e.show_event(e.event, { _, q => if q is .Event { .. } { .Text([]) } else { .Done } })
+    let _ = typing(mut e, b"\x18uz")
+    assert line(e) == "z"
+}
+
+test "widgets that are functions" {
+    let e = editor(false)
+    for (key, name) in [("^Oa", "twice"), ("^Ob", "missing"), ("^Oc", "broken"), ("^Od", "nothing")] {
+        let t = e.widgets.intern(std.bytes.of_str(name))
+        if name != "nothing" { assert e.widgets.define(t, .Function(std.bytes.of_str(name))) }
+        assert bound(mut e, "", [std.bytes.of_str(key), std.bytes.of_str(name)]).2 == 0
+    }
+    assert joined(typing(mut e, b"x\x0fa").0) == "twice"
+    assert line(e) == "xtt"
+    assert joined(typing(mut e, b"\x0fb").0) == "missing|No such shell function `missing'"
+    let (log, turn) = typing(mut e, b"\x0fc")
+    assert joined(log) == "broken"
+    assert turn == .Broken
+    assert joined(typing(mut e, b"\x0fd").0) == "No such widget `nothing'"
+    // A command that a function replaced still runs if the function is missing.
+    let t = e.widgets.intern(b"backward-char")
+    assert e.widgets.define(t, .Function(b"missing".to_vec()))
+    let _ = typing(mut e, b"ab\x02")
+    assert e.cursor == 1
+    let fixed = e.widgets.intern(b".backward-char")
+    assert !e.widgets.define(fixed, .Function(b"twice".to_vec()))
+}
+
+test "a borrowed keymap goes back" {
+    let k = Keymaps.new(.{}, false)
+    let old = k.find(b"main")
+    assert k.borrow(b"main", b"viins") && k.find(b"main") == k.find(b"viins")
+    // zsh complains when the map is the one that is there.
+    assert k.borrow(b"main", b"main")
+    k.give_back(b"main")
+    k.give_back(b"main")
+    assert k.find(b"main") == old && !k.borrow(b"main", b"nosuch")
+}
+
+test "execute-named-cmd" {
+    let e = editor(false)
+    let _ = typing(mut e, b"ab\x1bxbackward-ch\t\r")
+    assert e.cursor == 1
+    let _ = typing(mut e, b"ab\x1bxbackward-ch\t\r\x1bz")
+    assert e.cursor == 0
+    assert e.status is .None
+}
+
+test "a removable suffix" {
+    let e = editor(false)
+    let _ = typing(mut e, b"dir/")
+    e.make_suffix(1, .None, .None)
+    assert e.suffix_range() == .Some(Range { start: 3, end: 4 })
+    e.input.push_back(b" ")
+    let _ = e.step { _, _ => .Done }
+    assert line(e) == "dir "
+    let _ = typing(mut e, b"dir/")
+    e.make_suffix_for(b"a-c\\-", 1)
+    e.input.push_back(b"b")
+    let _ = e.step { _, _ => .Done }
+    assert line(e) == "dirb"
+    let _ = typing(mut e, b"dir/")
+    e.make_suffix(1, .None, .None)
+    e.input.push_back(b"x")
+    let _ = e.step { _, _ => .Done }
+    assert line(e) == "dir/x"
+}
+
+test "text for completion" {
+    let e = editor(false)
+    let _ = typing(mut e, "a é b\x02")
+    let t = e.text()
+    // The second byte of é is one that has to be escaped in the shell's own form.
+    assert t.text == base.tok.metafy("a é b")
+    assert t.cursor == t.text.len() - 1
+    e.mark = 5
+    e.set_text(base.tok.metafy("a été b"), 3)
+    assert line(e) == "a été b"
+    assert e.mark == 7
+    // An invalid byte survives.
+    let _ = typing(mut e, b"x\xffy")
+    assert base.tok.unmetafy(e.text().text) == b"x\xffy"
+}
+
+test "a huge count doesn't use up the memory" {
+    let e = editor(false)
+    let _ = typing(mut e, b"\x1b9\x1b9\x1b9\x1b9\x1b9\x1b9\x1b9\x1b9\x1b9\x1b9\x1b9x")
+    assert line(e) == ""
+}
+
+test "bindkey" {
+    let e = editor(false)
+    assert bound(mut e, "", [b"^X^B".to_vec()]).0 == "\"^X^B\" vi-match-bracket\n"
+    assert bound(mut e, "s", [b"\\M-a".to_vec(), b"$x\\n".to_vec()]).2 == 0
+    assert bound(mut e, "L", [b"\\M-a".to_vec()]).0 == "bindkey -s \"\\M-a\" \"\\$$x^J\"\n"
+    assert bound(mut e, "Lp", [b"^[[".to_vec()]).0 == "bindkey \"^[[200~\" bracketed-paste\nbindkey \"^[[A\" up-line-or-history\nbindkey \"^[[B\" down-line-or-history\nbindkey \"^[[C\" forward-char\nbindkey \"^[[D\" backward-char\n"
+    assert bound(mut e, "", [Vec.new<u8>(), b"yank".to_vec()]).1 == "cannot bind to an empty key sequence"
+    assert bound(mut e, "R", [b"c-a".to_vec(), b"yank".to_vec()]).1 == "malformed key range `c-a'"
+    assert bound(mut e, "ae", []).1 == "incompatible keymap selection options"
+    assert bound(mut e, "lD", []).1 == "incompatible operation selection options"
+    assert bound(mut e, "D", []).1 == "not enough arguments for -D"
+    assert bound(mut e, "N", [b".safe".to_vec()]).1 == "keymap name `.safe' is protected"
+    assert bound(mut e, "A", [b"no".to_vec(), b"x".to_vec()]).1 == "no such keymap `no'"
+    assert bound(mut e, "l", []).0 == ".safe\ncommand\nemacs\nisearch\nmain\nvicmd\nviins\nviopp\nvisual\n"
+    assert bound(mut e, "lL", [b"main".to_vec()]).0 == "bindkey -A emacs main\n"
+    assert bound(mut e, "v", []).2 == 0
+    assert bound(mut e, "lL", [b"main".to_vec()]).0 == "bindkey -A viins main\n"
+}
+
+test "a shell argument is what the caller says" {
+    // Keys, the range that the caller answers, then the text and cursor.
+    let cases: [(str, u64, u64, str, i64)] = [
+        ("a 'b c'\x1bdaa", 1, 7, "a", 0),
+        ("a 'b c'\x1bdia", 1, 7, "a ''", 3),
+        ("a $${b}\x1bdia", 1, 6, "a $${}", 4),
+        ("a $$bc\x1bciax", 1, 5, "a x", 3),
+        // Nothing but blanks: there is no word, and the cursor stays in the text.
+        ("  \x1bvaaiw\x1b", 2, 2, "  ", 0),
+    ]
+    for (keys, from, to, want, cursor) in cases {
+        let e = editor(true)
+        let log: Vec<Vec<u8>> = []
+        e.begin(1, .None, .None) { x, q => reply(mut x, q, mut log) }
+        e.input = Input.new()
+        e.input.push_back(std.bytes.of_str(keys))
+        while e.input.has_pushed() {
+            let _ = e.step { x, q => if q is .Argument { .. } { .Range { from, to } } else { reply(mut x, q, mut log) } }
+        }
+        assert line(e) == want
+        assert e.cursor == cursor
+    }
+}
+
+test "a # put in before where insert mode began" {
+    let e = editor(true)
+    let _ = bound(mut e, "", [b"^Oh".to_vec(), b"vi-pound-insert".to_vec()])
+    let _ = typing(mut e, b" 23\x1ba\x0fh\x15")
+    assert line(e) == ""
+}
+
+// zsh says `bindkey -A emacs main` here, which would undo the point of `-N`.
+test "a new map under an old name" {
+    let e = editor(false)
+    assert bound(mut e, "N", [b"emacs".to_vec()]).2 == 0
+    assert bound(mut e, "lL", [b"main".to_vec()]).0 == "bindkey -N main\n"
+}
+
+test "commands that tell about keys" {
+    let e = editor(false)
+    let log: Vec<Vec<u8>> = []
+    e.input.push_back(b"\x1bxwhere-is\rbackward-char\r")
+    let _ = e.step { x, q => reply(mut x, q, mut log) }
+    assert log.view_of()[log.len() - 1] == b"backward-char is on \"^B\" \"^[OD\" \"^[[D\""
+}

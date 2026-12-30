@@ -1,0 +1,479 @@
+// Ported from `bin_fg`, `bin_kill` and `bin_suspend` in zsh 5.9 `Src/jobs.c`. See LICENSE-zsh.
+namespace shell
+
+@derive(Copy, Eq)
+priv enum JobCommand { Jobs, Fg, Bg, Disown }
+
+/// Does what the job table asks for after a change. `from` is the builtin that is running, if any, and
+/// `fd` is where the text goes.
+fn Shell.apply_jobs(mut sh: Shell, move out: jobs.Outcome, from: [u8], fd: i32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let text: Vec<u8> = []
+    for piece in out.out {
+        match piece {
+            .Text { text: t } => { text.push_bytes(t) },
+            .Dir { path } => { text.push_bytes(base.tok.unmetafy(short_dir(mut sh, path))) },
+            .Ended { job } => { sh.report_time(job) },
+        }
+    }
+    if text.len() > 0 {
+        if std.mem.replace(mut sh.held_news, .None) is .Some(held) {
+            sh.held_news = .Some(joined(held, text))
+        } else {
+            sh.make_room()
+            let _ = try { bzsys.write_all(fd, text)?; true } catch { std.os.Errno { .. } => false }
+        }
+    }
+    if out.adopt_mode && !sh.editing && sh.jobs.tty is .Some(tty) {
+        let now: Option<bzsys.TtyMode> = try { .Some(bzsys.save_mode(tty)?) } catch { std.os.Errno { .. } => .None }
+        if now is .Some(_) { sh.tty_mode = move now }
+    }
+    for w in out.warnings { sh.warn_from(from, w) }
+    if out.child_trap && sh.traps.count > 0 { sh.child_due = true }
+    if out.lost_tty { sh.options.set(.Monitor, false) }
+    if out.last is .Some(s) { sh.job_status = s }
+    if out.status is .Some(s) { sh.status = s }
+    if out.pipe is .Some(p) {
+        sh.pipe_status = p.each.clone()
+        if p.in_shell {
+            sh.pipe_status.push(sh.status)
+            if sh.options.is_on(.PipeFail) { sh.status = p.fail_status(sh.status) }
+        }
+    }
+    // Without a trap, a signal from the keyboard ends the command line.
+    match out.stop {
+        .No => {},
+        .Loops => { sh.failed = true },
+        .Signal { signo } => {
+            sh.jobs.signal_feeders(signo)
+            if sh.trapped(signo.to_u64()) { sh.do_trap(signo.to_u64()) } else { sh.failed = true }
+        },
+    }
+}
+
+/// Where jobs are reported when no `jobs` command asked: the terminal, or else standard output.
+priv fn report_fd(sh: Shell) -> i32 { sh.jobs.tty ?? 1 }
+
+/// How wide a line of a job may be. A script has no width unless `$COLUMNS` is set, and then each process
+/// gets a line.
+priv fn note_columns(mut sh: Shell) needs { bzsys.Posix } {
+    let set = sh.number_of("COLUMNS") ?? 0
+    sh.jobs.columns = if set > 0 { set.to_u64() } else if sh.jobs.tty is .Some(tty) {
+        let across: i32 = try { bzsys.tty_size(tty)?.cols } catch { std.os.Errno { .. } => 0 }
+        if across > 0 { across.to_u64() } else { 80 }
+    } else { 0 }
+}
+
+/// Takes in one change of a child. With `block`, waits for one. False if there was none.
+fn Shell.reap_child(mut sh: Shell, block: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let got = bzsys.reap(-1, block) catch { std.os.Errno { code } => { return block && code == std.os.EINTR } }
+    let .Some(c) = got else { return false }
+    note_columns(mut sh)
+    let out = jobs.Outcome {}
+    sh.jobs.take(c, sh.options, sh.pwd, mut out)
+    let fd = report_fd(sh)
+    sh.apply_jobs(move out, [], fd)
+    true
+}
+
+/// Waits until job `n` ends or, in an interactive shell, stops. For the `wait` builtin a signal with a
+/// trap ends the wait too: its status comes back then. (`zwaitjob`)
+fn Shell.wait_for_job(mut sh: Shell, n: u64, by_wait: bool) -> Option<i32> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let fd = report_fd(sh)
+    let out = jobs.Outcome {}
+    sh.jobs.start_wait(n, sh.options, sh.pwd, mut out)
+    sh.apply_jobs(move out, [], fd)
+    // After an error elsewhere the job still has to end.
+    let failed = sh.failed
+    while sh.jobs.is_busy(n, sh.options) && (failed || !sh.failed) {
+        sh.note_hangup()
+        if sh.hung_up { break }
+        if by_wait && take_signal(mut sh) is .Some(s) { return .Some(s) }
+        if !sh.reap_child(true) { break }
+        let next = jobs.Outcome {}
+        let over = sh.jobs.waited(n, sh.options, sh.pwd, mut next)
+        sh.apply_jobs(move next, [], fd)
+        if over { break }
+    }
+    .None
+}
+
+/// Runs the traps of signals that came. Returns the status for the last one, unless that was only about
+/// a child.
+priv fn take_signal(mut sh: Shell) -> Option<i32> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.note_hangup()
+    if sh.hung_up { return .Some(1) }
+    let set = bzsys.take_traps()
+    let status: Option<i32> = .None
+    let child = bzsys.signal_number(b"CHLD") ?? 0
+    let n: i32 = 0
+    while set != 0 {
+        if set & 1 != 0 && sh.trapped(n.to_u64()) {
+            // The one for a child runs once the job table knows what happened.
+            if n == child { continue_child(mut sh) } else { sh.do_trap(n.to_u64()) }
+            if n != child || sh.stops() { status = .Some(128 + n) }
+        }
+        set = set >> 1
+        n += 1
+    }
+    status
+}
+
+/// Takes in what happened to children, and runs the trap for `CHLD` if a job in the background changed.
+fn continue_child(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    while sh.reap_child(false) {}
+    sh.run_child_trap()
+}
+
+fn Shell.run_child_trap(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !std.mem.replace(mut sh.child_due, false) { return }
+    if bzsys.signal_number(b"CHLD") is .Some(n) && sh.trapped(n.to_u64()) { sh.do_trap(n.to_u64()) }
+}
+
+/// Takes in what happened to children and reports what is due. Call it before a prompt.
+fn Shell.check_jobs(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    while sh.reap_child(false) {}
+    note_columns(mut sh)
+    let out = jobs.Outcome {}
+    // Others were reported when they changed.
+    if !sh.options.is_on(.Notify) { sh.jobs.report(sh.options, sh.pwd, mut out) }
+    // A stopped job with a forked shell may still have the terminal. (`hbegin`)
+    sh.jobs.take_tty(sh.options, mut out)
+    let fd = report_fd(sh)
+    sh.apply_jobs(move out, [], fd)
+}
+
+/// The job a word stands for. The message is out if there is none.
+priv fn find_job(mut sh: Shell, name: [u8], word: [u8]) -> Option<u64> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    try { .Some(sh.jobs.find(word, sh.options)?) } catch { jobs.NoJob { message } => {
+        if message.len() > 0 { sh.warn_from(name, message) }
+        .None
+    } }
+}
+
+priv fn run_jobs(mut sh: Shell, which: JobCommand, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    if flags.has('Z') {
+        if sh.options.is_on(.Restricted) { sh.warn_from(name, "-Z is restricted"); return }
+        if args.len() != 1 { sh.warn_from(name, "-Z requires one argument"); return }
+        bzsys.set_title(base.tok.unmetafy(args[0]))
+        sh.status = 0
+        return
+    }
+    if (which == .Fg || which == .Bg) && !sh.options.is_on(.Monitor) {
+        sh.warn_from(name, "no job control in this shell.")
+        return
+    }
+    while sh.reap_child(false) {}
+    if !sh.options.is_on(.Notify) { sh.check_jobs() }
+    if which != .Jobs || sh.options.is_on(.Monitor) || !sh.jobs.shows_saved() { sh.jobs.settle_current() }
+    // An `exit` right after this doesn't mention stopped jobs.
+    if which == .Jobs { sh.leave_warned = 2 }
+    sh.status = 0
+
+    let how = jobs.How {
+        when: .Listing, format: if flags.has('l') { .Long } else if flags.has('p') { .Group } else { .Short }, dirs: flags.has('d'),
+    }
+    if args.len() == 0 {
+        if which == .Jobs {
+            for n in sh.jobs.listed(sh.options) {
+                let stopped = if sh.jobs.look(n) is .Some(j) { j.stopped } else { false }
+                if flags.has('r') == flags.has('s') || flags.has('s') == stopped { list_job(mut sh, name, n, how) }
+            }
+            return
+        }
+        let .Some(n) = sh.jobs.current_job() else { sh.warn_from(name, "no current job"); sh.status = 1; return }
+        if sh.jobs.look(n) is .Some(j) && j.hidden { sh.warn_from(name, "no current job"); sh.status = 1; return }
+        let _ = run_on_job(mut sh, which, name, n, how)
+        return
+    }
+    for a in args {
+        if which != .Jobs && sh.jobs.shows_saved() {
+            sh.warn_from(name, "can't manipulate jobs in subshell")
+            sh.status = 1
+            return
+        }
+        let .Some(n) = find_job(mut sh, name, a) else { sh.status = 127; return }
+        if sh.jobs.look(n) is .Some(j) && !j.hidden {
+            if !run_on_job(mut sh, which, name, n, how) { return }
+        } else {
+            if !sh.options.is_on(.PosixBuiltins) { sh.warn_from(name, joined(a, ": no such job")) }
+            sh.status = 127
+            return
+        }
+    }
+}
+
+priv fn list_job(mut sh: Shell, name: [u8], n: u64, how: jobs.How) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    note_columns(mut sh)
+    let out = jobs.Outcome {}
+    let _ = sh.jobs.print(n, how, sh.options, sh.pwd, mut out)
+    sh.apply_jobs(move out, name, 1)
+}
+
+/// False if the command ends here.
+priv fn run_on_job(mut sh: Shell, which: JobCommand, name: [u8], n: u64, how: jobs.How) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if which == .Jobs { list_job(mut sh, name, n, how); return true }
+    let stopped = if sh.jobs.look(n) is .Some(j) { j.stopped } else { false }
+    let out = jobs.Outcome {}
+    if which == .Disown && !(stopped && sh.options.is_on(.AutoContinue)) {
+        sh.jobs.disown(n, sh.options, mut out)
+        sh.apply_jobs(move out, name, 1)
+        return true
+    }
+    let outer = sh.jobs.this
+    let fd = report_fd(sh)
+    let going = try {
+        if sh.jobs.resume(n, which == .Fg, sh.options, sh.pwd, mut out)? is .Some(pid) { sh.last_background = pid }
+        true
+    } catch { jobs.AlreadyRunning {} => false }
+    if which == .Disown { sh.jobs.disown(n, sh.options, mut out) }
+    sh.apply_jobs(move out, name, fd)
+    if !going {
+        sh.warn_from(name, "job already in background")
+        sh.status = 1
+        return false
+    }
+    if which == .Fg {
+        let _ = sh.wait_for_job(n, false)
+        sh.status = sh.job_status
+        sh.jobs.this = outer
+    }
+    true
+}
+
+// ---- wait ----
+
+priv fn run_wait(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    while sh.reap_child(false) {}
+    if !sh.options.is_on(.Notify) { sh.check_jobs() }
+    sh.jobs.settle_current()
+    let status: i32 = 0
+    if args.len() == 0 {
+        for n in 1..=sh.jobs.highest() {
+            if sh.jobs.this == .Some(n) { continue }
+            if sh.jobs.get(n) is .Some(j) && !j.hidden && j.complete { status = sh.wait_for_job(n, true) ?? 0 }
+            if sh.stops() { return }
+        }
+    }
+    for a in args {
+        status = if is_pid(a) { wait_for_pid(mut sh, name, a) } else {
+            if sh.jobs.shows_saved() {
+                sh.warn_from(name, "can't manipulate jobs in subshell")
+                sh.status = 1
+                return
+            }
+            let .Some(n) = find_job(mut sh, name, a) else { sh.status = 127; return }
+            if sh.jobs.get(n) is .Some(j) && !j.hidden {} else {
+                if !sh.options.is_on(.PosixBuiltins) { sh.warn_from(name, joined(a, ": no such job")) }
+                sh.status = 127
+                return
+            }
+            let fd = report_fd(sh)
+            let out = jobs.Outcome {}
+            sh.jobs.wake(n, sh.options, sh.pwd, mut out)
+            sh.apply_jobs(move out, name, fd)
+            sh.wait_for_job(n, true) ?? sh.job_status
+        }
+        if sh.stops() { return }
+    }
+    // `exit` or `return` in a trap decides the status.
+    if !sh.stops() { sh.status = status }
+}
+
+/// `wait PID`. The status of a background process can be asked for after it ended, but only once.
+priv fn wait_for_pid(mut sh: Shell, name: [u8], word: [u8]) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let (number, _) = leading_number(word)
+    let pid = number.to_i32()
+    let .Some(n) = sh.jobs.job_of(pid) else {
+        if sh.jobs.take_status(pid) is .Some(s) { return s }
+        if !sh.options.is_on(.PosixBuiltins) {
+            sh.warn_from(name, std.bytes.of_str("pid $pid is not a child of this shell"))
+        }
+        return 127
+    }
+    let stopped = if sh.jobs.look(n) is .Some(j) { j.stopped } else { false }
+    if stopped && sh.jobs.signal(n, bzsys.signal_number(b"CONT") ?? 0, sh.options) != 0 { return 1 }
+    while sh.jobs.is_alive(pid) && !sh.failed {
+        if take_signal(mut sh) is .Some(s) { return s }
+        if !sh.reap_child(true) { break }
+    }
+    sh.jobs.take_status(pid) ?? sh.job_status
+}
+
+// ---- kill ----
+
+/// The number at the start of a word, and what follows it.
+priv fn leading_number(s: [u8]) -> (i64, u64) {
+    let i: u64 = 0
+    let minus = s.len > 0 && s[0] == '-'
+    if s.len > 0 && (s[0] == '-' || s[0] == '+') { i = 1 }
+    let first = i
+    let n: i64 = 0
+    while i < s.len && is_digit(s[i]) {
+        if n < 100000000000 { n = n * 10 + (s[i] - '0').to_i64() }
+        i += 1
+    }
+    if i == first { return (0, 0) }
+    (if minus { -n } else { n }, i)
+}
+
+priv fn is_pid(s: [u8]) -> bool {
+    for c in s { if c != '-' && !is_digit(c) { return false } }
+    s.len > 0
+}
+
+priv fn upper(s: [u8]) -> Vec<u8> { [if c >= 'a' && c <= 'z' { c - 32 } else { c } for c in s] }
+
+priv fn without_sig(name: [u8]) -> Vec<u8> {
+    if name.len >= 3 && name[..3] == b"SIG" { name[3..].to_vec() } else { name.to_vec() }
+}
+
+/// `sigint` is no signal here, though `int` and `SIGINT` are.
+priv fn known_signal(name: [u8]) -> Option<i32> needs { bzsys.Posix } {
+    if without_sig(name).len() == name.len { bzsys.signal_number(name) } else { .None }
+}
+
+/// `kill -l`
+priv fn list_signals(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let text: Vec<u8> = []
+    let failed: i32 = 0
+    let most = bzsys.signal_count()
+    if args.len() == 0 {
+        for n in 1i32..=most {
+            if n > 1 { text.push(' ') }
+            text.push_bytes(bzsys.signal_name(n))
+        }
+        text.push('\n')
+    }
+    for a in args {
+        let (n, end) = leading_number(a)
+        if end == 0 {
+            let short = without_sig(a)
+            let name_only = upper(short)
+            if known_signal(name_only) is .Some(found) {
+                text.push_bytes(std.bytes.of_str("$found\n"))
+            } else {
+                sh.warn_from(name, joined("unknown signal: SIG", short))
+                failed += 1
+            }
+        } else if end < a.len() {
+            sh.warn_from(name, joined("unknown signal: SIG", a[end..]))
+            failed += 1
+        } else {
+            // A status such as 130 names the signal that it stands for.
+            let low = n & 127
+            let signo = if low == 127 { (n >> 8) & 255 } else if low != 0 { low } else { n }
+            if signo >= 1 && signo <= most.to_i64() { text.push_bytes(bzsys.signal_name(signo.to_i32())) }
+            else { text.push_bytes(std.bytes.of_str("$signo")) }
+            text.push('\n')
+        }
+    }
+    if text.len() > 0 { say(mut sh, name, 1, text) }
+    sh.status = failed
+}
+
+priv fn run_kill(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let signo: i32 = 15
+    let at: u64 = 0
+    sh.status = 1
+    if args.len() > 0 && at_or_0(args[0], 0) == '-' {
+        let first = args[0]
+        let by_number: Option<Vec<u8>> = .None
+        let by_name: Option<Vec<u8>> = .None
+        if is_digit(at_or_0(first, 1)) {
+            let (n, end) = leading_number(first[1..])
+            if end + 1 < first.len() { sh.warn_from(name, joined("invalid signal number: ", first)); return }
+            signo = n.to_i32()
+        } else if first == b"-l" {
+            list_signals(mut sh, name, args[1..].to_vec())
+            return
+        } else if first == b"-n" {
+            if args.len() < 2 { sh.warn_from(name, "-n: argument expected"); return }
+            by_number = .Some(args[1].clone())
+        } else if first == b"-s" {
+            if args.len() < 2 { sh.warn_from(name, "-s: argument expected"); return }
+            by_name = .Some(args[1].clone())
+        } else if first != b"--" {
+            by_name = .Some(first[1..].to_vec())
+        }
+        if by_number is .Some(word) {
+            let (n, end) = leading_number(word)
+            if end < word.len() { sh.warn_from(name, joined("invalid signal number: ", word)); return }
+            signo = n.to_i32()
+            at = 1
+        }
+        if by_name is .Some(word) {
+            if word.len() == 0 { sh.warn_from(name, "-: signal name expected"); return }
+            let short = without_sig(upper(word))
+            if short == b"0" { signo = 0 } else {
+                let .Some(n) = bzsys.signal_number(short) else {
+                    sh.warn_from(name, joined("unknown signal: SIG", short))
+                    sh.warn_from(name, "type kill -l for a list of signals")
+                    return
+                }
+                signo = n
+            }
+            if first == b"-s" { at = 1 }
+        }
+        at += 1
+    }
+    if at < args.len() && at > 0 && (args[at] == b"-" || args[at] == b"--") { at += 1 }
+    if at >= args.len() { sh.warn_from(name, "not enough arguments"); return }
+
+    while sh.reap_child(false) {}
+    sh.jobs.settle_current()
+    let failed: i32 = 0
+    for a in args[at..] {
+        let code: i32 = 0
+        if at_or_0(a, 0) == '%' {
+            let .Some(n) = find_job(mut sh, name, a) else { failed += 1; continue }
+            code = sh.jobs.signal(n, signo, sh.options)
+            let stopped = if sh.jobs.look(n) is .Some(j) { j.stopped } else { false }
+            if code == 0 && stopped && !leaves_stopped(signo) {
+                // It can't act on the signal while it is stopped.
+                let _ = sh.jobs.signal(n, bzsys.signal_number(b"CONT") ?? 0, sh.options)
+            }
+        } else if !is_pid(a) {
+            sh.warn_from(name, joined("illegal pid: ", a))
+            failed += 1
+            continue
+        } else {
+            let (pid, _) = leading_number(a)
+            // zsh cuts a huge number down, so that 4294967295 becomes -1: every process there is.
+            code = if pid > 2147483647 || pid < -2147483647 { std.os.ESRCH } else {
+                try { bzsys.kill_number(pid.to_i32(), signo)?; 0 } catch { std.os.Errno { code } => code }
+            }
+        }
+        if code != 0 {
+            let m = joined("kill ", a)
+            m.push_bytes(b" failed: ")
+            m.push_bytes(error_text(code))
+            sh.warn_from(name, m)
+            failed += 1
+        }
+    }
+    sh.status = if failed < 126 { failed } else { 1 }
+}
+
+priv fn leaves_stopped(signo: i32) -> bool needs { bzsys.Posix } {
+    for s in [b"KILL".to_vec(), b"CONT".to_vec(), b"TSTP".to_vec(), b"TTOU".to_vec(), b"TTIN".to_vec(), b"STOP".to_vec()] {
+        if bzsys.signal_number(s) == .Some(signo) { return true }
+    }
+    false
+}
+
+// ---- suspend ----
+
+priv fn run_suspend(mut sh: Shell, name: [u8], flags: format.Flags) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.options.is_on(.Login) && !flags.has('f') {
+        sh.warn_from(name, "can't suspend login shell")
+        sh.status = 1
+        return
+    }
+    let monitor = sh.options.is_on(.Monitor)
+    sh.status = try {
+        bzsys.suspend(if monitor { sh.jobs.tty } else { .None }, sh.jobs.outer)?
+        0
+    } catch { std.os.Errno { .. } => 1 }
+}

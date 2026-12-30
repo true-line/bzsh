@@ -1,0 +1,495 @@
+// Ported from the `!` expansion in zsh 5.9 `Src/hist.c`. See LICENSE-zsh.
+namespace history
+
+/// The command being typed, from its first line to its last.
+pub struct Typed {
+    /// What the parser reads: expanded, and with `\!` made `!`.
+    priv text: Vec<u8> = [],
+    /// Where the history has a backslash that `text` doesn't: in front of each `!` that must stay one.
+    priv escapes: Vec<u64> = [],
+    /// How far `text` has been expanded.
+    priv from: u64 = 0,
+    /// How far it came from the history, and so isn't expanded again.
+    priv given: u64 = 0,
+    /// After `!"`.
+    priv literal: bool = false,
+    /// The event that a `!` without a number means.
+    priv default: i64 = 0,
+    /// The `^` that starts the last line, if it does.
+    priv hat: Option<u64> = .None,
+    /// A reference goes on in the next line.
+    priv open: bool = false,
+    priv expanded: bool = false,
+    priv only_show: bool = false,
+    /// Set when an expansion failed, which is where the command ends.
+    priv failed: Option<Failed> = .None,
+}
+
+/// What was read before an expansion that failed.
+priv struct Failed { words: Vec<Span>, clobbers: Vec<u64> }
+
+/// What an expansion needs from the shell. All text is metafied.
+pub enum Ask {
+    /// The current directory, for `:a`, `:A` and `:P`.
+    Cwd,
+    /// A path with its symbolic links followed, for `:A` and `:P`. Parts that don't exist stay as they
+    /// are.
+    Resolve { path: Vec<u8> },
+    /// The path of a command, for `:c`.
+    Command { word: Vec<u8> },
+    /// `text` with what matches `pattern` replaced, for `:s` with `HIST_SUBST_PATTERN`. `.None` if
+    /// nothing matched.
+    Replace { text: Vec<u8>, pattern: Vec<u8>, with: Vec<u8>, all: bool },
+}
+
+/// An expansion that failed, with zsh's message. zsh says nothing when the message is empty.
+pub struct Refused { pub message: Vec<u8> }
+
+/// The most text that expansion may make of one command.
+priv const MAX_TEXT: u64 = 16777216
+
+/// Starts a command. `now` becomes the finishing time of the last one.
+pub fn History.begin(mut h: History, now: i64) -> Typed {
+    if h.list.newest != NONE {
+        let last = h.list.newest.to_u64()
+        if h.list.slots[last].event.finish == 0 { h.list.slots[last].event.finish = now }
+    }
+    h.typing = true
+    Typed { default: h.offset(h.current(), -1, true) }
+}
+
+/// Says whether a line is being typed, after the events there are. Gives what it was, to go back to.
+/// `vared -h` needs this while a command runs.
+pub fn History.set_typing(mut h: History, on: bool) -> bool { std.mem.replace(mut h.typing, on) }
+
+/// For expanding text that is still being edited. Nothing of it gets into the history.
+pub fn History.edited(h: History) -> Typed { Typed { default: h.offset(h.current(), -1, true) } }
+
+/// The command so far, for the parser.
+pub fn Typed.text(t: Typed) -> [u8] { t.text }
+
+/// Whether an expansion changed the command.
+pub fn Typed.is_expanded(t: Typed) -> bool { t.expanded }
+
+/// Adds one line, with its newline, and expands it. True means that a reference such as `!!:s/a/b\` goes
+/// on in the next line, so read that before parsing. After a failure the command can only be passed to
+/// `enter`; zsh remembers what there is of it.
+pub fn History.read_line(
+    mut h: History,
+    mut t: Typed,
+    line: [u8],
+    bang: Bang,
+    opts: base.Options,
+    ask: Ask -> Option<Vec<u8>>,
+) -> bool fails { Refused } {
+    let at = t.text.len()
+    add(mut t.text, line)
+    if !opts.is_on(.BangHist) || bang.bang == 0 { t.from = t.text.len(); return false }
+    if !t.open {
+        t.hat = .None
+        while at < t.text.len() && t.text[at] == ' ' { at += 1 }
+        if at < t.text.len() && bang.hat != 0 && t.text[at] == bang.hat { t.hat = .Some(at) }
+    }
+    if !t.open && t.hat is .None && find_bytes(line, [bang.bang], 0) is .None { t.from = t.text.len(); return false }
+    t.open = false
+    let whole = !line.is_empty() && line[line.len() - 1] == '\n'
+    let syntax = syntax_of(opts)
+    while true {
+        let watch = Watch { bang: bang.bang, from: t.from, given: t.given, hat: t.hat, literal: t.literal }
+        let s = scan(t.text, syntax, .Some(watch))
+        let .Some(pos) = s.stop else { break }
+        let c = t.text[pos]
+        if c == '\\' {
+            // `\!`
+            t.cut(pos, pos + 1)
+            if t.given > pos { t.given -= 1 }
+            t.escape(pos)
+            continue
+        }
+        if t.literal { t.escape(pos); continue }
+        let r = Reader { pos }
+        let found = h.expand(mut t, mut r, bang, opts, s, ask) catch {
+            Refused { message } => {
+                if r.ran_out && whole { t.from = pos; t.open = true; return true }
+                // What wasn't read yet stays, the reference itself goes.
+                t.cut(pos, if r.keep_rest { r.pos } else { t.text.len() })
+                t.from = t.text.len()
+                give_up(mut t, s)
+                fail Refused { message }
+            },
+        }
+        if r.ran_out && whole { t.from = pos; t.open = true; return true }
+        t.hat = .None
+        match found {
+            .Nothing => { t.from = pos + 1 },
+            .Quote => {
+                t.cut(pos, r.pos)
+                t.from = pos
+                t.literal = true
+            },
+            .Text { text } => {
+                if t.text.len() + text.len() > MAX_TEXT {
+                    give_up(mut t, s)
+                    fail Refused { message: b"history expansion is too long".to_vec() }
+                }
+                let rest = t.text.view_of()[r.pos..t.text.len()].to_vec()
+                t.text.truncate(pos)
+                add(mut t.text, text)
+                add(mut t.text, rest)
+                t.expanded = true
+                if r.show || opts.is_on(.HistVerify) { t.only_show = true }
+                t.from = pos
+                t.given = pos + text.len()
+            },
+        }
+    }
+    t.from = t.text.len()
+    false
+}
+
+/// Ends the command at an expansion that failed. The word it is in takes the rest of the text.
+priv fn give_up(mut t: Typed, s: Scan) {
+    let words = s.words.clone()
+    if s.partial is .Some(from) && from < t.text.len() {
+        words.push(Span { from: from.to_u32(), to: t.text.len().to_u32() })
+    }
+    t.failed = .Some(Failed { words: history_words(t, words, s.clobbers), clobbers: s.clobbers.clone() })
+}
+
+/// `$histchars`, 0 for a character that is off.
+@derive(Copy)
+pub struct Bang { pub bang: u8 = '!', pub hat: u8 = '^' }
+
+priv fn Typed.cut(mut t: Typed, from: u64, to: u64) {
+    let rest = t.text.view_of()[to..t.text.len()].to_vec()
+    t.text.truncate(from)
+    add(mut t.text, rest)
+}
+
+/// Marks the `!` at `pos` as one that stays.
+priv fn Typed.escape(mut t: Typed, pos: u64) {
+    t.escapes.push(pos)
+    t.from = pos + 1
+}
+
+// ---- the history's version of the text ----
+
+/// The command as the history keeps it. `clobbers` comes from the scan.
+priv fn history_text(t: Typed, clobbers: [u64]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(t.text.len() + t.escapes.len() + clobbers.len())
+    let e: u64 = 0
+    let c: u64 = 0
+    for i in 0..=t.text.len() {
+        if c < clobbers.len() && clobbers[c] == i { out.push('|'); c += 1 }
+        if e < t.escapes.len() && t.escapes[e] == i { out.push('\\'); e += 1 }
+        if i < t.text.len() { out.push(t.text[i]) }
+    }
+    out
+}
+
+/// Moves offsets into the parser's text to where they are in the history's.
+priv fn history_words(t: Typed, words: [Span], clobbers: [u64]) -> Vec<Span> {
+    let out = Vec.with_capacity<Span>(words.len())
+    let e: u64 = 0
+    let c: u64 = 0
+    for w in words {
+        // A word takes in the backslash before its first `!` and the `|` after its last `>`.
+        while e < t.escapes.len() && t.escapes[e] < w.from.to_u64() { e += 1 }
+        while c < clobbers.len() && clobbers[c] <= w.from.to_u64() { c += 1 }
+        let from = w.from.to_u64() + e + c
+        while e < t.escapes.len() && t.escapes[e] < w.to.to_u64() { e += 1 }
+        while c < clobbers.len() && clobbers[c] <= w.to.to_u64() { c += 1 }
+        out.push(Span { from: from.to_u32(), to: (w.to.to_u64() + e + c).to_u32() })
+    }
+    out
+}
+
+// ---- reading a reference ----
+
+/// Goes through the text after a `!`. At the end it gives spaces, as the C code does.
+@derive(Copy)
+priv struct Reader {
+    pos: u64,
+    end: bool = false,
+    /// Came to the end at least once.
+    ran_out: bool = false,
+    /// `:p`
+    show: bool = false,
+    /// The rest of the line survives a failure.
+    keep_rest: bool = false,
+}
+
+priv enum Found {
+    /// Just a `!`.
+    Nothing,
+    /// `!"`
+    Quote,
+    Text { text: Vec<u8> },
+}
+
+priv fn take(text: [u8], mut r: Reader) -> u8 {
+    if r.pos >= text.len() { r.end = true; r.ran_out = true; return ' ' }
+    r.pos += 1
+    text[r.pos - 1]
+}
+
+priv fn untake(mut r: Reader) { if r.end { r.end = false } else { r.pos -= 1 } }
+
+priv fn refuse(what: str, more: [u8]) -> Refused {
+    let message = std.bytes.of_str(what)
+    add(mut message, more)
+    Refused { message }
+}
+
+/// A character as zsh shows it in a message.
+priv fn shown(c: u8) -> Vec<u8> {
+    match c {
+        '\n' => b"\\n".to_vec(),
+        '\t' => b"\\t".to_vec(),
+        _ if c < 32 => ['^', c + 64],
+        127 => b"^?".to_vec(),
+        _ => [c],
+    }
+}
+
+/// Reads the reference at `r` and works out its text. `s` is the scan up to it.
+priv fn History.expand(
+    mut h: History,
+    mut t: Typed,
+    mut r: Reader,
+    bang: Bang,
+    opts: base.Options,
+    s: Scan,
+    ask: Ask -> Option<Vec<u8>>,
+) -> Found fails { Refused } {
+    let line: Vec<u8> = []
+    let braced = false
+    // A `:` has been read already.
+    let colon = false
+    if t.text[r.pos] == bang.hat && bang.hat != bang.bang {
+        let all = h.words_of(t, t.default, 0, .None, s, mut r)?
+        let args = read_replacement(mut h, t.text, mut r)
+        colon = args.colon
+        let (.Some(from), .Some(to)) = (h.from.clone(), h.to.clone()) else { fail refuse("", b"") }
+        let .Some(done) = replace(all, from, to, args.all, opts, ask) else {
+            r.keep_rest = true
+            fail refuse("substitution failed", b"")
+        }
+        line = move done
+    } else {
+        r.pos += 1
+        let c = take(t.text, mut r)
+        if c == '{' { braced = true; colon = true; c = take(t.text, mut r) }
+        if c == '"' { return .Quote }
+        if (!colon && is_blank(c)) || c == '=' || c == '(' || r.end { return .Nothing }
+        colon = false
+        // Which event. `chosen` is .None when nothing was given.
+        let num: i64 = 0
+        let chosen: Option<bool> = .None
+        if c == '?' {
+            let text: Vec<u8> = []
+            loop {
+                c = take(t.text, mut r)
+                if c == '?' || c == '\n' || r.end { break }
+                text.push(c)
+            }
+            if c != '\n' && !r.end { c = take(t.text, mut r) }
+            h.from = .Some(text.clone())
+            h.matched = containing(h, text)
+            chosen = .Some(false)
+            if h.matched is .Some(m) { num = m.num } else {
+                r.keep_rest = true
+                fail refuse("no such event: ", text)
+            }
+        } else {
+            let text: Vec<u8> = []
+            loop {
+                if r.end || is_blank(c) || has_byte(";:^$$*%}'\"`", c) { break }
+                if !text.is_empty() {
+                    if c == '-' { break }
+                    if (is_digit(text[0]) || text[0] == '-') && !is_digit(c) { break }
+                }
+                text.push(c)
+                let last = c == '#' || c == bang.bang
+                c = take(t.text, mut r)
+                if last { break }
+            }
+            if text.is_empty() && !r.end && has_byte("};'\"`", c) { return .Nothing }
+            let n = leading_number(text)
+            if text.is_empty() {
+                if c == '%' {
+                    num = if h.matched is .Some(m) && m.word is .Some(_) { m.num } else { t.default }
+                    chosen = .Some(false)
+                } else {
+                    num = if opts.is_on(.CshJunkieHistory) { h.offset(h.current(), -1, true) } else { t.default }
+                    chosen = .Some(c != ':')
+                }
+            } else {
+                chosen = .Some(true)
+                if n != 0 {
+                    num = if n < 0 { h.offset(h.current(), n, true) } else { n }
+                } else if text[0] == bang.bang {
+                    num = h.offset(h.current(), -1, true)
+                } else if text[0] == '#' {
+                    num = h.current()
+                } else if h.starting(text) is .Some(p) {
+                    num = h.number(p)
+                } else {
+                    r.keep_rest = true
+                    fail refuse("event not found: ", text)
+                }
+            }
+        }
+        let fixed = chosen ?? false
+        t.default = num
+        let count = h.count_words(num, s, mut r)?
+        // Which words.
+        let mark: Option<i64> = .None
+        if h.matched is .Some(m) { mark = m.word }
+        if c == ':' {
+            colon = true
+            c = take(t.text, mut r)
+            if c == '%' && mark is .Some(_) && h.matched is .Some(m) {
+                if fixed { r.keep_rest = true; fail refuse("ambiguous history reference", b"") }
+                num = m.num
+                t.default = num
+                count = h.count_words(num, s, mut r)?
+            }
+        }
+        let first: i64 = 0
+        let last: Option<i64> = .None
+        if c == '*' {
+            first = 1
+            last = .Some(count)
+            colon = false
+        } else {
+            untake(mut r)
+            let a = read_word(t.text, mut r, count, mark, fixed)?
+            last = a
+            if a is .Some(n) { first = n; colon = false }
+            c = take(t.text, mut r)
+            if c == '*' {
+                colon = false
+                last = .Some(count)
+            } else if c == '-' {
+                colon = false
+                // An event of one word has no word before the last, and zsh takes that one.
+                last = .Some(read_word(t.text, mut r, count, mark, fixed)? ?? std.num.max(count - 1, 0))
+            } else {
+                untake(mut r)
+            }
+        }
+        line = h.words_of(t, num, first, .Some(last ?? count), s, mut r)?
+    }
+    modify(mut h, t.text, mut r, mut line, braced, colon, opts, ask)?
+    .Text { text: move line }
+}
+
+priv fn has_byte(s: str, c: u8) -> bool {
+    for i in 0..s.len() { if s.byte(i) == c { return true } }
+    false
+}
+
+/// The decimal number that `text` starts with, 0 if none.
+priv fn leading_number(text: [u8]) -> i64 {
+    let i: u64 = 0
+    let minus = !text.is_empty() && text[0] == '-'
+    if minus { i = 1 }
+    let n: i64 = 0
+    while i < text.len() && is_digit(text[i]) {
+        n = std.i64.saturating_add(std.i64.saturating_mul(n, 10), (text[i] - '0').to_i64())
+        i += 1
+    }
+    if minus { -n } else { n }
+}
+
+priv fn no_event(num: i64) -> Refused {
+    let digits = std.bytes.Bytes.new()
+    digits.push_i64(num)
+    refuse("no such event: ", digits)
+}
+
+/// The number of the last word of an event, counting from 0.
+priv fn History.count_words(h: History, num: i64, s: Scan, mut r: Reader) -> i64 fails { Refused } {
+    let n: u64 = 0
+    match h.find(num, .Exact) {
+        .Some(.Typing) => { n = s.words.len() },
+        .Some(.Past { slot }) => { n = h.event(slot).words.len() },
+        .None => { r.keep_rest = true; fail no_event(num) },
+    }
+    if n > 0 { (n - 1).to_i64() } else { 0 }
+}
+
+/// The text from word `first` to word `last`, or to the last one.
+priv fn History.words_of(
+    h: History,
+    t: Typed,
+    num: i64,
+    first: i64,
+    last: Option<i64>,
+    s: Scan,
+    mut r: Reader,
+) -> Vec<u8> fails { Refused } {
+    r.keep_rest = true
+    let to = last ?? h.count_words(num, s, mut r)?
+    let words: Vec<Span> = []
+    let text: Vec<u8> = []
+    match h.find(num, .Exact) {
+        .Some(.Past { slot }) => {
+            let e = h.event(slot)
+            check_words(first, to, e.words.len())?
+            r.keep_rest = false
+            if first == 0 && to + 1 == e.words.len().to_i64() { return e.text.clone() }
+            return cut_words(e.text, e.words, first, to)
+        },
+        .Some(.Typing) => {
+            words = history_words(t, s.words, s.clobbers)
+            let so_far = Typed {
+                text: t.text.view_of()[0..s.stop ?? t.text.len()].to_vec(),
+                escapes: t.escapes.clone(),
+            }
+            text = history_text(so_far, s.clobbers)
+        },
+        .None => { fail no_event(num) },
+    }
+    check_words(first, to, words.len())?
+    r.keep_rest = false
+    if first == 0 && to + 1 == words.len().to_i64() { return text }
+    cut_words(text, words, first, to)
+}
+
+priv fn check_words(first: i64, last: i64, count: u64) fails { Refused } {
+    if last < first || last >= count.to_i64() || first < 0 { fail refuse("no such word in event", b"") }
+}
+
+priv fn cut_words(text: [u8], words: [Span], first: i64, last: i64) -> Vec<u8> {
+    let to = std.num.min(words[last.to_u64()].to.to_u64(), text.len())
+    let from = std.num.min(words[first.to_u64()].from.to_u64(), to)
+    text[from..to].to_vec()
+}
+
+/// A word designator, or .None if there isn't one.
+priv fn read_word(text: [u8], mut r: Reader, count: i64, mark: Option<i64>, fixed: bool) -> Option<i64> fails { Refused } {
+    let c = take(text, mut r)
+    if c == '0' { return .Some(0) }
+    if is_digit(c) {
+        let n: i64 = 0
+        while is_digit(c) {
+            n = std.i64.saturating_add(std.i64.saturating_mul(n, 10), (c - '0').to_i64())
+            c = take(text, mut r)
+        }
+        untake(mut r)
+        return .Some(n)
+    }
+    match c {
+        '^' => .Some(1),
+        '$' => .Some(count),
+        '%' => {
+            r.keep_rest = true
+            if fixed { fail refuse("Ambiguous history reference", b"") }
+            let .Some(n) = mark else { fail refuse("% with no previous word matched", b"") }
+            .Some(n)
+        },
+        _ => { untake(mut r); .None },
+    }
+}

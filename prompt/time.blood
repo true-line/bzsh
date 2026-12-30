@@ -1,0 +1,111 @@
+// Ported from `ztrftime` in zsh 5.9 `Src/utils.c`. See LICENSE-zsh.
+namespace prompt
+
+/// A local time, with the fields of C's `struct tm`.
+@derive(Copy, Eq, Show)
+pub struct Clock {
+    /// Since 1970, for a caller that needs the whole `struct tm`.
+    pub seconds: i64,
+    pub nanos: u32,
+    /// Such as 2026.
+    pub year: i64,
+    /// From 0, for January.
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    /// From 0, for Sunday.
+    pub weekday: u8,
+}
+
+/// Formats a time as `strftime` does, plus zsh's own `%.`, `%N`, `%f`, `%K` and `%L`, and `-` to
+/// drop padding. `format` is metafied and so is the result. `other` answers for everything that
+/// depends on the locale or on the C library: it gets one conversion, such as `%a` or `%_5Y`, and
+/// must return metafied text.
+pub fn time_text(format: [u8], t: Clock, other: Vec<u8> -> Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < format.len() {
+        if format[i] != '%' {
+            out.push(format[i])
+            i = i + 1
+            continue
+        }
+        let start = i
+        i = i + 1
+        let strip = byte_at(format, i) == '-'
+        if strip { i = i + 1 }
+        let digits: i64 = 3
+        if is_digit(byte_at(format, i)) {
+            let end = i
+            let n = read_number(format, mut end)
+            if byte_at(format, end) == '.' {
+                digits = n
+                i = end
+            }
+        }
+        let c = byte_at(format, i)
+        i = i + 1
+        match c {
+            0 => out.push('%'),
+            '.' => push_fraction(mut out, t.nanos, digits),
+            'N' => push_padded(mut out, t.nanos.to_u64(), 9, '0'),
+            'f' => push_two(mut out, t.day, true, ' '),
+            'e' => push_two(mut out, t.day, strip, ' '),
+            'K' => push_two(mut out, t.hour, true, ' '),
+            'H' => push_two(mut out, t.hour, strip, '0'),
+            'k' => push_two(mut out, t.hour, strip, ' '),
+            'L' => push_two(mut out, (t.hour + 11) % 12 + 1, true, ' '),
+            'l' => push_two(mut out, (t.hour + 11) % 12 + 1, strip, ' '),
+            'd' => push_two(mut out, t.day, strip, '0'),
+            'm' => push_two(mut out, t.month + 1, strip, '0'),
+            'M' => push_two(mut out, t.minute, strip, '0'),
+            'S' => push_two(mut out, t.second, strip, '0'),
+            // C drops the zero only up to 1909.
+            'y' => push_two(mut out, (t.year % 100).to_u8(), strip && t.year < 1910, '0'),
+            _ if is_flag(c) && byte_at(format, i) == '.' => {
+                push_fraction(mut out, t.nanos, digits)
+                i = i + 1
+            }
+            _ => {
+                // The C library also takes flags and a width before the letter.
+                i = i - 1
+                while is_flag(byte_at(format, i)) { i = i + 1 }
+                if byte_at(format, i) == base.tok.META { i = i + 1 }
+                if i < format.len() {
+                    i = i + 1
+                    push_all(mut out, other(format[start..i].to_vec()))
+                } else {
+                    out.push('%')
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn is_flag(c: u8) -> bool { is_digit(c) || c == 'O' || c == 'E' || c == '^' || c == '#' || c == '_' || c == '-' }
+
+priv fn push_two(mut out: Vec<u8>, n: u8, strip: bool, fill: u8) {
+    if n > 9 { out.push('0' + n / 10) } else if !strip { out.push(fill) }
+    out.push('0' + n % 10)
+}
+
+priv fn push_padded(mut out: Vec<u8>, n: u64, width: u64, fill: u8) {
+    let at = out.len()
+    let digits: Vec<u8> = []
+    digits.push_u64(n)
+    while out.len() + digits.len() < at + width { out.push(fill) }
+    push_all(mut out, digits)
+}
+
+/// The first `digits` digits of the fraction, rounded, but never up to a whole second.
+priv fn push_fraction(mut out: Vec<u8>, nanos: u32, digits: i64) {
+    if digits == 0 { return }
+    let keep: u64 = if digits > 9 { 9 } else { digits.to_u64() }
+    let unit: u64 = 1
+    for _ in keep..9 { unit = unit * 10 }
+    let n = (nanos.to_u64() + unit / 2) / unit
+    push_padded(mut out, std.num.min(n, 1000000000 / unit - 1), keep, '0')
+}

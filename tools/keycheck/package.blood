@@ -1,0 +1,7 @@
+/// Feeds keys to the line editor and prints what they did, for `tests/compare_zle.py`.
+Package {
+    name: "keycheck"
+    version: "0.1.0"
+    entry: "keycheck.main"
+    deps: [Dep { name: "base" }, Dep { name: "format" }, Dep { name: "syntax" }, Dep { name: "zle" }]
+}

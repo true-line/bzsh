@@ -1,0 +1,399 @@
+// Ported from zsh 5.9 `Src/hist.c` and the history table in `Src/hashtable.c`. See LICENSE-zsh.
+namespace history
+
+/// Offsets into a history line, `to` just past the end.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u32, pub to: u32 }
+
+/// One remembered command. `text` is metafied, with each live `!` written as `\!`.
+pub struct Event {
+    pub num: i64 = 0,
+    pub text: Vec<u8> = [],
+    pub words: Vec<Span> = [],
+    /// Seconds since 1970. `finish` is 0 while the command runs.
+    pub start: i64 = 0,
+    pub finish: i64 = 0,
+    /// Already in the history file.
+    pub old: bool = false,
+    /// A later event has the same text.
+    pub dup: bool = false,
+    /// Typed in another shell.
+    pub foreign: bool = false,
+    /// Goes away when the next command is entered.
+    pub temporary: bool = false,
+    /// Never written to the file.
+    pub unwritten: bool = false,
+}
+
+priv const NONE: u32 = 0xffffffff
+
+/// `up` is older, `down` is newer.
+pub struct Slot {
+    pub event: Event,
+    priv up: u32,
+    priv down: u32,
+}
+
+/// Where one can be in the history: at a remembered event, or at the line being typed.
+@derive(Copy, Eq, Show)
+pub enum Place { Typing, Past { slot: u32 } }
+
+/// What to do when no event has exactly the number asked for.
+@derive(Copy, Eq, Show)
+pub enum Near { Exact, Older, Newer }
+
+/// The events in order of their numbers, which may have gaps.
+pub struct List {
+    priv slots: Vec<Slot> = [],
+    priv free: Vec<u32> = [],
+    priv oldest: u32 = NONE,
+    priv newest: u32 = NONE,
+    priv count: u64 = 0,
+    priv dups: u64 = 0,
+    /// Hash of the text, with white space evened out, to the newest event that has it.
+    priv table: Map<u64, u32>,
+    /// The number of the last event added.
+    priv last: i64 = 0,
+    /// `$HISTSIZE`
+    priv size: u64,
+    /// `$SAVEHIST`
+    priv save: u64,
+    /// Older copies are removed, not just marked.
+    priv unique: bool = false,
+    priv file: FileMark = FileMark {},
+}
+
+priv fn new_list(size: i64, save: i64) -> List {
+    List { table: Map.new(), size: std.num.max(size, 1).to_u64(), save: std.num.max(save, 0).to_u64() }
+}
+
+pub struct History {
+    priv list: List,
+    /// `fc -p` sets lists aside here.
+    priv aside: Vec<Aside> = [],
+    /// A line is being typed; it has the number after the last event.
+    priv typing: bool = false,
+    priv lock: Lock = Lock {},
+    /// The last `l` and `r` of `:s/l/r/`.
+    priv from: Option<Vec<u8>> = .None,
+    priv to: Option<Vec<u8>> = .None,
+    /// The event and word that `!?text?` last found.
+    priv matched: Option<Match> = .None,
+}
+
+@derive(Copy)
+priv struct Match { num: i64, word: Option<i64> }
+
+priv struct Aside { list: List, histfile: Option<Vec<u8>>, level: i32 }
+
+pub fn History.new(size: i64, save: i64) -> History { History { list: new_list(size, save) } }
+
+@inline
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' }
+
+/// The next byte of `s` with runs of white space read as one space, and the offset after it.
+@inline
+priv fn evened(s: [u8], at: u64) -> (u8, u64) {
+    if !is_blank(s[at]) { return (s[at], at + 1) }
+    let i = at + 1
+    while i < s.len() && is_blank(s[i]) { i += 1 }
+    (' ', i)
+}
+
+priv fn skip_blanks(s: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && is_blank(s[i]) { i += 1 }
+    i
+}
+
+@overflow(wrap)
+priv fn text_hash(s: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let i = skip_blanks(s)
+    while i < s.len() {
+        let (c, next) = evened(s, i)
+        h = (h ^ c.to_u64()) * 0x100000001b3
+        i = next
+    }
+    h
+}
+
+/// Equal apart from the amount of white space.
+priv fn same_text(a: [u8], b: [u8]) -> bool {
+    let i = skip_blanks(a)
+    let j = skip_blanks(b)
+    while i < a.len() && j < b.len() {
+        let (c, next_i) = evened(a, i)
+        let (d, next_j) = evened(b, j)
+        if c != d { return false }
+        i = next_i
+        j = next_j
+    }
+    i == a.len() && j == b.len()
+}
+
+/// The number of the line being typed, or of the last event when nothing is.
+pub fn History.current(h: History) -> i64 { if h.typing { h.list.last + 1 } else { h.list.last } }
+
+pub fn History.len(h: History) -> u64 { h.list.count }
+
+pub fn History.size(h: History) -> i64 { h.list.size.to_i64() }
+
+pub fn History.save_size(h: History) -> i64 { h.list.save.to_i64() }
+
+/// Sets `$SAVEHIST`.
+pub fn History.set_save_size(mut h: History, n: i64) { h.list.save = std.num.max(n, 0).to_u64() }
+
+/// Sets `$HISTSIZE` and drops what no longer fits.
+pub fn History.resize(mut h: History, n: i64, dups_first: bool) {
+    h.list.size = std.num.max(n, 1).to_u64()
+    h.list.shrink(dups_first)
+}
+
+pub fn History.newest(h: History) -> Option<Place> {
+    if h.typing { return .Some(.Typing) }
+    if h.list.newest == NONE { .None } else { .Some(.Past(h.list.newest)) }
+}
+
+pub fn History.oldest(h: History) -> Option<Place> {
+    if h.list.oldest != NONE { return .Some(.Past(h.list.oldest)) }
+    if h.typing { .Some(.Typing) } else { .None }
+}
+
+/// The first number `fc -l` can show.
+pub fn History.first(h: History) -> i64 {
+    match h.oldest() { .Some(p) => h.number(p), .None => 1 }
+}
+
+pub fn History.older(h: History, p: Place) -> Option<Place> {
+    let up = match p { .Typing => h.list.newest, .Past { slot } => h.list.slots[slot.to_u64()].up }
+    if up == NONE { .None } else { .Some(.Past(up)) }
+}
+
+pub fn History.newer(h: History, p: Place) -> Option<Place> {
+    let .Past { slot } = p else { return .None }
+    let down = h.list.slots[slot.to_u64()].down
+    if down != NONE { return .Some(.Past(down)) }
+    if h.typing { .Some(.Typing) } else { .None }
+}
+
+pub fn History.number(h: History, p: Place) -> i64 {
+    match p { .Typing => h.list.last + 1, .Past { slot } => h.list.slots[slot.to_u64()].event.num }
+}
+
+/// The event at a slot that a `Place` named. Places go stale when events are added.
+pub fn History.event(h: History, slot: u32) -> view Event { h.list.slots[slot.to_u64()].event }
+
+pub fn History.find(h: History, num: i64, near: Near) -> Option<Place> {
+    let .Some(new) = h.newest() else { return .None }
+    let .Some(old) = h.oldest() else { return .None }
+    let from_old = num.saturating_sub(h.number(old)) < h.number(new).saturating_sub(num)
+    let at = if from_old { old } else { new }
+    // Ends at the event itself or at one of its neighbours.
+    loop {
+        let n = h.number(at)
+        if n == num { return .Some(at) }
+        if from_old && n > num { break }
+        if !from_old && n < num { break }
+        let step = if from_old { h.newer(at) } else { h.older(at) }
+        let .Some(next) = step else { break }
+        at = next
+    }
+    let n = h.number(at)
+    match near {
+        .Exact => .None,
+        .Older => if n < num { .Some(at) } else { h.older(at) },
+        .Newer => if n > num { .Some(at) } else { h.newer(at) },
+    }
+}
+
+/// `n` steps from `p`, back if negative. Events from other shells don't count when `own` is set.
+pub fn History.step(h: History, p: Place, n: i64, own: bool) -> Option<Place> {
+    let at = p
+    let left = n
+    while left != 0 {
+        let next = if left < 0 { h.older(at) } else { h.newer(at) }
+        let .Some(q) = next else { return .None }
+        at = q
+        if own && h.is_foreign(at) { continue }
+        left = if left < 0 { left + 1 } else { left - 1 }
+    }
+    .Some(at)
+}
+
+priv fn History.is_foreign(h: History, p: Place) -> bool {
+    match p { .Typing => false, .Past { slot } => h.event(slot).foreign }
+}
+
+/// The number of the event `n` steps from number `num`, or one past the end when there is none.
+pub fn History.offset(h: History, num: i64, n: i64, own: bool) -> i64 {
+    let .Some(p) = h.find(num, if n < 0 { .Older } else if n > 0 { .Newer } else { .Exact }) else { return 0 }
+    let steps = n
+    if h.number(p) != num { steps = if n < 0 { n + 1 } else { n - 1 } }
+    if h.step(p, steps, own) is .Some(q) { return h.number(q) }
+    if n < 0 { h.first() - 1 } else { h.current() + 1 }
+}
+
+/// The last event that starts with `prefix`. The newest place itself is skipped: it is the line being
+/// typed or the `fc` that asks.
+pub fn History.starting(h: History, prefix: [u8]) -> Option<Place> {
+    let at = h.newest()?
+    loop {
+        at = h.older(at)?
+        let .Past { slot } = at else { continue }
+        let e = h.event(slot)
+        if !e.foreign && starts_with(e.text, prefix) { return .Some(at) }
+    }
+}
+
+/// The last event that contains `text`, and which word it is in.
+priv fn containing(h: History, text: [u8]) -> Option<Match> {
+    let at = h.newest()?
+    loop {
+        at = h.older(at)?
+        let .Past { slot } = at else { continue }
+        let e = h.event(slot)
+        if e.foreign { continue }
+        if find_bytes(e.text, text, 0) is .Some(pos) {
+            let n: u64 = 0
+            while n < e.words.len() && e.words[n].from.to_u64() <= pos { n += 1 }
+            return .Some(Match { num: e.num, word: if n == 0 { .None } else { .Some((n - 1).to_i64()) } })
+        }
+    }
+}
+
+priv fn find_bytes(s: [u8], what: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + what.len() <= s.len() {
+        if s[i..i + what.len()] == what { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+// ---- changing the list ----
+
+priv fn List.unlink(mut l: List, i: u32) {
+    let up = l.slots[i.to_u64()].up
+    let down = l.slots[i.to_u64()].down
+    if up == NONE { l.oldest = down } else { l.slots[up.to_u64()].down = down }
+    if down == NONE { l.newest = up } else { l.slots[down.to_u64()].up = up }
+    l.count -= 1
+}
+
+priv fn forget_text(mut l: List, i: u32) {
+    if l.slots[i.to_u64()].event.dup { l.dups -= 1; return }
+    let hash = text_hash(l.slots[i.to_u64()].event.text)
+    if l.table.lookup(hash) == .Some(i) { let _ = l.table.remove(hash) }
+}
+
+priv fn remove(mut l: List, i: u32) {
+    forget_text(mut l, i)
+    l.unlink(i)
+    l.slots[i.to_u64()].event = Event {}
+    l.free.push(i)
+}
+
+/// Removes the event that has to go first, `limit` being how many others may be passed over in the
+/// search for a duplicate.
+priv fn List.expire(mut l: List, dups_first: bool) {
+    let i = l.oldest
+    if dups_first && l.dups > 0 {
+        let left = l.save
+        while !l.slots[i.to_u64()].event.dup {
+            if left == 0 || l.slots[i.to_u64()].down == NONE { i = l.oldest; break }
+            left -= 1
+            i = l.slots[i.to_u64()].down
+        }
+    }
+    remove(mut l, i)
+}
+
+priv fn List.shrink(mut l: List, dups_first: bool) {
+    while l.count > l.size { l.expire(dups_first) }
+}
+
+/// Appends an event and numbers it. A new event whose text is there already marks the old one as the
+/// duplicate, or, with `only_new`, isn't added at all.
+priv fn append(mut l: List, move e: Event, dups_first: bool, only_new: bool) {
+    if l.newest != NONE && l.slots[l.newest.to_u64()].event.temporary {
+        l.last -= 1
+        remove(mut l, l.newest)
+    }
+    // Room is made first, before the old event counts as a duplicate, as in zsh.
+    if l.count >= l.size { l.expire(dups_first) }
+    let hash = text_hash(e.text)
+    if !e.temporary && l.table.lookup(hash) is .Some(old) {
+        if same_text(l.slots[old.to_u64()].event.text, e.text) {
+            if only_new || (e.foreign && old == l.newest) { return }
+            l.slots[old.to_u64()].event.dup = true
+            l.dups += 1
+            if l.unique { remove(mut l, old) }
+        }
+    }
+    l.last += 1
+    e.num = l.last
+    let keep = !e.temporary
+    let slot = Slot { event: move e, up: l.newest, down: NONE }
+    let i: u32 = 0
+    if l.free.is_empty() {
+        i = l.slots.len().to_u32()
+        l.slots.push(move slot)
+    } else {
+        i = l.free.pop() ?? 0
+        l.slots[i.to_u64()] = move slot
+    }
+    if l.newest == NONE { l.oldest = i } else { l.slots[l.newest.to_u64()].down = i }
+    l.newest = i
+    l.count += 1
+    if keep { let _ = l.table.insert(hash, i) }
+}
+
+priv fn remove_dups(mut l: List) {
+    let i = l.newest
+    while i != NONE {
+        let up = l.slots[i.to_u64()].up
+        if l.slots[i.to_u64()].event.dup { remove(mut l, i) }
+        i = up
+    }
+}
+
+/// Adds a command that wasn't typed, for `print -s`. `words` are offsets into `text`.
+pub fn History.push(mut h: History, move text: Vec<u8>, move words: Vec<Span>, opts: base.Options, now: i64) {
+    append(
+        mut h.list,
+        Event { text: move text, words: move words, start: now, finish: now },
+        opts.is_on(.HistExpireDupsFirst),
+        false,
+    )
+}
+
+// ---- setting lists aside ----
+
+/// `fc -p`: starts an empty list. `histfile` is `$HISTFILE` as it was, for `pop` to give back.
+pub fn History.set_aside(mut h: History, move histfile: Option<Vec<u8>>, size: i64, save: i64, level: i32) {
+    let list = std.mem.replace(mut h.list, new_list(size, save))
+    h.aside.push(Aside { list: move list, histfile: move histfile, level })
+}
+
+/// `fc -P`: drops the list in use and goes back to the last one set aside. Gives the `$HISTFILE` to
+/// restore, or `.None` when nothing was set aside.
+pub fn History.bring_back(mut h: History) -> Option<Option<Vec<u8>>> {
+    let last = h.aside.pop() catch { std.NotFound { .. } => { return .None } }
+    let Aside { list, histfile, .. } = move last
+    h.list = move list
+    .Some(move histfile)
+}
+
+/// How many lists `fc -P n` or the end of a function at `level` must bring back: for `n` above 0, down
+/// to that one; otherwise that many. Lists set aside by deeper functions go too.
+pub fn History.how_many_back(h: History, n: i64, level: i32) -> u64 {
+    let have = h.aside.len().to_i64()
+    let through = if n <= 0 { std.num.max(n + have + 1, 1) } else { n }
+    while through > 1 && through - 2 < have && h.aside[(through - 2).to_u64()].level > level { through -= 1 }
+    if have < through { 0 } else { (have - through + 1).to_u64() }
+}
+
+priv fn starts_with(s: [u8], prefix: [u8]) -> bool { s.len() >= prefix.len() && s[0..prefix.len()] == prefix }
+
+priv fn add(mut out: Vec<u8>, more: [u8]) { for c in more { out.push(c) } }

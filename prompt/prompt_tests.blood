@@ -1,0 +1,153 @@
+namespace prompt
+
+// Unless a comment says otherwise, expected values come from Apple's zsh 5.9 with the same settings.
+
+fn answer(a: Ask) -> Answer {
+    match a {
+        .Dir => .Text(b"/tmp/dd/pr\xc3\xb6j/b"),
+        .NamedDir => .Named { name: b"proj", covers: 13 },
+        .Host => .Text(b"h1.ex.com"),
+        .Tty => .Text(b"/dev/ttys004"),
+        .Status => .Number(3),
+        .Psvar => .Words([b"green", [], b"x"]),
+        .Constructs => .Open([.While, .If, .CmdSubst]),
+        .Now => .Time(clock()),
+        .TimeText { conversion, .. } => .Text(if conversion == b"%p" { b"PM" } else { b"Tue" }),
+        .SetColor { index, foreground } => {
+            let kind: u32 = if foreground { 3 } else { 4 }
+            .Text(std.bytes.of_str(if index < 8 { "\x1b[${kind}${index}m" } else { "\x1b[${kind}8;5;${index}m" }))
+        }
+        _ => .None,
+    }
+}
+
+fn clock() -> Clock {
+    Clock { seconds: 0, nanos: 987654321, year: 2025, month: 11, day: 5, hour: 13, minute: 4, second: 9, weekday: 2 }
+}
+
+fn xterm() -> Terminal {
+    let t = Terminal.dumb(20, true)
+    t.colors = .Some(256)
+    t.sets_fg = true
+    t.sets_bg = true
+    t.bold = b"\x1b[1m"
+    t.standout = b"\x1b[7m"
+    t.standout_end = b"\x1b[27m"
+    t.underline = b"\x1b[4m"
+    t.underline_end = b"\x1b[24m"
+    t.plain = b"\x1b[0m"
+    t
+}
+
+fn shown(format: [u8]) -> Vec<u8> {
+    let look = Look {}
+    base.tok.unmetafy(expand(format, xterm(), base.Options.new(.Zsh), mut look) { a => answer(a) })
+}
+
+test "paths and hosts" {
+    assert shown(b"%~ %1~ %-1~ %2d %C") == b"~proj/b b ~proj pr\xc3\xb6j/b b"
+    assert shown(b"%m %2m %-1m %M") == b"h1 h1.ex com h1.ex.com"
+    assert shown(b"%2(~.deep.%~)") == b"deep"
+    // From the source: macOS terminals are named like this.
+    assert shown(b"%l %y") == b"s004 ttys004"
+}
+
+test "truncation" {
+    let s = b"start %10<...<truncated at 10%<< Not truncated%3< ...<Not shown"
+    assert shown(s) == b"start ...d at 10 Not truncated ..."
+    let s = b"start %10>...>truncated at 10%>> Not truncated%3> ...>Not shown"
+    assert shown(s) == b"start truncat... Not truncated ..."
+    assert shown(b"%4>\xe2\x80\xa6>ab\xe6\xbc\xa2\xe5\xad\x97cd%>>|") == b"ab\xe6\xbc\xa2\xe2\x80\xa6|"
+    assert shown(b"%F{red}%4<<%U123456%u%<<x") == b"\x1b[31m\x1b[4m3456\x1b[24m\x1b[31mx"
+    assert shown(b"%[5<..]abcdefgh") == b"..fgh"
+    // zsh 5.9 loses the color here: the mark overwrites the sequence right after the cut.
+    assert shown(b"%2>\xe2\x80\xa6>abc%f") == b"a\xe2\x80\xa6\x1b[39m"
+}
+
+test "conditions" {
+    assert shown(b"%(?.true.false)%3(?.true.false)") == b"falsetrue"
+    assert shown(b"%(1V.a.b)%(2V.a.b)%(4v.a.b)") == b"abb"
+    assert shown(b"%-10(l.y.n)%5(l.y.n)") == b"yn"
+    // An unfinished one ends the prompt, as in `${(%U)Y-%(v}`.
+    assert shown(b"Y-%(v") == b"Y-"
+    assert shown(b"a%(q.b.c)d") == b"ad"
+}
+
+test "constructs and parameters" {
+    assert shown(b"%_|%1_|%-1_|%2^") == b"while if cmdsubst|cmdsubst|while|cmdsubst if"
+    assert shown(b"%v%3v%-1v%4v") == b"greenxx"
+    assert Construct.Always.name() == "always" && Construct.ElifThen.name() == "elif-then"
+}
+
+test "colors and attributes" {
+    assert shown(b"%F{%v}a%f") == b"\x1b[32ma\x1b[39m"
+    assert shown(b"%2F%F{2}%F{gr}") == b"\x1b[32m\x1b[32m\x1b[32m"
+    assert shown(b"%F{default}%F{foo}%F{#12}") == b"\x1b[39m\x1b[39m\x1b[39m"
+    assert shown(b"%K{#abc}%F{196}") == b"\x1b[48;2;170;187;204m\x1b[38;5;196m"
+    assert shown(b"%F{red}%B%Sa%bb") == b"\x1b[31m\x1b[1m\x1b[31m\x1b[7ma\x1b[0m\x1b[7m\x1b[31mb"
+    // zsh 5.9 sets the second color again as `38;2;0;0;2`.
+    assert shown(b"%F{#ff0000}%F{2}%u") == b"\x1b[38;2;255;0;0m\x1b[32m\x1b[24m\x1b[32m"
+    // zsh 5.9 sends `\e[3196m`.
+    let look = Look {}
+    let s = expand(b"%B%F{196}", Terminal.dumb(80, true), base.Options.new(.Zsh), mut look) { a => answer(a) }
+    assert s == b"\x1b[38;5;196m"
+    assert look == Look { bold: true, fg: .Some(.Index(196)) }
+}
+
+test "times" {
+    assert shown(b"%T|%*|%D|%W|%t|%w") == b"13:04|13:04:09|25-12-05|12/05/25| 1:04PM|Tue 5"
+    assert shown(b"%D{%H\\}%.%6.%-m}") == b"13}98898765412"
+    assert shown(b"a%D{}b") == b"ab"
+    assert time_text(b"%9.|%N|%0.|%_.|%", clock()) { _ => b"?" } == b"987654321|987654321||988|%"
+}
+
+test "marks for the line editor" {
+    let look = Look {}
+    let (s, change) = expand_marked(b"a%{x%}%2{y%}%F{red}\n%{z", xterm(), base.Options.new(.Zsh), mut look) { a => answer(a) }
+    let want = b"a\x88x\x8a\x88\xa1\xa1y\x8a\x88\x1b[31m\x8a\n\x88z\x8a"
+    assert s == want
+    assert change == Change { fg: .To(.Index(1)) }
+    assert measure(s, .Wrap(20), true) == Size { width: 0, height: 2 }
+    assert measure(b"a\x88x\x8a\x88\xa1\xa1y\x8a", .None, true) == Size { width: 3, height: 1 }
+}
+
+test "measuring at the edge" {
+    assert measure(b"12345", .Wrap(5), true) == Size { width: 0, height: 2 }
+    assert measure(b"12345", .Stay(5), true) == Size { width: 5, height: 1 }
+    // A wide character moves down whole.
+    assert measure(b"1234\xe6\xbc\xa2", .Wrap(5), true) == Size { width: 2, height: 2 }
+    assert measure(b"a\tb", .None, true) == Size { width: 9, height: 1 }
+}
+
+test "characters that can't be printed" {
+    let out: Vec<u8> = []
+    push_visible(mut out, b"a\n\t\x01\x7f\xff\xe2\x80\x8b\xc3\xa9\xe6\xbc", true, false)
+    assert out == b"a\\n\\t^A^?\\M-^?\\u200b\xc3\xa9\\M-f\\M-<"
+    assert char_width(0x6f22) == .Some(2) && char_width(0x301) == .Some(0)
+    assert char_width(0) == .Some(0) && char_width(0x200b) is .None && char_width(0x110000) is .None
+}
+
+test "highlights" {
+    let at: u64 = 0
+    let (look, change) = read_highlight(b"fg=red,bg=#0a0b0c,bold rest", mut at, xterm())
+    assert at == 22 && change.bold == .Some(true)
+    assert look.describe() == b"fg=red,bg=#0a0b0c,bold"
+    assert Look {}.describe() == b"none"
+}
+
+test "a hostile prompt" {
+    let deep: Vec<u8> = []
+    for _ in 0..100000u64 { deep.push_str("%(?.%5<<") }
+    assert shown(deep) == b""
+    assert shown(b"%99999999999G%99999999999>x>ok") == b"ok"
+}
+
+test "a color outside a prompt gives the same bytes" {
+    let t = xterm()
+    assert t.color(.Some(.Index(2)), true, { _, _ => b"own".to_vec() }) == b"own"
+    let none = Terminal.dumb(80, true)
+    assert none.color(.Some(.Index(2)), true, { _, _ => [] }) == b"\x1b[32m"
+    assert none.color(.Some(.Index(200)), false, { _, _ => [] }) == b"\x1b[48;5;200m"
+    assert none.color(.None, true, { _, _ => [] }) == b"\x1b[39m"
+    assert t.color(.Some(.Rgb { red: 1, green: 2, blue: 3 }), true, { _, _ => [] }) == b"\x1b[38;2;1;2;3m"
+}

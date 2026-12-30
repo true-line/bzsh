@@ -1,0 +1,7 @@
+/// zsh's string helpers: quoting, case, padding, sorting, splitting, path modifiers and brace expansion.
+Package {
+    name: "text"
+    src: "."
+    caps: []
+    deps: [Dep { name: "base", source: .Workspace }]
+}

@@ -1,0 +1,465 @@
+// Running commands, and the turn of the main loop. Ported from zsh 5.9 `Src/Zle/zle_main.c`. See
+// LICENSE-zsh.
+namespace zle
+
+/// How a widget is called.
+@derive(Copy)
+priv struct Manner {
+    /// A key was pressed for it, so it has no arguments and the end-of-file key can be in it.
+    typed: bool,
+    /// `$WIDGET` changes while it runs.
+    sets_running: bool,
+    /// `$LASTWIDGET` stays what it was.
+    keeps_previous: bool = false,
+}
+
+priv const TYPED: Manner = Manner { typed: true, sets_running: false }
+priv const NESTED: Manner = Manner { typed: true, sets_running: true }
+
+priv fn ask_run(mut e: Editor, command: Command, args: [Vec<u8>], ask: (mut Editor, Ask) -> Answer) -> i32 {
+    if ask(mut e, .Run { command, args: args.to_vec() }) is .Status(n) { n } else { 1 }
+}
+
+/// What the widget of a name does, or 0 if it has none.
+priv fn flags_of(e: Editor, t: Thingy) -> u16 {
+    if e.widgets.widget(t) is .Some(w) {
+        match w {
+            .Command(c) => c.flags(),
+            .Function(_) => 0,
+            .Completion { .. } => MENU | KEEP_SUFFIX,
+        }
+    } else { 0 }
+}
+
+/// `execzlefunc`: runs a widget. Not 0 if it failed.
+priv fn run(mut e: Editor, t: Thingy, args: [Vec<u8>], how: Manner, ask: (mut Editor, Ask) -> Answer) -> i32 {
+    let nested = e.vi.recording != .No
+    let repeats = e.vi.repeating is .Ready
+    let running = e.running
+    let previous = e.previous
+    if how.sets_running { e.running = .Some(t) }
+    if repeats { e.vi.repeating = .Running }
+    let widget: Option<Widget> = if e.widgets.widget(t) is .Some(w) { .Some(w.to_owned()) } else { .None }
+    let status: i32 = 0
+    let ran = true
+    if widget is .Some(w) {
+        if w is .Function(name) {
+            status = run_function(mut e, t, name, args, ask)
+        } else if how.typed && e.ignore_eof && at_eof(e) && e.input.keys.len() == 1 && e.eof == .Some(e.input.keys[0]) {
+            let words = if e.login { "zsh: use 'logout' to logout." } else { "zsh: use 'exit' to exit." }
+            let _ = ask(mut e, .Message(std.bytes.of_str(words)))
+            e.eof_sent = true
+            status = 1
+        } else {
+            let flags = flags_of(e, t)
+            if flags & KEEP_SUFFIX == 0 { e.remove_suffix(.None, false, ask) }
+            if flags & MENU == 0 {
+                e.fix_suffix()
+                let _ = ask(mut e, .ForgetList)
+            }
+            if flags & LINE_MOVE != 0 { e.vi.lines = true }
+            if flags & KEEP_COLUMN == 0 { e.column = -1 }
+            if w is .Command(c) {
+                status = do_command(mut e, c, args, ask)
+            } else if w is .Completion { like, name: _, function } {
+                let answer = ask(mut e, .Complete { like, function: function.clone(), args: args.to_vec() })
+                status = if answer is .Status(n) { n } else { 1 }
+            }
+            if flags & NOT_COMMAND == 0 { e.last = flags }
+        }
+    } else {
+        let _ = ask(mut e, .Message(quoted_name(e, "No such widget `", e.widgets.name(t))))
+        status = run_fixed(mut e, t, args, ask)
+        ran = false
+    }
+    if how.keeps_previous { e.previous = previous } else if ran { e.previous = .Some(t) }
+    if how.sets_running { e.running = running }
+    settle(mut e)
+    if e.vi.recording is .Starting && !nested {
+        if e.is_command_mode() {
+            e.vi.recording = .No
+            if status == 0 { finish_recording(mut e) }
+        } else {
+            // It goes on while text is typed.
+            e.vi.recording = .Inserting
+        }
+    }
+    if repeats { e.vi.repeating = if e.is_command_mode() { .No } else { .Inserting } }
+    status
+}
+
+priv fn at_eof(e: Editor) -> bool { len(e) == 0 && e.first_line }
+
+/// `execimmortal`: runs the command that a name stood for at first.
+priv fn run_fixed(mut e: Editor, t: Thingy, args: [Vec<u8>], ask: (mut Editor, Ask) -> Answer) -> i32 {
+    let name = b".".to_vec()
+    name.push_bytes(e.widgets.name(t))
+    let .Some(fixed) = e.widgets.find(name) else { return 1 }
+    if e.widgets.widget(fixed) is .None { return 1 }
+    run(mut e, fixed, args, TYPED, ask)
+}
+
+priv fn run_function(mut e: Editor, t: Thingy, name: [u8], args: [Vec<u8>], ask: (mut Editor, Ask) -> Answer) -> i32 {
+    let outer = std.mem.replace(mut e.given, 0)
+    let answer = ask(mut e, .Function { name: name.to_vec(), args: args.to_vec(), kind: .Widget })
+    let given = std.mem.replace(mut e.given, outer)
+    match answer {
+        .Status(n) => { e.last = given; n },
+        .Failed => {
+            let n = run_fixed(mut e, t, args, ask)
+            if n != 0 { e.broken = true }
+            e.last = given
+            n
+        },
+        _ => {
+            let _ = ask(mut e, .Message(quoted_name(e, "No such shell function `", name)))
+            run_fixed(mut e, t, args, ask)
+        },
+    }
+}
+
+/// `zlecallhook`: runs the widget with this name, if there is one. An error in it doesn't end the line.
+priv fn call_hook(mut e: Editor, name: [u8], arg: Option<Vec<u8>>, ask: (mut Editor, Ask) -> Answer) {
+    let .Some(t) = e.widgets.find(name) else { return }
+    if e.widgets.widget(t) is .None { return }
+    let broken = e.broken
+    let args: Vec<Vec<u8>> = if arg is .Some(a) { [a.clone()] } else { [] }
+    let _ = run(mut e, t, args, Manner { typed: false, sets_running: true }, ask)
+    e.broken = broken
+}
+
+/// `redrawhook`: `zle-line-pre-redraw`, which leaves no trace in what the next command sees.
+priv fn redraw_hook(mut e: Editor, ask: (mut Editor, Ask) -> Answer) {
+    let (last, repeating, running, previous) = (e.last, e.vi.repeating, e.running, e.previous)
+    call_hook(mut e, b"zle-line-pre-redraw", .Some(b"zle-line-pre-redraw".to_vec()), ask)
+    e.last = last
+    e.vi.repeating = repeating
+    e.running = running
+    e.previous = previous
+}
+
+/// The options of `zle widget`.
+@derive(Copy)
+pub struct Call {
+    /// `-w`: `$WIDGET` changes too.
+    pub sets_widget: bool = false,
+    /// `-f nolast`: `$LASTWIDGET` doesn't.
+    pub keeps_last: bool = false,
+}
+
+/// `zle widget`, from a shell function.
+pub fn Editor.run_widget(
+    mut e: Editor,
+    name: [u8],
+    args: [Vec<u8>],
+    call: Call,
+    ask: (mut Editor, Ask) -> Answer,
+) -> i32 {
+    let t = e.widgets.intern(name)
+    let flags = flags_of(e, t)
+    let is_command = if e.widgets.widget(t) is .Some(w) { w is .Command(_) } else { false }
+    // An operator tells from `running` that its own key was typed again.
+    let sets = call.sets_widget || (is_command && flags & OPERATOR == 0)
+    let how = Manner { typed: false, sets_running: sets, keeps_previous: call.keeps_last || flags & NO_LAST != 0 }
+    run(mut e, t, args, how, ask)
+}
+
+/// `zle -f vichange`: what the running function does can be repeated.
+pub fn Editor.mark_change(mut e: Editor) { if e.is_command_mode() { start_change(mut e, .Same) } }
+
+/// `zleread`'s start: a new line. Set the fields that say where it is read before this.
+pub fn Editor.begin(mut e: Editor, event: i64, text: Option<Vec<u8>>, cursor: Option<i64>, ask: (mut Editor, Ask) -> Answer) {
+    e.active = false
+    e.inserting = !e.rules.overstrike
+    e.line = []
+    e.cursor = 0
+    e.mark = 0
+    e.selection = .None
+    e.before = []
+    e.after = []
+    e.highlights = []
+    e.found = .None
+    e.status = .None
+    e.event = event
+    e.newest = event
+    e.done = false
+    e.broken = false
+    e.eof_sent = false
+    e.last = 0
+    e.pasted_from = 0
+    e.pasted_to = 0
+    e.saved = []
+    e.column = -1
+    e.modifier = .{}
+    e.is_prefix = false
+    e.vi.operator = .None
+    e.vi.recording = .No
+    e.vi.repeating = .No
+    e.vi.undo_from = -1
+    e.vi.insert_from = 0
+    let _ = select_map(mut e, b"main", true, ask)
+    select_local(mut e, .None)
+    start_undo(mut e)
+    e.fix_suffix()
+    if text is .Some(t) {
+        e.replace(t, .End)
+        if cursor is .Some(c) { e.cursor = std.num.clamp(c, 0, len(e)); settle(mut e) }
+        e.end_change()
+    }
+    if e.keymaps.find(b"main") == e.keymaps.find(b"viins") { start_in_insert(mut e, ask) }
+    e.active = true
+}
+
+/// Runs `zle-line-init`, before the first key.
+pub fn Editor.init_hook(mut e: Editor, name: [u8], ask: (mut Editor, Ask) -> Answer) {
+    call_hook(mut e, name, .None, ask)
+    if len(e) > 0 { redraw_hook(mut e, ask) }
+}
+
+/// The same with an argument, for `zle -F -w`.
+pub fn Editor.run_hook_with(mut e: Editor, name: [u8], arg: [u8], ask: (mut Editor, Ask) -> Answer) { call_hook(mut e, name, .Some(arg.to_vec()), ask) }
+
+/// Runs `zle-line-finish`, or another hook.
+pub fn Editor.run_hook(mut e: Editor, name: [u8], ask: (mut Editor, Ask) -> Answer) { call_hook(mut e, name, .None, ask) }
+
+@derive(Copy, Eq, Show)
+pub enum Turn {
+    /// Draw and go on. Nothing needs drawing if `Input.has_pushed`.
+    Go,
+    /// The line is finished.
+    Done,
+    /// The end-of-file key, on an empty line.
+    Eof,
+    /// Give the line up.
+    Broken,
+}
+
+/// One turn of `zlecore`: reads a key sequence and runs its command.
+pub fn Editor.step(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> Turn {
+    e.status = .None
+    e.vi.lines = false
+    let selected = e.keymaps.selected.clone()
+    let _ = select_map(mut e, selected, true, ask)
+    let local: Option<u32> = if e.is_command_mode() && e.selection != .None { e.keymaps.find(b"visual") } else { .None }
+    select_local(mut e, local)
+    let key = read_command(mut e, ask)
+    select_local(mut e, .None)
+    let .Some(t) = key else { e.broken = true; return .Broken }
+    e.running = .Some(t)
+    if at_eof(e) && !e.ignore_eof && e.input.byte is .Some(b) && e.eof == .Some(b) {
+        e.eof_sent = true
+        return .Eof
+    }
+    if run(mut e, t, [], TYPED, ask) != 0 {
+        let _ = ask(mut e, .Beep)
+        if e.eof_sent { return .Eof }
+    }
+    if e.is_prefix {
+        e.is_prefix = false
+        if e.modifier.is_typing {
+            e.modifier.counted = true
+            e.modifier.count = e.modifier.typing
+        }
+    } else {
+        e.modifier = .{}
+    }
+    // vi's cursor is always on a character.
+    if e.is_command_mode() && e.cursor > bol(e) && (e.cursor >= len(e) || here(e) == '\n') { left(mut e) }
+    e.end_change()
+    redraw_hook(mut e, ask)
+    if e.broken { .Broken } else if e.done { .Done } else { .Go }
+}
+
+/// The number that an argument starts with, as C's `atoi` reads it.
+priv fn number(args: [Vec<u8>], at: u64) -> Option<i64> {
+    if at >= args.len() { return .None }
+    let s: [u8] = args[at]
+    let i: u64 = 0
+    while i < s.len() && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+    let negative = i < s.len() && s[i] == '-'
+    if i < s.len() && (s[i] == '-' || s[i] == '+') { i += 1 }
+    let n: i64 = 0
+    while i < s.len() && s[i] >= '0' && s[i] <= '9' {
+        n = std.num.min(n * 10 + (s[i] - '0').to_i64(), 1 << 53)
+        i += 1
+    }
+    .Some(if negative { -n } else { n })
+}
+
+priv fn first(args: [Vec<u8>]) -> Option<Vec<u8>> { if args.len() > 0 { .Some(args[0].clone()) } else { .None } }
+
+/// Runs one of the commands that the editor comes with.
+priv fn do_command(mut e: Editor, c: Command, args: [Vec<u8>], ask: (mut Editor, Ask) -> Answer) -> i32 {
+    let ok = match c {
+        .AcceptLine => { e.done = true; true },
+        .ArgumentBase => argument_base(mut e, number(args, 0)),
+        .AutoSuffixRemove => { e.remove_suffix(.None, false, ask); true },
+        .AutoSuffixRetain => { e.fix_suffix(); true },
+        .BackwardChar => backward_char(mut e),
+        .BackwardDeleteChar => backward_delete_char(mut e),
+        .BackwardDeleteWord => backward_delete_word(mut e),
+        .BackwardKillLine => backward_kill_line(mut e),
+        .BackwardKillWord => backward_kill_word(mut e),
+        .BackwardWord => backward_word(mut e),
+        .Beep | .AcceptSearch | .ExecuteNamedCmd | .ExecuteLastNamedCmd => { let _ = ask(mut e, .Beep); true },
+        .BeginningOfBufferOrHistory => {
+            if bol(e) == 0 { return ask_run(mut e, .BeginningOfHistory, args, ask) }
+            e.cursor = 0
+            true
+        },
+        .BeginningOfLine => beginning_of_line(mut e),
+        .BeginningOfLineHist => beginning_of_line_hist(mut e, ask),
+        .BracketedPaste => bracketed_paste(mut e, first(args), ask),
+        .CapitalizeWord => case_word(mut e, .Capital),
+        .CopyPrevWord => copy_prev_word(mut e),
+        .CopyPrevShellWord => copy_prev_shell_word(mut e, ask),
+        .CopyRegionAsKill => copy_region_as_kill(mut e, first(args)),
+        .DeactivateRegion => { e.selection = .None; true },
+        .DeleteChar => delete_char(mut e),
+        .DeleteCharOrList => {
+            if e.cursor == len(e) { return ask_run(mut e, .ListChoices, args, ask) }
+            e.fix_suffix()
+            let _ = ask(mut e, .ForgetList)
+            delete_char(mut e)
+        },
+        .DeleteWord => delete_word(mut e),
+        .DigitArgument => digit_argument(mut e),
+        .DownCaseWord => case_word(mut e, .Lower),
+        .DownLine => down_line(mut e) == 0,
+        .DownLineOrHistory => line_or(mut e, false, .DownHistory, ask),
+        .DownLineOrSearch => line_or(mut e, false, .HistorySearchForward, ask),
+        .EmacsBackwardWord => emacs_backward_word(mut e),
+        .EmacsForwardWord => emacs_forward_word(mut e),
+        .EndOfBufferOrHistory => {
+            if eol(e) == len(e) { return ask_run(mut e, .EndOfHistory, args, ask) }
+            e.cursor = len(e)
+            true
+        },
+        .EndOfLine => end_of_line(mut e),
+        .EndOfLineHist => end_of_line_hist(mut e, ask),
+        .ExchangePointAndMark => exchange_point_and_mark(mut e),
+        .ForwardChar => forward_char(mut e),
+        .ForwardWord => forward_word(mut e),
+        .GosmacsTransposeChars => gosmacs_transpose_chars(mut e),
+        .KillBuffer => kill_buffer(mut e),
+        .KillLine => kill_line(mut e),
+        .KillRegion => kill_region(mut e),
+        .KillWholeLine => kill_whole_line(mut e),
+        .KillWord => kill_word(mut e),
+        .NegArgument => neg_argument(mut e),
+        .OverwriteMode => { e.inserting = !e.inserting; true },
+        .PoundInsert => pound_insert(mut e),
+        .PutReplaceSelection => put_replace_selection(mut e),
+        .QuotedInsert => quoted_insert(mut e, ask),
+        .QuoteLine => quote_line(mut e),
+        .QuoteRegion => quote_region(mut e),
+        .ReadCommand => {
+            let .Some(t) = read_command(mut e, ask) else { return 1 }
+            let _ = ask(mut e, .SetParam { name: b"REPLY".to_vec(), value: e.widgets.name(t).to_vec() })
+            true
+        },
+        .Redo => redo(mut e, ask),
+        .SelectAWord => select_word(mut e, true, false),
+        .SelectInWord => select_word(mut e, false, false),
+        .SelectAShellWord => select_argument(mut e, false, ask),
+        .SelectInShellWord => select_argument(mut e, true, ask),
+        .SelectABlankWord => select_word(mut e, true, true),
+        .SelectInBlankWord => select_word(mut e, false, true),
+        .SelfInsert => self_insert(mut e, ask),
+        .SelfInsertUnmeta => { drop_meta(mut e); self_insert(mut e, ask) },
+        .SendBreak => { e.broken = true; false },
+        .SetMarkCommand => set_mark_command(mut e),
+        .SplitUndo => split_undo(mut e),
+        .TransposeChars => transpose_chars(mut e),
+        .TransposeWords => transpose_words(mut e),
+        .UndefinedKey => false,
+        .Undo => undo(mut e, number(args, 0), ask),
+        .UniversalArgument => universal_argument(mut e, number(args, 0), ask),
+        .UpCaseWord => case_word(mut e, .Upper),
+        .UpLine => up_line(mut e) == 0,
+        .UpLineOrHistory => line_or(mut e, true, .UpHistory, ask),
+        .UpLineOrSearch => line_or(mut e, true, .HistorySearchBackward, ask),
+        .VisualLineMode => visual_mode(mut e, true),
+        .VisualMode => visual_mode(mut e, false),
+        .DescribeKeyBriefly => describe_key_briefly(mut e, ask),
+        .RecursiveEdit => recursive_edit(mut e, ask),
+        .RunHelp | .WhichCommand => process_command(mut e, ask),
+        .WhereIs => where_is(mut e, ask),
+        .WhatCursorPosition => what_cursor_position(mut e, ask),
+        .Yank => yank(mut e),
+        .YankPop => yank_pop(mut e),
+        _ => return do_vi(mut e, c, args, ask),
+    }
+    if ok { 0 } else { 1 }
+}
+
+priv fn do_vi(mut e: Editor, c: Command, args: [Vec<u8>], ask: (mut Editor, Ask) -> Answer) -> i32 {
+    let ok = match c {
+        .ViAddEol => vi_add_eol(mut e, ask),
+        .ViAddNext => vi_add_next(mut e, ask),
+        .ViBackwardBlankWord => vi_backward_blank_word(mut e),
+        .ViBackwardChar => vi_backward_char(mut e),
+        .ViBackwardDeleteChar => vi_backward_delete_char(mut e),
+        .ViBackwardKillWord => vi_backward_kill_word(mut e),
+        .ViBackwardWord => vi_backward_word(mut e),
+        .ViBackwardWordEnd => vi_backward_word_end(mut e),
+        .ViBackwardBlankWordEnd => vi_backward_blank_word_end(mut e),
+        .ViBeginningOfLine => vi_beginning_of_line(mut e),
+        .ViCapsLockPanic => vi_caps_lock_panic(mut e, ask),
+        .ViChange => vi_change(mut e, ask),
+        .ViChangeEol => vi_change_eol(mut e, ask),
+        .ViChangeWholeLine => { let _ = vi_first_non_blank(mut e); vi_change_eol(mut e, ask) },
+        .ViCmdMode => vi_cmd_mode(mut e, ask),
+        .ViDelete => vi_delete(mut e, ask),
+        .ViDeleteChar => vi_delete_char(mut e),
+        .ViDigitOrBeginningOfLine => vi_digit_or_beginning_of_line(mut e, ask),
+        .ViDownCase => vi_case(mut e, .Some(.Lower), ask),
+        .ViDownLineOrHistory => vi_line_or_history(mut e, false, ask),
+        .ViEndOfLine => vi_end_of_line(mut e),
+        .ViFindNextChar => vi_find(mut e, true, false, ask),
+        .ViFindNextCharSkip => vi_find(mut e, true, true, ask),
+        .ViFindPrevChar => vi_find(mut e, false, false, ask),
+        .ViFindPrevCharSkip => vi_find(mut e, false, true, ask),
+        .ViFirstNonBlank => vi_first_non_blank(mut e),
+        .ViForwardBlankWord => vi_forward_blank_word(mut e),
+        .ViForwardBlankWordEnd => vi_forward_blank_word_end(mut e),
+        .ViForwardChar => vi_forward_char(mut e),
+        .ViForwardWord => vi_forward_word(mut e),
+        .ViForwardWordEnd => vi_forward_word_end(mut e),
+        .ViGotoColumn => vi_goto_column(mut e),
+        .ViGotoMark => vi_goto_mark(mut e, ask),
+        .ViGotoMarkLine => { let _ = vi_goto_mark(mut e, ask); vi_first_non_blank(mut e) },
+        .ViIndent => vi_indent(mut e, true, ask),
+        .ViInsert => { start_text(mut e, .Insert, ask); true },
+        .ViInsertBol => vi_insert_bol(mut e, ask),
+        .ViJoin => vi_join(mut e),
+        .ViKillEol => vi_kill_eol(mut e),
+        .ViKillLine => vi_kill_line(mut e),
+        .ViMatchBracket => vi_match_bracket(mut e),
+        .ViOpenLineAbove => vi_open_line(mut e, true, ask),
+        .ViOpenLineBelow => vi_open_line(mut e, false, ask),
+        .ViOperSwapCase => vi_case(mut e, .None, ask),
+        .ViPoundInsert => vi_pound_insert(mut e),
+        .ViPutAfter => vi_put(mut e, .After),
+        .ViPutBefore => vi_put(mut e, .Before),
+        .ViQuotedInsert => vi_quoted_insert(mut e, ask),
+        .ViRepeatChange => vi_repeat_change(mut e),
+        .ViRepeatFind => vi_repeat_find(mut e),
+        .ViReplace => { start_text(mut e, .Replace, ask); true },
+        .ViReplaceChars => vi_replace_chars(mut e, ask),
+        .ViRevRepeatFind => vi_rev_repeat_find(mut e),
+        .ViSetBuffer => vi_set_buffer(mut e, args, ask),
+        .ViSetMark => vi_set_mark(mut e, ask),
+        .ViSubstitute => vi_substitute(mut e, ask),
+        .ViSwapCase => vi_swap_case(mut e),
+        .ViUndoChange => vi_undo_change(mut e, number(args, 0), ask),
+        .ViUnindent => vi_indent(mut e, false, ask),
+        .ViUpCase => vi_case(mut e, .Some(.Upper), ask),
+        .ViUpLineOrHistory => vi_line_or_history(mut e, true, ask),
+        .ViYank => vi_yank(mut e, ask),
+        .ViYankEol => vi_yank_eol(mut e),
+        .ViYankWholeLine => vi_yank_whole_line(mut e),
+        _ => return do_search(mut e, c, args, ask) ?? ask_run(mut e, c, args, ask),
+    }
+    if ok { 0 } else { 1 }
+}

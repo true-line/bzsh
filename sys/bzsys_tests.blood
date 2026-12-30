@@ -36,6 +36,30 @@ test "a missing program fails in the caller and leaves no child" {
     }
 }
 
+test "programs that can't run say why, and leave no child" {
+    provide { Posix } {
+        for (path, want) in [("/", std.os.EACCES), ("/etc/passwd", std.os.EACCES), ("/etc/passwd/x", std.os.ENOTDIR)] {
+            let code: i32 = try { let _ = spawn(Spawn { path: path.clone(), argv: ["x"] })?; 0 } catch { std.os.Errno { code } => code }
+            assert code == want
+        }
+        let left: i32 = try { let _ = wait(-1)?; 0 } catch { std.os.Errno { code } => code }
+        assert left == std.os.ECHILD
+    }
+}
+
+test "a program can lead a group or join one without redirections" {
+    provide { Posix } {
+        let a = spawn(Spawn { path: "/bin/sh", argv: ["sh", "-c", "kill -STOP $$$$; exit 3"], group: .New })?
+        assert wait(a)?.change is .Stopped { .. }
+        let b = spawn(Spawn { path: "/bin/sh", argv: ["sh", "-c", "kill -STOP $$$$; exit 4"], group: .Join { pgid: a } })?
+        assert wait(b)?.change is .Stopped { .. }
+        // Reaches both only if they share the group.
+        kill(-a, .Kill)?
+        assert wait(a)?.change is .Killed { .. }
+        assert wait(b)?.change is .Killed { .. }
+    }
+}
+
 test "a NUL in an argument is refused" {
     provide { Posix } {
         let code: i32 = try {

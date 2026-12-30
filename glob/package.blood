@@ -1,0 +1,12 @@
+/// File name generation: from a word such as `**/*.c(.om[1,3])` to the files it stands for.
+Package {
+    name: "glob"
+    src: "."
+    caps: []
+    test_caps: [.Env, .Fs, .Process]
+    deps: [
+        Dep { name: "base", source: .Workspace },
+        Dep { name: "pattern", source: .Workspace },
+        Dep { name: "bzsys", source: .Workspace, allow_ffi: true },
+    ]
+}

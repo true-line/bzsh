@@ -1,0 +1,367 @@
+// Ported from zsh 5.9 `Src/Builtins/rlimits.c`. See LICENSE-zsh.
+namespace shell
+
+@derive(Copy, Eq)
+priv enum LimitKind { Memory, Number, Time, Micros, Unknown }
+
+/// How `limit` and `ulimit` show a resource. `ulimit` counts in `unit`s.
+priv struct LimitInfo { name: str, kind: LimitKind, unit: u64, letter: u8, about: str }
+
+/// In the order of `limit_kinds` in `modules.c`.
+priv const LIMITS: [LimitInfo; 16] = [
+    LimitInfo { name: "cputime", kind: .Time, unit: 1, letter: 't', about: "cpu time (seconds)" },
+    LimitInfo { name: "filesize", kind: .Memory, unit: 512, letter: 'f', about: "file size (blocks)" },
+    LimitInfo { name: "datasize", kind: .Memory, unit: 1024, letter: 'd', about: "data seg size (kbytes)" },
+    LimitInfo { name: "stacksize", kind: .Memory, unit: 1024, letter: 's', about: "stack size (kbytes)" },
+    LimitInfo { name: "coredumpsize", kind: .Memory, unit: 512, letter: 'c', about: "core file size (blocks)" },
+    LimitInfo { name: "descriptors", kind: .Number, unit: 1, letter: 'n', about: "file descriptors" },
+    LimitInfo { name: "addressspace", kind: .Memory, unit: 1024, letter: 'v', about: "address space (kbytes)" },
+    LimitInfo { name: "resident", kind: .Memory, unit: 1024, letter: 'm', about: "resident set size (kbytes)" },
+    LimitInfo { name: "maxproc", kind: .Number, unit: 1, letter: 'u', about: "processes" },
+    LimitInfo { name: "memorylocked", kind: .Memory, unit: 1024, letter: 'l', about: "locked-in-memory size (kbytes)" },
+    LimitInfo { name: "maxfilelocks", kind: .Number, unit: 1, letter: 'x', about: "file locks" },
+    LimitInfo { name: "sigpending", kind: .Number, unit: 1, letter: 'i', about: "pending signals" },
+    LimitInfo { name: "msgqueue", kind: .Number, unit: 1, letter: 'q', about: "bytes in POSIX msg queues" },
+    LimitInfo { name: "nice", kind: .Number, unit: 1, letter: 'e', about: "max nice" },
+    LimitInfo { name: "rt_priority", kind: .Number, unit: 1, letter: 'r', about: "max rt priority" },
+    LimitInfo { name: "rt_time", kind: .Micros, unit: 1, letter: 'N', about: "rt cpu time (microseconds)" },
+]
+
+/// The file size limit is the one that `ulimit` means by itself.
+priv const FILE_SIZE: u64 = 1
+
+priv fn limit_info(which: i32) -> LimitInfo needs { bzsys.Files } {
+    if bzsys.limit_kind(which) is .Some(k) { return LIMITS[k] }
+    LimitInfo { name: "UNKNOWN-$which", kind: .Unknown, unit: 1, letter: 'N', about: "UNKNOWN-$which" }
+}
+
+/// The number of a resource from its place in `LIMITS`; -1 if the system lacks it.
+priv fn limit_number(kind: u64) -> i32 needs { bzsys.Files } {
+    for i in 0..bzsys.limit_count() { if bzsys.limit_kind(i) == .Some(kind) { return i } }
+    -1
+}
+
+/// A number at the start of `s` as `strtol` reads it, and what comes after it.
+priv fn int_prefix(s: [u8]) -> (i64, u64) {
+    let i: u64 = 0
+    while at_or_0(s, i) == ' ' || at_or_0(s, i) == '\t' { i += 1 }
+    let minus = at_or_0(s, i) == '-'
+    if minus || at_or_0(s, i) == '+' { i += 1 }
+    let n: i64 = 0
+    while is_digit(at_or_0(s, i)) {
+        if n < 100000000000000000 { n = n * 10 + (s[i] - '0').to_i64() }
+        i += 1
+    }
+    (if minus { -n } else { n }, i)
+}
+
+/// A limit at the start of `s`, and what comes after it. (C: `zstrtorlimt`)
+priv fn limit_value(s: [u8]) -> (u64, u64) {
+    if s == b"unlimited" { return (bzsys.NO_LIMIT, 9) }
+    let n: u64 = 0
+    let i: u64 = 0
+    while is_digit(at_or_0(s, i)) { n = n.wrapping_mul(10).wrapping_add((s[i] - '0').to_u64()); i += 1 }
+    (n, i)
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A line of `limit`.
+priv fn limit_line(which: i32, value: u64) -> str needs { bzsys.Files } {
+    let known = which < bzsys.limit_count()
+    let info = limit_info(which)
+    let name = if known { info.name } else { "$which" }
+    let pad: str = " ".repeat(16 - std.num.min(name.len(), 16))
+    if value == bzsys.NO_LIMIT { return "$name${pad}unlimited\n" }
+    let shown = match info.kind {
+        .Time => {
+            let h = value / 3600
+            let m = two_digits(value / 60 % 60)
+            let s = two_digits(value % 60)
+            "$h:$m:$s"
+        },
+        .Micros => "${value}us",
+        .Number | .Unknown => "$value",
+        .Memory => {
+            let big = value / 1048576
+            let small = value / 1024
+            if big > 0 { "${big}MB" } else { "${small}kB" }
+        },
+    }
+    "$name$pad$shown\n"
+}
+
+/// The limit for new processes, or for this one if zsh doesn't know it. The message for a failure is out.
+priv fn limit_now(mut sh: Shell, name: [u8], which: i32) -> Option<bzsys.Limit> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    try { .Some(bzsys.wanted_limit(which)?) } catch { std.os.Errno { code } => {
+        sh.warn_from(name, joined("can't read limit: ", error_text(code)))
+        .None
+    } }
+}
+
+priv fn show_limits(mut sh: Shell, name: [u8], hard: bool, which: Option<i32>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<u8> = []
+    let (from, end): (i32, i32) = if which is .Some(w) { (w, w + 1) } else { (0, bzsys.limit_count()) }
+    for i in from..end {
+        let .Some(l) = limit_now(mut sh, name, i) else { return 1 }
+        out.push_bytes(limit_line(i, if hard { l.hard } else { l.soft }))
+    }
+    show(mut sh, name, out)
+}
+
+/// Which limits a change is for. `apply` changes this process too.
+@derive(Copy)
+priv struct LimitChange { hard: bool, soft: bool, apply: bool }
+
+/// Puts a new limit in its place. (C: the end of `do_limit` and `do_unlimit`)
+priv fn put_limit(mut sh: Shell, name: [u8], which: i32, l: bzsys.Limit, apply: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !apply {
+        if which >= bzsys.limit_count() {
+            sh.warn_from(name, "warning: unrecognised limit $which, use -s to set")
+            return false
+        }
+        bzsys.want_limit(which, l)
+        return true
+    }
+    try { bzsys.set_limit(which, l)?; true } catch { std.os.Errno { code } => {
+        sh.warn_from(name, joined("setrlimit failed: ", error_text(code)))
+        false
+    } }
+}
+
+/// (C: `do_limit`)
+priv fn change_limit(mut sh: Shell, name: [u8], which: i32, value: u64, how: LimitChange) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(l) = limit_now(mut sh, name, which) else { return false }
+    // What this process has now is what a user can go up to.
+    let most = try { bzsys.limit_of(which)?.hard } catch { std.os.Errno { .. } => l.hard }
+    let is_root = bzsys.user() == 0
+    if how.hard {
+        if value > most && !is_root { sh.warn_from(name, "can't raise hard limits"); return false }
+        l.hard = value
+        l.soft = std.num.min(l.soft, value)
+    }
+    if how.soft || !how.hard {
+        if value > l.hard {
+            if at_or_0(name, 0) != 'u' || which >= bzsys.limit_count() { sh.warn_from(name, "limit exceeds hard limit"); return false }
+            if value > most && !is_root { sh.warn_from(name, "value exceeds hard limit"); return false }
+            l.hard = value
+        }
+        l.soft = value
+    }
+    // C keeps a new hard limit for later processes only, unless the soft one changes as well.
+    let at_once = how.apply && (how.soft || !how.hard || which >= bzsys.limit_count())
+    put_limit(mut sh, name, which, l, at_once)
+}
+
+/// (C: `do_unlimit`)
+priv fn remove_limit(mut sh: Shell, name: [u8], which: i32, how: LimitChange) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(l) = limit_now(mut sh, name, which) else { return false }
+    if how.hard {
+        let now = try { bzsys.limit_of(which)?.hard } catch { std.os.Errno { .. } => l.hard }
+        if bzsys.user() != 0 && now != bzsys.NO_LIMIT { sh.warn_from(name, "can't remove hard limits"); return false }
+        l.hard = bzsys.NO_LIMIT
+    }
+    if !how.hard || how.soft { l.soft = l.hard }
+    put_limit(mut sh, name, which, l, how.apply)
+}
+
+/// `limit -s` and `unlimit -s`: this process gets what new ones would. Counts the failures.
+priv fn apply_all(mut sh: Shell, name: [u8], quiet: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let bad: i32 = 0
+    for i in 0..bzsys.limit_count() {
+        try {
+            let l = bzsys.wanted_limit(i)?
+            if l != bzsys.limit_of(i)? { bzsys.set_limit(i, l)? }
+        } catch { std.os.Errno { code } => {
+            bad += 1
+            if !quiet { sh.warn_from(name, joined("setrlimit failed: ", error_text(code))) }
+        } }
+    }
+    bad
+}
+
+/// The resource that a word names, by number or by the start of its name. `.None` with its message out.
+priv fn named_limit(mut sh: Shell, name: [u8], word: [u8]) -> Option<i32> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if is_digit(at_or_0(word, 0)) { return .Some(std.num.min(int_prefix(word).0, 2147483646).to_i32()) }
+    let found: Vec<i32> = []
+    for i in 0..bzsys.limit_count() {
+        let full = std.bytes.of_str(limit_info(i).name)
+        if full.len() >= word.len() && full[..word.len()] == word { found.push(i) }
+    }
+    if found.len() == 1 { return .Some(found[0]) }
+    sh.warn_from(name, joined(if found.len() == 0 { "no such resource: " } else { "ambiguous resource specification: " }, word))
+    .None
+}
+
+/// What a letter after a number multiplies it by.
+priv fn limit_scale(kind: LimitKind, rest: [u8]) -> Option<u64> {
+    if kind == .Memory && rest.len() == 0 { return .Some(1024) }
+    if rest.len() == 0 { return .Some(1) }
+    if rest.len() > 1 { return .None }
+    match (kind, rest[0] | 32) {
+        (.Time, 'h') => .Some(3600),
+        (.Time, 'm') => .Some(60),
+        (.Memory, 'k') => .Some(1024),
+        (.Memory, 'm') => .Some(1048576),
+        (.Memory, 'g') => .Some(1073741824),
+        _ => .None,
+    }
+}
+
+/// A limit as `limit` takes it. `.None` with its message out.
+priv fn scaled_limit(mut sh: Shell, name: [u8], which: i32, word: [u8]) -> Option<u64> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let kind: Option<LimitKind> = if which < bzsys.limit_count() { .Some(limit_info(which).kind) } else { .None }
+    let (value, used) = limit_value(word)
+    let rest = word[used..]
+    if kind is .Some(k) && (k == .Number || k == .Unknown || k == .Micros) {
+        if used == 0 { sh.warn_from(name, "limit must be a number"); return .None }
+        return .Some(value)
+    }
+    if kind == .Some(.Time) && at_or_0(rest, 0) == ':' { return .Some(value.wrapping_mul(60).wrapping_add(limit_value(rest[1..]).0)) }
+    let scale: Option<u64> = if kind is .Some(k) { limit_scale(k, rest) } else if rest.len() == 0 { .Some(1) } else { .None }
+    let .Some(by) = scale else { sh.warn_from(name, joined("unknown scaling factor: ", rest)); return .None }
+    .Some(if value == bzsys.NO_LIMIT { value } else { value.wrapping_mul(by) })
+}
+
+/// `limit` and `unlimit`
+priv fn run_limit(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>, remove: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let how = LimitChange { hard: flags.has('h'), soft: !flags.has('h'), apply: flags.has('s') }
+    sh.status = 0
+    if args.len() == 0 {
+        sh.status = if remove { remove_all(mut sh, name, how) } else if how.apply { apply_all(mut sh, name, true) } else { show_limits(mut sh, name, how.hard, .None) }
+        return
+    }
+    let bad: i32 = 0
+    let at: u64 = 0
+    while at < args.len() {
+        let .Some(which) = named_limit(mut sh, name, args[at]) else { sh.status = 1; return }
+        at += 1
+        if remove { if !remove_limit(mut sh, name, which, how) { bad += 1 }; continue }
+        if at == args.len() { sh.status = show_limits(mut sh, name, how.hard, .Some(which)); return }
+        let .Some(value) = scaled_limit(mut sh, name, which, args[at]) else { sh.status = 1; return }
+        at += 1
+        if !change_limit(mut sh, name, which, value, how) { bad += 1 }
+    }
+    sh.status = bad
+}
+
+/// `unlimit` without names
+priv fn remove_all(mut sh: Shell, name: [u8], how: LimitChange) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let bad: i32 = 0
+    for i in 0..bzsys.limit_count() {
+        let .Some(l) = limit_now(mut sh, name, i) else { return 1 }
+        if how.hard {
+            let now = try { bzsys.limit_of(i)?.hard } catch { std.os.Errno { .. } => l.hard }
+            if bzsys.user() != 0 && now != bzsys.NO_LIMIT { bad += 1; continue }
+            l.hard = bzsys.NO_LIMIT
+        } else { l.soft = l.hard }
+        bzsys.want_limit(i, l)
+    }
+    if how.apply { bad += apply_all(mut sh, name, false) }
+    if bad > 0 { sh.warn_from(name, "can't remove hard limits") }
+    bad
+}
+
+/// A line of `ulimit`, with what it is about if `head`.
+priv fn ulimit_line(mut sh: Shell, name: [u8], which: i32, hard: bool, head: bool) -> Option<str> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(l) = limit_now(mut sh, name, which) else { return .None }
+    let value = if hard { l.hard } else { l.soft }
+    let info = limit_info(which)
+    let known = which < bzsys.limit_count()
+    let shown = if value == bzsys.NO_LIMIT { "unlimited" } else { let n = value / info.unit; "$n" }
+    if !head { return .Some("$shown\n") }
+    let what = if known { info.about } else { "" }
+    if info.letter == 'N' {
+        let space = if which < 10 { " " } else { "" }
+        let pad: str = " ".repeat(29 - std.num.min(what.len(), 29))
+        return .Some("-N $space$which: $what$pad$shown\n")
+    }
+    let pad: str = " ".repeat(32 - std.num.min(what.len(), 32))
+    let letter = word_str([info.letter])
+    .Some("-$letter: $what$pad$shown\n")
+}
+
+priv fn run_ulimit(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let how = LimitChange { hard: false, soft: false, apply: true }
+    // The limits to show, and how many times one was asked for.
+    let asked: Vec<i32> = []
+    let all = false
+    let bad: i32 = 0
+    let at: u64 = 0
+    let file_size = limit_number(FILE_SIZE)
+    loop {
+        let which: i32 = -1
+        if at < args.len() && at_or_0(args[at], 0) == '-' {
+            let word = base.tok.unmetafy(args[at])
+            if word.len() == 1 { sh.warn_from(name, "missing option letter"); return }
+            at += 1
+            let i: u64 = 1
+            while i < word.len() {
+                let c = word[i]
+                i += 1
+                which = -1
+                if c == 'H' { how.hard = true; continue }
+                if c == 'S' { how.soft = true; continue }
+                if c == 'a' {
+                    if asked.len() > 0 { sh.warn_from(name, "no limits allowed with -a"); return }
+                    all = true
+                    asked = [n for n in 0..bzsys.limit_count()]
+                    continue
+                }
+                if c == 'N' {
+                    let number = word[i..].to_vec()
+                    i = word.len()
+                    if number.len() == 0 {
+                        if at == args.len() { sh.warn_from(name, "number required after -N"); return }
+                        number = args[at].clone()
+                        at += 1
+                    }
+                    let (n, used) = int_prefix(number)
+                    if used < number.len() { sh.warn_from(name, joined("invalid number: ", number)); return }
+                    which = std.num.clamp(n, -1, 2147483646).to_i32()
+                } else {
+                    for n in 0..bzsys.limit_count() { if limit_info(n).letter == c { which = n; break } }
+                    if which < 0 { sh.warn_from(name, joined("bad option: -", [c])); return }
+                }
+                if i < word.len() { asked.push(which) }
+                if all && which != -1 { sh.warn_from(name, "no limits allowed with -a"); return }
+            }
+        }
+        if at == args.len() || at_or_0(args[at], 0) == '-' {
+            if which < 0 && at == args.len() && asked.len() == 0 { which = file_size }
+            if which >= 0 { asked.push(which) }
+            if at == args.len() { break }
+            continue
+        }
+        if all { sh.warn_from(name, "no arguments allowed after -a"); return }
+        if which < 0 { which = file_size }
+        if args[at] == b"unlimited" { if !remove_limit(mut sh, name, which, how) { bad += 1 } } else {
+            let value: u64 = 0
+            if args[at] == b"hard" {
+                value = try { bzsys.limit_of(which)?.hard } catch { std.os.Errno { code } => {
+                    sh.warn_from(name, joined("can't read limit: ", error_text(code)))
+                    return
+                } }
+            } else {
+                let (n, used) = limit_value(args[at])
+                if used < args[at].len() { sh.warn_from(name, joined("invalid number: ", args[at])); return }
+                value = n.wrapping_mul(limit_info(which).unit)
+            }
+            if !change_limit(mut sh, name, which, value, how) { bad += 1 }
+        }
+        at += 1
+        if at == args.len() { break }
+    }
+    let head = asked.len() > 1
+    asked.sort()
+    let out: Vec<u8> = []
+    let last: i32 = -1
+    for which in asked {
+        if which == last { continue }
+        last = which
+        if ulimit_line(mut sh, name, which, how.hard, head) is .Some(line) { out.push_bytes(line) } else { bad += 1 }
+    }
+    let _ = show(mut sh, name, out)
+    sh.status = bad
+}

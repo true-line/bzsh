@@ -1,0 +1,47 @@
+// Perl's regular expressions, for zsh/pcre. `pcre.c` has the C side.
+namespace bzsys
+
+/// Whether this system has a library for them.
+pub fn has_pcre() -> bool needs { Files } { Files.pcre_version() != 0 }
+
+/// `Kept` is the expression of `pcre_compile`, and `Passing` the last one of `[[ ]]`.
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum PcreSlot { Kept, Passing }
+
+@derive(Copy)
+pub struct PcreRules {
+    pub anchored: bool = false, pub any_case: bool = false, pub multiline: bool = false,
+    pub extended: bool = false, pub dot_all: bool = false, pub utf8: bool = false,
+}
+
+priv fn slot_number(s: PcreSlot) -> i32 { std.arena.Ordinal.index(s).to_i32() }
+
+/// Whether `compile_pcre` left an expression there.
+pub fn pcre_ready(slot: PcreSlot) -> bool needs { Files } { Files.pcre_ready(slot_number(slot)) != 0 }
+
+/// Gets an expression ready. It ends at the first NUL. Gives the reason if it is wrong.
+pub fn compile_pcre(slot: PcreSlot, re: [u8], r: PcreRules) -> Option<Vec<u8>> needs { Files } {
+    let how: i32 = 0
+    for (on, bit) in [(r.anchored, 1i32), (r.any_case, 2i32), (r.multiline, 4i32), (r.extended, 8i32), (r.dot_all, 16i32), (r.utf8, 32i32)] {
+        if on { how |= bit }
+    }
+    let msg: Vec<u8> = Vec.filled(256, 0)
+    if Files.pcre_compile(slot_number(slot), until_nul(re), how, mut msg) == 0 { return .None }
+    msg.truncate(std.bytes.find_byte(msg, 0, msg.len(), 0))
+    .Some(msg)
+}
+
+/// Matches with the expression in `slot`. Gives the whole match and then the groups, up to the last
+/// that took part, or PCRE's error number: -1 if nothing matched.
+pub fn match_pcre(slot: PcreSlot, text: [u8], start: i64) -> Result<Vec<Option<Place>>, i64> needs { Files } {
+    let raw: Vec<i64> = Vec.filled(Files.pcre_ready(slot_number(slot)).to_u64() * 2, 0)
+    let n = Files.pcre_match(slot_number(slot), text, start, mut raw)
+    if n < 0 { return .Err(n) }
+    let places: Vec<Option<Place>> = []
+    for i in 0..n.to_u64() {
+        let from = raw[2 * i]
+        // `\K` inside `(?=...)` can put the start after the end.
+        places.push(if from < 0 { .None } else { .Some(Place { from: from.to_u64(), to: std.num.max(from, raw[2 * i + 1]).to_u64() }) })
+    }
+    .Ok(places)
+}

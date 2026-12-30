@@ -1,0 +1,593 @@
+// Ported from zsh 5.9 `Src/Zle/zle_vi.c`. See LICENSE-zsh.
+namespace zle
+
+/// Whether an operator is waiting for its movement.
+@derive(Copy, Eq)
+priv enum Operator {
+    None,
+    Waiting,
+    /// Got its own key again, so it takes whole lines.
+    Doubled,
+}
+
+/// Whether the keys typed are recorded, for `vi-repeat-change`.
+@derive(Copy, Eq)
+priv enum Recording {
+    No,
+    /// The command that starts the change is running.
+    Starting,
+    /// It went on into insert mode.
+    Inserting,
+}
+
+@derive(Copy, Eq)
+priv enum Repeating {
+    No,
+    /// The keys were put back, and the command hasn't started.
+    Ready,
+    Running,
+    /// It went on into insert mode.
+    Inserting,
+}
+
+priv fn no_marks() -> Vec<(i64, i64)> { Vec.filled(27, (0, 0)) }
+
+priv struct Recorded { modifier: Modifier, keys: Vec<u8> }
+
+priv struct Vi {
+    operator: Operator = .None,
+    /// `cw` stops at the end of the word.
+    is_change: bool = false,
+    /// What is cut are whole lines.
+    lines: bool = false,
+    /// Where insert mode began. vi doesn't delete past it.
+    insert_from: i64 = 0,
+    /// The change that insert mode began after, or -1.
+    undo_from: i64 = -1,
+    find: Option<Find> = .None,
+    /// `ma` to `mz`, then where the last jump came from: the cursor and the event, 0 if unset.
+    marks: Vec<(i64, i64)> = no_marks(),
+    recording: Recording = .No,
+    repeating: Repeating = .No,
+    current: Recorded = .{ modifier: .{}, keys: [] },
+    done: Option<Recorded> = .None,
+}
+
+@derive(Copy, Eq)
+priv enum Mode { Same, Insert, Replace }
+
+/// `startvichange`. Call it before reading the count, which a repeat changes.
+priv fn start_change(mut e: Editor, mode: Mode) {
+    if mode != .Same { e.inserting = mode is .Insert }
+    if e.vi.repeating != .No {
+        if e.vi.done is .Some(r) { e.modifier = r.modifier }
+        e.vi.recording = .No
+    } else if e.vi.recording is .No {
+        e.vi.current = Recorded { modifier: e.modifier, keys: e.input.keys.clone() }
+        e.vi.recording = .Starting
+    }
+}
+
+priv fn start_text(mut e: Editor, mode: Mode, ask: (mut Editor, Ask) -> Answer) {
+    start_change(mut e, mode)
+    enter_insert(mut e, ask)
+}
+
+priv fn enter_insert(mut e: Editor, ask: (mut Editor, Ask) -> Answer) {
+    let _ = select_map(mut e, b"main", true, ask)
+    e.vi.undo_from = e.undo.number
+    e.vi.insert_from = e.cursor
+}
+
+/// `viinsert_init`: a line that starts in vi insert mode can be repeated too.
+priv fn start_in_insert(mut e: Editor, ask: (mut Editor, Ask) -> Answer) {
+    if e.vi.recording is .No {
+        let key: u8 = if len(e) == 0 { 'o' } else if !e.inserting { 'R' } else if e.cursor < len(e) { 'i' } else { 'a' }
+        e.vi.current = Recorded { modifier: e.modifier, keys: [key] }
+        e.vi.recording = .Inserting
+    }
+    enter_insert(mut e, ask)
+}
+
+/// `vigetkey`: a character that a command needs. `.None` if the key means to stop.
+priv fn vi_key(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> Option<u32> {
+    let .Byte(b) = next_byte(mut e, false, ask) else { return .None }
+    let bind: Bind = if e.keymaps.find(b"main") is .Some(map) { e.keymaps.lookup(map, [b]) } else { .To(Command.UndefinedKey.thingy()) }
+    let .To(t) = bind else { return .None }
+    if t == Command.SendBreak.thingy() || t == Command.ViCmdMode.thingy() { return .None }
+    if t == Command.QuotedInsert.thingy() { return full_char(mut e, false, ask) }
+    if t == Command.ViQuotedInsert.thingy() {
+        let at = e.cursor
+        let old = here(e)
+        put(mut e, at, '^')
+        let _ = ask(mut e, .Refresh)
+        let c = full_char(mut e, false, ask)
+        put(mut e, at, old)
+        return c
+    }
+    if !e.input.is_whole { let _ = rest_of_char(mut e, .Some(b), ask) }
+    e.input.char
+}
+
+/// `getvirange`: reads the movement for an operator. The cursor goes to the start of the range. Gives
+/// its end, or `.None` if there is no range.
+priv fn range(mut e: Editor, is_change: bool, ask: (mut Editor, Ask) -> Answer) -> Option<i64> {
+    let from = e.cursor
+    let end = from
+    let mark = e.mark
+    let visual = e.selection
+    if visual != .None {
+        if len(e) == 0 { return .None }
+        end = mark
+        e.vi.lines = visual is .Lines
+        e.selection = .None
+    } else {
+        let event = e.event
+        let count = e.modifier.count
+        e.vi.operator = .Waiting
+        e.vi.is_change = is_change
+        e.mark = -1
+        if e.keymaps.find(b"viopp") is .Some(map) { select_local(mut e, .Some(map)) }
+        e.modifier.is_typing = false
+        let failed = false
+        loop {
+            e.vi.lines = false
+            e.is_prefix = false
+            let key = read_command(mut e, ask)
+            let usable: Option<Thingy> = if key is .Some(t) && t != Command.SendBreak.thingy() && e.widgets.widget(t) is .Some(_) { .Some(t) } else { .None }
+            let .Some(t) = usable else {
+                e.vi.is_change = false
+                e.vi.operator = .None
+                e.mark = mark
+                return .None
+            }
+            let ok = if e.running == .Some(t) { whole_lines(mut e) } else { run(mut e, t, [], NESTED, ask) == 0 }
+            if !ok { failed = true }
+            if e.vi.repeating != .No {
+                e.modifier.count = count
+            } else {
+                e.modifier.count = std.num.clamp(count * e.modifier.typing, -MOST, MOST)
+                if e.vi.recording is .Starting { e.vi.current.modifier.count = e.modifier.count }
+            }
+            if !e.is_prefix || failed { break }
+        }
+        e.vi.is_change = false
+        select_local(mut e, .None)
+        // A command that changes the text or the event isn't a movement.
+        if e.event != event || e.line != e.undo.line {
+            e.event = event
+            e.line = e.undo.line.clone()
+            e.cursor = from
+            failed = true
+        }
+        let stayed = e.cursor == from && (e.mark == -1 || e.mark == e.cursor) && e.vi.operator != .Doubled
+        e.vi.operator = .None
+        if len(e) == 0 || stayed || failed { e.mark = mark; return .None }
+        // A movement that sets the mark gives both ends.
+        if e.mark != -1 { end = e.mark }
+    }
+    e.mark = mark
+    if e.cursor > end {
+        let at = e.cursor
+        e.cursor = end
+        end = at
+    }
+    if visual is .Chars && end < len(e) && e.is_command_mode() { end = next(e, end) }
+    e.vi.lines = match e.modifier.shape {
+        .Lines => true,
+        .Chars => false,
+        .AsMoved => e.vi.lines,
+    }
+    if e.vi.lines {
+        let start = bol(e)
+        e.column = e.cursor - start
+        e.cursor = start
+        end = line_end(e, end)
+    } else if visual is .None {
+        // Not the newline that the range may end with.
+        let p = prev(e, end)
+        if char(e, p) == '\n' { end = p }
+    }
+    .Some(end)
+}
+
+/// `dovilinerange`: as many lines as the count says.
+priv fn whole_lines(mut e: Editor) -> bool {
+    let from = e.cursor
+    let n = e.modifier.count
+    e.vi.lines = true
+    if n == 0 { return false }
+    for _ in 0..std.num.max(n, -n) {
+        if e.cursor < 0 || e.cursor > len(e) { e.cursor = from; return false }
+        e.cursor = if n > 0 { eol(e) + 1 } else { bol(e) - 1 }
+    }
+    if n > 0 { left(mut e) } else { right(mut e) }
+    e.vi.operator = .Doubled
+    true
+}
+
+priv fn vi_add_next(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    if e.cursor != eol(e) { right(mut e) }
+    start_text(mut e, .Insert, ask)
+    true
+}
+
+priv fn vi_add_eol(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    e.cursor = eol(e)
+    start_text(mut e, .Insert, ask)
+    true
+}
+
+priv fn vi_insert_bol(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let _ = vi_first_non_blank(mut e)
+    start_text(mut e, .Insert, ask)
+    true
+}
+
+priv fn vi_delete(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    start_change(mut e, .Insert)
+    let .Some(end) = range(mut e, false, ask) else { return false }
+    kill_right(mut e, end - e.cursor, .Back)
+    if e.vi.lines && len(e) != 0 {
+        e.column = -1
+        if e.cursor == len(e) { left(mut e) }
+        delete_right(mut e, reach_right(e, 1))
+        let _ = vi_first_non_blank(mut e)
+    }
+    true
+}
+
+priv fn vi_delete_char(mut e: Editor) -> bool {
+    start_change(mut e, .Same)
+    if e.modifier.count < 0 { return turned(mut e, vi_backward_delete_char) }
+    if e.cursor == len(e) || here(e) == '\n' { return false }
+    let room = eol(e) - e.cursor
+    let n = e.modifier.count
+    kill_right(mut e, if n > room { room } else { reach_right(e, n) }, .Back)
+    true
+}
+
+priv fn vi_backward_delete_char(mut e: Editor) -> bool {
+    if e.is_command_mode() { start_change(mut e, .Same) }
+    let n = e.modifier.count
+    if n < 0 { return turned(mut e, vi_delete_char) }
+    let room = e.cursor - bol(e)
+    if (!e.is_command_mode() && e.cursor - n < e.vi.insert_from) || room == 0 { return false }
+    kill_left(mut e, if n > room { room } else { reach_left(e, n) }, .Front)
+    true
+}
+
+priv fn vi_change(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    start_change(mut e, .Insert)
+    let .Some(end) = range(mut e, true, ask) else { return false }
+    kill_right(mut e, end - e.cursor, .Back)
+    enter_insert(mut e, ask)
+    true
+}
+
+priv fn vi_substitute(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    start_change(mut e, .Insert)
+    let n = e.modifier.count
+    if n < 0 || e.cursor == len(e) || here(e) == '\n' { return false }
+    if e.selection != .None {
+        let _ = kill_region(mut e)
+    } else {
+        kill_right(mut e, std.num.min(n, eol(e) - e.cursor), .Back)
+    }
+    start_text(mut e, .Insert, ask)
+    true
+}
+
+priv fn vi_change_eol(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    if e.selection != .None {
+        let (a, b) = region_lines(e)
+        e.cursor = a
+        e.selection = .None
+        keep_at(mut e, a, b - a, .Back)
+        cut_out(mut e, a, b - a)
+    } else {
+        kill_right(mut e, eol(e) - e.cursor, .Back)
+    }
+    start_text(mut e, .Insert, ask)
+    true
+}
+
+priv fn vi_yank(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    start_change(mut e, .Insert)
+    let ok = false
+    if range(mut e, false, ask) is .Some(end) {
+        let at = e.cursor
+        keep_at(mut e, at, end - at, .Copy)
+        ok = true
+    }
+    if e.vi.lines && e.column != -1 {
+        to_column(mut e)
+        e.column = -1
+    }
+    ok
+}
+
+priv fn vi_yank_eol(mut e: Editor) -> bool {
+    start_change(mut e, .Same)
+    let at = e.cursor
+    let n = eol(e) - at
+    if n == 0 { return false }
+    keep_at(mut e, at, n, .Copy)
+    true
+}
+
+priv fn vi_yank_whole_line(mut e: Editor) -> bool {
+    let start = bol(e)
+    let from = e.cursor
+    start_change(mut e, .Same)
+    if e.modifier.count < 1 { return false }
+    for _ in 0..e.modifier.count {
+        if e.cursor > len(e) { e.cursor = from; return false }
+        e.cursor = eol(e) + 1
+    }
+    e.vi.lines = true
+    keep_at(mut e, start, e.cursor - start - 1, .Copy)
+    e.cursor = from
+    true
+}
+
+priv fn vi_replace_chars(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    start_change(mut e, .Insert)
+    // `raw` counts combining characters and `shown` doesn't.
+    let raw: i64 = 0
+    let shown: i64 = 0
+    let short = false
+    if e.modifier.count > 0 {
+        let at = e.cursor
+        if e.selection != .None {
+            let (a, b) = if e.selection is .Lines {
+                region_lines(e)
+            } else {
+                (std.num.min(e.mark, e.cursor), next(e, std.num.max(e.mark, e.cursor)))
+            }
+            b = std.num.min(b, len(e))
+            e.cursor = a
+            raw = b - a
+            at = a
+            while at < b { shown += 1; at = next(e, at) }
+            e.selection = .None
+        } else {
+            while shown < e.modifier.count {
+                if at == len(e) || char(e, at) == '\n' { short = true; break }
+                shown += 1
+                at = next(e, at)
+            }
+            raw = at - e.cursor
+        }
+    }
+    if raw < 1 || short {
+        // A repeat must still use up the character that was recorded.
+        if e.vi.repeating != .No { let _ = vi_key(mut e, ask) }
+        return false
+    }
+    let .Some(c) = vi_key(mut e, ask) else { return false }
+    if c == '\r' || c == '\n' {
+        e.cursor += raw - 1
+        kill_left(mut e, raw - 1, .Back)
+        put(mut e, e.cursor, '\n')
+        e.cursor += 1
+        return true
+    }
+    let at = e.cursor
+    if raw > shown { cut_out(mut e, at, raw - shown) } else if raw < shown { gap(mut e, shown - raw) }
+    for i in 0..shown { put(mut e, at + i, c) }
+    e.cursor = at + shown - 1
+    true
+}
+
+priv fn vi_cmd_mode(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    if e.is_command_mode() || !select_map(mut e, b"vicmd", false, ask) { return false }
+    merge_undo(mut e)
+    e.inserting = !e.rules.overstrike
+    if e.vi.recording is .Inserting {
+        e.vi.recording = .No
+        finish_recording(mut e)
+    }
+    if e.vi.repeating is .Inserting { e.vi.repeating = .No }
+    if e.cursor != bol(e) { left(mut e) }
+    true
+}
+
+priv fn finish_recording(mut e: Editor) {
+    e.vi.done = .Some(std.mem.replace(mut e.vi.current, Recorded { modifier: .{}, keys: [] }))
+}
+
+priv fn vi_open_line(mut e: Editor, above: bool, ask: (mut Editor, Ask) -> Answer) -> bool {
+    e.cursor = if above { bol(e) } else { eol(e) }
+    insert_one(mut e, '\n')
+    if !above { e.cursor += 1 }
+    start_text(mut e, .Insert, ask)
+    e.clear_list = true
+    true
+}
+
+/// `gu`, `gU` and `g~`
+priv fn vi_case(mut e: Editor, to: Option<Letters>, ask: (mut Editor, Ask) -> Answer) -> bool {
+    start_change(mut e, .Insert)
+    let .Some(end) = range(mut e, false, ask) else { return false }
+    let at = e.cursor
+    while at < std.num.min(end, len(e)) {
+        let c = char(e, at)
+        put(mut e, at, if to is .Some(l) { if l is .Upper { upper(c) } else { lower(c) } } else { swapped(e, c) })
+        at = next(e, at)
+    }
+    true
+}
+
+priv fn vi_repeat_change(mut e: Editor) -> bool {
+    if e.vi.recording != .No || e.vi.operator != .None { return false }
+    let now = e.modifier
+    let .Some(r) = std.mem.take(mut e.vi.done) else { return false }
+    if now.counted {
+        r.modifier.count = now.count
+        r.modifier.counted = true
+    }
+    if now.buffer is .Some(_) {
+        r.modifier.buffer = now.buffer
+        r.modifier.append = now.append
+    } else if r.modifier.buffer is .Some(n) && n > COPIED && n < 35 {
+        // `"1` to `"8` go on to the next.
+        r.modifier.buffer = .Some(n + 1)
+    }
+    e.vi.repeating = .Ready
+    e.input.push_back(r.keys)
+    e.vi.done = .Some(move r)
+    true
+}
+
+/// `>` and `<`
+priv fn vi_indent(mut e: Editor, add: bool, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let from = e.cursor
+    start_change(mut e, .Insert)
+    if e.selection is .Chars { e.selection = .Lines }
+    let .Some(end) = range(mut e, false, ask) else { return false }
+    if !e.vi.lines { e.cursor = from; return false }
+    let start = e.cursor
+    if add {
+        // As in zsh, `end` stays where it was while the text grows.
+        while e.cursor <= end + 1 && e.cursor <= len(e) {
+            if here(e) == '\n' {
+                e.cursor += 1
+            } else {
+                insert_one(mut e, '\t')
+                e.cursor = eol(e) + 1
+            }
+        }
+    } else {
+        while e.cursor < end && e.cursor < len(e) {
+            if here(e) == '\t' { delete_right(mut e, reach_right(e, 1)) }
+            e.cursor = eol(e) + 1
+        }
+    }
+    e.cursor = start
+    vi_first_non_blank(mut e)
+}
+
+priv fn vi_kill_line(mut e: Editor) -> bool {
+    if e.vi.insert_from > e.cursor { return false }
+    let n = e.cursor - e.vi.insert_from
+    delete_left(mut e, n)
+    true
+}
+
+priv fn vi_join(mut e: Editor) -> bool {
+    let visual = e.selection != .None
+    start_change(mut e, .Same)
+    let n = e.modifier.count
+    if n < 1 { return false }
+    if visual && e.cursor > e.mark {
+        let _ = exchange_point_and_mark(mut e)
+        if eol(e) >= e.mark { let _ = exchange_point_and_mark(mut e); return false }
+    }
+    let end = eol(e)
+    if end == len(e) || (visual && end >= e.mark) { return false }
+    loop {
+        let start = end + 1
+        e.cursor = start
+        while e.cursor < len(e) && is_blank(e, here(e)) { right(mut e) }
+        delete_left(mut e, 1 + e.cursor - start)
+        let p = prev(e, e.cursor)
+        if e.cursor != 0 && is_blank(e, char(e, p)) { e.cursor = p } else { insert_one(mut e, ' ') }
+        if !visual { n -= 1; if n < 2 { break } }
+        end = eol(e)
+        if end == len(e) || (visual && end >= e.mark) { break }
+    }
+    true
+}
+
+priv fn vi_swap_case(mut e: Editor) -> bool {
+    start_change(mut e, .Same)
+    if e.modifier.count < 1 { return false }
+    let end = eol(e)
+    if e.cursor == end { return false }
+    let i: i64 = 0
+    while e.cursor < end && i < e.modifier.count {
+        put(mut e, e.cursor, swapped(e, here(e)))
+        right(mut e)
+        i += 1
+    }
+    if e.cursor != 0 && e.cursor == end { left(mut e) }
+    true
+}
+
+priv fn line_of(s: str) -> Vec<u32> { decode(std.bytes.of_str(s), true) }
+
+priv fn vi_caps_lock_panic(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    e.clear_list = true
+    let _ = ask(mut e, .Beep)
+    e.status = .Some(line_of("press a lowercase key to continue"))
+    let _ = ask(mut e, .Refresh)
+    while full_char(mut e, false, ask) is .Some(c) {
+        if is_lower(e, c) { break }
+    }
+    e.status = .None
+    true
+}
+
+/// `"`
+priv fn vi_set_buffer(mut e: Editor, args: [Vec<u8>], ask: (mut Editor, Ask) -> Answer) -> bool {
+    let c: u32 = 0
+    if args.len() > 0 {
+        if args.len() > 1 || args[0].len() > 1 { return false }
+        if args[0].len() == 1 { c = args[0][0].to_u32() }
+    } else if full_char(mut e, false, ask) is .Some(k) {
+        c = k
+    } else {
+        return false
+    }
+    e.modifier.discard = c == '_'
+    if e.modifier.discard { e.is_prefix = true; return true }
+    let capital = c >= 'A' && c <= 'Z'
+    let small = c | 32
+    e.modifier.buffer = if c >= '0' && c <= '9' { .Some((c - '0').to_u64() + COPIED) }
+        else if capital || (c >= 'a' && c <= 'z') { .Some((small - 'a').to_u64()) }
+        else { return false }
+    e.modifier.append = capital
+    e.is_prefix = true
+    true
+}
+
+priv fn vi_kill_eol(mut e: Editor) -> bool {
+    let n = eol(e) - e.cursor
+    start_change(mut e, .Same)
+    if n == 0 { return false }
+    kill_right(mut e, n, .Back)
+    true
+}
+
+priv fn vi_pound_insert(mut e: Editor) -> bool {
+    let from = e.cursor
+    start_change(mut e, .Same)
+    let _ = vi_first_non_blank(mut e)
+    if here(e) != '#' {
+        insert_one(mut e, '#')
+        if e.cursor <= e.vi.insert_from { e.vi.insert_from = next(e, e.vi.insert_from) }
+        if e.cursor <= from { from = next(e, from) }
+    } else {
+        delete_right(mut e, reach_right(e, 1))
+        if e.cursor < e.vi.insert_from { e.vi.insert_from = prev(e, e.vi.insert_from) }
+        if e.cursor < from { from = prev(e, from) }
+    }
+    e.cursor = from
+    true
+}
+
+priv fn vi_quoted_insert(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    insert_one(mut e, '^')
+    let _ = ask(mut e, .Refresh)
+    let c = full_char(mut e, false, ask)
+    delete_right(mut e, reach_right(e, 1))
+    if c is .None { false } else { self_insert(mut e, ask) }
+}
+
+priv fn vi_digit_or_beginning_of_line(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    if e.modifier.is_typing { return digit_argument(mut e) }
+    e.remove_suffix(.None, false, ask)
+    let _ = ask(mut e, .ForgetList)
+    vi_beginning_of_line(mut e)
+}

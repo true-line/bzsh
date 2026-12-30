@@ -1,0 +1,148 @@
+// Every expected value here is what zsh 5.9 gives. `tests/compare_tab.py` has more.
+namespace shell
+
+/// Runs `script`, then one key for each step, and gives the line after each with `|` for the cursor.
+/// What a completion function wants to show goes into `$seen`, which comes last.
+priv fn keys(script: str, steps: Vec<(Tab, str)>) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { syntax.SyntaxError, std.Malformed } {
+    let p = syntax.parse(std.bytes.of_str(script), NameTable.new(), base.Options.new(.Zsh), 1)?
+    let sh = Shell.new(b"zsh", base.Options.new(.Zsh))
+    sh.run(p, false)
+    let out: Vec<u8> = []
+    let text: Vec<u8> = []
+    let cursor: u64 = 0
+    for (tab, line) in steps {
+        let given = std.bytes.of_str(line)
+        if given.len() > 0 {
+            let bar = std.bytes.find_byte(given, 0, given.len(), '|')
+            text = given[..bar].to_vec()
+            cursor = bar
+            text.push_bytes(given[std.num.min(bar + 1, given.len())..])
+            sh.forget_completion()
+        }
+        let done = sh.complete_line(Completing { tab, text: text.clone(), cursor, function: .Some(b"fn".to_vec()) }) { _ => .None }
+        text = done.text.clone()
+        cursor = done.cursor
+        out.push_bytes(text[..cursor])
+        out.push('|')
+        out.push_bytes(text[cursor..])
+        out.push_str(" ${done.status}\n")
+    }
+    if sh.params.get("seen") is .Some(seen) { out.push_bytes(seen.text()) }
+    let _ = sh.close()
+    std.bytes.to_str(out)?
+}
+
+test "a completion function adds matches" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "fn() { compadd -- alpha alpine beta 'sp ace' }"
+        assert keys(script, [(.Complete, "ls al|"), (.Complete, ""), (.Complete, ""), (.Menu, "")])? == "ls alp| 0\nls alp| 1\nls alpha| 1\nls alpine| 0\n"
+        assert keys(script, [(.ExpandOrComplete, "ls s|"), (.Complete, "x a|x"), (.List, "ls al|")])? == "ls sp\\ ace | 0\nx a|x 1\nls al| 0\n"
+    }
+}
+
+test "function calls get their own $$PREFIX" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "h() { compset -P '?'; PREFIX=zz; compstate[restore]= }; g() { compset -P '?'; seen+=$$IPREFIX/$$PREFIX; h; seen+=,$$IPREFIX/$$PREFIX }; fn() { g; seen+=,$$PREFIX,$$CURRENT,$${(t)words},$${words[1]} }"
+        assert keys(script, [(.Complete, "ls abc|")])? == "ls abc| 1\na/bc,ab/zz,abc,2,array-local-special,ls"
+    }
+}
+
+test "$$compstate" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "fn() { compadd abc abd; seen=$$compstate[nmatches],$$compstate[unambiguous],$$compstate[context]; compstate[list_max]=2+3; seen+=,$$compstate[list_max]; (( compstate[list_max]++ )); compstate[mine]=1; seen+=,$$compstate[list_max],$$compstate[mine],$${+compstate[quote]}; compstate[insert]=menu }"
+        assert keys(script, [(.Complete, "ls a|")])? == "ls abc| 1\n2,ab,command,5,6,1,0"
+    }
+}
+
+test "completion conditions" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "fn() { [[ -prefix a* ]]; seen=$$?; [[ -prefix 'a*' ]]; seen+=$$?; [[ -suffix b ]]; seen+=$$?; [[ -after ls ]]; seen+=$$?; [[ -between ls x ]]; seen+=$$? }"
+        assert keys(script, [(.Complete, "ls ab|")])? == "ls ab| 1\n01100"
+    }
+}
+
+test "outside completion" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("compadd a; print $$?; compset; compset -P x; print $$?; print $${+compstate} $${+PREFIX}")? ==
+            "zsh:compadd:1: can only be called from completion function\n1\nzsh:compset:1: not enough arguments\nzsh:compset:1: can only be called from completion function\n1\n0 0\n=0"
+        assert output("[[ -prefix a ]]")? == "zsh:1: condition can only be used in completion function\n=1"
+        assert output("[[ -prefix a b c ]]")? == "zsh:1: unknown condition: -prefix\n=2"
+    }
+}
+
+test "expanding a word" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "x='a b'; HOME=/h; fn() { compadd -- other }"
+        assert keys(script, [(.Expand, "echo {a,b}c|"), (.Expand, "echo $$x|y"), (.Expand, "echo $$x| y"), (.Expand, "echo z|"), (.ExpandOrComplete, "echo o|"), (.Expand, "echo ~/|")])? ==
+            "echo ac bc | 0\necho $$x|y 1\necho a\\ b| y 0\necho z| 1\necho other | 0\necho /h/| 0\n"
+    }
+}
+
+/// The list that `script` gives for a word, in a window of this size, with `^` for the escape character.
+priv fn list_of(script: str, columns: u64, rows: u64, answer: Option<bool>) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { syntax.SyntaxError, std.Malformed } {
+    let p = syntax.parse(base.tok.metafy(std.bytes.of_str(script)), NameTable.new(), base.Options.new(.Zsh), 1)?
+    let sh = Shell.new(b"zsh", base.Options.new(.Zsh))
+    sh.assign(b"TERM", b"xterm".to_vec())
+    sh.assign(b"COLUMNS", int_text(columns.to_i64(), 0, .{}))
+    sh.run(p, false)
+    let done = sh.complete_line(Completing { tab: .List, text: b"ls ".to_vec(), cursor: 3, function: .Some(b"fn".to_vec()) }) { _ => .None }
+    let out: Vec<u8> = []
+    if done.show_list {
+        match sh.show_matches(columns, rows, answer) {
+            .List { text, lines } => { out.push_str("${lines}:"); out.push_bytes(text) },
+            .Ask { question, lines } => { out.push_str("${lines}?"); out.push_bytes(question) },
+            .Refused => { out.push_str("refused") },
+            .Nothing => { out.push_str("nothing") },
+            .Pages(pages) => {
+                // One page, one line, and then the rest.
+                for lines in [rows - 1, 1, 1000] {
+                    match sh.next_page(mut pages, lines, 1, columns, rows) {
+                        .More { text, prompt } => { out.push_bytes(text); out.push('<'); out.push_bytes(prompt); out.push('>') },
+                        .Last { text, below } => { out.push_bytes(text); out.push_str(if below { "below" } else { "above" }); break },
+                    }
+                }
+            },
+        }
+    }
+    if sh.params.get("seen") is .Some(seen) { out.push('|'); out.push_bytes(seen.text()) }
+    let _ = sh.close()
+    for i in 0..out.len() { if out[i] == 27 { out[i] = '^' } }
+    std.bytes.to_str(out)?
+}
+
+test "a list of matches in columns" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert list_of("fn() { compadd -- a bb ccc dddd eeeee; seen=$$compstate[list_lines] }", 20, 24, .None)? ==
+            "3:^[Ja      dddd\nbb     eeeee\nccc    |3"
+        assert list_of("fn() { compstate[list]='list rows'; compadd -- a bb ccc dddd eeeee }", 20, 24, .None)? ==
+            "3:^[Ja      bb\nccc    dddd\neeeee  "
+        assert list_of("fn() { compstate[list]='list packed'; compadd -- a b c d e f g h i a-long-one }", 30, 24, .None)? ==
+            "2:^[Ja           b  d  f  h\na-long-one  c  e  g  i"
+    }
+}
+
+test "a list with explanations, descriptions and files" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "fn() { local -a d; d=('one  -- first' 'two  -- 日本'); compadd -V x -X '%B%n%b of them' -l -d d one two; compadd -J y -f -W / -X more usr nothing; seen=$$compstate[list_lines] }"
+        assert list_of(script, 40, 24, .None)? ==
+            "5:^[J^[1m2^[0m of them^[K\none  -- first^[K\ntwo  -- 日本^[K\nmore^[K\nnothing  usr/|5"
+    }
+}
+
+test "asking before a long list" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let script = "fn() { compadd -- {a..z}{a..j} }"
+        assert list_of(script, 30, 10, .None)? == "2?zsh: do you wish to see all 260 possibilities (38 lines)? "
+        assert list_of(script, 30, 10, .Some(false))? == "refused"
+        assert list_of("fn() { compstate[list_max]=2; compadd -- a b }", 80, 24, .None)? == "1?zsh: do you wish to see all 2 possibilities (1 lines)? "
+    }
+}
+
+test "a list in color" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let fn_with = "zmodload zsh/complist; fn() { compadd -J one -X 'all %n' -- ab bb; compadd -J two -- cc }"
+        assert list_of("${fn_with}; ZLS_COLORS='(one)=(#b)a(b)*=31=4:(two)no=1'", 40, 24, .None)? == "3:^[Jall 2\n^[31ma^[1m^[4mb^[1m^[0m  ^[1m^[0mbb^[1m\n^[1mcc"
+        assert list_of("${fn_with}; LISTPROMPT=''", 10, 3, .None)? == "^[Jall 2\nab^[27m  ^[27mbb^[27m\n<^[7mAt Top:^[27m>cc^[27m\nbelow"
+        assert list_of("${fn_with}; LISTPROMPT='%l %m %p'", 10, 3, .None)? == "^[Jall 2\nab^[27m  ^[27mbb^[27m\n<2/3 2/3>cc^[27m\nbelow"
+    }
+}

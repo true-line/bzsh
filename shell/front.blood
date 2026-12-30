@@ -1,0 +1,145 @@
+// Ported from the job handling in `execpline`, `execcmd_fork` and `addproc` in zsh 5.9 `Src/exec.c` and
+// `Src/jobs.c`. See LICENSE-zsh.
+namespace shell
+
+/// What the pipeline outside had, for `leave_pipeline`.
+priv struct Outer {
+    job: Option<u64>,
+    text: Option<Vec<u8>>,
+    feeding: bool,
+    fed: bool,
+}
+
+/// Where a new process of a foreground job goes. The terminal is for the group.
+@derive(Copy)
+priv struct Post {
+    group: bzsys.Group,
+    tty: Option<i32>,
+}
+
+/// Starts a pipeline that has no job yet. It gets one with its first process.
+fn Shell.enter_pipeline(mut sh: Shell) -> Outer {
+    sh.depth = sh.depth + 1
+    if sh.depth == 1 && !sh.front.is_heir { sh.front = Front {} }
+    Outer {
+        job: std.mem.replace(mut sh.jobs.this, .None),
+        text: std.mem.take(mut sh.front_text),
+        feeding: sh.jobs.feeding,
+        fed: sh.front.fed,
+    }
+}
+
+/// Waits for what is left of the pipeline's job, reports it, and goes back to the one outside.
+fn Shell.leave_pipeline(mut sh: Shell, move outer: Outer) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.depth = sh.depth - 1
+    if sh.jobs.this is .Some(n) {
+        // The user knows the outer command, not its parts.
+        if sh.depth > 0 { hide_inner(mut sh, n) }
+        settle_front(mut sh, n)
+    }
+    // The shell that goes on with a stopped command ends with that command.
+    if sh.front.is_heir && sh.depth == 0 { bzsys.exit_now(0) }
+    // It has no jobs from before.
+    sh.jobs.this = if outer.job is .Some(o) && sh.jobs.get(o) is .Some(_) && !sh.front.is_heir { .Some(o) } else { .None }
+    sh.front.fed = outer.fed
+    sh.jobs.feeding = outer.feeding
+    sh.front_text = move outer.text
+}
+
+/// Job `n` belongs to a pipeline inside the one that the user typed.
+priv fn hide_inner(mut sh: Shell, n: u64) {
+    sh.jobs.with_job(n) { mut j => if !j.timed && !j.no_tty { j.hidden = true } }
+}
+
+/// Waits for job `n`. If it is stopped inside a command that runs in this shell, or was before, everything
+/// up to the prompt is left to a forked shell.
+priv fn settle_front(mut sh: Shell, n: u64) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    while sh.front.heir is .None {
+        let _ = sh.wait_for_job(n, false)
+        let stopped = sh.jobs.get(n) is .Some(j) && j.stopped
+        if !stopped || !sh.can_split() { return }
+        if sh.split_off(n) {
+            if !sh.front.is_heir { sh.failed = true }
+            return
+        }
+    }
+    if sh.front.heir is .Some(heir) {
+        if sh.depth == 0 {
+            show_heir(mut sh, n, heir)
+            sh.front.heir = .None
+        } else if sh.front.job != .Some(n) {
+            let out = jobs.Outcome {}
+            let _ = sh.jobs.delete(n, false, sh.options, mut out)
+        }
+        // `eval` may have taken this back.
+        sh.failed = true
+    }
+}
+
+/// The job of the pipeline that is running. `.None` after a message that the table is full.
+fn Shell.need_job(mut sh: Shell) -> Option<u64> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.jobs.this is .Some(n) { return .Some(n) }
+    let made = sh.jobs.begin()
+    if made is .None { sh.fail_with(jobs.TABLE_FULL); sh.status = 1 }
+    if sh.depth == 1 { sh.front.job = made }
+    made
+}
+
+/// The same for a command that runs in this shell. Its job only holds a number: the user never sees it
+/// unless it has processes too. False after the message.
+fn Shell.need_number(mut sh: Shell) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(n) = sh.need_job() else { return false }
+    if !sh.jobs.has_processes(n) { sh.jobs.with_job(n) { mut j => j.hidden = true } }
+    true
+}
+
+/// Whether a function is running. zsh keeps no text for what runs in the shell itself then.
+fn Shell.is_in_function(sh: Shell) -> bool {
+    for f in sh.calls { if f.kind == .Function { return true } }
+    false
+}
+
+/// Keeps the text of the command that runs next, if someone may ask for it.
+fn Shell.note_text(mut sh: Shell, c: base.ast.Command, wanted: bool) {
+    sh.front_text = if wanted {
+        .Some(syntax.pipeline_job_text(base.ast.Pipeline { negate: false, coproc: false, commands: [c.clone()] }))
+    } else { .None }
+}
+
+fn Shell.front_place(sh: Shell, n: u64) -> Post needs { bzsys.Posix } {
+    if !sh.options.is_on(.Monitor) { return Post { group: .Same, tty: .None } }
+    let leader = if sh.jobs.get(n) is .Some(j) { j.leader } else { 0 }
+    if leader == 0 && sh.front.fed && sh.front.job is .Some(f) && sh.jobs.get(f) is .Some(j) && j.leader != 0 && !bzsys.is_group_gone(j.leader) {
+        // What a loop runs stops and goes on together with what feeds the loop.
+        leader = j.leader
+    }
+    Post {
+        group: if leader == 0 { .New } else { .Join { pgid: leader } },
+        tty: if sh.options.is_on(.Interactive) { sh.jobs.tty } else { .None },
+    }
+}
+
+/// Puts a process of the pipeline that is being started into its job.
+fn Shell.add_front(mut sh: Shell, n: u64, pid: i32, began: i64, place: Post) {
+    let leader: Option<i32> = if place.group is .Join { pgid } { .Some(pgid) } else if place.tty is .None { .None } else { .Some(pid) }
+    sh.jobs.add(n, pid, std.mem.take(mut sh.front_text) ?? [], began, leader)
+}
+
+/// The last command of the pipeline has a process of its own: puts it into the job and waits for it.
+/// Other parts of the pipeline may go on.
+fn Shell.run_front(mut sh: Shell, n: u64, pid: i32, began: i64, place: Post) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.add_front(n, pid, began, place)
+    sh.jobs.with_job(n) { mut j => { j.in_shell = false; j.complete = true } }
+    if sh.depth > 1 { hide_inner(mut sh, n) }
+    let feeding = sh.jobs.feeding
+    // Inside a loop at the end of a pipeline, what feeds the loop still shares the terminal.
+    if sh.depth <= 1 { sh.jobs.feeding = false }
+    while sh.jobs.is_alive(pid) && sh.jobs.is_busy(n, sh.options) {
+        sh.note_hangup()
+        if sh.hung_up { break }
+        if !sh.reap_child(true) { break }
+        if sh.options.is_on(.TrapsAsync) { sh.poll_traps() }
+    }
+    sh.jobs.feeding = feeding
+    if sh.jobs.status_of(n, pid) is .Some(s) { sh.status = s }
+}

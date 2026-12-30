@@ -1,0 +1,553 @@
+// Ported from zsh 5.9 `Src/Zle/zle_utils.c`, `zle_move.c` and `zle.h`. See LICENSE-zsh.
+namespace zle
+
+// Positions are `i64` because zsh's commands step to one before the text or one past its end and then
+// check. Between commands the cursor is from 0 to `line.len()`.
+
+/// Added to a byte that isn't part of valid UTF-8, to hold it in the text. No character is this large.
+pub const STRAY: u32 = 0x110000
+
+/// The most characters that a line may grow to. zsh has no limit, so a large repeat count can use up
+/// the memory.
+pub const MAX_LINE: i64 = 16777216
+
+@derive(Copy, Eq, Show)
+pub enum Region {
+    None,
+    Chars,
+    /// Whole lines, as after `V` in vi mode.
+    Lines,
+}
+
+/// A stretch of text to draw differently, an entry of `$region_highlight`.
+@derive(Copy, Eq, Show)
+pub struct Mark {
+    pub start: i64,
+    pub end: i64,
+    /// Counted from the start of `before` instead of `line`.
+    pub with_before: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Range { pub start: u64, pub end: u64 }
+
+/// What the editor needs to know about the shell. Set it again when an option, `$WORDCHARS` or the
+/// locale changes.
+pub struct Rules {
+    pub options: base.Options,
+    pub env: pattern.Env,
+    /// For quoting.
+    pub words: text.Env,
+    /// Whether the locale's character set is UTF-8.
+    pub utf8: bool,
+    pub multibyte: bool,
+    pub combining: bool,
+    pub overstrike: bool,
+    pub ksh_arrays: bool,
+}
+
+/// `wordchars` is `$WORDCHARS` in real bytes, and `bang` the first of `$histchars`.
+pub fn Rules.new(wordchars: [u8], bang: u8, o: base.Options, utf8: bool) -> Rules {
+    let ifs = std.bytes.of_str(base.tok.DEFAULT_IFS)
+    let classes = base.tok.Classes.new(ifs, wordchars, .Some(bang))
+    Rules {
+        options: o.clone(),
+        words: text.Env.new(move classes, base.tok.metafy(ifs), bang, utf8),
+        env: pattern.Env.new(base.tok.DEFAULT_IFS, wordchars, o),
+        utf8,
+        multibyte: o.is_on(.Multibyte),
+        combining: o.is_on(.CombiningChars),
+        overstrike: o.is_on(.Overstrike),
+        ksh_arrays: o.is_on(.KshArrays),
+    }
+}
+
+/// Whether an operator takes the range as the movement gave it.
+@derive(Copy, Eq, Show)
+pub enum Shape { AsMoved, Chars, Lines }
+
+/// What was typed in front of a command: a count, a buffer.
+@derive(Copy, Eq, Show)
+pub struct Modifier {
+    pub count: i64 = 1,
+    /// The count still being typed.
+    pub typing: i64 = 1,
+    /// Whether `count` was asked for.
+    pub counted: bool = false,
+    pub is_typing: bool = false,
+    /// The last command was `neg-argument`.
+    pub negative: bool = false,
+    /// A vi buffer: 0 to 25 are `"a` to `"z`, and 26 to 35 are `"0` to `"9`.
+    pub buffer: Option<u64> = .None,
+    /// Add to that buffer.
+    pub append: bool = false,
+    /// Throw deleted text away: `"_`.
+    pub discard: bool = false,
+    pub shape: Shape = .AsMoved,
+    /// Of the digits of the count.
+    pub base: i64 = 10,
+}
+
+/// Everything about the line being edited, and what stays from one line to the next.
+pub struct Editor {
+    /// One number for each character.
+    pub line: Vec<u32> = [],
+    pub cursor: i64 = 0,
+    /// -1 while an operator waits to see if the movement sets it.
+    pub mark: i64 = 0,
+    pub selection: Region = .None,
+    /// `$PREDISPLAY` and `$POSTDISPLAY`
+    pub before: Vec<u32> = [],
+    pub after: Vec<u32> = [],
+    /// The positions in `$region_highlight`. The caller keeps what they look like, in the same order.
+    pub highlights: Vec<Mark> = [],
+    /// The incremental search match.
+    pub found: Option<Range> = .None,
+    /// Shown below the text.
+    pub status: Option<Vec<u32>> = .None,
+    pub modifier: Modifier = .{},
+    /// Off while typing replaces what is there.
+    pub inserting: bool = true,
+    /// The number of the history event being edited.
+    pub event: i64 = 0,
+    /// The one of the line that is being typed.
+    pub newest: i64 = 0,
+    /// `set-local-history`: commands from other shells don't count.
+    pub skips_foreign: bool = false,
+    pub searches: Searches = .{},
+    /// The line is finished.
+    pub done: bool = false,
+    /// The line is given up. `send-break` sets it, and so must the caller if a function fails.
+    pub broken: bool = false,
+    /// How many `recursive-edit`s are running.
+    pub depth: i64 = 0,
+    /// The completion list should go away.
+    pub clear_list: bool = false,
+    /// `zsh/complist` is loaded.
+    priv menus: bool = false,
+    pub first_line: bool = true,
+    /// `ZLRF_HISTORY`: the history can be reached from this line. Off in `vared`.
+    pub has_history: bool = true,
+    /// `ZLRF_IGNOREEOF`
+    pub ignore_eof: bool = false,
+    pub login: bool = false,
+    /// The terminal's end-of-file key.
+    pub eof: Option<u8> = .Some(4),
+    pub rules: Rules,
+    pub widgets: Widgets,
+    pub keymaps: Keymaps,
+    pub cuts: Cuts,
+    /// The last command, as its flags.
+    pub last: u16 = 0,
+    /// The command being run, for `$WIDGET`, and the one before it, for `$LASTWIDGET`.
+    pub running: Option<Thingy> = .None,
+    pub previous: Option<Thingy> = .None,
+    /// The column that moving up and down aims for. -1 if none.
+    pub column: i64 = -1,
+    pub input: Input,
+    pub undo: Undo = .{},
+    pub suffix: Suffix = .{},
+    priv vi: Vi = .{},
+    /// Whether a line is being edited, so that changing the keymap runs a hook.
+    priv active: bool = false,
+    /// What `zle -f` says about the function that is running, as flags.
+    pub given: u16 = 0,
+    /// For `execute-last-named-cmd`.
+    priv last_named: Option<Thingy> = .None,
+    /// The next key goes on with this command.
+    pub is_prefix: bool = false,
+    /// Set by the caller when the end-of-file key was pressed too often.
+    pub eof_sent: bool = false,
+    /// Where the last pasted text is.
+    pub pasted_from: i64 = 0,
+    pub pasted_to: i64 = 0,
+    priv yank_from: Option<Source> = .None,
+    /// Where in the kill ring `yank-pop` is. `.None` is the text that was pasted first.
+    priv yank_ring: Option<u64> = .None,
+    priv yank_cursor: i64 = 0,
+    priv saved: Vec<Saved> = [],
+}
+
+/// Positions to put back after a completion that is tried out.
+priv struct Saved { cursor: i64, mark: i64, len: u64, highlights: Vec<Mark> }
+
+pub fn Editor.new(move rules: Rules, arrows: Arrows, vi: bool) -> Editor {
+    let widgets = Widgets.new()
+    Editor { keymaps: Keymaps.new(arrows, vi), widgets: move widgets, rules: move rules, cuts: .{}, input: Input.new() }
+}
+
+/// The character at `at`, or 0 outside the text, which is what zsh keeps at its end.
+@inline
+priv fn char(e: Editor, at: i64) -> u32 {
+    if at < 0 || at >= len(e) { 0 } else { e.line[at.to_u64()] }
+}
+
+/// The character under the cursor.
+@inline
+priv fn here(e: Editor) -> u32 { char(e, e.cursor) }
+
+@inline
+priv fn len(e: Editor) -> i64 { e.line.len().to_i64() }
+
+@inline
+priv fn put(mut e: Editor, at: i64, c: u32) {
+    if at >= 0 && at < len(e) { e.line[at.to_u64()] = c }
+}
+
+pub fn Editor.is_command_mode(e: Editor) -> bool { e.keymaps.selected == b"vicmd" }
+
+/// Text in the shell's own form, with a cursor in bytes.
+pub struct Text { pub text: Vec<u8>, pub cursor: u64 }
+
+/// Appends a character as real bytes.
+priv fn push_code(mut out: Vec<u8>, c: u32) {
+    if c >= STRAY { out.push((c - STRAY).to_u8()); return }
+    if c < 128 { out.push(c.to_u8()); return }
+    let _ = out.push_scalar(c)
+}
+
+/// Metafied.
+pub fn encode(s: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    let raw: Vec<u8> = []
+    for c in s {
+        if c < 128 && c != 0 { out.push(c.to_u8()); continue }
+        raw.clear()
+        push_code(mut raw, c)
+        for b in raw { base.tok.push_meta(mut out, b) }
+    }
+    out
+}
+
+/// The characters of metafied text.
+pub fn decode(s: [u8], utf8: bool) -> Vec<u32> { decode_at(s, 0, utf8).0 }
+
+/// The same, and where the byte at `at` of it went.
+priv fn decode_at(s: [u8], at: u64, utf8: bool) -> (Vec<u32>, u64) {
+    let out = Vec.with_capacity<u32>(s.len())
+    let place: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.len() {
+        let start = i
+        let first = real_byte(s, mut i)
+        let code = if first < 128 { first.to_u32() } else { STRAY + first.to_u32() }
+        if first >= 128 && utf8 {
+            let d = prompt.Decoder.new(true)
+            let step = d.feed(first)
+            let j = i
+            while step is .More && j < s.len() { step = d.feed(real_byte(s, mut j)) }
+            if step is .Char(c) { code = c; i = j }
+        }
+        if place is .None && at < i && at >= start { place = .Some(out.len()) }
+        out.push(code)
+    }
+    let end = place ?? out.len()
+    (out, end)
+}
+
+@inline
+priv fn real_byte(s: [u8], mut i: u64) -> u8 {
+    let c = s[i]
+    i += 1
+    if c != base.tok.META || i >= s.len() { return c }
+    i += 1
+    s[i - 1] ^ 32
+}
+
+/// The text and cursor as completion works on them.
+pub fn Editor.text(e: Editor) -> Text {
+    let at = std.num.clamp(e.cursor, 0, len(e)).to_u64()
+    let all: [u32] = e.line
+    let text = encode(all[..at])
+    let cursor = text.len()
+    text.push_bytes(encode(all[at..]))
+    Text { text: move text, cursor }
+}
+
+/// Puts back text that `Editor.text` gave and that may have been changed. The mark and the highlights
+/// move with the text around the change.
+pub fn Editor.set_text(mut e: Editor, text: [u8], cursor: u64) {
+    let (line, at) = decode_at(text, cursor, e.rules.utf8)
+    let (same, tail) = common(e.line, line)
+    let selection = e.selection
+    e.cursor = same.to_i64()
+    let gone = (e.line.len() - same - tail).to_i64()
+    if gone > 0 {
+        let from = e.cursor
+        cut_out(mut e, from, gone)
+    }
+    if line.len() > same + tail { insert(mut e, line.view_of()[same..line.len() - tail]) }
+    e.selection = selection
+    e.cursor = at.to_i64()
+}
+
+/// How much of the start and of the end two lines share.
+priv fn common(a: [u32], b: [u32]) -> (u64, u64) {
+    let short = std.num.min(a.len(), b.len())
+    let start: u64 = 0
+    while start < short && a[start] == b[start] { start += 1 }
+    let end: u64 = 0
+    while end < short - start && a[a.len() - 1 - end] == b[b.len() - 1 - end] { end += 1 }
+    (start, end)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Land { Keep, End }
+
+/// `setline`: replaces the text.
+pub fn Editor.replace(mut e: Editor, text: [u8], cursor: Land) {
+    e.vi.insert_from = 0
+    e.line = decode(text, e.rules.utf8)
+    if cursor is .End {
+        e.cursor = len(e)
+        if e.cursor != 0 && e.is_command_mode() { left(mut e) }
+    } else if e.cursor > len(e) {
+        e.cursor = len(e)
+    }
+    settle(mut e)
+}
+
+// Combining characters. With the option COMBINING_CHARS they are drawn on the character before them,
+// so the cursor must not stop on one.
+
+priv fn is_combining(c: u32) -> bool { c >= 128 && c < STRAY && prompt.char_width(c) == .Some(0) }
+
+priv fn is_base(e: Editor, c: u32) -> bool {
+    if c < 128 { return c > 32 && c < 127 }
+    if c >= STRAY { return false }
+    (prompt.char_width(c) ?? 0) > 0 && pattern.is_class(c, .Graph, e.rules.env)
+}
+
+/// Where the character that `at` is drawn on starts, if `at` is on a combining character.
+priv fn base_of(e: Editor, at: i64) -> Option<i64> {
+    if !e.rules.combining || at <= 0 || at >= len(e) || !is_combining(char(e, at)) { return .None }
+    let i = at - 1
+    while i >= 0 {
+        let c = char(e, i)
+        if is_base(e, c) { return .Some(i) }
+        if !is_combining(c) { return .None }
+        i -= 1
+    }
+    .None
+}
+
+/// `at`, or the next place where the cursor may be.
+priv fn settled(e: Editor, at: i64) -> i64 {
+    if base_of(e, at) is .None { return at }
+    let i = at + 1
+    while i < len(e) && is_combining(char(e, i)) { i += 1 }
+    i
+}
+
+@inline
+priv fn settle(mut e: Editor) { e.cursor = settled(e, e.cursor) }
+
+/// The place after `at`.
+@inline
+priv fn next(e: Editor, at: i64) -> i64 { settled(e, at + 1) }
+
+/// The place before `at`.
+@inline
+priv fn prev(e: Editor, at: i64) -> i64 { base_of(e, at - 1) ?? (at - 1) }
+
+@inline
+priv fn right(mut e: Editor) { e.cursor = next(e, e.cursor) }
+
+@inline
+priv fn left(mut e: Editor) { e.cursor = prev(e, e.cursor) }
+
+/// How far `n` characters from the cursor reach.
+priv fn reach_right(e: Editor, n: i64) -> i64 {
+    let at = e.cursor
+    let i: i64 = 0
+    while i < n && at < len(e) { at = next(e, at); i += 1 }
+    at - e.cursor
+}
+
+priv fn reach_left(e: Editor, n: i64) -> i64 {
+    let at = e.cursor
+    let i: i64 = 0
+    while i < n && at > 0 { at = prev(e, at); i += 1 }
+    e.cursor - at
+}
+
+priv fn fits(e: Editor, more: i64) -> bool { more <= MAX_LINE - len(e) }
+
+/// Makes room for `n` characters at the cursor. The caller fills it.
+priv fn gap(mut e: Editor, n: i64) {
+    let old = e.line.len()
+    let at = e.cursor.to_u64()
+    for _ in 0..n { e.line.push(0) }
+    e.line.copy_within(at + n.to_u64(), at, old - at)
+    if e.mark > e.cursor { e.mark += n }
+    if e.vi.insert_from > e.cursor { e.vi.insert_from = 0 }
+    for h in mut e.highlights {
+        let shift = if h.with_before { e.before.len().to_i64() } else { 0 }
+        if h.start - shift >= e.cursor { h.start += n }
+        if h.end - shift >= e.cursor { h.end += n }
+    }
+    e.selection = .None
+}
+
+/// Puts `text` in at the cursor, which stays in front of it.
+priv fn insert(mut e: Editor, text: [u32]) {
+    gap(mut e, text.len().to_i64())
+    let at = e.cursor.to_u64()
+    for i in 0..text.len() { e.line[at + i] = text[i] }
+}
+
+priv fn insert_one(mut e: Editor, c: u32) {
+    gap(mut e, 1)
+    put(mut e, e.cursor, c)
+}
+
+/// Takes out `n` characters from `at`. Leaves the cursor where it is.
+priv fn cut_out(mut e: Editor, at: i64, n: i64) {
+    let end = at + n
+    if e.mark >= end { e.mark -= n } else if e.mark > at { e.mark = at }
+    for h in mut e.highlights {
+        let shift = if h.with_before { e.before.len().to_i64() } else { 0 }
+        if h.start - shift > at { h.start = if h.start - shift > end { h.start - n } else { at } }
+        if h.end - shift > at { h.end = if h.end - shift > end { h.end - n } else { at } }
+    }
+    let old = len(e)
+    if at < old && n > 0 {
+        let rest = std.num.max(old - end, 0).to_u64()
+        if rest > 0 { e.line.copy_within(at.to_u64(), end.to_u64(), rest) }
+        e.line.truncate(at.to_u64() + rest)
+    }
+    e.selection = .None
+}
+
+/// `backdel`: takes out what is before the cursor.
+priv fn delete_left(mut e: Editor, n: i64) {
+    e.cursor -= n
+    let at = e.cursor
+    cut_out(mut e, at, n)
+    settle(mut e)
+}
+
+/// `foredel`
+priv fn delete_right(mut e: Editor, n: i64) {
+    let at = e.cursor
+    cut_out(mut e, at, n)
+    settle(mut e)
+}
+
+/// Where the line that `at` is in starts.
+priv fn line_start(e: Editor, at: i64) -> i64 {
+    let i = at
+    while i > 0 && char(e, i - 1) != '\n' { i -= 1 }
+    i
+}
+
+priv fn line_end(e: Editor, at: i64) -> i64 {
+    let i = at
+    while i < len(e) && char(e, i) != '\n' { i += 1 }
+    i
+}
+
+priv fn bol(e: Editor) -> i64 { line_start(e, e.cursor) }
+priv fn eol(e: Editor) -> i64 { line_end(e, e.cursor) }
+
+/// `regionlines`: the whole lines that the region touches.
+priv fn region_lines(e: Editor) -> (i64, i64) {
+    if e.cursor < e.mark {
+        (bol(e), line_end(e, std.num.min(e.mark, len(e))))
+    } else {
+        (line_start(e, e.mark), eol(e))
+    }
+}
+
+/// What to highlight as the region, or `.None` while it isn't active.
+pub fn Editor.region_range(e: Editor) -> Option<Range> {
+    if e.selection is .None { return .None }
+    let (start, end) = if e.selection is .Lines {
+        region_lines(e)
+    } else {
+        let low = std.num.min(e.cursor, e.mark)
+        let high = std.num.max(e.cursor, e.mark)
+        (low, if e.is_command_mode() { next(e, high) } else { high })
+    }
+    let last = len(e)
+    .Some(Range { start: std.num.clamp(start, 0, last).to_u64(), end: std.num.clamp(end, 0, last).to_u64() })
+}
+
+/// The removable suffix, just before the cursor.
+pub fn Editor.suffix_range(e: Editor) -> Option<Range> {
+    if e.suffix.len == 0 || e.suffix.len > e.cursor { return .None }
+    .Some(Range { start: (e.cursor - e.suffix.len).to_u64(), end: e.cursor.to_u64() })
+}
+
+/// The text that the last command pasted.
+pub fn Editor.pasted_range(e: Editor) -> Option<Range> {
+    if e.last & YANK == 0 { return .None }
+    let last = len(e)
+    .Some(Range { start: std.num.clamp(e.pasted_from, 0, last).to_u64(), end: std.num.clamp(e.pasted_to, 0, last).to_u64() })
+}
+
+/// Remembers the cursor, mark, length and highlights. Ends with `restore_positions` or `drop_positions`.
+pub fn Editor.save_positions(mut e: Editor) {
+    let s = Saved { cursor: e.cursor, mark: e.mark, len: e.line.len(), highlights: e.highlights.clone() }
+    e.saved.push(move s)
+}
+
+/// For when the text is as it was, except that more may follow it.
+pub fn Editor.restore_positions(mut e: Editor) {
+    if e.saved.try_pop() is .Some(s) {
+        e.cursor = s.cursor
+        e.mark = s.mark
+        e.line.truncate(s.len)
+        e.highlights = s.highlights.clone()
+    }
+}
+
+pub fn Editor.drop_positions(mut e: Editor) { let _ = e.saved.try_pop() }
+
+// What kind of character it is.
+
+priv fn is_word(e: Editor, c: u32) -> bool {
+    if c < 128 { return e.rules.env.classes.is(c.to_u8(), .Word) }
+    if !e.rules.multibyte { return e.rules.env.classes.is(c.to_u8(), .Word) }
+    c < STRAY && (is_combining(c) || pattern.is_class(c, .Word, e.rules.env))
+}
+
+/// Any white space but a newline.
+priv fn is_blank(e: Editor, c: u32) -> bool {
+    if c < 128 { c == ' ' || (c >= 9 && c <= 13 && c != '\n') } else { c < STRAY && pattern.is_class(c, .Space, e.rules.env) }
+}
+
+priv fn is_space(e: Editor, c: u32) -> bool { c < STRAY && pattern.is_class(c, .Space, e.rules.env) }
+
+priv fn is_alpha(e: Editor, c: u32) -> bool { c < STRAY && pattern.is_class(c, .Alpha, e.rules.env) }
+priv fn is_lower(e: Editor, c: u32) -> bool { c < STRAY && pattern.is_class(c, .Lower, e.rules.env) }
+priv fn is_upper(e: Editor, c: u32) -> bool { c < STRAY && pattern.is_class(c, .Upper, e.rules.env) }
+
+priv fn upper(c: u32) -> u32 { if c < STRAY { pattern.to_upper(c) } else { c } }
+priv fn lower(c: u32) -> u32 { if c < STRAY { pattern.to_lower(c) } else { c } }
+
+priv fn swapped(e: Editor, c: u32) -> u32 {
+    if is_lower(e, c) { upper(c) } else if is_upper(e, c) { lower(c) } else { c }
+}
+
+/// The classes of vi's words.
+@derive(Copy, Eq)
+priv enum Kind { Blank, Alnum, Punct, Other }
+
+priv fn kind(e: Editor, c: u32) -> Kind {
+    if is_blank(e, c) { return .Blank }
+    if c == '_' { return .Alnum }
+    if c >= STRAY { return .Other }
+    if pattern.is_class(c, .Alnum, e.rules.env) { .Alnum }
+    else if pattern.is_class(c, .Punct, e.rules.env) { .Punct }
+    else { .Other }
+}
+
+/// Runs the opposite command for a negative count.
+priv fn turned(mut e: Editor, run: fn(mut Editor) -> bool) -> bool {
+    let n = e.modifier.count
+    e.modifier.count = -n
+    let ok = run(mut e)
+    e.modifier.count = n
+    ok
+}

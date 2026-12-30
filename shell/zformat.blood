@@ -1,0 +1,134 @@
+// Ported from `zformat` in zsh 5.9 `Src/Modules/zutil.c`. See LICENSE-zsh.
+namespace shell
+
+/// What `zformat -f` and `-F` fill in: the text for each letter.
+priv struct Specs {
+    texts: Vec<Option<Vec<u8>>>,
+    /// `-F`: `%(x.a.b)` asks whether there is any text, not what number it is.
+    presence: bool,
+}
+
+/// The most room one part can ask for; C has no limit here.
+priv const MOST_ROOM: i64 = 16777216
+
+priv fn read_number(s: [u8], mut at: u64) -> i64 {
+    let n: i64 = 0
+    while is_digit(at_or_0(s, at)) { n = std.num.min(n * 10 + (s[at] - '0').to_i64(), MOST_ROOM); at += 1 }
+    n
+}
+
+/// Fills in `s` from `at` up to `end`, 0 for all of it. With `skip` nothing comes out. Leaves `at` on
+/// `end`; false if the text stopped before that. (C: `zformat_substring`)
+priv fn fill_format(mut sh: Shell, s: [u8], mut at: u64, specs: Specs, mut out: Vec<u8>, end: u8, skip: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    while at < s.len() && (end == 0 || s[at] != end) {
+        if s[at] != '%' {
+            if !skip { out.push(s[at]) }
+            at += 1
+            continue
+        }
+        let start = at
+        at += 1
+        let right = at_or_0(s, at) == '-'
+        if right { at += 1 }
+        let least: i64 = if is_digit(at_or_0(s, at)) { read_number(s, mut at) } else { -1 }
+        let most: i64 = -1
+        let ternary = at_or_0(s, at) == '('
+        if ternary && at_or_0(s, at + 1) == '-' { right = true; at += 1 }
+        if ternary || at_or_0(s, at) == '.' {
+            at += 1
+            if is_digit(at_or_0(s, at)) { most = read_number(s, mut at) }
+        }
+        if at >= s.len() {
+            if !skip { out.push_bytes(s[start..]) }
+            return end == 0
+        }
+        let text = specs.texts[s[at].to_u64()]
+        if ternary {
+            let wanted = if least >= 0 { least } else if most >= 0 { most } else { 0 }
+            let has_text = text is .Some(t) && t.len() > 0
+            let otherwise = if specs.presence { !right } else { wanted != 0 }
+            if has_text {
+                let t = text ?? []
+                if specs.presence {
+                    let n: i64 = if wanted == 0 { 1 } else { columns_of(sh, t).to_i64() }
+                    otherwise = if right { wanted < n } else { wanted >= n }
+                } else { otherwise = (sh.arith_int(t) ?? 0) != (if right { -wanted } else { wanted }) }
+            }
+            at += 1
+            if at >= s.len() { return false }
+            let middle = s[at]
+            at += 1
+            if !fill_format(mut sh, s, mut at, specs, mut out, middle, skip || otherwise) { return false }
+            at += 1
+            if !fill_format(mut sh, s, mut at, specs, mut out, ')', skip || !otherwise) { return false }
+        } else if !skip {
+            if text is .Some(t) {
+                let n = if most >= 0 { std.num.min(most.to_u64(), t.len()) } else { t.len() }
+                let room = if least > n.to_i64() { least.to_u64() - n } else { 0 }
+                if right { for _ in 0..room { out.push(' ') } }
+                out.push_bytes(t[..n])
+                if !right { for _ in 0..room { out.push(' ') } }
+            } else { out.push_bytes(s[start..at + 1]) }
+        }
+        at += 1
+    }
+    end == 0 || at < s.len()
+}
+
+priv fn run_zformat(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    if at_or_0(args[0], 0) != '-' || args[0].len() != 2 { sh.warn_from(name, joined("invalid argument: ", args[0])); return }
+    match args[0][1] {
+        'f' | 'F' => {
+            let specs = Specs { texts: Vec.filled(256, .None), presence: args[0][1] == 'F' }
+            for c in b"%)" { specs.texts[c.to_u64()] = .Some([c]) }
+            for a in args[3..] {
+                let c = at_or_0(a, 0)
+                if c == 0 || c == '-' || c == '.' || is_digit(c) || at_or_0(a, 1) != ':' { sh.warn_from(name, joined("invalid argument: ", a)); return }
+                specs.texts[c.to_u64()] = .Some(a[2..].to_vec())
+            }
+            let out: Vec<u8> = []
+            let at: u64 = 0
+            let _ = fill_format(mut sh, args[2], mut at, specs, mut out, 0, false)
+            sh.status = 0
+            set_named(mut sh, args[1], .Text { text: move out })
+        },
+        'a' => {
+            sh.status = 0
+            set_named(mut sh, args[1], .Items { items: align_items(sh, args[3..], args[2]) })
+        },
+        c => { sh.warn_from(name, joined("invalid option: -", [c])) },
+    }
+}
+
+/// `zformat -a`: lines up what comes after the first colon of each item. `\:` is no such colon.
+priv fn align_items(sh: Shell, items: [Vec<u8>], sep: [u8]) -> Vec<Vec<u8>> {
+    let split: Vec<(Vec<u8>, Option<Vec<u8>>)> = []
+    let widest: u64 = 0
+    for item in items {
+        let front: Vec<u8> = []
+        let i: u64 = 0
+        while i < item.len() && item[i] != ':' {
+            if item[i] == '\\' && i + 1 < item.len() { i += 1 }
+            front.push(item[i])
+            i += 1
+        }
+        let back: Option<Vec<u8>> = if i + 1 < item.len() { .Some(item[i + 1..].to_vec()) } else { .None }
+        if back is .Some(_) { widest = std.num.max(widest, columns_of(sh, front)) }
+        split.push((move front, move back))
+    }
+    let out: Vec<Vec<u8>> = []
+    for (front, back) in split {
+        let line = front.clone()
+        if back is .Some(b) {
+            for _ in columns_of(sh, front)..widest { line.push(' ') }
+            line.push_bytes(sep)
+            line.push_bytes(b)
+        }
+        out.push(move line)
+    }
+    out
+}
+
+/// The width of metafied text; without `multibyte`, C counts its bytes with their marks.
+priv fn columns_of(sh: Shell, s: [u8]) -> u64 { if sh.options.is_on(.Multibyte) { prompt.text_width(s, sh.utf8()) } else { s.len() } }

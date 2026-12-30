@@ -1,0 +1,338 @@
+// `compdescribe`: puts matches with descriptions into columns, for `_describe`. Ported from zsh 5.9
+// `Src/Zle/computil.c`. See LICENSE-zsh.
+//
+// For matches without descriptions next to ones that have some, zsh means to drop the option `-X`, but
+// by mistake drops every option after it as well. Here those stay.
+namespace complete
+
+/// `struct cdstr` in C.
+priv struct Described {
+    shown: Vec<u8>,
+    text: Vec<u8>,
+    about: Option<Vec<u8>>,
+    width: i64,
+    set: u64,
+}
+
+priv struct DescribedSet { options: Vec<Vec<u8>>, from: u64, to: u64 }
+
+/// What one `compadd` gets. `struct cdrun` in C.
+priv enum Run {
+    Simple(Vec<u64>),
+    Described(Vec<u64>),
+    /// One cell of a table.
+    Cell(u64),
+    /// Empty cells, with the options of a match.
+    Empty { count: u64, like: u64 },
+    /// The descriptions of the rows.
+    Texts(Vec<u64>),
+}
+
+/// `struct cdstate` in C.
+priv struct Describing {
+    separator: Vec<u8>,
+    separator_width: i64,
+    columns: i64,
+    /// The most columns that matches may take.
+    most: i64,
+    sets: Vec<DescribedSet> = [],
+    items: Vec<Described> = [],
+    /// The widest match, and the columns of the table.
+    widest: i64 = 0,
+    table_width: i64 = 0,
+    has_table: bool = false,
+    runs: Vec<Run> = [],
+    next: u64 = 0,
+}
+
+/// Blanks between columns. `CM_SPACE` in C.
+priv const GAP: i64 = 2
+
+priv fn run_describe(mut state: Option<Describing>, argv: [Vec<u8>], columns: u64, e: Env, ask: Ask -> Answer) -> Helped {
+    let word: [u8] = argv[0]
+    if word.len() != 2 { return failed_with(b"invalid argument: ", word) }
+    match word[1] {
+        'i' => {
+            if argv.len() < 3 { return failed_with(b"not enough arguments", b"") }
+            begin_describing(mut state, argv, b"", [], argv[3..], false, columns, e, ask)
+        },
+        'I' => {
+            if argv.len() < 6 { return failed_with(b"not enough arguments", b"") }
+            let .Words(options) = ask(.Array { name: argv[4].clone(), only: true }) else { return failed_with(b"unknown parameter: ", argv[4]) }
+            begin_describing(mut state, argv, argv[3], options, argv[5..], true, columns, e, ask)
+        },
+        'g' => {
+            let .Some(d) = std.mem.replace(mut state, .None) else { return failed_with(b"no parsed state", b"") }
+            let out = if argv.len() < 5 { failed_with(b"not enough arguments", b"") }
+                else if argv.len() > 5 { failed_with(b"too many arguments", b"") }
+                else { next_run(mut d, argv, e) }
+            state = .Some(move d)
+            out
+        },
+        _ => failed_with(b"invalid option: ", word),
+    }
+}
+
+/// `cd_init` in C. `argv` has what to hide in front of a match, and the limit for the width.
+priv fn begin_describing(
+    mut state: Option<Describing>, argv: [Vec<u8>], separator: [u8], options: [Vec<u8>], args: [Vec<u8>], about: bool, columns: u64,
+    e: Env, ask: Ask -> Answer,
+) -> Helped {
+    state = .None
+    let wide = columns.to_i64()
+    let d = Describing { separator: separator.to_vec(), separator_width: columns_of(separator, e), columns: wide, most: 0 }
+    d.most = std.num.max(std.num.min(to_number(argv[2]), wide - d.separator_width - 4), 4)
+    let hide: [u8] = argv[1]
+    let i: u64 = 0
+    let grouped = args.len() > 0 && args[0] == b"-g"
+    if grouped { i += 1 }
+    while i < args.len() {
+        let .Some(words) = words_of(args[i], ask) else { return failed_with(b"invalid argument: ", args[i]) }
+        i += 1
+        let from = d.items.len()
+        for w in words {
+            let colon: u64 = 0
+            skip_to(w, mut colon, ':')
+            let shown = without_slashes(w[..colon])
+            let width = columns_of(shown, e)
+            let what: Option<Vec<u8>> = if colon < w.len() { .Some(without_slashes(w[colon + 1..])) } else { .None }
+            d.items.push(Described { text: shown.clone(), shown: move shown, about: move what, width, set: d.sets.len() })
+        }
+        if i < args.len() && byte_at(args[i], 0) != '-' {
+            let .Some(texts) = words_of(args[i], ask) else { return failed_with(b"invalid argument: ", args[i]) }
+            i += 1
+            for n in 0..std.num.min(texts.len(), d.items.len() - from) { d.items[from + n].text = texts[n].clone() }
+        }
+        if hide.len() > 0 { for n in from..d.items.len() { hide_dashes(mut d.items[n], hide.len() > 1, e) } }
+        let own: Vec<Vec<u8>> = []
+        while i < args.len() && args[i] != b"--" {
+            own.push(args[i].clone())
+            i += 1
+        }
+        i += 1
+        for o in options { own.push(o.clone()) }
+        d.sets.push(DescribedSet { options: move own, from, to: d.items.len() })
+    }
+    for s in d.items { d.widest = std.num.max(d.widest, s.width) }
+    if !(about && grouped && make_table(mut d, e)) { make_lists(mut d, about) }
+    state = .Some(move d)
+    Helped { status: 0 }
+}
+
+priv fn hide_dashes(mut s: Described, two: bool, e: Env) {
+    let n: u64 = if two && starts(s.shown, b"--") { 2 } else if byte_at(s.shown, 0) == '-' || byte_at(s.shown, 0) == '+' { 1 } else { return }
+    s.shown = s.shown[n..].to_vec()
+    s.width = columns_of(s.shown, e)
+}
+
+/// One list for each set, or two if only some matches have descriptions.
+priv fn make_lists(mut d: Describing, about: bool) {
+    for s in 0..d.sets.len() {
+        let with: Vec<u64> = []
+        let without: Vec<u64> = []
+        for i in d.sets[s].from..d.sets[s].to { if about && d.items[i].about is .Some(_) { with.push(i) } else { without.push(i) } }
+        if with.len() > 0 { d.runs.push(.Described(move with)) }
+        if without.len() > 0 { d.runs.push(.Simple(move without)) }
+    }
+}
+
+/// Puts matches with the same description into one row. `false` if there are none. `cd_group` and
+/// `cd_prep` in C, without comparing all descriptions with each other.
+priv fn make_table(mut d: Describing, e: Env) -> bool {
+    let same: Map<Vec<u8>, Vec<u64>> = Map.new()
+    let kinds: Vec<Vec<u8>> = []
+    for i in 0..d.items.len() {
+        let .Some(about) = d.items[i].about.clone() else { continue }
+        if same.lookup(about) is .Some(old) {
+            let more = old.clone()
+            more.push(i)
+            same.insert(move about, move more)
+        } else {
+            kinds.push(about.clone())
+            same.insert(move about, [i])
+        }
+    }
+    // With fewer in a row, until the table fits.
+    let limit = std.num.max(d.columns, 1).to_u64()
+    let rows: Vec<Vec<u64>> = []
+    let widths: Vec<i64> = []
+    loop {
+        rows = []
+        let most: u64 = 0
+        for k in kinds {
+            let all = same.lookup(k) ?? []
+            let row: Vec<u64> = []
+            let width: i64 = 0
+            for i in all {
+                let more = width + GAP + d.items[i].width
+                if row.len() > 0 && (more > d.most || row.len() == limit) {
+                    rows.push(std.mem.take(mut row))
+                }
+                width = if row.len() == 0 { d.items[i].width + d.separator_width } else { more }
+                row.push(i)
+                most = std.num.max(most, row.len())
+            }
+            rows.push(move row)
+        }
+        if most < 2 { return false }
+        widths = Vec.filled(most, 0)
+        // Still in the order of their first matches.
+        rows.sort_by { a, b => a[0].cmp(b[0]) }
+        for r in 0..rows.len() {
+            widest_first(mut rows[r], d.items)
+            for n in 0..rows[r].len() { widths[n] = std.num.max(widths[n], d.items[rows[r][n]].width) }
+        }
+        d.table_width = 0
+        for w in widths { d.table_width += w + GAP }
+        if d.table_width <= d.most { break }
+        limit = most - 1
+    }
+    d.has_table = true
+    arrange(mut d, move rows, widths.len(), e)
+    true
+}
+
+/// Later ones come before earlier ones of the same width.
+priv fn widest_first(mut row: Vec<u64>, items: [Described]) {
+    let out: Vec<u64> = [row[0]]
+    for i in row.view_of()[1..] {
+        let at: u64 = 0
+        while at < out.len() && items[out[at]].width > items[i].width { at += 1 }
+        let rest = out[at..].to_vec()
+        out.truncate(at)
+        out.push(i)
+        out.append_move(move rest)
+    }
+    row = move out
+}
+
+/// Sorts the rows and makes the runs, one column after the other.
+priv fn arrange(mut d: Describing, move given: Vec<Vec<u64>>, columns: u64, e: Env) {
+    // In the order of their first matches, and then rows with the same description together.
+    let order: Vec<u64> = [i for i in 0..given.len()]
+    if wants_sorting(d.sets) {
+        let words: Vec<Vec<u8>> = []
+        for i in 0..given.len() { words.push(if given[i].len() > 0 { d.items[given[i][0]].shown.clone() } else { [] }) }
+        order = text.sort_order(words, text.Order {}, e.text, e.options, std.bytes.cmp)
+    }
+    let rows: Vec<Vec<u64>> = []
+    let done: Map<Vec<u8>, bool> = Map.new()
+    let by_text: Map<Vec<u8>, Vec<u64>> = Map.new()
+    for i in order {
+        let key = d.items[given[i][0]].about.clone() ?? []
+        let all = by_text.lookup(key) ?? []
+        let own = all.clone()
+        own.push(i)
+        by_text.insert(move key, move own)
+    }
+    for i in order {
+        let key = d.items[given[i][0]].about.clone() ?? []
+        if done.lookup(key) is .Some(_) { continue }
+        if by_text.lookup(key) is .Some(all) { for n in all { rows.push(given[n].clone()) } }
+        done.insert(move key, true)
+    }
+    let heads: Vec<u64> = [r[0] for r in rows]
+    for i in heads { d.runs.push(.Cell(i)) }
+    for n in 1..columns {
+        let empty: u64 = 0
+        for r in rows {
+            if n >= r.len() { empty += 1; continue }
+            if empty > 0 { d.runs.push(.Empty { count: empty, like: heads[0] }) }
+            empty = 0
+            d.runs.push(.Cell(r[n]))
+        }
+        if empty > 0 { d.runs.push(.Empty { count: empty, like: heads[0] }) }
+    }
+    d.runs.push(.Texts(move heads))
+    for s in 0..d.sets.len() {
+        let plain: Vec<u64> = [i for i in d.sets[s].from..d.sets[s].to if d.items[i].about is .None]
+        if plain.len() > 0 { d.runs.push(.Simple(move plain)) }
+    }
+}
+
+priv fn wants_sorting(sets: [DescribedSet]) -> bool {
+    for s in sets { for o in s.options {
+        if starts(o, b"-V") { return false }
+        if starts(o, b"-J") { return true }
+    } }
+    true
+}
+
+/// `compdescribe -g`: the options, matches and texts for the next `compadd`. `cd_get` in C.
+priv fn next_run(mut d: Describing, argv: [Vec<u8>], e: Env) -> Helped {
+    if d.next >= d.runs.len() { return failed_quietly() }
+    let texts: Vec<Vec<u8>> = []
+    let shown: Vec<Vec<u8>> = []
+    let options: Vec<Vec<u8>> = []
+    let packed = true
+    match d.runs[d.next] {
+        .Simple(items) => {
+            packed = false
+            for i in items {
+                texts.push(d.items[i].text.clone())
+                shown.push(d.items[i].shown.clone())
+            }
+            let all: [Vec<u8>] = d.sets[d.items[items[0]].set].options
+            let i: u64 = 0
+            while i < all.len() {
+                if d.has_table && starts(all[i], b"-X") { if all[i].len() == 2 { i += 1 } } else { options.push(all[i].clone()) }
+                i += 1
+            }
+        },
+        .Described(items) => {
+            packed = false
+            options = with_first(b"-l".to_vec(), d.sets[d.items[items[0]].set].options)
+            for i in items {
+                texts.push(d.items[i].text.clone())
+                shown.push(described_line(d, d.items[i], e))
+            }
+        },
+        .Cell(i) => {
+            texts.push(d.items[i].text.clone())
+            shown.push(d.items[i].shown.clone())
+            options = d.sets[d.items[i].set].options.clone()
+            let at: u64 = 0
+            while at < options.len() && !starts(options[at], b"-J") && !starts(options[at], b"-V") { at += 1 }
+            if at < options.len() { options[at] = joined_bytes([b"-2V", options[at].view_of()[2..]]) }
+                else { options = with_first(b"-2V-default-".to_vec(), options) }
+        },
+        .Empty { count, like } => { options = with_first(std.bytes.of_str("-E$count"), d.sets[d.items[like].set].options) },
+        .Texts(items) => {
+            options = with_first(std.bytes.of_str("-E${items.len()}"), d.sets[d.items[items[0]].set].options)
+            for n in 0..items.len() {
+                let about = d.items[items[n]].about.clone() ?? []
+                if n + 1 < items.len() && d.items[items[n + 1]].about is .Some(other) && other == about { shown.push([]); continue }
+                let line = d.separator.clone()
+                let left = push_fitting(mut line, about, d.columns - d.table_width - d.separator_width - GAP, e)
+                for _ in 0..std.num.max(left, 0) { line.push(' ') }
+                shown.push(move line)
+            }
+        },
+    }
+    d.next += 1
+    gave([
+        (argv[1].clone(), .Text(if packed { b"packed".to_vec() } else { [] })), (argv[2].clone(), .Words(move options)),
+        (argv[3].clone(), .Words(move texts)), (argv[4].clone(), .Words(move shown)),
+    ])
+}
+
+priv fn with_first(move first: Vec<u8>, rest: [Vec<u8>]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [move first]
+    for r in rest { out.push(r.clone()) }
+    out
+}
+
+/// A match and its description on a line of their own.
+priv fn described_line(d: Describing, s: Described, e: Env) -> Vec<u8> {
+    let out = s.shown.clone()
+    for _ in 0..d.widest - s.width + GAP { out.push(' ') }
+    let room = d.columns - d.widest - d.separator_width - 3
+    // A line that wraps leaves the rest of the next one.
+    while room < 0 && d.columns > 0 { room += d.columns }
+    let len = d.separator.len().to_i64()
+    if len < room {
+        out.push_bytes(d.separator)
+        let _ = push_fitting(mut out, s.about.clone() ?? [], room - len, e)
+    }
+    out
+}

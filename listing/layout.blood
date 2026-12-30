@@ -1,0 +1,180 @@
+// How a list of matches is laid out. Ported from `calclist` and `skipnolist` in zsh 5.9
+// `Src/Zle/compresult.c`. See LICENSE-zsh.
+namespace listing
+
+/// What the list is shown on.
+@derive(Copy)
+pub struct Page {
+    pub columns: u64
+    pub rows: u64
+    pub utf8: bool = true
+    /// `list_types`: mark files with their type.
+    pub types: bool = true
+}
+
+/// Spaces between columns. `CM_SPACE` in C.
+priv const GAP: i64 = 2
+
+/// One match in the columns. `at` is its place in the group.
+@derive(Copy)
+pub struct Cell { pub at: u64, pub width: u64, pub modes: Modes }
+
+pub struct Shape {
+    /// Matches with a line of their own, by place. They come first.
+    pub own: Vec<u64> = []
+    pub cells: Vec<Cell> = []
+    /// Left to right first. `CGF_ROWS`
+    pub across: bool = false
+    /// Show the marks. They take up a column in any case, as in zsh.
+    pub marks: bool = false
+    pub columns: u64 = 0
+    pub lines: u64 = 0
+    /// Of each column, with the space after it.
+    pub widths: Vec<u64> = []
+}
+
+pub struct Layout {
+    pub shapes: Vec<Shape> = []
+    /// How many matches, and how many lines of the screen the list takes. `nlist` and `nlines`
+    pub count: u64 = 0
+    pub lines: u64 = 0
+}
+
+/// Whether to show an explanation. `only` is `Completion.only_explain`.
+priv fn is_shown(x: complete.Explanation, only: u8) -> bool {
+    (x.count != 0 || x.always) && (only == 0 || only & (if x.always { 2 } else { 1 }) != 0)
+}
+
+/// `%n` in an explanation.
+priv fn number_in(x: complete.Explanation) -> i64 { if x.always { -1 } else { x.count } }
+
+/// Lays out `list`, which is one of `c`. With `all`, it has matches that `compadd -n` hides, too.
+/// `kind` gives the modes of a file.
+pub fn Layout.new(c: complete.Completion, list: complete.Matches, only: u8, all: bool, page: Page, kind: Vec<u8> -> Modes) -> Layout {
+    let columns = std.num.max(page.columns, 1).to_i64()
+    let out = Layout {}
+    // The widest line, without the last space.
+    let widest: i64 = 0
+    let shortest: Vec<i64> = []
+    let width: Vec<i64> = []
+    let packed: Vec<bool> = []
+    let total: Vec<i64> = []
+    for g in list.groups {
+        let s = Shape { across: true }
+        let pack = true
+        let (long, short): (i64, i64) = (1, columns)
+        let has_file = false
+        if only == 0 {
+            for at in g.places() {
+                let m: view complete.Match = g.matches[at]
+                if m.traits.file { has_file = true }
+                if !c.is_choice(list, m) { continue }
+                let quiet = m.traits.unlisted || m.traits.repeated
+                if quiet && (!all || m.text.len() == 0) { continue }
+                out.count += 1
+                if !m.traits.packed { pack = false }
+                if !m.traits.rows { s.across = false }
+                if m.traits.own_line && m.shown is .Some(text) {
+                    out.lines += 1 + format_lines(text, .None, page)
+                    s.own.push(at)
+                    continue
+                }
+                let modes = if file_of(list, m) is .Some(f) { kind(f) } else { Modes {} }
+                let w = nice_width(shown_text(m), page.utf8) + if mark_of(modes.own) != 0 { 1 } else { 0 }
+                s.cells.push(Cell { at, width: w, modes })
+                long = std.num.max(long, w.to_i64())
+                short = std.num.min(short, w.to_i64())
+            }
+        }
+        for x in g.explanations { if is_shown(x, only) { out.lines += 1 + format_lines(x.text, .Some(number_in(x)), page) } }
+        s.marks = page.types && has_file
+        s.columns = std.num.min((columns / (long + GAP)).to_u64(), s.cells.len())
+        if s.columns > 0 { widest = std.num.max(widest, s.columns.to_i64() * (long + GAP) - GAP) }
+        width.push(long + GAP)
+        shortest.push(short + GAP)
+        packed.push(pack)
+        total.push(0)
+        out.shapes.push(move s)
+    }
+    if only != 0 { return out }
+    for i in 0..out.shapes.len() {
+        let s = std.mem.replace(mut out.shapes[i], Shape {})
+        let n = s.columns.to_i64()
+        if n > 0 {
+            s.lines = (s.cells.len() + s.columns - 1) / s.columns
+            if n > 1 { width[i] += (widest - (width[i] * n - GAP)) / n }
+        } else {
+            // Too wide for even one column.
+            s.columns = 1
+            width[i] = 0
+            for x in s.cells { s.lines += 1 + (std.num.max(x.width, 1) - 1) / columns.to_u64() }
+        }
+        out.shapes[i] = move s
+    }
+    for i in 0..out.shapes.len() {
+        if !packed[i] || width[i] == 0 { continue }
+        let tried = squeeze(out.shapes[i], shortest[i], columns)
+        let .Some((widths, lines, used)) = move tried else { continue }
+        if lines == out.shapes[i].lines { continue }
+        out.shapes[i].columns = widths.len()
+        out.shapes[i].lines = lines
+        out.shapes[i].widths = move widths
+        total[i] = used
+        widest = std.num.max(widest, used - GAP)
+    }
+    for i in 0..out.shapes.len() {
+        let s = std.mem.replace(mut out.shapes[i], Shape {})
+        let n = s.columns.to_i64()
+        if s.widths.len() > 0 {
+            let more = (widest - total[i] + GAP) / n
+            for j in 0..s.widths.len() { s.widths[j] = (s.widths[j].to_i64() + more).to_u64() }
+        } else {
+            if width[i] > 0 && n > 1 { width[i] += (widest - (width[i] * n - GAP)) / n }
+            s.widths = Vec.filled(s.columns, width[i].to_u64())
+        }
+        out.lines += s.lines
+        out.shapes[i] = move s
+    }
+    out
+}
+
+/// Tries to fit more columns in by giving each its own width. The widths, the lines, and the sum of
+/// the widths. `.None` if that doesn't work.
+priv fn squeeze(s: Shape, shortest: i64, columns: i64) -> Option<(Vec<u64>, u64, i64)> {
+    // zsh adds the space twice here.
+    let n = (columns / (shortest + GAP)).to_u64()
+    while n > s.columns {
+        let lines = if s.across { 1 } else { (s.cells.len() + n - 1) / n }
+        let widths: Vec<u64> = Vec.filled(n, 0)
+        let used: i64 = 0
+        let (column, line): (u64, u64) = (0, 0)
+        for x in s.cells {
+            if used >= columns { break }
+            if !s.across && line == lines { column += 1; line = 0 }
+            if column == n { column = 0; lines += 1 }
+            let w = x.width + if column == n - 1 { 0 } else { GAP.to_u64() }
+            if w > widths[column] {
+                used += (w - widths[column]).to_i64()
+                widths[column] = w
+            }
+            if s.across { column += 1 } else { line += 1 }
+        }
+        if used < columns {
+            if !s.across { widths.truncate(std.num.min(column + 1, n)) }
+            return .Some((move widths, lines, used))
+        }
+        n -= 1
+    }
+    .None
+}
+
+/// The file that a match stands for, if its type should be shown.
+priv fn file_of(list: complete.Matches, m: complete.Match) -> Option<Vec<u8>> {
+    if !m.traits.file || m.plain.len() == 0 || m.plain[m.plain.len() - 1] == '/' { return .None }
+    let path = list.common[m.common].real_path.clone()
+    if path.len() == 0 { path = b"./".to_vec() }
+    path.push_bytes(m.plain)
+    .Some(move path)
+}
+
+priv fn shown_text(m: complete.Match) -> Vec<u8> { m.shown.clone() ?? m.text.clone() }

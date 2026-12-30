@@ -1,0 +1,304 @@
+// Every expected value here is what zsh 5.9 does with the script in the comment or the test name.
+namespace shell
+
+// ---- building trees by hand, until the parser lands ----
+
+priv fn words(text: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let word: Vec<u8> = []
+    for c in std.bytes.of_str(text) {
+        if c == ' ' {
+            if word.len() > 0 { out.push(std.mem.replace(mut word, [])) }
+        } else { word.push(c) }
+    }
+    if word.len() > 0 { out.push(move word) }
+    out
+}
+
+priv fn command(kind: base.ast.Kind) -> base.ast.Command { base.ast.Command { line: 1, redirects: [], kind: kind.clone() } }
+
+/// A simple command, split at spaces.
+priv fn s(text: str) -> base.ast.Command { command(.Simple { assigns: [], words: words(text) }) }
+
+priv fn pipe_of(commands: Vec<base.ast.Command>) -> base.ast.Pipeline {
+    base.ast.Pipeline { negate: false, coproc: false, commands: commands.clone() }
+}
+
+priv fn item(chain: base.ast.Chain) -> base.ast.Item { base.ast.Item { run: .Wait, chain: chain.clone() } }
+
+priv fn chain(first: base.ast.Pipeline) -> base.ast.Chain { base.ast.Chain { first: first.clone(), rest: [] } }
+
+priv fn one(c: base.ast.Command) -> base.ast.Item { item(chain(pipe_of([c.clone()]))) }
+
+priv fn joined_by(a: base.ast.Command, join: base.ast.Join, b: base.ast.Command) -> base.ast.Item {
+    item(base.ast.Chain { first: pipe_of([a.clone()]), rest: [base.ast.Link { join, pipeline: pipe_of([b.clone()]) }] })
+}
+
+priv fn not(c: base.ast.Command) -> base.ast.Item {
+    item(chain(base.ast.Pipeline { negate: true, coproc: false, commands: [c.clone()] }))
+}
+
+priv fn list(items: Vec<base.ast.Item>) -> base.ast.List { base.ast.List { items: items.clone() } }
+
+priv fn group(items: Vec<base.ast.Item>) -> base.ast.Command { command(.Group { body: list(items), always: .None }) }
+
+priv fn subshell(items: Vec<base.ast.Item>) -> base.ast.Command { command(.Subshell { body: list(items) }) }
+
+priv fn always(a: Vec<base.ast.Item>, b: Vec<base.ast.Item>) -> base.ast.Command {
+    command(.Group { body: list(a), always: .Some(list(b)) })
+}
+
+priv fn define(name: str, items: Vec<base.ast.Item>) -> base.ast.Item {
+    one(command(.Function { def: base.ast.Function {
+        names: words(name), body: list(items), patterns: 0, args: [], traced: false, line: 1,
+    } }))
+}
+
+priv fn each(name: str, over: str, items: Vec<base.ast.Item>) -> base.ast.Command {
+    command(.For { names: words(name), over: .Words { words: words(over) }, body: list(items) })
+}
+
+priv fn to(c: base.ast.Command, op: base.ast.Op, fd: i32, target: str) -> base.ast.Command {
+    let out = c.clone()
+    out.redirects.push(base.ast.Redirect {
+        op, fd, into: .None, target: std.bytes.of_str(target), marker: .None,
+    })
+    out
+}
+
+priv fn if_then(cond: base.ast.Item, body: base.ast.Item) -> base.ast.Item {
+    one(command(.If { arms: [base.ast.Branch { cond: list([cond.clone()]), body: list([body.clone()]) }], otherwise: .None }))
+}
+
+priv fn forever(body: Vec<base.ast.Item>) -> base.ast.Item {
+    one(command(.While { until: false, cond: list([one(s("true"))]), body: list(body) }))
+}
+
+priv fn program(items: Vec<base.ast.Item>) -> base.ast.Program { base.ast.Program { body: list(items), patterns: 0 } }
+
+/// `{ c; } 2>/dev/null`
+priv fn hushed(c: base.ast.Command) -> base.ast.Program {
+    program([one(to(group([one(c)]), .Write, 2, "/dev/null"))])
+}
+
+/// `f() { { inside; } always { echo al; }; echo no; }`
+priv fn unwinding(inside: str) -> base.ast.Item {
+    define("f", [one(always([one(s(inside))], [one(s("echo al"))])), one(s("echo no"))])
+}
+
+priv fn assign(name: str, value: str) -> base.ast.Assign {
+    base.ast.Assign {
+        name: std.bytes.of_str(name), append: false, value: .Scalar { word: std.bytes.of_str(value) },
+    }
+}
+
+// ---- running them ----
+
+/// What a script printed on both outputs, then `=` and its exit status.
+priv fn result(items: Vec<base.ast.Item>, on: Vec<base.Opt>) -> str
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno, std.Malformed } {
+    let p = bzsys.pipe()?
+    let out = bzsys.dup_high(1)?
+    let err = bzsys.dup_high(2)?
+    bzsys.dup2(p.w, 1)?
+    bzsys.dup2(p.w, 2)?
+    bzsys.close(p.w)?
+    let options = base.Options.new(.Zsh)
+    for o in on { options.set(o, true) }
+    let sh = Shell.new("zsh", options)
+    let known = try { sh.params.set_scalar("PATH", b"/usr/bin:/bin".to_vec())?; true } catch { Refused { .. } => false }
+    assert known
+    sh.run(program(items), false)
+    let status = move sh.close()
+    bzsys.dup2(out, 1)?
+    bzsys.dup2(err, 2)?
+    bzsys.close(out)?
+    bzsys.close(err)?
+    let all = std.bytes.Bytes.new()
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    loop {
+        let n = bzsys.read(p.r, mut buf)?
+        if n == 0 { break }
+        all.push_bytes(buf.view_of()[0..n])
+    }
+    bzsys.close(p.r)?
+    let text = all.to_str()?
+    "$text=$status"
+}
+
+test "lists and chains" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        // false || echo x; false && echo z
+        let r = result([joined_by(s("false"), .Or, s("echo x")), joined_by(s("false"), .And, s("echo z"))], [])?
+        assert r == "x\n=1"
+        assert result([not(s("false"))], [])? == "=0"
+        assert result([one(s("exit 7")), one(s("echo no"))], [])? == "=7"
+        assert result([one(s("return 3")), one(s("echo no"))], [])? == "=3"
+    }
+}
+
+test "errexit follows zsh" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let skip = joined_by(s("false"), .And, s("true"))
+        let a = one(s("echo a"))
+        let e: Vec<base.Opt> = [.ErrExit]
+        assert result([skip.clone(), a.clone()], e)? == "a\n=0"
+        assert result([not(s("true")), a.clone()], e)? == "a\n=0"
+        assert result([one(s("false")), a.clone()], e)? == "=1"
+        // { false && true; }; echo a
+        assert result([one(group([skip.clone()])), a.clone()], e)? == "a\n=0"
+        // (false && true); echo a
+        assert result([one(subshell([skip.clone()])), a.clone()], e)? == "=1"
+        // f() { false && true; }; f; echo a
+        assert result([define("f", [skip.clone()]), one(s("f")), a.clone()], e)? == "=1"
+        // f() { ! true; }; f; echo a
+        assert result([define("f", [not(s("true"))]), one(s("f")), a.clone()], e)? == "a\n=0"
+        assert result([define("f", [one(s("return 1"))]), one(s("f")), a.clone()], e)? == "=1"
+        // for i in 1; do { false && true; }; done; echo a
+        assert result([one(each("i", "1", [one(group([skip.clone()]))])), a.clone()], e)? == "a\n=0"
+        // ! { false; echo in; }; echo a
+        assert result([not(group([one(s("false")), one(s("echo in"))])), a.clone()], e)? == "in\na\n=0"
+        // f() { false; echo g; }; f || echo h; f; echo i
+        let f = define("f", [one(s("false")), one(s("echo g"))])
+        assert result([f, joined_by(s("f"), .Or, s("echo h")), one(s("f")), one(s("echo i"))], e)? == "g\n=1"
+        // if (exit 3); then :; fi; echo a, and (exit 3) in the body
+        let three = one(subshell([one(s("exit 3"))]))
+        assert result([if_then(three, a), a.clone()], e)? == "a\n=0"
+        assert result([if_then(one(s("true")), three), a.clone()], e)? == "=3"
+    }
+}
+
+test "pipelines" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert result([item(chain(pipe_of([s("echo a b"), s("tr a-z A-Z"), s("cat")])))], [])? == "A B\n=0"
+        let codes = item(chain(pipe_of([subshell([one(s("exit 3"))]), subshell([one(s("exit 4"))]), s("true")])))
+        assert result([codes.clone()], [])? == "=0"
+        assert result([codes.clone()], [.PipeFail])? == "=4"
+        // Waiting inside the last part must not lose the status of the first: (exit 3) | { sleep 0.05; wait; }
+        let waits = item(chain(pipe_of([subshell([one(s("exit 3"))]), group([one(s("sleep 0.05")), one(s("wait"))])])))
+        assert result([waits], [.PipeFail])? == "=3"
+        // The last part runs in this shell: echo a | { cat; exit 4; }; echo no
+        let ends = item(chain(pipe_of([s("echo a"), group([one(s("cat")), one(s("exit 4"))])])))
+        assert result([ends, one(s("echo no"))], [])? == "a\n=4"
+        // A writer nobody reads from must not hang. It may complain: where SIGPIPE was ignored from the
+        // start, as on CI runners, programs see a write error instead, in zsh too.
+        let yes = to(s("yes"), .Write, 2, "/dev/null")
+        assert result([item(chain(pipe_of([yes.clone(), s("true")])))], [])? == "=0"
+        assert result([item(chain(pipe_of([yes, s("head -n 1")])))], [])? == "y\n=0"
+    }
+}
+
+test "loops, break and continue" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        // for i in 1 2; do for j in a b; do echo j; continue 2; done; echo no; done
+        let inner = one(each("j", "a b", [one(s("echo j")), one(s("continue 2"))]))
+        assert result([one(each("i", "1 2", [inner, one(s("echo no"))]))], [])? == "j\nj\n=0"
+        // f() { break; echo in; }; for i in 1 2; do f; echo i; done; echo out
+        let f = define("f", [one(s("break")), one(s("echo in"))])
+        let looped = one(each("i", "1 2", [one(s("f")), one(s("echo i"))]))
+        assert result([f, looped, one(s("echo out"))], [])? == "out\n=0"
+        assert result([one(s("break")), one(s("echo no"))], [])? ==
+            "zsh:break:1: not in while, until, select, or repeat loop\n=1"
+        assert result([one(s("false")), forever([one(s("break"))])], [])? == "=0"
+        assert result([one(command(.Repeat { count: b"2".to_vec(), body: list([one(s("echo r"))]) }))], [])? == "r\nr\n=0"
+        // (exit 4); for i in; do :; done
+        assert result([one(s("false")), one(each("i", "", []))], [])? == "=0"
+    }
+}
+
+test "functions" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        // f() { echo one; f() { echo two; }; echo still; }; f; f
+        let f = define("f", [one(s("echo one")), define("f", [one(s("echo two"))]), one(s("echo still"))])
+        assert result([f, one(s("f")), one(s("f"))], [])? == "one\nstill\ntwo\n=0"
+        assert result([define("f", [one(s("return 3")), one(s("echo no"))]), one(s("f"))], [])? == "=3"
+        assert result([define("f", [one(s("exit 4"))]), one(s("f")), one(s("echo no"))], [])? == "=4"
+        // f() { f; }; f
+        let deep = define("f", [one(base.ast.Command { line: 0, ..s("f") })])
+        assert result([deep, one(s("f")), one(s("echo no"))], [])? ==
+            "f: maximum nested function level reached; increase FUNCNEST?\n=1"
+    }
+}
+
+/// `echo $_`
+priv fn echo_last() -> base.ast.Command {
+    command(.Simple { assigns: [], words: [b"echo".to_vec(), [base.tok.STRING, '_']] })
+}
+
+test "the last word of the command before" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert result([one(s("echo a b")), one(echo_last())], [])? == "a b\nb\n=0"
+        // f() { echo $_; }; f arg; echo $_
+        assert result([define("f", [one(echo_last())]), one(s("f arg")), one(echo_last())], [])? == "arg\narg\n=0"
+    }
+}
+
+test "always blocks" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let al = one(s("echo al"))
+        assert result([one(always([one(s("false"))], [al.clone()]))], [])? == "al\n=1"
+        assert result([one(always([one(s("exit 3"))], [al.clone()])), one(s("echo no"))], [])? == "=3"
+        assert result([unwinding("return 2"), one(s("f"))], [])? == "al\n=2"
+        assert result([unwinding("exit 2"), one(s("f")), one(s("echo no"))], [])? == "al\n=2"
+        // for i in 1 2; do { continue; } always { echo al; }; echo no; done
+        let c = one(always([one(s("continue"))], [al.clone()]))
+        assert result([one(each("i", "1 2", [c, one(s("echo no"))]))], [])? == "al\nal\n=0"
+    }
+}
+
+test "programs that cannot run" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert result([one(s("nosuch"))], [])? == "zsh:1: command not found: nosuch\n=127"
+        assert result([one(s("/etc/passwd"))], [])? == "zsh:1: permission denied: /etc/passwd\n=126"
+        assert result([one(s("/no/such"))], [])? == "zsh:1: no such file or directory: /no/such\n=127"
+        assert result([one(s("/etc"))], [])? == "zsh:1: permission denied: /etc\n=126"
+        assert result([one(s("exec nosuch")), one(s("echo no"))], [])? == "zsh:1: command not found: nosuch\n=127"
+    }
+}
+
+test "redirections" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let a = s("echo a")
+        assert result([one(to(a, .Write, 1, "/dev/null")), one(a)], [])? == "a\n=0"
+        assert result([one(to(a, .Write, 1, "/no/dir"))], [])? == "zsh:1: no such file or directory: /no/dir\n=1"
+        assert result([one(to(a, .MergeOut, 1, "77"))], [])? == "zsh:1: 77: bad file descriptor\n=1"
+        assert result([one(to(s("cat"), .MergeIn, 0, "foo"))], [])? == "zsh:1: file number expected\n=1"
+        assert result([one(to(s("cat"), .HereString, 0, "hello"))], [])? == "hello\n=0"
+        // echo a 2>/dev/null >&2 stays quiet; the order matters.
+        assert result([one(to(to(a, .Write, 2, "/dev/null"), .MergeOut, 1, "2"))], [])? == "=0"
+        assert result([one(to(to(a, .MergeOut, 1, "2"), .Write, 2, "/dev/null"))], [])? == "a\n=0"
+        // Closed only for the one command.
+        assert result([one(to(s("true"), .MergeOut, 1, "-")), one(a)], [])? == "a\n=0"
+        // exec >/dev/null; echo a
+        assert result([one(to(s("exec"), .Write, 1, "/dev/null")), one(a)], [])? == "=0"
+    }
+}
+
+test "noclobber protects files but not devices" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let options = base.Options.new(.Zsh)
+        options.set(.Clobber, false)
+        let sh = Shell.new("zsh", options)
+        sh.run(hushed(to(s("true"), .Write, 1, "/etc/passwd")), false)
+        assert sh.status == 1
+        sh.run(hushed(to(s("true"), .Write, 1, "/dev/null")), false)
+        assert sh.status == 0
+        let _ = move sh.close()
+    }
+}
+
+test "assignments and the environment" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let sh = Shell.new("zsh", base.Options.new(.Zsh))
+        // x=5; x=6 y=7 env
+        sh.run(program([one(command(.Simple { assigns: [assign("x", "5")], words: [] }))]), false)
+        assert text(sh.params, "x") == b"5"
+        let declared = try { sh.params.declare("z", .Scalar { text: b"8".to_vec() }, .{ exported: true }, true)?; true } catch { Refused { .. } => false }
+        assert declared
+        let env = environment(sh, own_values(mut sh, [assign("x", "6"), assign("y", "7")]))
+        assert env == b"z=8\0x=6\0y=7\0"
+        let other = environment(sh, own_values(mut sh, [assign("z", "9")]))
+        assert other == b"z=9\0"
+        let _ = move sh.close()
+    }
+}

@@ -1,0 +1,802 @@
+// Completion as the shell sees it: `compadd`, `compset`, the conditions, `$compstate` and the special
+// parameters, and what one key press does. Ported from zsh 5.9 `Src/Zle/complete.c`,
+// `Src/Zle/zle_tricky.c` (`docomplete`, `doexpansion`, `doexpandhist` and the widgets) and
+// `Src/Zle/compcore.c` (`callcompfunc`). See LICENSE-zsh.
+namespace shell
+
+/// What the shell keeps for completion.
+priv struct Assist {
+    /// The completion system, except while it asks the shell something.
+    system: Option<complete.Completion> = .None,
+    /// A completion function is running. (C: `incompfunc`)
+    running: bool = false,
+    /// A key is being handled. (C: `active`)
+    busy: bool = false,
+    /// Keys of `$compstate` that zsh doesn't know but a function has set.
+    others: Vec<(Vec<u8>, Vec<u8>)> = [],
+    /// Mistakes in the word to expand print nothing. (C: `noerrs`)
+    muted: bool = false,
+}
+
+/// What a key asks for.
+@derive(Copy, Eq, Show)
+pub enum Tab {
+    /// `complete-word`
+    Complete,
+    /// `menu-complete`
+    Menu,
+    /// `reverse-menu-complete`
+    ReverseMenu,
+    /// `accept-and-menu-complete`
+    AcceptAndMenu,
+    /// `list-choices`, and `delete-char-or-list` at the end of the line.
+    List,
+    /// `expand-word`
+    Expand,
+    /// `list-expand`
+    ListExpand,
+    /// `expand-or-complete`, and `expand-or-complete-prefix` with `prefix_only`.
+    ExpandOrComplete,
+    /// `menu-expand-or-complete`
+    MenuExpandOrComplete,
+}
+
+/// One request of the line editor. Text is metafied.
+pub struct Completing {
+    pub tab: Tab,
+    pub text: Vec<u8>,
+    pub cursor: u64,
+    /// Lines of the same command that were entered before this one, with their newlines.
+    pub before: Vec<u8> = [],
+    /// The parameter that `vared` edits.
+    pub vared: Option<Vec<u8>> = .None,
+    /// The function of a `zle -C` widget, and its arguments.
+    pub function: Option<Vec<u8>> = .None,
+    pub args: Vec<Vec<u8>> = [],
+    /// The numeric argument.
+    pub count: i64 = 1,
+    /// The key was a tab, and there are only blanks before the cursor. (C: `usetab`)
+    pub is_plain_tab: bool = false,
+    /// Only the part of the word before the cursor counts.
+    pub prefix_only: bool = false,
+    pub list_on_screen: bool = false,
+    /// `$WIDGET`, `$BUFFER` and the like. They are local and read-only while the function runs.
+    pub shown: Vec<(Vec<u8>, Vec<u8>)> = [],
+}
+
+/// What comes of it.
+pub struct Completed {
+    pub text: Vec<u8>,
+    pub cursor: u64,
+    /// That of the widget; the editor beeps if it isn't 0.
+    pub status: i32 = 0,
+    /// Insert the key that was typed.
+    pub insert_key: bool = false,
+    /// Show the matches, or take away a list that is on the screen.
+    pub show_list: bool = false,
+    pub clear_list: bool = false,
+    /// What the word expands to, for `list-expand`.
+    pub words: Option<Vec<Vec<u8>>> = .None,
+}
+
+// ---- the system and its surroundings ----
+
+/// What completion must know about the shell.
+priv struct Setting {
+    text: text.Env,
+    no_history: text.Env,
+    pattern: pattern.Env,
+    options: base.Options,
+    rules: pattern.Rules,
+}
+
+priv fn completion_setting(mut sh: Shell) -> Setting {
+    sh.refresh_env()
+    let ifs = if sh.params.get(b"IFS") is .None { base.tok.metafy(base.tok.DEFAULT_IFS) } else { sh.ifs() }
+    let (bang, _, _) = sh.hist_chars()
+    let is_on = sh.options.is_on(.BangHist) && bang != 0
+    let word_chars = base.tok.unmetafy(sh.env_chars)
+    let raw_ifs = base.tok.unmetafy(ifs)
+    Setting {
+        text: text.Env.new(base.tok.Classes.new(raw_ifs, word_chars, if is_on { .Some(bang) } else { .None }), ifs, bang, sh.utf8_locale),
+        no_history: text.Env.new(base.tok.Classes.new(raw_ifs, word_chars, .None), ifs, bang, sh.utf8_locale),
+        pattern: sh.env.clone(),
+        options: sh.options.clone(),
+        rules: pattern.Rules.new(sh.options, sh.off_patterns, sh.utf8()),
+    }
+}
+
+priv fn view_setting(s: Setting) -> complete.Env from s {
+    complete.Env { text: s.text, no_history: s.no_history, pattern: s.pattern, options: s.options, rules: s.rules }
+}
+
+/// Takes the system out of the shell, so that it can ask the shell things. `put_system` has to follow.
+priv fn take_system(mut sh: Shell) -> complete.Completion {
+    std.mem.replace(mut sh.assist.system, .None) ?? complete.Completion.new()
+}
+
+priv fn put_system(mut sh: Shell, move c: complete.Completion) { sh.assist.system = .Some(move c) }
+
+/// The editor changed the line itself, so the list of matches doesn't fit it anymore.
+/// (C: `invalidatelist`)
+pub fn Shell.forget_completion(mut sh: Shell) {
+    let .Some(c) = std.mem.replace(mut sh.assist.system, .None) else { return }
+    c.invalidate()
+    put_system(mut sh, move c)
+}
+
+/// What to print below the text after `Completed.show_list`. If that is a question, call this again with
+/// the answer.
+pub fn Shell.show_matches(mut sh: Shell, columns: u64, rows: u64, answer: Option<bool>) -> listing.Shown needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let s = completion_setting(mut sh)
+    let c = take_system(mut sh)
+    let list_max: i64 = match c.get(.ListMax, view_setting(s)) { .Number(n) => n, _ => 0 }
+    sh.find_terminal()
+    let extras = list_extras(mut sh)
+    let look = prompt_terminal(sh, columns)
+    let shown = listing.show(mut c, list_max, answer, page_of(sh, columns, rows), listing.Style { caps: sh.screen.caps, look }, extras) { f => file_modes(f) }
+    put_system(mut sh, move c)
+    shown
+}
+
+priv fn page_of(sh: Shell, columns: u64, rows: u64) -> listing.Page {
+    listing.Page { columns, rows, utf8: sh.utf8(), types: sh.options.is_on(.ListTypes) }
+}
+
+/// What a file is, and what it leads to.
+priv fn file_modes(path: Vec<u8>) -> listing.Modes needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let name = path.clone()
+    let found = stat_with(name, false)
+    if found is .None {
+        name = without_backslashes(path)
+        found = stat_with(name, false)
+    }
+    let .Some(f) = found else { return .{} }
+    if f.mode & KIND != 0xa000 { return listing.Modes { own: f.mode, target: f.mode } }
+    listing.Modes { own: f.mode, target: match stat_with(name, true) { .Some(t) => t.mode, .None => 0 } }
+}
+
+/// What `zsh/complist` needs to know, if it is loaded.
+priv fn list_extras(mut sh: Shell) -> Option<listing.Extras> {
+    if !sh.modules.is_loaded(b"zsh/complist") { return .None }
+    let set = sh.options.clone()
+    set.set(.ExtendedGlob, true)
+    let value = sh.params.get(b"ZLS_COLORS")
+    if value is .None { value = sh.params.get(b"ZLS_COLOURS") }
+    let colors = if value is .Some(p) { listing.Colors.read(p.text(), pattern.Rules.new(set, sh.off_patterns, sh.utf8())) } else { listing.Colors.none(sh.screen.caps) }
+    sh.names.suffixes.for_each { k, a => { if !a.off { colors.suffixes.push(k.clone()) } } }
+    let prompt: Option<Vec<u8>> = if sh.params.get(b"LISTPROMPT") is .Some(p) { .Some(p.text()) } else { .None }
+    .Some(listing.Extras { colors: move colors, env: sh.env.clone(), prompt })
+}
+
+/// More of a list that `$LISTPROMPT` divides into pages. See `listing.Paged.next`.
+pub fn Shell.next_page(sh: Shell, mut list: listing.Paged, lines: u64, above: u64, columns: u64, rows: u64) -> listing.Piece {
+    list.next(lines, above, page_of(sh, columns, rows), listing.Style { caps: sh.screen.caps, look: prompt_terminal(sh, columns) })
+}
+
+priv fn without_backslashes(path: [u8]) -> Vec<u8> {
+    let plain: Vec<u8> = []
+    let i: u64 = 0
+    while i < path.len() {
+        if path[i] == '\\' && i + 1 < path.len() { i += 1 }
+        plain.push(path[i])
+        i += 1
+    }
+    plain
+}
+
+/// Answers completion. `suffix` answers for the editor. Arrays to set go to `later`, because one may be
+/// a special parameter, and those can't change while the system is out.
+priv fn answer_completion(mut sh: Shell, ask: complete.Ask, mut later: Vec<(Vec<u8>, Vec<Vec<u8>>)>) -> complete.Answer
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match ask {
+        .Array { name, only } => {
+            let .Some(v) = named_value(mut sh, name) else { return .None }
+            if !is_array(sh, v) && !is_hash(sh, v) { return if only { .None } else { .Words([str_value(sh, v)]) } }
+            if only && is_hash(sh, v) { return .None }
+            v.want = Want { values: true }
+            .Words(arr_value(sh, v))
+        },
+        .Values { name, keys } => {
+            let at: u64 = 0
+            let got = fetch(mut sh, name, mut at, 1, if keys { Want { keys: true } } else { Want { values: true } }, false)
+            let .Some(v) = move got else { return .None }
+            if v.unset { return .None }
+            if is_array(sh, v) || is_hash(sh, v) { .Words(arr_value(sh, v)) } else { .Words([str_value(sh, v)]) }
+        },
+        .SetArray { name, values } => { later.push((name.clone(), values.clone())); .None },
+        .Expand { text: word } => quietly_text(mut sh, { mut sh => expand_assigned(mut sh, word) }),
+        .ExpandPlain { text: word } => quietly_text(mut sh, { mut sh =>
+            let .Some(marked) = marked_again(mut sh, word.clone(), true, false) else { return .None }
+            sh.expand_text(marked)
+        }),
+        .Unquote { text: word } => {
+            let marked = syntax.mark_word(word, sh.names, sh.options, sh.line.to_u64()) catch { syntax.SyntaxError { .. } => return .None }
+            drop_nulls(mut marked)
+            .Text(base.tok.untokenize(marked))
+        },
+        .IsDir { path } => {
+            let found = stat(path)
+            if found is .None { found = stat(without_backslashes(path)) }
+            match found { .Some(f) => if f.mode & KIND == 0x4000 { .Yes } else { .No }, .None => .None }
+        },
+        .File { path, follow } => match stat_with(if path.len() > 0 { path.clone() } else { sh.pwd.clone() }, follow) {
+            .Some(f) => .File(complete.File { device: f.device, inode: f.inode, is_dir: f.mode & KIND == 0x4000 }),
+            .None => .None,
+        },
+        .IsNotScalar { name } => match sh.params.get(name) {
+            .Some(p) => if p.data is .Scalar { .. } { .No } else { .Yes },
+            .None => .None,
+        },
+        .IsOnlyCommand { name } => {
+            if find_command(sh, name) is .None { return .None }
+            check_hash(mut sh)
+            let n: u64 = 0
+            for (other, _) in all_commands(sh) { if std.bytes.starts_with(other, name) { n += 1 } }
+            if n > 1 { .No } else { .Yes }
+        },
+        .IsOnlyParameter { name } => {
+            if sh.params.get(name) is .None { return .None }
+            let n: u64 = 0
+            for other in sh.params.names() { if std.bytes.starts_with(other, name) { n += 1 } }
+            if n > 1 { .No } else { .Yes }
+        },
+        .KeepSuffix | .MakeSuffix { .. } | .MakeParameterSuffix { .. } | .AddSuffix { .. } | .RemoveSuffix { .. } => .None,
+    }
+}
+
+/// A whole parameter. `.None` also if `name` isn't one.
+priv fn named_value(mut sh: Shell, name: [u8]) -> Option<Lookup> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let at: u64 = 0
+    let got = fetch(mut sh, name, mut at, 0, Want { assigning: true }, false)
+    let .Some(v) = move got else { return .None }
+    if at < name.len() || v.unset { .None } else { .Some(move v) }
+}
+
+/// Runs an expansion that must not print anything or stop the shell.
+priv fn quietly_text(mut sh: Shell, f: |mut Shell| -> Option<Vec<u8>>) -> complete.Answer
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let failed = std.mem.replace(mut sh.failed, false)
+    let muted = std.mem.replace(mut sh.assist.muted, true)
+    let status = sh.status
+    let got = f(mut sh)
+    sh.failed = failed
+    sh.assist.muted = muted
+    sh.status = status
+    match move got { .Some(t) => .Text(move t), .None => .None }
+}
+
+priv fn set_arrays(mut sh: Shell, move later: Vec<(Vec<u8>, Vec<Vec<u8>>)>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    for (name, values) in move later { sh.store(name, .Items { items: values.clone() }, false) }
+}
+
+// ---- the special parameters ----
+
+/// In the order of `complete.Var`.
+priv const VARS: [str; 9] = ["words", "redirections", "CURRENT", "PREFIX", "SUFFIX", "IPREFIX", "ISUFFIX", "QIPREFIX", "QISUFFIX"]
+
+/// The parameters hold the values. This brings `c` up to date with them, before it does anything.
+/// A local parameter that isn't special doesn't count.
+priv fn load_vars(sh: Shell, mut c: complete.Completion) {
+    for i in 0..VARS.len() {
+        let .Some(p) = sh.params.find(std.bytes.of_str(VARS[i])) else { continue }
+        if !p.attrs.special { continue }
+        c.vars.is_unset[i] = !p.is_set
+        if i < 2 {
+            let list: Vec<Vec<u8>> = if !p.is_set { [] } else if p.data is .Array { items } { items.clone() } else { [p.text()] }
+            if i == 0 { c.vars.words = move list } else { c.vars.redirections = move list }
+            continue
+        }
+        if i == 2 { c.vars.current = if p.is_set && p.data is .Int { value } { value } else { 0 }; continue }
+        let s = if p.is_set { p.text() } else { [] }
+        match i {
+            3 => { c.vars.prefix = move s },
+            4 => { c.vars.suffix = move s },
+            5 => { c.vars.iprefix = move s },
+            6 => { c.vars.isuffix = move s },
+            7 => { c.vars.qiprefix = move s },
+            _ => { c.vars.qisuffix = move s },
+        }
+    }
+}
+
+priv fn var_data(c: complete.Completion, i: u64) -> Data {
+    match i {
+        0 => .Array { items: c.vars.words.clone() },
+        1 => .Array { items: c.vars.redirections.clone() },
+        2 => .Int { value: c.vars.current },
+        3 => .Scalar { text: c.vars.prefix.clone() },
+        4 => .Scalar { text: c.vars.suffix.clone() },
+        5 => .Scalar { text: c.vars.iprefix.clone() },
+        6 => .Scalar { text: c.vars.isuffix.clone() },
+        7 => .Scalar { text: c.vars.qiprefix.clone() },
+        _ => .Scalar { text: c.vars.qisuffix.clone() },
+    }
+}
+
+/// The other way, after `c` has changed them.
+priv fn store_vars(mut sh: Shell, c: complete.Completion) {
+    for i in 0..VARS.len() {
+        let name = std.bytes.of_str(VARS[i])
+        if c.vars.is_unset[i] || !(sh.params.find(name) is .Some(p) && p.attrs.special) { continue }
+        sh.params.refill(name, var_data(c, i))
+    }
+}
+
+/// Makes the parameters for a completion function, in a scope of their own. (C: `makecompparams`)
+priv fn declare_vars(mut sh: Shell, c: complete.Completion, shown: [(Vec<u8>, Vec<u8>)]) {
+    let _ = try {
+        for i in 0..VARS.len() {
+            sh.params.declare_local(std.bytes.of_str(VARS[i]), var_data(c, i), Attrs { special: true, readonly: i > 6, base: if i == 2 { 10 } else { 0 } }, true)?
+        }
+        sh.params.declare_local(b"compstate", .Hash { map: std.OrderedMap.new() }, Attrs { special: true, live: true }, true)?
+        for (name, value) in shown { sh.params.declare_local(name, .Scalar { text: value.clone() }, Attrs { special: true, readonly: true }, true)? }
+        true
+    } catch { Refused { .. } => false }
+}
+
+/// Before a function call: inside completion, a function gets the parameters as they are, but what it
+/// does to them ends with it. (C: `comp_wrapper`)
+fn Shell.start_completion_call(mut sh: Shell) -> Option<complete.Saved> {
+    if !sh.assist.running { return .None }
+    let .Some(c) = std.mem.replace(mut sh.assist.system, .None) else { return .None }
+    load_vars(sh, mut c)
+    let saved = c.enter()
+    put_system(mut sh, move c)
+    .Some(move saved)
+}
+
+/// And after it.
+fn Shell.end_completion_call(mut sh: Shell, move saved: Option<complete.Saved>) {
+    let .Some(s) = move saved else { return }
+    let .Some(c) = std.mem.replace(mut sh.assist.system, .None) else { return }
+    load_vars(sh, mut c)
+    c.leave(move s)
+    store_vars(mut sh, c)
+    put_system(mut sh, move c)
+}
+
+// ---- $compstate ----
+
+priv fn state_text(mut sh: Shell, mut c: complete.Completion, key: complete.Key) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let s = completion_setting(mut sh)
+    if key == .ListLines && c.get(key, view_setting(s)) is .Number(_) {
+        let columns = match sh.params.get("COLUMNS") { .Some(p) => as_columns(p.text()), .None => 80 }
+        // How many rows there are makes no difference.
+        let page = page_of(sh, columns, 24)
+        let only = c.only_explain
+        let list = c.new_list(view_setting(s))
+        return .Some(int_text(listing.Layout.new(c, list, only, false, page) { f => file_modes(f) }.lines.to_i64(), 0, .{}))
+    }
+    match c.get(key, view_setting(s)) {
+        .Unset => .None,
+        .Text(t) => .Some(move t),
+        .Number(n) => .Some(int_text(n, 0, .{})),
+    }
+}
+
+/// `$compstate[key]`
+priv fn compstate_value(mut sh: Shell, key: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(known) = complete.Key.from_name(key) else {
+        for (k, v) in sh.assist.others { if k == key { return .Some(v.clone()) } }
+        return .None
+    }
+    let .Some(c) = std.mem.replace(mut sh.assist.system, .None) else { return .None }
+    let value = state_text(mut sh, mut c, known)
+    put_system(mut sh, move c)
+    value
+}
+
+/// Everything in `$compstate`.
+priv fn compstate_pairs(mut sh: Shell) -> Vec<(Vec<u8>, Vec<u8>)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    let .Some(c) = std.mem.replace(mut sh.assist.system, .None) else { return out }
+    for i in 0..complete.KEY_COUNT {
+        let key = std.arena.Ordinal.of<complete.Key>(i)
+        if state_text(mut sh, mut c, key) is .Some(t) { out.push((std.bytes.of_str(key.name()), move t)) }
+    }
+    put_system(mut sh, move c)
+    for (k, v) in sh.assist.others { out.push((k.clone(), v.clone())) }
+    out
+}
+
+/// `compstate[key]=value`
+priv fn set_compstate(mut sh: Shell, key: [u8], move value: Vec<u8>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(known) = complete.Key.from_name(key) else {
+        for i in 0..sh.assist.others.len() { if sh.assist.others[i].0 == key { sh.assist.others[i].1 = move value; return } }
+        sh.assist.others.push((key.to_vec(), move value))
+        return
+    }
+    if known.is_readonly() { sh.fail_with(joined("read-only variable: ", key)); return }
+    if known.is_number() {
+        let .Some(n) = sh.arith_int(value) else { return }
+        value = int_text(n, 0, .{})
+    }
+    let .Some(c) = std.mem.replace(mut sh.assist.system, .None) else { return }
+    c.set(known, move value)
+    put_system(mut sh, move c)
+}
+
+/// `unset 'compstate[key]'`
+priv fn unset_compstate(mut sh: Shell, key: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(known) = complete.Key.from_name(key) else {
+        sh.assist.others.retain { p => p.0 != key }
+        return
+    }
+    if known.is_readonly() { sh.fail_with(joined("read-only variable: ", key)); return }
+    let .Some(c) = std.mem.replace(mut sh.assist.system, .None) else { return }
+    c.unset(known)
+    put_system(mut sh, move c)
+}
+
+/// Arithmetic has assigned to a key, which only shows in the copy that the parameter table has.
+priv fn compstate_wrote(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(p) = sh.params.get("compstate") else { return }
+    let .Hash { map } = p.data else { return }
+    let all: Vec<(Vec<u8>, Vec<u8>)> = []
+    map.for_each { k, v => { all.push((k.clone(), v.clone())) } }
+    for (k, v) in all {
+        if compstate_value(mut sh, k) is .Some(old) && old == v { continue }
+        set_compstate(mut sh, k, v.clone())
+    }
+}
+
+// ---- builtins and conditions ----
+
+/// `compadd` and `compset`
+priv fn run_completion_builtin(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>, adds: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.assist.running || sh.assist.system is .None {
+        sh.warn_from(name, "can only be called from completion function")
+        sh.status = 1
+        return
+    }
+    let s = completion_setting(mut sh)
+    let c = take_system(mut sh)
+    load_vars(sh, mut c)
+    let later: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
+    let ran = if adds { c.add(args, view_setting(s), { a => answer_completion(mut sh, a, mut later) }) }
+        else { c.change(args, view_setting(s), { a => answer_completion(mut sh, a, mut later) }) }
+    if !adds { store_vars(mut sh, c) }
+    put_system(mut sh, move c)
+    set_arrays(mut sh, move later)
+    for m in ran.messages { sh.warn_from(name, m) }
+    sh.status = ran.status
+}
+
+/// A condition that a module provides, or one that nothing provides. (C: `evalcond` for `COND_MOD`)
+priv fn check_module(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>, infix: bool, from: Option<Vec<u8>>) -> i32
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let shown = base.tok.untokenize(if is_dash(at_or_0(name, 0)) || args.len() == 0 { name } else { args[0].view_of() })
+    if infix && args.len() == 2 {
+        for kind in ["regex", "pcre"] {
+            let f = "$kind-match"
+            if shown != std.bytes.of_str("-$f") { continue }
+            if !sh.modules.is_on(feature_name('C', f)) && !(sh.modules.has_stub('C', f) && autoload_now(mut sh, 'C', f, "condition")) { continue }
+            return match_with(mut sh, args[0], args[1], kind == "pcre")
+        }
+    }
+    let word = name.to_vec()
+    let rest = args.clone()
+    if infix || !sh.has_condition(word) {
+        // `a -prefix b` may also be `-prefix b` after something else that looks like a condition.
+        if args.len() == 0 { cond_warn(mut sh, from, joined("unknown condition: ", shown)); return 2 }
+        word = args[0].clone()
+        rest[0] = name.to_vec()
+        if infix || !sh.has_condition(word) { cond_warn(mut sh, from, joined("unknown condition: ", shown)); return 2 }
+    }
+    let kind = base.tok.untokenize(word)[1..].to_vec()
+    let least: u64 = if kind == b"between" { 2 } else { 1 }
+    let most: u64 = if kind == b"after" { 1 } else { 2 }
+    if rest.len() < least || rest.len() > most { cond_warn(mut sh, from, joined("unknown condition: ", shown)); return 2 }
+    if sh.trace.len() > 0 {
+        sh.trace_text(b" -")
+        sh.trace_text(kind)
+        for a in rest { sh.trace_text(b" "); sh.trace_text(base.tok.untokenize(a)) }
+    }
+    if !sh.assist.running { sh.fail_with("condition can only be used in completion function"); return 1 }
+    let n: i64 = -1
+    let texts = move rest
+    let first: Vec<u8> = []
+    let second: Option<Vec<u8>> = .None
+    if kind == b"prefix" || kind == b"suffix" {
+        if texts.len() > 1 {
+            let .Some(number) = sh.expand_text(texts[0]) else { return 1 }
+            n = sh.arith_int(number) ?? 0
+        }
+        let .Some(p) = sh.expand_single(texts[texts.len() - 1]) else { return 1 }
+        first = move p
+    } else {
+        let .Some(p) = sh.expand_single(texts[0]) else { return 1 }
+        first = move p
+        if texts.len() > 1 { let .Some(q) = sh.expand_single(texts[1]) else { return 1 }; second = .Some(move q) }
+    }
+    let which: complete.Test = if kind == b"prefix" { .Prefix } else if kind == b"suffix" { .Suffix } else { .Between }
+    let s = completion_setting(mut sh)
+    let c = take_system(mut sh)
+    load_vars(sh, mut c)
+    let later: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
+    let hit = c.test(which, n, first, 0, second, false, view_setting(s), { a => answer_completion(mut sh, a, mut later) })
+    put_system(mut sh, move c)
+    truth(hit)
+}
+
+/// Whether a module has this condition. Its name starts with a dash. This loads the module.
+fn Shell.has_condition(mut sh: Shell, word: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let name = base.tok.untokenize(word)
+    if at_or_0(name, 0) != '-' || name.len() < 2 { return false }
+    if sh.modules.is_on(feature_name('c', name[1..])) { return true }
+    if !sh.modules.has_stub('c', name[1..]) { return false }
+    autoload_now(mut sh, 'c', name[1..], "condition")
+}
+
+// ---- one key ----
+
+/// Expands history references in a line that is being edited. `.None` if there is nothing to expand
+/// or it fails. (C: `doexpandhist`)
+pub fn Shell.expand_typed(mut sh: Shell, line: [u8], cursor: u64) -> Option<(Vec<u8>, u64)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let opts = sh.options.clone()
+    let list = std.mem.replace(mut sh.history, history.History.new(1, 0))
+    let typed = list.edited()
+    let (first, second, _) = sh.hist_chars()
+    let bang = history.Bang { bang: first, hat: second }
+    let worked = try {
+        !list.read_line(mut typed, line, bang, opts) { ask => answer_history(mut sh, ask) }?
+    } catch { history.Refused { .. } => false }
+    sh.history = move list
+    let new = typed.text().to_vec()
+    if !worked || new == line { return .None }
+    // The cursor stays at the text that it was at.
+    let same: u64 = 0
+    while same < line.len() && same < new.len() && line[same] == new[same] { same += 1 }
+    let at = std.num.min(cursor, line.len())
+    let to = if at <= same { at } else if line.len() - at > new.len() { 0 } else { new.len() - (line.len() - at) }
+    .Some((move new, to))
+}
+
+/// Does what one key for completion or expansion does. `suffix` answers the questions about what the
+/// next key may remove: `KeepSuffix`, `MakeSuffix`, `MakeParameterSuffix`, `AddSuffix`, `RemoveSuffix`.
+pub fn Shell.complete_line(mut sh: Shell, ask: Completing, suffix: complete.Ask -> complete.Answer) -> Completed
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let same = Completed { text: ask.text.clone(), cursor: std.num.min(ask.cursor, ask.text.len()) }
+    if sh.assist.busy {
+        sh.warn("completion cannot be used recursively (yet)")
+        same.status = 1
+        return same
+    }
+    let takes_tab = ask.is_plain_tab && !(ask.tab is .List | .ListExpand)
+    if takes_tab && ask.function is .None {
+        same.insert_key = true
+        return same
+    }
+    sh.assist.busy = true
+    let status = sh.status
+    let failed = std.mem.replace(mut sh.failed, false)
+    let done = complete_once(mut sh, ask, takes_tab, move same, suffix)
+    sh.assist.busy = false
+    sh.status = status
+    sh.failed = failed
+    done
+}
+
+priv fn complete_once(mut sh: Shell, ask: Completing, takes_tab: bool, move same: Completed, suffix: complete.Ask -> complete.Answer) -> Completed
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out = move same
+    let c = take_system(mut sh)
+    let tab = ask.tab
+    let later: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
+    let line = complete.Line { text: out.text.clone(), cursor: out.cursor }
+    if tab == .AcceptAndMenu {
+        if !c.in_menu { put_system(mut sh, move c); out.status = 1; return out }
+        c.accept(mut line, { a => answer_either(mut sh, a, mut later, suffix) })
+    }
+    let menu = tab is .Menu | .ReverseMenu | .AcceptAndMenu | .MenuExpandOrComplete
+    let expands = tab is .Expand | .ListExpand
+    c.use_menu = if menu || (sh.options.is_on(.MenuComplete) && tab != .Expand) { .Yes } else { .No }
+    c.use_glob = sh.options.is_on(.GlobComplete) && tab != .Expand
+    c.would_insert_tab = takes_tab
+    c.count = if tab == .ReverseMenu { -ask.count } else { ask.count }
+    c.list_on_screen = ask.list_on_screen
+    // `bash_auto_list`: the first key only lists.
+    let first_lists = (tab is .Complete | .ExpandOrComplete) && c.ambiguous == 1 && sh.options.is_on(.BashAutoList) && c.use_menu == .No && !c.in_menu
+    let task: complete.Task = if tab == .List || first_lists { .List } else if tab is .ExpandOrComplete | .MenuExpandOrComplete { .Expand } else { .Complete }
+    c.list_first = first_lists
+    c.show_list = false
+    c.clear_list = false
+    let s = completion_setting(mut sh)
+    let e = view_setting(s)
+    if tab != .ListExpand && c.resume(if task == .Expand { .Complete } else { task }, mut line, e, { a => answer_either(mut sh, a, mut later, suffix) }) {
+        return completed(mut sh, move c, move out, move line, 0)
+    }
+    if sh.expand_typed(line.text, line.cursor) is .Some((text, cursor)) {
+        put_system(mut sh, move c)
+        out.text = text.clone()
+        out.cursor = cursor
+        return out
+    }
+    let original = line.clone()
+    let .Some(found) = complete.find_word(line, ask.before, ask.prefix_only, sh.names, e) else {
+        return completed(mut sh, move c, move out, move line, 1)
+    }
+    found.word.vared = ask.vared.clone()
+    let expand = expands || (task == .Expand && c.should_expand(found, e, { a => answer_either(mut sh, a, mut later, suffix) }))
+    if expand {
+        c.ambiguous = 0
+        match expand_typed_word(mut sh, found, task == .Expand) {
+            .Some(words) => {
+                if tab == .ListExpand {
+                    out.words = .Some(words.clone())
+                    return completed(mut sh, move c, move out, move original, 0)
+                }
+                let new = found.line.text[..found.word.from].to_vec()
+                for i in 0..words.len() {
+                    new.push_bytes(text.quote(words[i], .Backslash, s.text, sh.options))
+                    if words.len() > 1 { new.push(' ') }
+                }
+                let end = new.len()
+                new.push_bytes(found.line.text[found.word.to..])
+                if new != original.text { return completed(mut sh, move c, move out, complete.Line { text: move new, cursor: end }, 0) }
+            },
+            .None => {},
+        }
+        if task != .Expand {
+            c.clear_list = true
+            return completed(mut sh, move c, move out, move original, 1)
+        }
+    }
+    let new = found.line.clone()
+    let list_max: i64 = match sh.params.get("LISTMAX") { .Some(p) => if p.data is .Int { value } { value } else { plain_int(p.text()) ?? 0 }, .None => 0 }
+    c.begin(found.word, task, new, original, list_max, e)
+    let status: i32 = 0
+    sh.params.enter()
+    declare_vars(mut sh, c, ask.shown)
+    sh.assist.others = []
+    if ask.function is .Some(name) {
+        put_system(mut sh, move c)
+        sh.assist.running = true
+        let trace = sh.options.is_on(.Xtrace)
+        sh.options.set(.Xtrace, false)
+        if sh.find_function(name) is .Some(i) {
+            call_function(mut sh, i, name, ask.args.clone())
+            status = sh.status
+        }
+        sh.options.set(.Xtrace, trace)
+        sh.assist.running = false
+        c = take_system(mut sh)
+    } else { add_usual(mut sh, mut c, e) }
+    sh.params.leave()
+    // The function may have changed the options.
+    let now = completion_setting(mut sh)
+    let how = c.finish(mut new, sh.failed, view_setting(now), { a => answer_either(mut sh, a, mut later, suffix) })
+    sh.failed = false
+    c.list_first = false
+    if first_lists { c.ambiguous = 2 }
+    match how {
+        .Done => {},
+        .Failed => { if status == 0 { status = 1 } },
+        .InsertKey => { out.insert_key = true },
+    }
+    completed(mut sh, move c, move out, move new, status)
+}
+
+priv fn completed(mut sh: Shell, move c: complete.Completion, move out: Completed, move line: complete.Line, status: i32) -> Completed {
+    let done = move out
+    done.text = move line.text
+    done.cursor = std.num.min(line.cursor, done.text.len())
+    done.status = status
+    done.show_list = c.show_list
+    done.clear_list = c.clear_list
+    put_system(mut sh, move c)
+    done
+}
+
+priv fn answer_either(mut sh: Shell, ask: complete.Ask, mut later: Vec<(Vec<u8>, Vec<Vec<u8>>)>, suffix: complete.Ask -> complete.Answer) -> complete.Answer
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match ask {
+        .KeepSuffix | .MakeSuffix { .. } | .MakeParameterSuffix { .. } | .AddSuffix { .. } | .RemoveSuffix { .. } => suffix(ask),
+        _ => answer_completion(mut sh, ask, mut later),
+    }
+}
+
+/// What the word stands for. `.None` if that is the word itself, nothing, or an error. With
+/// `completes`, a word in which only `~` changes counts as unchanged. (C: `doexpansion`)
+priv fn expand_typed_word(mut sh: Shell, f: complete.Found, completes: bool) -> Option<Vec<Vec<u8>>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let word = f.typed.clone()
+    for i in 0..word.len() { if word[i] == '"' { word[i] = base.tok.DNULL } else if word[i] == '\'' { word[i] = base.tok.SNULL } }
+    let muted = std.mem.replace(mut sh.assist.muted, true)
+    let null_glob = sh.options.is_on(.NullGlob)
+    let tally = Found {}
+    let words: Option<Vec<Vec<u8>>> = expand_list(mut sh, [word.clone()], Mode {}, mut tally)
+    if words is .Some(list) {
+        sh.options.set(.NullGlob, true)
+        words = glob_words(mut sh, list.clone())
+        sh.options.set(.NullGlob, null_glob)
+    }
+    let plain = word.clone()
+    base.tok.remove_nulls(mut plain)
+    let only_tilde = plain.clone()
+    if completes && at_or_0(plain, 0) == base.tok.TILDE && !expand_tilde(mut sh, mut only_tilde, Mode {}) { only_tilde = plain.clone() }
+    let failed = sh.failed
+    sh.failed = false
+    sh.assist.muted = muted
+    let .Some(got) = move words else { return .None }
+    if failed || got.len() == 0 || got[0].len() == 0 { return .None }
+    if got.len() == 1 && (got[0] == base.tok.untokenize(plain) || got[0] == base.tok.untokenize(only_tilde)) { return .None }
+    .Some(move got)
+}
+
+// ---- without a completion function ----
+
+/// Offers commands, parameters or files, which is what zsh does as long as nobody has set up
+/// anything with `compctl` or `compinit`.
+priv fn add_usual(mut sh: Shell, mut c: complete.Completion, e: complete.Env) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let context = match c.get(.Context, e) { .Text(t) => t, _ => [] }
+    let has_slash = std.bytes.find_byte(c.vars.prefix, 0, c.vars.prefix.len(), '/') < c.vars.prefix.len()
+    let words: Vec<Vec<u8>> = []
+    if context == b"parameter" || context == b"brace_parameter" || context == b"assign_parameter" || context == b"math" || context == b"subscript" {
+        words = sh.params.names()
+        add_words(mut sh, mut c, [b"-e".to_vec()], move words, e)
+        return
+    }
+    if context == b"command" && c.vars.current == 1 && !has_slash {
+        check_hash(mut sh)
+        for (name, _) in all_commands(sh) { words.push(name.clone()) }
+        for (name, _) in builtin_names(sh, false) { words.push(name.clone()) }
+        for i in 0..sh.functions.len() { if !sh.functions.values_view()[i].off { words.push(sh.functions.keys_view()[i].clone()) } }
+        for name in sorted_names(sh.names.aliases) { words.push(name.clone()) }
+        words.append_move(reserved_words(sh, false))
+        add_words(mut sh, mut c, [], move words, e)
+        return
+    }
+    add_files(mut sh, mut c, e)
+}
+
+priv fn add_words(mut sh: Shell, mut c: complete.Completion, move options: Vec<Vec<u8>>, move words: Vec<Vec<u8>>, e: complete.Env) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if words.len() == 0 { return }
+    let args = move options
+    args.push(b"--".to_vec())
+    args.append_move(move words)
+    let later: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
+    let _ = c.add(args, e, { a => answer_completion(mut sh, a, mut later) })
+}
+
+/// Files in the directory that the word names so far.
+priv fn add_files(mut sh: Shell, mut c: complete.Completion, e: complete.Env) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let typed = c.vars.prefix.clone()
+    let cut = typed.len()
+    while cut > 0 && typed[cut - 1] != '/' { cut -= 1 }
+    let shown = typed[..cut].to_vec()
+    let later: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
+    let real: Vec<u8> = if answer_completion(mut sh, .Unquote { text: shown.clone() }, mut later) is .Text(t) { move t } else { shown.clone() }
+    if std.bytes.find_byte(real, 0, real.len(), '$') < real.len() && std.bytes.find_byte(shown, 0, shown.len(), '\\') == shown.len() && c.get(.Quoting, e) != (complete.Value.Text(b"single".to_vec())) {
+        if answer_completion(mut sh, .ExpandPlain { text: real.clone() }, mut later) is .Text(t) { real = move t }
+    }
+    if at_or_0(real, 0) == '~' {
+        real[0] = base.tok.TILDE
+        if answer_completion(mut sh, .Expand { text: real.clone() }, mut later) is .Text(t) { real = move t }
+    }
+    let path = base.tok.unmetafy(if real.len() > 0 { real.clone() } else { b".".to_vec() })
+    path.push(0)
+    let hidden = at_or_0(typed, cut) == '.' || sh.options.is_on(.GlobDots)
+    let names: Vec<Vec<u8>> = []
+    let d = bzsys.Dir.open(bzsys.At.here(), path) catch { std.os.Errno { .. } => return }
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    loop {
+        let used = d.read(mut buf) catch { std.os.Errno { .. } => 0 }
+        if used == 0 { break }
+        let all = bzsys.Entries.new()
+        while all.next(buf, used) is .Some(entry) {
+            let name = buf[entry.from..entry.to]
+            if name == b"." || name == b".." || (name[0] == '.' && !hidden) { continue }
+            names.push(base.tok.metafy(name))
+        }
+    }
+    d.close()
+    let args: Vec<Vec<u8>> = [b"-f".to_vec()]
+    if shown.len() > 0 {
+        // What is typed of the directory stays as it is.
+        let _ = c.change([b"-P".to_vec(), b"*/".to_vec()], e, { a => answer_completion(mut sh, a, mut later) })
+        args.push(b"-W".to_vec())
+        args.push(move real)
+    }
+    add_words(mut sh, mut c, move args, move names, e)
+}

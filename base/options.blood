@@ -549,7 +549,9 @@ pub fn Options.emulate(mut o: Options, e: Emulation, fully: bool) {
     o.emulation = e
     o.fully = fully
     for i in 0..SPECS.len() {
-        let (_, set, reset) = SPECS[i]
+        // The name stays behind: taking the whole row would count a reference to it.
+        let set = SPECS[i].1
+        let reset = SPECS[i].2
         if reset == .Any || (fully && reset == .Full) { o.on[i] = set & e.bit() != 0 }
     }
 }

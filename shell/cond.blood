@@ -1,0 +1,277 @@
+// Ported from zsh 5.9 `Src/cond.c`, and `execcase` in `Src/loop.c`. See LICENSE-zsh.
+namespace shell
+
+/// `[[ ... ]]`, or `test` and `[` when `from` is their name. 0 is true, 1 false, 2 an error and 3 an
+/// option that doesn't exist.
+priv fn check(mut sh: Shell, c: base.ast.Cond, from: Option<Vec<u8>>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match c {
+        .Not { of } => {
+            if sh.trace.len() > 0 { sh.trace_text(b" !") }
+            let r = check(mut sh, of.view(), from)
+            if r == 0 { 1 } else if r == 1 { 0 } else { r }
+        },
+        .And { left, right } => {
+            let r = check(mut sh, left.view(), from)
+            if r == 0 { if sh.trace.len() > 0 { sh.trace_text(b" &&") }; check(mut sh, right.view(), from) } else { r }
+        },
+        .Or { left, right } => {
+            let r = check(mut sh, left.view(), from)
+            if r == 1 || r == 3 { if sh.trace.len() > 0 { sh.trace_text(b" ||") }; check(mut sh, right.view(), from) } else { r }
+        },
+        .Match { left, pattern: p, negate, double } => {
+            let .Some(text) = cond_text(mut sh, left, from) else { return 2 }
+            let .Some(exp) = sh.expand_single(p.text) else { return 2 }
+            if sh.trace.len() > 0 { trace_test(mut sh, text, if negate { "!=" } else if double { "==" } else { "=" }, pattern_text(exp)) }
+            let failed = sh.failed
+            let .Some(prog) = sh.compile(exp) else {
+                sh.failed = failed
+                return 2
+            }
+            let hit = sh.matches(prog, text)
+            sh.keep(exp, move prog)
+            if hit != negate { 0 } else { 1 }
+        },
+        .Regex { left, right } => match_regex(mut sh, left, right),
+        .Module { name, args, infix } => check_module(mut sh, name, args, infix, from),
+        .Binary { op, left, right } => {
+            let .Some(a) = cond_text(mut sh, left, from) else { return 2 }
+            let .Some(b) = cond_text(mut sh, right, from) else { return 2 }
+            if sh.trace.len() > 0 { let shown = sh.quoted(b); trace_test(mut sh, a, binary_name(op), shown) }
+            binary(mut sh, op, a, b, from)
+        },
+        .Unary { op, arg } => {
+            let .Some(a) = cond_text(mut sh, arg, from) else { return 2 }
+            if sh.trace.len() > 0 { sh.trace_text([' ', '-', op, ' ']); sh.trace_quoted(a) }
+            unary(mut sh, op, a, from)
+        },
+    }
+}
+
+priv fn truth(yes: bool) -> i32 { if yes { 0 } else { 1 } }
+
+priv fn cond_warn(mut sh: Shell, from: Option<Vec<u8>>, message: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match from { .Some(name) => { sh.warn_from(name, message) }, .None => { sh.warn(message) } }
+}
+
+/// A whole number as `test` takes them.
+priv fn plain_int(s: [u8]) -> Option<i64> {
+    let i: u64 = 0
+    while i < s.len() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n') { i += 1 }
+    let minus = at_or_0(s, i) == '-'
+    if minus || at_or_0(s, i) == '+' { i += 1 }
+    let n: i64 = 0
+    while i < s.len() {
+        if !is_digit(s[i]) { return .None }
+        n = n.wrapping_mul(10).wrapping_add((s[i] - '0').to_i64())
+        i += 1
+    }
+    .Some(if minus { n.wrapping_neg() } else { n })
+}
+
+priv fn binary(mut sh: Shell, op: base.ast.Binary, a: [u8], b: [u8], from: Option<Vec<u8>>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match op {
+        .Before => return truth(std.bytes.cmp(a, b) == .Less),
+        .After => return truth(std.bytes.cmp(a, b) == .Greater),
+        .NewerThan | .OlderThan | .SameFile => {
+            let .Some(x) = stat(a) else { return 1 }
+            let .Some(y) = stat(b) else { return 1 }
+            if op == .SameFile { return truth(x.device == y.device && x.inode == y.inode) }
+            return truth(if op == .NewerThan { x.modified > y.modified } else { x.modified < y.modified })
+        },
+        _ => {},
+    }
+    let x: math.Number = .Int { value: 0 }
+    let y: math.Number = .Int { value: 0 }
+    if from is .Some(_) {
+        let .Some(m) = plain_int(a) else { cond_warn(mut sh, from, joined("integer expression expected: ", a)); return 2 }
+        let .Some(n) = plain_int(b) else { cond_warn(mut sh, from, joined("integer expression expected: ", b)); return 2 }
+        x = .Int { value: m }
+        y = .Int { value: n }
+    } else {
+        let .Some(m) = sh.arith(a) else { return 2 }
+        let .Some(n) = sh.arith(b) else { return 2 }
+        x = m
+        y = n
+    }
+    let less = false
+    let same = false
+    match (x, y) {
+        (.Int { value: m }, .Int { value: n }) => { less = m < n; same = m == n },
+        _ => { less = x.to_float() < y.to_float(); same = x.to_float() == y.to_float() },
+    }
+    match op {
+        .Eq => truth(same),
+        .Ne => truth(!same),
+        .Lt => truth(less),
+        .Gt => truth(!less && !same),
+        .Le => truth(less || same),
+        _ => truth(!less),
+    }
+}
+
+/// What the tests need to know about a file.
+@derive(Copy)
+priv struct FileInfo { mode: u32, size: i64, device: u64, inode: u64, user: u32, group: u32, modified: i64, accessed: i64 }
+
+priv fn stat_with(path: [u8], follow: bool) -> Option<FileInfo> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let p = base.tok.unmetafy(path)
+    if p.len() == 0 { return .None }
+    for c in p { if c == 0 { return .None } }
+    p.push(0)
+    let raw: Vec<i64> = Vec.filled(8, 0)
+    if !bzsys.look_at(p, follow, mut raw) { return .None }
+    .Some(FileInfo {
+        mode: raw[0].to_u32(), size: raw[1], device: raw[2].to_u64(), inode: raw[3].to_u64(), user: raw[4].to_u32(),
+        group: raw[5].to_u32(), modified: raw[6], accessed: raw[7],
+    })
+}
+
+/// `access`, with its own numbers for the modes.
+priv fn may(path: [u8], mode: i32) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let p = c_string(path) catch { std.os.Errno { .. } => return false }
+    bzsys.may_access(p, mode)
+}
+
+priv fn stat(path: [u8]) -> Option<FileInfo> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } { stat_with(path, true) }
+
+/// The kinds of file in the high bits of a mode; the same on macOS and Linux.
+priv const KIND: u32 = 0xf000
+
+/// Whether `-v` counts a parameter or a part of it as set. (C: `issetvar`)
+priv fn is_there(sh: Shell, v: Lookup) -> bool {
+    if v.unset || v.empty || v.missed { return false }
+    let whole = v.start == 0 && v.end == -1
+    if v.at { return false }
+    if !is_array(sh, v) { return whole }
+    if whole { return true }
+    let n = if v.args { sh.args.len() } else if sh.params.find(v.name) is .Some(p) && p.data is .Array { items } { items.len() } else { 0 }
+    v.end != 0 && v.end.abs() <= n.to_i64()
+}
+
+priv fn unary(mut sh: Shell, op: u8, a: [u8], from: Option<Vec<u8>>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let kind: u32 = match op {
+        'b' => 0x6000,
+        'c' => 0x2000,
+        'd' => 0x4000,
+        'f' => 0x8000,
+        'p' => 0x1000,
+        'S' => 0xc000,
+        'h' | 'L' => 0xa000,
+        _ => 0,
+    }
+    if kind != 0 {
+        return match stat_with(a, op != 'h' && op != 'L') { .Some(s) => truth(s.mode & KIND == kind), .None => 1 }
+    }
+    match op {
+        'n' => return truth(a.len() > 0),
+        'z' => return truth(a.len() == 0),
+        't' => {
+            let .Some(n) = sh.arith_int(a) else { return 2 }
+            return truth(bzsys.is_tty(n.to_i32()))
+        },
+        'v' => {
+            let at: u64 = 0
+            let v = fetch(mut sh, a, mut at, 1, Want {}, false)
+            return truth(match v { .Some(p) => at == a.len() && is_there(sh, p), .None => false })
+        },
+        'o' => {
+            let s = if a.len() == 1 { base.Setting.from_letter(a[0], sh.options.is_on(.ShOptionLetters)) } else { base.Setting.from_name(a) }
+            if s is .Some(found) { return truth(sh.options.is_on(found.opt) == found.on) }
+            if sh.options.is_on(.PosixBuiltins) { return 1 }
+            cond_warn(mut sh, from, joined("no such option: ", a))
+            return 3
+        },
+        'a' | 'e' | 'r' | 'w' | 'x' => {
+            return truth(a.len() > 0 && may(a, if op == 'r' { 4 } else if op == 'w' { 2 } else if op == 'x' { 1 } else { 0 }))
+        },
+        _ => {},
+    }
+    let .Some(s) = stat(a) else { return 1 }
+    match op {
+        's' => truth(s.size > 0),
+        'g' => truth(s.mode & 0o2000 != 0),
+        'k' => truth(s.mode & 0o1000 != 0),
+        'u' => truth(s.mode & 0o4000 != 0),
+        'O' => truth(s.user == bzsys.user()),
+        'G' => truth(s.group == bzsys.group()),
+        'N' => truth(s.accessed <= s.modified),
+        _ => {
+            cond_warn(mut sh, from, "bad cond code")
+            2
+        },
+    }
+}
+
+priv fn run_cond(mut sh: Shell, c: base.ast.Cond) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.in_cond = true
+    if sh.traces() { sh.trace_start(); sh.trace_text(b"[[") }
+    sh.around.push(.Cond)
+    let r = check(mut sh, c, .None)
+    if sh.trace.len() > 0 { sh.trace_text(b" ]]"); sh.trace_end(2) }
+    sh.in_cond = false
+    // An error in an operand leaves status 1. A condition that makes no sense, such as a bad pattern,
+    // leaves 2, and is an error too.
+    sh.status = if sh.failed { 1 } else { r }
+    if r == 2 { sh.failed = true }
+}
+
+/// `test` and `[`
+priv fn run_test(mut sh: Shell, name: [u8], args: [Vec<u8>]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let words = args.to_vec()
+    if name == b"[" {
+        if words.len() == 0 || words[words.len() - 1] != b"]" {
+            sh.warn_from(name, "']' expected")
+            sh.status = 2
+            return
+        }
+        let _ = words.pop() ?? []
+    }
+    if words.len() == 0 { sh.status = 1; return }
+    let t = syntax.parse_test(words, sh.options) catch {
+        syntax.SyntaxError { messages } => {
+            for m in messages { sh.warn_from(name, m.text) }
+            sh.status = 2
+            return
+        },
+        syntax.BadTest { text } => {
+            sh.warn_from(name, std.bytes.of_str(text))
+            sh.status = 2
+            return
+        },
+    }
+    let r = check(mut sh, t.cond, .Some(name.to_vec()))
+    if t.negate && r < 2 { r = 1 - r }
+    sh.status = if sh.failed || r == 3 { 2 } else { r }
+    sh.failed = false
+}
+
+priv fn run_case(mut sh: Shell, word: [u8], arms: Vec<base.ast.Arm>, last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(text) = sh.expand_text(word) else { sh.status = 1; return }
+    sh.around.push(.Case)
+    let any = false
+    let running = false
+    let before = sh.status
+    for arm in arms {
+        let hit = running
+        let traces = sh.traces() && !running
+        if traces { sh.trace_start(); sh.trace_text(b"case "); sh.trace_text(base.tok.unmetafy(text)); sh.trace_text(b" (") }
+        for i in 0..arm.patterns.len() {
+            if hit { break }
+            let p = arm.patterns[i].clone()
+            let .Some(exp) = sh.expand_single(p.text) else { sh.status = 1; return }
+            if traces { if i > 0 { sh.trace_text(b" | ") }; sh.trace_text(pattern_text(exp)) }
+            let .Some(prog) = sh.compile(exp) else { sh.status = 1; return }
+            hit = sh.matches(prog, text)
+            sh.keep(exp, move prog)
+        }
+        if traces { sh.trace_text(b")"); sh.trace_end(2) }
+        if !hit { continue }
+        any = true
+        sh.status = before
+        run_list(mut sh, arm.body, last && arm.then == .Stop)
+        if sh.stops() { return }
+        running = arm.then == .FallThrough
+        if arm.then == .Stop { return }
+    }
+    if !any { sh.status = 0 }
+}

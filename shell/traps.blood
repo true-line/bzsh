@@ -1,0 +1,495 @@
+// `trap` and the `TRAP...` functions. Ported from zsh 5.9 `Src/signals.c` (`settrap`, `removetrap`,
+// `endtrapscope`, `dotrapargs`) and `Src/builtin.c` (`bin_trap`). See LICENSE-zsh.
+namespace shell
+
+// Handlers only record that a signal came. The trap runs between two commands, never in the middle
+// of one, as zsh's `queue_traps` makes it for commands that are waited for.
+
+@derive(Copy, Eq)
+priv enum TrapKind { None, Ignored, Code, Function }
+
+/// What happens on one signal.
+priv struct Trap {
+    kind: TrapKind = .None,
+    /// For `.Code`.
+    code: base.ast.List,
+    /// How deep in functions it was set.
+    level: u32 = 0,
+    /// The other name it was given by, such as `ERR`.
+    alias: Vec<u8>,
+    /// It is running, so it doesn't start again.
+    busy: bool = false,
+}
+
+/// A trap to put back when the function that changed it ends.
+priv struct SavedTrap {
+    at: u64,
+    /// Comes back when we leave this level.
+    level: u32,
+    posix: bool,
+    trap: Trap,
+    function: Option<(Vec<u8>, FuncEntry, base.ast.Function)>,
+}
+
+/// Whether `return` in a trap can still make the code around it return. (C: `trap_state`)
+@derive(Copy, Eq)
+priv enum TrapState { Inactive, Primed, ForceReturn }
+
+/// All of it. A trap's place is its signal number, then come `ZERR` and `DEBUG`. Place 0 is `EXIT`.
+pub struct Traps {
+    priv all: Vec<Trap>,
+    /// How many aren't `.None`, so that most scripts pay for one comparison only.
+    priv count: u32 = 0,
+    priv saved: Vec<SavedTrap>,
+    /// The `EXIT` trap was set with `posixtraps`, so it belongs to the whole shell.
+    priv exit_posix: bool = false,
+    priv running: u32 = 0,
+    priv in_exit: u32 = 0,
+    priv state: TrapState = .Inactive,
+    /// Counts function levels below the trap as in C, until a `return` puts its status here.
+    priv result: i32 = 0,
+    /// The trap that is running is code, and since which level of functions.
+    priv in_code: bool = false,
+    priv level: u32 = 0,
+    /// `ZERR` already ran for the failure that is on its way out.
+    priv zerr_done: bool = false,
+}
+
+fn Trap.none() -> Trap { Trap { code: base.ast.List { items: [] }, alias: [] } }
+
+fn Traps.new() -> Traps { Traps { all: [], saved: [] } }
+
+priv const EXIT: u64 = 0
+
+priv fn signal_places() -> u64 needs { bzsys.Posix } { bzsys.signal_count().to_u64() + 1 }
+
+fn Traps.fill(mut t: Traps) needs { bzsys.Posix } {
+    if t.all.len() > 0 { return }
+    for _ in 0..signal_places() + 2 { t.all.push(Trap.none()) }
+}
+
+@inline
+fn Shell.trapped(sh: Shell, at: u64) -> bool { sh.traps.count > 0 && sh.traps.all[at].kind != .None }
+
+/// The code of a trap at this level is running: `$LINENO` stays that of the command. (C: `IN_EVAL_TRAP`)
+@inline
+fn Shell.in_code_trap(sh: Shell) -> bool { sh.traps.running > 0 && sh.traps.in_code && sh.traps.level == sh.params.level() }
+
+/// The place of a trap from its name or number. (C: `getsigidx`)
+priv fn trap_place(name: [u8]) -> Option<u64> needs { bzsys.Posix } {
+    let places = signal_places()
+    if is_digit(at_or_0(name, 0)) {
+        let n: u64 = 0
+        for c in name { if !is_digit(c) || n > 1000 { break }; n = n * 10 + (c - '0').to_u64() }
+        return if n < places + 2 { .Some(n) } else { .None }
+    }
+    let short = if name.len() > 3 && name[..3] == b"SIG" { name[3..].to_vec() } else { name.to_vec() }
+    if short == b"EXIT" { return .Some(EXIT) }
+    if short == b"ZERR" || short == b"ERR" { return .Some(places) }
+    if short == b"DEBUG" { return .Some(places + 1) }
+    match bzsys.signal_number(short) { .Some(n) => .Some(n.to_u64()), .None => .None }
+}
+
+priv fn trap_name(at: u64) -> Vec<u8> needs { bzsys.Posix } {
+    if at == EXIT { return b"EXIT".to_vec() }
+    let places = signal_places()
+    if at == places { return b"ZERR".to_vec() }
+    if at == places + 1 { return b"DEBUG".to_vec() }
+    bzsys.signal_name(at.to_i32())
+}
+
+/// The place that a function's name makes it a trap for.
+priv fn trap_function_place(name: [u8]) -> Option<u64> needs { bzsys.Posix } {
+    if name.len() < 5 || name[..4] != b"TRAP" { return .None }
+    trap_place(name[4..])
+}
+
+/// The function that is the trap at `at`. (C: `gettrapnode`)
+fn Shell.trap_function(sh: Shell, at: u64) -> Option<Vec<u8>> needs { bzsys.Posix } {
+    let usual = joined("TRAP", trap_name(at))
+    if sh.functions.index_of_slice_opt(usual) is .Some(_) { return .Some(usual) }
+    for other in ["ERR", "ABRT", "IOT", "CLD", "IO", "POLL"] {
+        let name = joined("TRAP", std.bytes.of_str(other))
+        if trap_function_place(name) == .Some(at) && sh.functions.index_of_slice_opt(name) is .Some(_) { return .Some(name) }
+    }
+    .None
+}
+
+/// Whether the system has to know: `EXIT` and the last two aren't signals.
+priv fn tell_system(at: u64, action: bzsys.Action) needs { bzsys.Posix } {
+    if at > EXIT && at < signal_places() { bzsys.trap_signal(at.to_i32(), action) }
+}
+
+/// What a signal does without a trap. Some of them an interactive shell needs itself.
+priv fn untrap_signal(sh: Shell, at: u64) needs { bzsys.Posix } {
+    tell_system(at, .Default)
+    if bzsys.signal_number("HUP") is .Some(n) && n.to_u64() == at {
+        let _ = try { bzsys.on_signal(.Hup, .Catch)?; true } catch { std.os.Errno { .. } => false }
+        return
+    }
+    if sh.tty_mode is .None || sh.fork_level > 0 || at == EXIT || at >= signal_places() { return }
+    let own: Option<(bzsys.Signal, bzsys.Action)> = match trap_name(at) {
+        b if b == b"INT" => .Some((.Int, .Catch)),
+        b if b == b"WINCH" => .Some((.Winch, .Catch)),
+        b if b == b"QUIT" => .Some((.Quit, .Ignore)),
+        b if b == b"CHLD" && sh.editing => .Some((.Chld, .Catch)),
+        _ => .None,
+    }
+    if own is .Some((s, a)) { let _ = try { bzsys.on_signal(s, a)?; true } catch { std.os.Errno { .. } => false } }
+}
+
+/// Sets a trap. False if it can't be, with a message. The function of a `.Function` trap must be
+/// defined after this, as an older one goes away here. (C: `settrap`)
+priv fn set_trap(mut sh: Shell, at: u64, move trap: Trap) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.options.is_on(.Monitor) && is_stop_signal(at) {
+        let m = joined("can't trap SIG", trap_name(at))
+        m.push_bytes(" in interactive shells")
+        sh.fail_with(m)
+        return false
+    }
+    sh.traps.fill()
+    remove_trap(mut sh, at)
+    if at == EXIT { sh.traps.exit_posix = sh.options.is_on(.PosixTraps) }
+    // A POSIX `EXIT` trap belongs to no function.
+    trap.level = if at == EXIT && sh.traps.exit_posix { 0 } else { sh.params.level() }
+    tell_system(at, if trap.kind == .Ignored { .Ignore } else { .Catch })
+    sh.traps.all[at] = move trap
+    sh.traps.count = sh.traps.count + 1
+    true
+}
+
+priv fn is_stop_signal(at: u64) -> bool needs { bzsys.Posix } {
+    let name = trap_name(at)
+    name == b"TTOU" || name == b"TSTP" || name == b"TTIN"
+}
+
+/// Back to what happens without a trap. (C: `removetrap`)
+priv fn remove_trap(mut sh: Shell, at: u64) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    remove_trap_at(mut sh, at, sh.params.level())
+}
+
+priv fn remove_trap_at(mut sh: Shell, at: u64, level: u32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.options.is_on(.Monitor) && is_stop_signal(at) { return }
+    sh.traps.fill()
+    let local = if at == EXIT { !sh.options.is_on(.PosixTraps) } else { sh.options.is_on(.LocalTraps) }
+    let kind = sh.traps.all[at].kind
+    if local && level > 0 && (kind == .None || level > sh.traps.all[at].level) { save_trap(mut sh, at, level) }
+    drop_trap(mut sh, at)
+}
+
+/// Signals that were ignored when the shell started stay so for the programs of a script. An interactive
+/// shell starts afresh. (C: `init_signals`)
+fn Shell.take_entry_signals(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.options.is_on(.Interactive) { bzsys.forget_ignored(); return }
+    // zsh shows only this one as a trap.
+    if bzsys.was_ignored(.Quit) && trap_place(b"QUIT") is .Some(at) { let _ = set_trap(mut sh, at, Trap { kind: .Ignored, ..Trap.none() }) }
+}
+
+/// From here on `HUP` ends the shell in good order: its `EXIT` trap runs and its history is saved.
+fn Shell.catch_hangup(mut sh: Shell) needs { bzsys.Posix } {
+    if bzsys.was_ignored(.Hup) || sh.trapped((bzsys.signal_number("HUP") ?? 1).to_u64()) { return }
+    let _ = try { bzsys.on_signal(.Hup, .Catch)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Ends the shell if `HUP` came and has no trap. (C: `zhandler`)
+@inline
+fn Shell.note_hangup(mut sh: Shell) needs { bzsys.Posix } {
+    if bzsys.take_signal(.Hup) { hang_up(mut sh) }
+}
+
+priv fn hang_up(mut sh: Shell) needs { bzsys.Posix } {
+    if sh.trapped((bzsys.signal_number("HUP") ?? 1).to_u64()) { return }
+    sh.hung_up = true
+    sh.exiting = true
+    sh.status = 1
+}
+
+/// The same without saving anything.
+priv fn drop_trap(mut sh: Shell, at: u64) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let kind = sh.traps.all[at].kind
+    if at == EXIT { sh.traps.exit_posix = false }
+    if kind == .None {
+        // It may have been ignored since before the shell started.
+        if at > EXIT && at < signal_places() && bzsys.number_ignored(at.to_i32()) { untrap_signal(sh, at) }
+        return
+    }
+    sh.traps.count = sh.traps.count - 1
+    sh.traps.all[at] = Trap.none()
+    untrap_signal(sh, at)
+    if kind == .Function && sh.trap_function(at) is .Some(name) { let _ = forget_function(mut sh, name) }
+}
+
+/// (C: `dosavetrap`)
+priv fn save_trap(mut sh: Shell, at: u64, level: u32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let function: Option<(Vec<u8>, FuncEntry, base.ast.Function)> = .None
+    if sh.traps.all[at].kind == .Function && sh.trap_function(at) is .Some(name) && sh.functions.get_cloned(name) is .Some(f) {
+        let def = sh.bodies[f.body].with { b => b.clone() }
+        function = .Some((move name, move f, move def))
+    }
+    sh.traps.saved.push(SavedTrap { at, level, posix: at == EXIT && sh.traps.exit_posix, trap: sh.traps.all[at].clone(), function: move function })
+}
+
+/// A function starts: an `EXIT` trap of its caller isn't its own. (C: `starttrapscope`)
+@inline
+fn Shell.start_trap_scope(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.traps.count == 0 || sh.traps.running > 0 { return }
+    if sh.traps.all[EXIT].kind != .None && !sh.traps.exit_posix { remove_trap_at(mut sh, EXIT, sh.params.level() + 1) }
+}
+
+/// A function has ended: its traps go, and its `EXIT` trap runs. (C: `endtrapscope`)
+@inline
+fn Shell.end_trap_scope(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.traps.count > 0 || sh.traps.saved.len() > 0 { leave_trap_scope(mut sh) }
+}
+
+priv fn leave_trap_scope(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let last: Option<Trap> = .None
+    let function: Option<(Vec<u8>, FuncEntry, base.ast.Function)> = .None
+    if sh.traps.running == 0 && !sh.traps.exit_posix && sh.trapped(EXIT) {
+        last = .Some(sh.traps.all[EXIT].clone())
+        if sh.trap_function(EXIT) is .Some(name) && sh.functions.get_cloned(name) is .Some(f) {
+            let def = sh.bodies[f.body].with { b => b.clone() }
+            function = .Some((move name, move f, move def))
+        }
+        drop_trap(mut sh, EXIT)
+    }
+    while sh.traps.saved.len() > 0 && sh.traps.saved[sh.traps.saved.len() - 1].level > sh.params.level() {
+        let .Some(s) = sh.traps.saved.try_pop() else { break }
+        let SavedTrap { at, posix, trap, function: old, .. } = move s
+        // One that `posixtraps` made global stays.
+        if trap.kind == .None && at == EXIT && sh.traps.exit_posix { continue }
+        drop_trap(mut sh, at)
+        if trap.kind == .None { continue }
+        tell_system(at, if trap.kind == .Ignored { .Ignore } else { .Catch })
+        sh.traps.all[at] = move trap
+        sh.traps.count = sh.traps.count + 1
+        if at == EXIT { sh.traps.exit_posix = posix }
+        if move old is .Some((name, f, def)) { put_function(mut sh, name, f.clone(), def.clone()) }
+    }
+    if last is .Some(t) { run_trap(mut sh, EXIT, t, function) }
+}
+
+/// Runs the trap at `at` if there is one. (C: `dotrap`)
+fn Shell.do_trap(mut sh: Shell, at: u64) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.trapped(at) { return }
+    let t = sh.traps.all[at].clone()
+    let function: Option<(Vec<u8>, FuncEntry, base.ast.Function)> = .None
+    if t.kind == .Function {
+        let .Some(name) = sh.trap_function(at) else { return }
+        let .Some(f) = sh.functions.get_cloned(name) else { return }
+        if f.off { return }
+        let def = sh.bodies[f.body].with { b => b.clone() }
+        function = .Some((move name, move f, move def))
+    }
+    run_trap(mut sh, at, t, function)
+}
+
+/// (C: `dotrapargs`)
+priv fn run_trap(mut sh: Shell, at: u64, t: Trap, function: Option<(Vec<u8>, FuncEntry, base.ast.Function)>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if t.kind == .None || t.kind == .Ignored || t.busy || sh.failed { return }
+    let places = signal_places()
+    if sh.traps.running > 0 && (at == EXIT || at >= places) { return }
+    let breaks = std.mem.replace(mut sh.breaks, 0)
+    let continuing = std.mem.replace(mut sh.continuing, false)
+    let returning = std.mem.replace(mut sh.returning, false)
+    let exiting = std.mem.replace(mut sh.exiting, false)
+    let quiet = sh.quiet
+    let quiet_return = sh.quiet_return
+    let quiet_until_command = sh.quiet_until_command
+    let item_quiet = sh.item_quiet
+    let status = sh.status
+    let line = sh.line
+    let pipe_status = sh.pipe_status.clone()
+    let state = sh.traps.state
+    let result = sh.traps.result
+    let in_code = sh.traps.in_code
+    let level = sh.traps.level
+    sh.traps.running = sh.traps.running + 1
+    if at == EXIT { sh.traps.in_exit = sh.traps.in_exit + 1 }
+    if sh.trapped(at) { sh.traps.all[at].busy = true }
+    sh.traps.level = sh.params.level()
+    sh.traps.state = .Primed
+    let is_function = false
+    if function is .Some((name, f, def)) {
+        is_function = true
+        sh.traps.in_code = false
+        sh.traps.result = -1
+        let body = Shared.new(def.clone())
+        call(mut sh, name, [int_text(at.to_i64(), 0, .{})], body, f)
+        body.release()
+    } else {
+        sh.traps.in_code = true
+        sh.traps.result = -2
+        sh.enter_context("trap")
+        run_list(mut sh, t.code, false)
+        sh.leave_context()
+    }
+    let new_state = sh.traps.state
+    let new_result = sh.traps.result
+    if sh.trapped(at) { sh.traps.all[at].busy = false }
+    if at == EXIT { sh.traps.in_exit = sh.traps.in_exit - 1 }
+    sh.traps.running = sh.traps.running - 1
+    sh.traps.state = state
+    sh.traps.result = result
+    sh.traps.in_code = in_code
+    sh.traps.level = level
+    sh.quiet = quiet
+    sh.quiet_return = quiet_return
+    sh.quiet_until_command = quiet_until_command
+    sh.item_quiet = item_quiet
+    sh.line = line
+    sh.pipe_status = move pipe_status
+    // `exit` in a trap decides the status.
+    if sh.exiting { return }
+    sh.exiting = exiting
+    if new_state == .ForceReturn && !(is_function && new_result == 0) {
+        if is_function { sh.breaks = sh.loops; sh.failed = true }
+        sh.status = new_result
+        sh.returning = true
+        return
+    }
+    sh.status = if sh.failed && sh.options.emulation != .Sh { 1 } else { status }
+    sh.breaks = std.num.min(sh.breaks + breaks, sh.loops)
+    sh.continuing = sh.continuing || continuing
+    sh.returning = returning
+}
+
+/// The `DEBUG` trap, before a command or, without `item`, after it. True if the trap set `errexit`,
+/// which means that the command must not run.
+priv fn run_debug_trap(mut sh: Shell, item: Option<base.ast.Item>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let at = signal_places() + 1
+    if !sh.trapped(at) || sh.traps.running > 0 || sh.failed { return false }
+    let errexit = sh.options.is_on(.ErrExit)
+    sh.options.set(.ErrExit, false)
+    let done = sh.traps.zerr_done
+    let quiet = std.mem.replace(mut sh.quiet, true)
+    let quiet_return = std.mem.replace(mut sh.quiet_return, true)
+    let name = b"ZSH_DEBUG_CMD".to_vec()
+    if item is .Some(i) {
+        if i.chain.first.commands.len() > 0 && !sh.in_code_trap() { sh.line = i.chain.first.commands[0].line }
+        sh.assign(name, syntax.text_of(base.ast.List { items: [i.clone()] }, 0, 0))
+    }
+    sh.do_trap(at)
+    if item is .Some(_) { let _ = sh.params.save(name) }
+    let skips = item is .Some(_) && (sh.options.is_on(.ErrExit) || sh.stops())
+    sh.options.set(.ErrExit, errexit)
+    sh.quiet = quiet
+    sh.quiet_return = quiet_return
+    sh.traps.zerr_done = done
+    skips
+}
+
+/// The `EXIT` trap of a shell that is about to end. It runs once.
+fn Shell.run_exit_trap(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.trapped(EXIT) { return }
+    sh.failed = false
+    sh.do_trap(EXIT)
+    if sh.trapped(EXIT) { drop_trap(mut sh, EXIT) }
+}
+
+/// `return` was used: in a trap's own code or function it can end what the trap interrupted.
+fn Shell.note_return(mut sh: Shell, implicit: bool) {
+    if sh.traps.state == .Primed && sh.traps.result == -2 && !(implicit && sh.options.is_on(.PosixTraps)) {
+        sh.traps.state = .ForceReturn
+        sh.traps.result = sh.status
+    }
+}
+
+/// Runs the traps of signals that came since the last call.
+@inline
+fn Shell.poll_traps(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.note_hangup()
+    if sh.traps.count > 0 { run_pending_traps(mut sh) }
+}
+
+priv fn run_pending_traps(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.child_due { sh.run_child_trap() }
+    let set = bzsys.take_traps()
+    if set == 0 { return }
+    let child = (bzsys.signal_number(b"CHLD") ?? 0).to_u64()
+    let at: u64 = 0
+    while set != 0 {
+        if set & 1 != 0 { if at == child { continue_child(mut sh) } else { sh.do_trap(at) } }
+        set = set >> 1
+        at += 1
+    }
+}
+
+/// Whether any signal or event runs code, so that a program can't take this shell's place.
+fn Shell.has_traps(sh: Shell) -> bool { sh.traps.count > 0 && sh.traps.all.any(|t| t.kind == .Code || t.kind == .Function) }
+
+/// What a new process keeps of the traps. With `all`, as for one side of a pipeline, that is
+/// everything; a subshell keeps functions, and with `posixtraps` what is ignored. (C: `entersubsh`)
+fn Shell.inherit_traps(mut sh: Shell, all: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.traps.saved = []
+    if sh.traps.count == 0 { return }
+    if all {
+        // Its own `EXIT` trap would run; this one is ours.
+        if sh.trapped(EXIT) { sh.traps.all[EXIT] = Trap.none(); sh.traps.count = sh.traps.count - 1 }
+        return
+    }
+    // `ZERR` and `DEBUG` aren't signals, so they stay.
+    for at in 0..signal_places() {
+        let kind = sh.traps.all[at].kind
+        if kind == .Code || (kind == .Ignored && !sh.options.is_on(.PosixTraps)) { drop_trap(mut sh, at) }
+    }
+}
+
+/// `trap`
+priv fn run_trap_builtin(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let from: u64 = if args.len() > 0 && args[0] == b"--" { 1 } else { 0 }
+    sh.status = 0
+    if from == args.len() {
+        let out: Vec<u8> = []
+        for at in 0..sh.traps.all.len() {
+            match sh.traps.all[at].kind {
+                .None => { continue },
+                .Function => {
+                    if sh.trap_function(at) is .Some(f) && sh.find_function(f) is .Some(_) { out.push_bytes(function_text(sh, f, .Usual, false, 0)) }
+                    continue
+                },
+                .Ignored => { out.push_bytes("trap -- '' ") },
+                .Code => {
+                    out.push_bytes("trap -- ")
+                    out.push_bytes(sh.quoted(syntax.text_of(sh.traps.all[at].code, 0, 0)))
+                    out.push(' ')
+                },
+            }
+            out.push_bytes(if sh.traps.all[at].alias.len() > 0 { sh.traps.all[at].alias.clone() } else { trap_name(at) })
+            out.push('\n')
+        }
+        say(mut sh, name, 1, out)
+        return
+    }
+    if args[from] == b"-" || trap_place(args[from]) is .Some(_) {
+        if args[from] == b"-" { from += 1 }
+        if from == args.len() {
+            for at in 0..sh.traps.all.len() { remove_trap(mut sh, at) }
+            return
+        }
+        for a in args[from..] {
+            let .Some(at) = trap_place(a) else { sh.warn_from(name, joined("undefined signal: ", a)); sh.status = 1; return }
+            remove_trap(mut sh, at)
+        }
+        return
+    }
+    let code = args[from].clone()
+    let list = base.ast.List { items: [] }
+    if code.len() > 0 {
+        let p = sh.parse_code(code, 1) catch { syntax.SyntaxError { messages } => {
+            sh.bad_syntax(messages)
+            sh.failed = false
+            sh.warn_from(name, "couldn't parse trap command")
+            sh.status = 1
+            return
+        } }
+        list = p.body.clone()
+    }
+    for a in args[from + 1..] {
+        let .Some(at) = trap_place(a) else { sh.warn_from(name, joined("undefined signal: ", a)); sh.status = 1; return }
+        let short = if a.len() > 3 && a[..3] == b"SIG" { a[3..].to_vec() } else { a.clone() }
+        let alias: Vec<u8> = if is_digit(a[0]) || short == trap_name(at) { Vec.new<u8>() } else { short }
+        let _ = set_trap(mut sh, at, Trap { kind: if list.items.len() == 0 { .Ignored } else { .Code }, code: list.clone(), alias: move alias })
+        if sh.failed { sh.status = 1; return }
+    }
+}

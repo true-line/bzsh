@@ -1,0 +1,7 @@
+/// The text side of `echo`, `print`, `printf` and `pushln`: escapes, columns, sorting and formats.
+Package {
+    name: "format"
+    src: "."
+    caps: []
+    deps: [Dep { name: "base" }]
+}

@@ -1,0 +1,121 @@
+// Ported from `init_term` in zsh 5.9 `Src/init.c`, and from `tcmultout`, `tcout` and `tcoutarg` in
+// `Src/Zle/zle_refresh.c`. See LICENSE-zsh.
+namespace term
+
+/// What the line editor uses, in the order of zsh's `TC` numbers.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Cap {
+    ClearScreen, Left, MultLeft, Right, MultRight, Up, MultUp, Down, MultDown, Del, MultDel, Ins, MultIns,
+    ClearEod, ClearEol, InsLine, DelLine, NextTab, Bold, Standout, Underline, AllOff, StandoutEnd,
+    UnderlineEnd, HorizPos,
+    /// What the arrow keys send.
+    UpKey, DownKey, LeftKey, RightKey,
+    SaveCursor, RestoreCursor, Backspace, FgColor, BgColor,
+}
+
+priv const CODES: [str; 34] = [
+    "cl", "le", "LE", "nd", "RI", "up", "UP", "do", "DO", "dc", "DC", "ic", "IC", "cd", "ce", "al", "dl", "ta",
+    "md", "so", "us", "me", "se", "ue", "ch", "ku", "kd", "kl", "kr", "sc", "rc", "bc", "AF", "AB",
+]
+
+/// Its termcap code, such as `cl`.
+pub fn Cap.code(c: Cap) -> str { CODES[std.arena.Ordinal.index(c)] }
+
+/// The parts of a description that are needed all the time.
+pub struct Caps {
+    /// Empty where the terminal can't.
+    priv texts: Vec<Vec<u8>>,
+    /// False if the terminal is unknown or can't move the cursor up. Then the editor keeps to one line
+    /// and nothing changes attributes.
+    pub usable: bool,
+    /// Whether there was a description at all.
+    pub known: bool,
+    /// The cursor goes to the next line after the last column (`am`).
+    pub auto_margin: bool,
+    /// Moving left from the first column goes to the line above (`bw`).
+    pub auto_left_margin: bool,
+    /// A newline after the last column does nothing (`xn`).
+    pub eats_newline: bool,
+    /// Printing in the last column also returns to the first (`YE`).
+    pub returns_at_margin: bool,
+    /// Below 0 if the description doesn't say.
+    pub lines: i32,
+    pub columns: i32,
+    pub colors: i32,
+    /// Columns that switching standout and underline takes up, on very old terminals.
+    pub standout_glitch: u64,
+    pub underline_glitch: u64,
+}
+
+/// For an unknown terminal.
+pub fn Caps.none() -> Caps {
+    Caps {
+        texts: [[] for _ in CODES], usable: false, known: false, auto_margin: false, auto_left_margin: false,
+        eats_newline: false, returns_at_margin: false, lines: -1, columns: -1, colors: -1, standout_glitch: 0,
+        underline_glitch: 0,
+    }
+}
+
+priv fn Info.has_flag(i: Info, code: [u8]) -> bool { match i.termcap(code) { .Some(.Flag(on)) => on, _ => false } }
+priv fn Info.count(i: Info, code: [u8]) -> i32 { match i.termcap(code) { .Some(.Number(n)) => n, _ => -1 } }
+
+priv fn Info.cap_text(i: Info, code: [u8]) -> Vec<u8> { match i.termcap(code) { .Some(.Text(t)) => t, _ => [] } }
+
+pub fn Caps.of(i: Info) -> Caps {
+    let c = Caps {
+        texts: [i.cap_text(std.bytes.of_str(code)) for code in CODES],
+        usable: true, known: true, auto_margin: i.has_flag(b"am"), auto_left_margin: i.has_flag(b"bw"),
+        eats_newline: i.has_flag(b"xn"), returns_at_margin: i.has_flag(b"YE"), lines: i.count(b"li"),
+        columns: i.count(b"co"), colors: i.count(b"Co"),
+        standout_glitch: std.num.max(i.count(b"sg"), 0).to_u64(), underline_glitch: std.num.max(i.count(b"ug"), 0).to_u64(),
+    }
+    c.usable = c.has(.Up)
+    // Most descriptions leave these out because they are the usual characters.
+    if !c.has(.Backspace) { c.set(.Backspace, b"\x08") }
+    if !c.has(.Left) { c.set(.Left, c.text(.Backspace).to_vec()) }
+    if !c.has(.ClearScreen) { c.set(.ClearScreen, b"\x0c") }
+    if !c.has(.RestoreCursor) { c.set(.SaveCursor, []) }
+    // A newline may also return to the first column.
+    if c.has(.Down) && c.text(.Down)[0] == '\n' { c.set(.Down, []) }
+    c
+}
+
+priv fn Caps.set(mut c: Caps, cap: Cap, move text: Vec<u8>) { c.texts[std.arena.Ordinal.index(cap)] = move text }
+
+/// The raw string, with its delays and parameters.
+pub fn Caps.text(c: Caps, cap: Cap) -> [u8] { c.texts[std.arena.Ordinal.index(cap)] }
+
+pub fn Caps.has(c: Caps, cap: Cap) -> bool { c.text(cap).len() > 0 }
+
+/// How long the raw string is. zsh chooses the cheapest update by this. (C: `tclen`)
+pub fn Caps.cost(c: Caps, cap: Cap) -> u64 { c.text(cap).len() }
+
+/// Adds a sequence to `out`.
+pub fn Caps.put(c: Caps, mut out: Vec<u8>, cap: Cap) { out.push_bytes(plain(c.text(cap))) }
+
+/// The same for a sequence with a number in it. Returns the length that zsh counts.
+pub fn Caps.put_arg(c: Caps, mut out: Vec<u8>, cap: Cap, n: u64) -> u64 {
+    let arg = std.num.min(n, 0x7fffffff).to_i32()
+    let text = fill(c.text(cap), [.Number(arg), .Number(arg)])
+    out.push_bytes(plain(text))
+    text.len()
+}
+
+/// Does `cap` `n` times, with `mult` if that is as short. False if the terminal has neither.
+pub fn Caps.put_many(c: Caps, mut out: Vec<u8>, cap: Cap, mult: Cap, n: u64) -> bool {
+    if c.has(mult) && (!c.has(cap) || c.cost(mult) <= c.cost(cap) * n) {
+        c.put_arg(mut out, mult, n)
+        return true
+    }
+    if !c.has(cap) { return false }
+    for _ in 0..n { c.put(mut out, cap) }
+    true
+}
+
+/// The terminal's own sequence for a color. Empty if it has none or not that many colors.
+pub fn Caps.color(c: Caps, index: u32, foreground: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let cap: Cap = if foreground { .FgColor } else { .BgColor }
+    if c.has(cap) && (c.colors < 0 || index.to_i64() < c.colors.to_i64()) { c.put_arg(mut out, cap, index.to_u64()) }
+    out
+}

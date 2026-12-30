@@ -1,0 +1,997 @@
+// Compiling patterns. Ported from zsh 5.9 `Src/pattern.c`; see LICENSE-zsh. Its notice:
+//
+// pattern.c - pattern matching
+//
+// This file is part of zsh, the Z shell.
+//
+// Copyright (c) 1999 Peter Stephenson
+// All rights reserved.
+//
+// Permission is hereby granted, without written agreement and without
+// license or royalty fees, to use, copy, modify, and distribute this
+// software and to distribute modified versions of this software for any
+// purpose, provided that the above copyright notice and the following
+// two paragraphs appear in all copies of this software.
+//
+// In no event shall Peter Stephenson or the Zsh Development Group be liable
+// to any party for direct, indirect, special, incidental, or consequential
+// damages arising out of the use of this software and its documentation,
+// even if Peter Stephenson and the Zsh Development Group have been advised of
+// the possibility of such damage.
+//
+// Peter Stephenson and the Zsh Development Group specifically disclaim any
+// warranties, including, but not limited to, the implied warranties of
+// merchantability and fitness for a particular purpose.  The software
+// provided hereunder is on an "as is" basis, and Peter Stephenson and the
+// Zsh Development Group have no obligation to provide maintenance,
+// support, updates, enhancements, or modifications.
+//
+// Pattern matching code derived from the regexp library by Henry
+// Spencer, which has the following copyright.
+//
+//   Copyright (c) 1986 by University of Toronto.
+//   Written by Henry Spencer.  Not derived from licensed software.
+//
+//   Permission is granted to anyone to use this software for any
+//   purpose on any computer system, and to redistribute it freely,
+//   subject to the following restrictions:
+//
+//   1. The author is not responsible for the consequences of use of
+//       this software, no matter how awful, even if they arise
+//       from defects in it.
+//
+//   2. The origin of this software must not be misrepresented, either
+//       by explicit claim or by omission.
+//
+//   3. Altered versions must be plainly marked as such, and must not
+//       be misrepresented as being the original software.
+//
+// This port is such an altered version.
+namespace pattern
+
+/// The text is not a valid pattern. zsh prints `message(pattern)`.
+@derive(Copy, Eq, Show)
+pub struct BadPattern {}
+
+pub fn BadPattern.message(_e: BadPattern, exp: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes("bad pattern: ")
+    out.push_bytes(base.tok.untokenize(exp))
+    out
+}
+
+/// Parentheses can nest this deep. zsh has no limit and runs out of stack instead.
+priv const MAX_DEPTH: u64 = 1000
+
+// ---- which characters are special ----
+
+// Places in `Rules.special`, `ZPC_*` in C. The first five end a segment, and the first thirteen end
+// a plain string.
+priv const SLASH: u64 = 0
+priv const TILDE: u64 = 4
+priv const SEGMENT_ENDS: u64 = 5
+priv const INPAR: u64 = 5
+priv const HAT: u64 = 10
+priv const HASH: u64 = 11
+priv const STRING_ENDS: u64 = 13
+priv const KSH_QUEST: u64 = 13
+priv const KSH_STAR: u64 = 14
+priv const KSH_PLUS: u64 = 15
+priv const KSH_BANG: u64 = 16
+priv const KSH_BANG2: u64 = 17
+priv const KSH_AT: u64 = 18
+
+/// As `disable -p` spells them; empty where it has no name.
+priv const SPELLED: [str; 19] = [
+    "", "", "|", "", "~", "(", "?", "*", "[", "<", "^", "#", "", "?(", "*(", "+(", "!(", "\\!(", "@(",
+]
+
+/// The set that `disable -p` changes. Copy it to save it for a function's scope.
+@derive(Copy, Eq, Show)
+pub struct Disabled { priv bits: u32 = 0 }
+
+pub fn Disabled.new() -> Disabled { Disabled {} }
+
+/// False when `name` is not one of the names, which zsh reports as `invalid pattern: NAME`.
+pub fn Disabled.set(mut d: Disabled, name: [u8], off: bool) -> bool {
+    if name.len() == 0 { return false }
+    for i in 0..19u32 {
+        if std.bytes.cmp(SPELLED[i.to_u64()], name) is .Equal {
+            d.bits = if off { d.bits | (1u32 << i) } else { d.bits & ~(1u32 << i) }
+            return true
+        }
+    }
+    false
+}
+
+/// What `disable -p` (or `enable -p`, with `off` false) lists.
+pub fn Disabled.names(d: Disabled, off: bool) -> Vec<str> {
+    [SPELLED[i].clone() for i in 0..19u64 if SPELLED[i].len() > 0 && d.has(i) == off]
+}
+
+priv fn Disabled.has(d: Disabled, i: u64) -> bool { (d.bits >> i.to_u32()) & 1 == 1 }
+
+/// The options and disabled characters a pattern is read with. `patcompcharsset` in C.
+@derive(Copy, Eq)
+pub struct Rules {
+    /// Each special character's token, or `MARKER` where it isn't special.
+    priv special: [u8; 19]
+    priv disabled: Disabled
+    priv extended: bool
+    priv ksh: bool
+    priv sh: bool
+    priv case_files: bool
+    priv case_glob: bool
+    priv utf8: bool
+}
+
+/// `utf8` says whether the locale's characters are UTF-8; the `multibyte` option has to agree.
+pub fn Rules.new(o: base.Options, d: Disabled, utf8: bool) -> Rules {
+    let r = Rules {
+        special: [
+            '/', 0, base.tok.BAR, base.tok.OUTPAR, base.tok.TILDE, base.tok.INPAR, base.tok.QUEST,
+            base.tok.STAR, base.tok.INBRACK, base.tok.INANG, base.tok.HAT, base.tok.POUND,
+            base.tok.BNULL_KEEP, base.tok.QUEST, base.tok.STAR, '+', base.tok.BANG, '!', '@',
+        ],
+        disabled: d,
+        extended: o.is_on(.ExtendedGlob),
+        ksh: o.is_on(.KshGlob),
+        sh: o.is_on(.ShGlob),
+        case_files: o.is_on(.CaseGlob) || o.is_on(.CasePaths),
+        case_glob: o.is_on(.CaseGlob),
+        utf8: utf8 && o.is_on(.Multibyte),
+    }
+    if !r.extended { for i in [TILDE, HAT, HASH] { r.special[i] = base.tok.MARKER } }
+    if !r.ksh { for i in KSH_QUEST..19 { r.special[i] = base.tok.MARKER } }
+    // `|` stays for `case`, and `)` because a ksh group may need it.
+    if r.sh { for i in [INPAR, 9] { r.special[i] = base.tok.MARKER } }
+    if d.bits != 0 { for i in 0..19u64 { if d.has(i) { r.special[i] = base.tok.MARKER } } }
+    r
+}
+
+// ---- flags ----
+
+/// The state `(#...)` changes. For a file name it carries on from one part of the path to the next.
+@derive(Copy, Eq, Show)
+pub struct Flags {
+    /// How many errors `(#aN)` allows.
+    pub errors: u8 = 0
+    pub case: Case = .Exact
+    /// `(#b)`: remember what parentheses match.
+    pub groups: bool = false
+    /// `(#m)`: the caller should set `$MATCH`, `$MBEGIN` and `$MEND`.
+    pub whole: bool = false
+    pub utf8: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Case {
+    Exact,
+    /// `(#i)`
+    Ignore,
+    /// `(#l)`: lower case in the pattern matches both.
+    LowerMatchesUpper,
+}
+
+/// Whether comparing bytes is not enough.
+priv fn is_loose(f: Flags) -> bool { f.errors > 0 || f.case != .Exact }
+
+/// The flags to begin a file name with. `patcompstart` in C.
+pub fn Rules.file_flags(r: Rules) -> Flags {
+    Flags { case: if r.case_files { .Exact } else { .Ignore }, utf8: r.utf8 }
+}
+
+// ---- the compiled form ----
+
+@derive(Copy, Eq, Show)
+priv enum Op {
+    End,
+    /// The end of what an `Exclude` may take back.
+    ExcSync,
+    /// The end of an exclusion.
+    ExcEnd,
+    /// Matches nothing. C's `P_BACK` is one of these with `next` pointing back.
+    Nothing,
+    /// `a`: offset in `Prog.text`, `b`: length. `clean` when comparing bytes compares characters.
+    Exactly,
+    /// Zero or more of the one-character node `a`.
+    OneHash,
+    TwoHash,
+    /// `a`: index in `Prog.flags`
+    SetFlags,
+    IsStart,
+    IsEnd,
+    /// `a`: its `Count`
+    CountStart,
+    /// `a`: what to repeat, `b`: index in `Prog.counts`
+    Count,
+    /// `a`: the alternative; `next` is another branch or what follows them all.
+    Branch,
+    /// A branch that loops back to itself.
+    LoopBranch,
+    /// `a`: what to exclude from the branch before.
+    Exclude,
+    /// The same, tested against the whole path so far.
+    ExcludePath,
+    Any,
+    /// `a`: index in `Prog.sets`
+    AnyOf,
+    AnyBut,
+    Star,
+    /// `a`: index in `Prog.ranges`
+    Number,
+    /// `a`: group number from 0
+    Open,
+    Close,
+}
+
+priv fn is_branch(op: Op) -> bool { op is .Branch | .LoopBranch | .Exclude | .ExcludePath }
+
+@inline
+priv fn is_exclude(op: Op) -> bool { op is .Exclude | .ExcludePath }
+
+/// `next` and `a` index `Prog.nodes`. Node 0 is a dummy, so 0 means none.
+@derive(Copy)
+priv struct Node { op: Op, clean: bool = false, next: u32 = 0, a: u32 = 0, b: u32 = 0 }
+
+@derive(Copy)
+priv struct Bounds { min: u64, max: u64 }
+
+/// Bytes `from` up to but not including `to`.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64 }
+
+@derive(Copy, Eq)
+priv enum Kind { Pure, Any, Nodes }
+
+/// A compiled pattern. It never changes, so it can be kept and shared.
+pub struct Prog {
+    priv kind: Kind
+    priv nodes: Vec<Node>
+    /// Literal text, as real bytes. All of it, for a `Pure` pattern.
+    priv text: Vec<u8> = []
+    priv sets: Vec<Set> = []
+    priv ranges: Vec<Bounds> = []
+    priv counts: Vec<Bounds> = []
+    priv flag_sets: Vec<Flags> = []
+    /// Where some text that every match contains is in `text`.
+    priv must: Option<Span> = .None
+    priv start: Flags
+    /// The flags in force at the end.
+    pub flags: Flags
+    /// How many groups `(#b)` numbered, at most 9.
+    pub groups: u64 = 0
+    /// Whether `Matcher.run` wants the path that comes before a file name.
+    pub needs_path: bool = false
+    /// Whether text is made of characters, whatever `(#U)` says.
+    pub utf8: bool = false
+    /// Something to warn about, though the pattern works.
+    pub warning: Option<Vec<u8>> = .None
+}
+
+/// The text, as real bytes, when the pattern matches nothing but itself.
+pub fn Prog.literal(p: Prog) -> Option<[u8]> {
+    if p.kind == .Pure { .Some(p.text.view_of()) } else { .None }
+}
+
+/// How the pattern is used.
+@derive(Copy)
+pub struct Mode {
+    /// Part of a file name, which `/` ends.
+    pub file: bool = false
+    /// The last part of a file name outside parentheses, where `~` excludes whole paths.
+    pub top_file: bool = false
+    /// Skip compiling and match anything, for a plain `*`.
+    pub anything: bool = false
+    /// As if it began with `(#l)`.
+    pub lower_matches_upper: bool = false
+}
+
+/// Compiles a whole pattern: metafied, with tokens where characters are special. `patcompile` in C.
+pub fn compile(exp: [u8], r: Rules, mode: Mode) -> Prog fails { BadPattern } {
+    let own = exp.to_vec()
+    remove_nulls(mut own)
+    let at: u64 = 0
+    let flags = Flags { utf8: r.utf8 }
+    let rules = r
+    rules.special[SLASH] = base.tok.MARKER
+    compile_part(own, mut at, rules, mode, mut flags)?
+}
+
+/// Compiles the part of a file name that begins at `at`, and moves `at` to the `/` or the end after
+/// it. Begin with `Rules.file_flags` and pass the same `flags` for every part. Quote marks must
+/// already be gone.
+pub fn compile_file_part(exp: [u8], mut at: u64, r: Rules, mode: Mode, mut flags: Flags) -> Prog fails { BadPattern } {
+    compile_part(exp, mut at, r, Mode { file: true, ..mode }, mut flags)?
+}
+
+priv fn compile_part(exp: [u8], mut at: u64, r: Rules, mode: Mode, mut flags: Flags) -> Prog fails { BadPattern } {
+    if mode.lower_matches_upper { flags.case = .LowerMatchesUpper }
+    let begin = Prog { kind: .Any, nodes: [], start: flags, flags, utf8: r.utf8 }
+    if mode.anything { return begin }
+    if !is_loose(flags) && !flags.groups && !flags.whole {
+        if at < exp.len() && exp[at] == base.tok.NULARG { at += 1 }
+        let end = at
+        while end < exp.len() && !(mode.file && exp[end] == '/') && !base.tok.is_token(exp[end]) {
+            end += if exp[end] == base.tok.META { 2 } else { 1 }
+        }
+        if end >= exp.len() || exp[end] == '/' {
+            let text = base.tok.unmetafy(exp[at..end])
+            at = end
+            return Prog { kind: .Pure, text, ..begin }
+        }
+    }
+    let c = Compiler { exp, at, first: at, r, mode, flags, out: Prog { kind: .Nodes, nodes: [Node { op: .End }], ..begin } }
+    let got = c.switch(false)?
+    at = c.at
+    flags = c.flags
+    let p = std.mem.replace(mut c.out, Prog { kind: .Any, nodes: [], start: flags, flags })
+    p.flags = flags
+    let top = p.nodes[got.node.to_u64()]
+    if p.nodes[top.next.to_u64()].op == .End { finish_single(mut p, top.a, got) }
+    if p.kind == .Nodes && mode.file && !r.case_glob {
+        p.start.case = .Ignore
+        p.flags.case = .Ignore
+    }
+    p
+}
+
+/// What can be made simpler when there is only one alternative.
+priv fn finish_single(mut p: Prog, first: u32, got: Piece) {
+    let at = first
+    if got.pure {
+        while at != 0 {
+            let n = p.nodes[at.to_u64()]
+            if n.op == .Exactly {
+                p.text = p.text[n.a.to_u64()..(n.a + n.b).to_u64()].to_vec()
+                p.kind = .Pure
+                return
+            }
+            at = n.next
+        }
+        p.text = []
+        p.kind = .Pure
+    } else if got.repeats && !is_loose(p.start) {
+        // Longest text that has to be there, up to where the flags change.
+        let best: u32 = 1
+        while at != 0 {
+            let n = p.nodes[at.to_u64()]
+            if n.op == .SetFlags { break }
+            if n.op == .Exactly && n.b >= best {
+                best = n.b
+                p.must = .Some(Span { from: n.a.to_u64(), to: (n.a + n.b).to_u64() })
+            }
+            at = n.next
+        }
+    }
+}
+
+/// `remnulargs` in C. A `BNULL_KEEP` with no other mark before it stays.
+priv fn remove_nulls(mut s: Vec<u8>) {
+    let from: u64 = 0
+    while from < s.len() && (s[from] == base.tok.BNULL_KEEP || !base.tok.is_null(s[from])) { from += 1 }
+    let to = from
+    for i in from..s.len() {
+        let c = s[i]
+        if c == base.tok.BNULL_KEEP {
+            s[to] = '\\'
+            to += 1
+        } else if !base.tok.is_null(c) {
+            s[to] = c
+            to += 1
+        }
+    }
+    s.truncate(to)
+}
+
+// ---- the compiler ----
+
+priv struct Compiler {
+    exp: [u8]
+    at: u64
+    first: u64
+    r: Rules
+    mode: Mode
+    flags: Flags
+    out: Prog
+    depth: u64 = 0
+}
+
+/// `node`: where it starts. `pure`: it is only text. `simple`: `#` can repeat it directly.
+/// `repeats`: it begins with something that repeats.
+@derive(Copy)
+priv struct Piece { node: u32, pure: bool = false, simple: bool = false, repeats: bool = false }
+
+/// The byte `n` places on, or 0 past the end, where C has its NUL.
+@inline
+priv fn Compiler.peek(c: Compiler, n: u64) -> u8 { if c.at + n < c.exp.len() { c.exp[c.at + n] } else { 0 } }
+
+@inline
+priv fn Compiler.is_special(c: Compiler, n: u64, which: u64) -> bool { c.peek(n) == c.r.special[which] }
+
+priv fn Compiler.is_among(c: Compiler, n: u64, count: u64) -> bool {
+    let b = c.peek(n)
+    for i in 0..count { if c.r.special[i] == b { return true } }
+    false
+}
+
+/// At a `~` that excludes something, rather than one with nothing after it.
+priv fn Compiler.at_exclusion(c: Compiler) -> bool {
+    c.is_special(0, TILDE) && (c.peek(1) == '/' || !c.is_among(1, SEGMENT_ENDS))
+}
+
+/// At `(#` or `@(#`; answers how long that is.
+priv fn Compiler.at_flags(c: Compiler) -> Option<u64> {
+    if c.is_special(0, INPAR) && c.is_special(1, HASH) { return .Some(2) }
+    if c.is_special(0, KSH_AT) && c.peek(1) == base.tok.INPAR && c.is_special(2, HASH) { return .Some(3) }
+    .None
+}
+
+priv fn Compiler.at_count(c: Compiler) -> Option<u64> {
+    if c.at_flags() is .Some(n) && c.peek(n) == 'c' { .Some(n + 1) } else { .None }
+}
+
+/// The real byte at `at` and how many bytes it is stored in.
+priv fn Compiler.unit(c: Compiler, at: u64) -> (u8, u64) {
+    let b = c.exp[at]
+    if b == base.tok.META && at + 1 < c.exp.len() { (c.exp[at + 1] ^ 32, 2) } else { (base.tok.typed(b), 1) }
+}
+
+/// Reads one character and moves past it. `METACHARINC` in C.
+priv fn Compiler.take_char(mut c: Compiler) -> u32 {
+    let (b, w) = c.unit(c.at)
+    if b < 128 || !c.flags.utf8 {
+        c.at += w
+        return b.to_u32()
+    }
+    let raw: [u8; 4] = [b, 0, 0, 0]
+    let ends: [u64; 4] = [c.at + w; 4]
+    let n: u64 = 1
+    let at = c.at + w
+    while n < 4 && at < c.exp.len() {
+        let (b, w) = c.unit(at)
+        at += w
+        raw[n] = b
+        ends[n] = at
+        n += 1
+    }
+    let d = decode(raw[0..n], 0, true)
+    c.at = ends[d.len - 1]
+    d.code
+}
+
+/// `zstrtol` in base 10: blanks, a sign, then digits. No digits is 0.
+priv fn Compiler.take_number(mut c: Compiler) -> (i64, bool) {
+    while c.peek(0) == ' ' || c.peek(0) == '\t' { c.at += 1 }
+    let negative = c.peek(0) == '-' || c.peek(0) == base.tok.DASH
+    if negative || c.peek(0) == '+' { c.at += 1 }
+    let from = c.at
+    let n: u64 = 0
+    let cut: Option<u64> = .None
+    while c.peek(0) >= '0' && c.peek(0) <= '9' {
+        let digit = (c.peek(0) - '0').to_u64()
+        if cut is .None {
+            if n > (std.i64.MAX.to_u64() - digit) / 10 { cut = .Some(c.at - from) } else { n = n * 10 + digit }
+        }
+        c.at += 1
+    }
+    if cut is .Some(digits) {
+        let text: Vec<u8> = []
+        text.push_bytes("number truncated after $digits digits: ")
+        text.push_bytes(base.tok.untokenize(c.exp[from..c.exp.len()]))
+        c.out.warning = .Some(move text)
+    }
+    (if negative { -n.to_i64() } else { n.to_i64() }, c.at > from)
+}
+
+priv fn Compiler.emit(mut c: Compiler, n: Node) -> u32 {
+    let at = c.out.nodes.len().to_u32()
+    c.out.nodes.push(n)
+    at
+}
+
+priv fn Compiler.emit_flags(mut c: Compiler, f: Flags) -> u32 {
+    c.out.flag_sets.push(f)
+    c.emit(Node { op: .SetFlags, a: c.out.flag_sets.len().to_u32() - 1 })
+}
+
+/// Makes `to` follow the last node of the chain at `from`.
+priv fn Compiler.link(mut c: Compiler, from: u32, to: u32) {
+    let at = from.to_u64()
+    while c.out.nodes[at].next != 0 { at = c.out.nodes[at].next.to_u64() }
+    c.out.nodes[at].next = to
+}
+
+/// The same for the inside of a branch.
+priv fn Compiler.link_inside(mut c: Compiler, branch: u32, to: u32) {
+    let n = c.out.nodes[branch.to_u64()]
+    if is_branch(n.op) { c.link(n.a, to) }
+}
+
+/// Everything up to the end or the closing parenthesis. `patcompswitch` in C.
+priv fn Compiler.switch(mut c: Compiler, paren: bool) -> Piece fails { BadPattern } {
+    if c.depth == MAX_DEPTH { fail BadPattern {} }
+    c.depth += 1
+    let saved = c.flags
+    let changed = false
+    let open: u32 = 0
+    let group = c.out.groups.to_u32()
+    if paren && c.flags.groups && c.out.groups < 9 {
+        c.out.groups += 1
+        open = c.emit(Node { op: .Open, a: group })
+    }
+    let br = c.emit(Node { op: .Branch })
+    let first = c.branch(paren)?
+    c.out.nodes[br.to_u64()].a = first.node
+    if c.flags != saved { changed = true }
+    let starter = br
+    if open != 0 {
+        c.link(open, br)
+        starter = open
+    }
+    let got = Piece { node: starter, pure: first.pure, repeats: first.repeats }
+    let sync: u32 = 0
+    while c.peek(0) == base.tok.BAR || c.at_exclusion() {
+        let tilde = c.peek(0) != base.tok.BAR
+        c.at += 1
+        got.pure = false
+        let flags_node: u32 = 0
+        let slash = c.r.special[SLASH]
+        if tilde {
+            if sync == 0 {
+                sync = c.emit(Node { op: .ExcSync })
+                c.link_inside(br, sync)
+            }
+            // Errors aren't allowed in an exclusion unless it asks for them.
+            c.flags.errors = 0
+            if c.mode.top_file && !paren {
+                br = c.emit(Node { op: .ExcludePath })
+                c.out.needs_path = true
+            } else {
+                br = c.emit(Node { op: .Exclude })
+            }
+            // It covers the whole path, so `/` is an ordinary character.
+            if !paren { c.r.special[SLASH] = base.tok.MARKER }
+        } else {
+            sync = 0
+            br = c.emit(Node { op: .Branch })
+            if paren {
+                c.flags = saved
+            } else {
+                // `(#i)foo|bar` applies to `foo` only. C forgets `multibyte` here too.
+                c.flags = Flags { utf8: c.r.utf8 }
+                if c.out.start != c.flags { flags_node = c.emit_flags(c.flags) }
+            }
+        }
+        let next = c.branch(paren)?
+        c.r.special[SLASH] = slash
+        c.out.nodes[br.to_u64()].a = if flags_node != 0 { flags_node } else { next.node }
+        if flags_node != 0 { c.link(flags_node, next.node) }
+        if !tilde && c.flags != saved { changed = true }
+        c.link(starter, br)
+        if tilde { c.link_inside(br, c.emit(Node { op: .ExcEnd })) }
+        if next.repeats { got.repeats = true }
+    }
+    let ender = c.emit(if !paren { Node { op: .End } } else if open != 0 { Node { op: .Close, a: group } } else { Node { op: .Nothing } })
+    c.link(starter, ender)
+    let at = starter
+    while at != 0 {
+        let n = c.out.nodes[at.to_u64()]
+        if !is_exclude(n.op) { c.link_inside(at, ender) }
+        at = n.next
+    }
+    if paren {
+        if c.peek(0) != base.tok.OUTPAR { fail BadPattern {} }
+        c.at += 1
+        if changed { c.link(ender, c.emit_flags(saved)) }
+        c.flags = saved
+    } else if c.at < c.exp.len() && !(c.mode.file && c.peek(0) == '/') {
+        fail BadPattern {}
+    }
+    c.depth -= 1
+    got
+}
+
+/// One alternative. `patcompbranch` in C.
+priv fn Compiler.branch(mut c: Compiler, paren: bool) -> Piece fails { BadPattern } {
+    let got = Piece { node: 0, pure: true }
+    let chain: u32 = 0
+    while !c.is_among(0, SEGMENT_ENDS) || (c.is_special(0, TILDE) && !c.at_exclusion()) {
+        let piece = Piece { node: 0 }
+        if c.at_flags() is .Some(n) {
+            let begin = c.at
+            let old = c.flags
+            c.at += n
+            match c.read_flags()? {
+                .Nothing => {
+                    if c.at >= c.exp.len() { break }
+                    continue
+                }
+                .Assert { op } => piece.node = c.emit(Node { op })
+                .Set => {
+                    if begin == c.first {
+                        // Right at the start they can go in the header.
+                        c.out.start = c.flags
+                        continue
+                    }
+                    // At the end they are for the next part of the path.
+                    if c.at >= c.exp.len() { break }
+                    if c.flags == old { continue }
+                    // C can take what follows for pure text here, so `abc(#b)def` matched `abc`.
+                    piece.node = c.emit_flags(c.flags)
+                }
+            }
+        } else if c.is_special(0, HAT) {
+            c.at += 1
+            piece = c.negate(false)?
+        } else {
+            piece = c.piece(paren)?
+        }
+        if !piece.pure { got.pure = false }
+        if chain == 0 {
+            got.node = piece.node
+            got.repeats = piece.repeats
+        } else {
+            c.link(chain, piece.node)
+        }
+        chain = piece.node
+    }
+    if chain == 0 { got.node = c.emit(Node { op: .Nothing }) }
+    got
+}
+
+@derive(Copy)
+priv enum ReadFlags {
+    /// `(#q...)`, which is only for globbing.
+    Nothing,
+    Set,
+    Assert { op: Op },
+}
+
+/// The inside of `(#...)`. `patgetglobflags` in C.
+priv fn Compiler.read_flags(mut c: Compiler) -> ReadFlags fails { BadPattern } {
+    let begin = c.at
+    let result: ReadFlags = .Nothing
+    while c.peek(0) != 0 && c.peek(0) != base.tok.OUTPAR {
+        let b = c.peek(0)
+        c.at += 1
+        if b == 'q' {
+            while c.peek(0) != 0 && c.peek(0) != base.tok.OUTPAR { c.at += 1 }
+            break
+        }
+        if result is .Nothing { result = .Set }
+        match b {
+            'a' => {
+                let (n, any) = c.take_number()
+                if !any || n < 0 || n > 254 { fail BadPattern {} }
+                c.flags.errors = n.to_u8()
+            }
+            'l' => c.flags.case = .LowerMatchesUpper
+            'i' => c.flags.case = .Ignore
+            'I' => c.flags.case = .Exact
+            'b' => c.flags.groups = true
+            'B' => c.flags.groups = false
+            'm' => c.flags.whole = true
+            'M' => c.flags.whole = false
+            's' => result = .Assert { op: .IsStart }
+            'e' => result = .Assert { op: .IsEnd }
+            'u' => c.flags.utf8 = c.r.utf8
+            'U' => c.flags.utf8 = false
+            _ => fail BadPattern {}
+        }
+    }
+    if c.peek(0) != base.tok.OUTPAR { fail BadPattern {} }
+    // Assertions must be on their own.
+    if result is .Assert { .. } && c.at != begin + 1 { fail BadPattern {} }
+    c.at += 1
+    result
+}
+
+/// `^x`, or `!(x)` in ksh: anything but `x`, as if `*~x`. `patcompnot` in C.
+priv fn Compiler.negate(mut c: Compiler, paren: bool) -> Piece fails { BadPattern } {
+    let starter = c.emit(Node { op: .Branch })
+    let star = c.emit(Node { op: .Star })
+    let sync = c.emit(Node { op: .ExcSync })
+    let exclude = c.emit(Node { op: .Exclude })
+    c.out.nodes[starter.to_u64()].a = star
+    c.link(star, sync)
+    c.link(starter, exclude)
+    let errors = c.flags.errors
+    c.flags.errors = 0
+    let inside = if paren { c.switch(true)? } else { c.branch(false)? }
+    if c.flags.errors == 0 { c.flags.errors = errors }
+    c.out.nodes[exclude.to_u64()].a = inside.node
+    c.link(inside.node, c.emit(Node { op: .ExcEnd }))
+    let after = c.emit(Node { op: .Nothing })
+    c.link(sync, after)
+    c.link(exclude, after)
+    Piece { node: starter, repeats: true }
+}
+
+/// Text, or one special construct, and any `#` after it. `patcomppiece` in C.
+priv fn Compiler.piece(mut c: Compiler, paren: bool) -> Piece fails { BadPattern } {
+    let begin = c.at
+    let last = begin
+    let ksh: u8 = 0
+    while true {
+        ksh = 0
+        if c.at < c.exp.len() && c.peek(1) == base.tok.INPAR {
+            ksh = if c.is_special(0, KSH_PLUS) { '+' }
+                else if c.is_special(0, KSH_BANG) || c.is_special(0, KSH_BANG2) { '!' }
+                else if c.is_special(0, KSH_AT) { '@' }
+                else if c.is_special(0, KSH_STAR) { '*' }
+                else if c.is_special(0, KSH_QUEST) { '?' }
+                else { 0 }
+        }
+        // With `(` disabled, `)` is ordinary unless there is something to close.
+        if c.r.special[INPAR] != base.tok.MARKER || c.peek(0) != base.tok.OUTPAR || paren {
+            if ksh != 0 || (c.is_among(0, STRING_ENDS) && (!c.is_special(0, TILDE) || c.at_exclusion())) { break }
+        }
+        last = c.at
+        let _ = c.take_char()
+    }
+    if c.at > begin {
+        // A repeat applies to the last character only, so leave that for the next piece.
+        let single = last == begin
+        if !single && (c.is_special(0, HASH) || c.at_count() is .Some(_)) { c.at = last }
+        let node = c.literal(begin)
+        // Pure text is compared as bytes, except that a file called `.` or `..` must stay pure.
+        let raw = c.out.text[c.out.nodes[node.to_u64()].a.to_u64()..c.out.text.len()]
+        let dots = raw.len() > 0 && raw[0] == '.' && (raw.len() == 1 || (raw.len() == 2 && raw[1] == '.'))
+        let pure = !is_loose(c.flags) || (c.mode.file && dots)
+        return c.repeat(Piece { node, pure, simple: single }, 0)?
+    }
+    if ksh != 0 { c.at += 1 }
+    let b = c.peek(0)
+    c.at += 1
+    if b == base.tok.QUEST {
+        c.repeat(Piece { node: c.emit(Node { op: .Any }), simple: true }, 0)?
+    } else if b == base.tok.STAR {
+        if c.is_special(0, HASH) || c.at_count() is .Some(_) { fail BadPattern {} }
+        Piece { node: c.emit(Node { op: .Star }) }
+    } else if b == base.tok.INBRACK {
+        c.repeat(Piece { node: c.bracket()?, simple: true }, 0)?
+    } else if b == base.tok.INPAR {
+        let inside = if ksh == '!' { c.negate(true)? } else { c.switch(true)? }
+        c.repeat(Piece { node: inside.node, repeats: inside.repeats }, ksh)?
+    } else if b == base.tok.INANG {
+        c.repeat(Piece { node: c.number()? }, 0)?
+    } else if b == base.tok.BNULL_KEEP {
+        // Puts a backslash back in output, and matches nothing.
+        let next = c.piece(paren)?
+        next.pure = false
+        next
+    } else {
+        // A `#` with nothing to repeat.
+        fail BadPattern {}
+    }
+}
+
+priv fn Compiler.literal(mut c: Compiler, begin: u64) -> u32 {
+    let from = if c.exp[begin] == base.tok.NULARG { begin + 1 } else { begin }
+    let offset = c.out.text.len()
+    let at = from
+    while at < c.at {
+        let (b, w) = c.unit(at)
+        c.out.text.push(b)
+        at += w
+    }
+    let raw = c.out.text[offset..c.out.text.len()]
+    let clean = !c.flags.utf8 || std.bytes.is_valid_utf8(raw)
+    let len = raw.len().to_u32()
+    c.emit(Node { op: .Exactly, clean, a: offset.to_u32(), b: len })
+}
+
+/// After `[`.
+priv fn Compiler.bracket(mut c: Compiler) -> u32 fails { BadPattern } {
+    let not = c.peek(0) == base.tok.HAT || c.peek(0) == base.tok.BANG
+    if not { c.at += 1 }
+    let set = Set.new()
+    // `[]...]` includes `]`, but only if there is another `]` to end it.
+    if c.peek(0) == base.tok.OUTBRACK && c.find(1, base.tok.OUTBRACK) is .Some(_) {
+        c.at += 1
+        set.add(.Char { code: ']' })
+    }
+    while c.at < c.exp.len() && c.peek(0) != base.tok.OUTBRACK {
+        if c.peek(0) == base.tok.INBRACK && c.peek(1) == ':' {
+            if c.find(2, ':') is .Some(end) && end + 1 < c.exp.len() && c.exp[end + 1] == base.tok.OUTBRACK {
+                // An unknown class matches nothing.
+                if Named.from_name(c.exp[c.at + 2..end]) is .Some(name) { set.add(.Class { name }) }
+                c.at = end + 2
+                continue
+            }
+        }
+        let from = c.take_char()
+        if c.peek(0) == base.tok.DASH && c.peek(1) != 0 && c.peek(1) != base.tok.OUTBRACK {
+            c.at += 1
+            set.add(.Range { from, to: c.take_char() })
+        } else {
+            set.add(.Char { code: from })
+        }
+    }
+    if c.at >= c.exp.len() { fail BadPattern {} }
+    c.at += 1
+    c.out.sets.push(move set)
+    c.emit(Node { op: if not { .AnyBut } else { .AnyOf }, a: c.out.sets.len().to_u32() - 1 })
+}
+
+/// Where `b` next is, from `skip` places on.
+priv fn Compiler.find(c: Compiler, skip: u64, b: u8) -> Option<u64> {
+    if c.at + skip > c.exp.len() { return .None }
+    let at = std.bytes.find_byte(c.exp, c.at + skip, c.exp.len(), b)
+    if at < c.exp.len() { .Some(at) } else { .None }
+}
+
+/// After `<`: `N-M>`, where either can be missing.
+priv fn Compiler.number(mut c: Compiler) -> u32 fails { BadPattern } {
+    let r = Bounds { min: 0, max: std.u64.MAX }
+    if c.peek(0) >= '0' && c.peek(0) <= '9' { r.min = c.take_number().0.to_u64() }
+    c.at += 1
+    if c.peek(0) >= '0' && c.peek(0) <= '9' { r.max = c.take_number().0.to_u64() }
+    if c.peek(0) != base.tok.OUTANG { fail BadPattern {} }
+    c.at += 1
+    c.out.ranges.push(r)
+    c.emit(Node { op: .Number, a: c.out.ranges.len().to_u32() - 1 })
+}
+
+/// Applies a `#`, `##` or `(#cN,M)` after a piece, or the ksh character before it.
+priv fn Compiler.repeat(mut c: Compiler, p: Piece, ksh: u8) -> Piece fails { BadPattern } {
+    let count = c.at_count()
+    let hash = c.is_special(0, HASH)
+    if !hash && count is .None && (ksh == 0 || ksh == '@' || ksh == '!') { return p }
+    if ksh != 0 && (hash || count is .Some(_)) { fail BadPattern {} }
+    let got = Piece { node: p.node, repeats: true }
+    if count is .Some(n) {
+        c.at += n
+        got.node = c.counted(p.node)?
+    } else if ksh == '?' {
+        // `(x|)`
+        got.repeats = false
+        got.node = c.emit(Node { op: .Branch, a: p.node })
+        let after = c.emit(Node { op: .Nothing })
+        let empty = c.emit(Node { op: .Branch, a: after, next: after })
+        c.link(got.node, empty)
+        c.link_inside(got.node, after)
+    } else {
+        let twice = ksh == '+'
+        if ksh == 0 {
+            c.at += 1
+            if c.is_special(0, HASH) {
+                c.at += 1
+                twice = true
+            }
+        }
+        if p.simple && c.out.nodes[p.node.to_u64()].op == .Any {
+            // `?#` is `*`, and `?##` is `?*`.
+            let star = c.emit(Node { op: .Star })
+            if twice { c.link(p.node, star) } else { got.node = star }
+        } else if p.simple && c.flags.errors == 0 {
+            got.node = c.emit(Node { op: if twice { .TwoHash } else { .OneHash }, a: p.node })
+        } else {
+            // `x#` is `(x&|)` and `x##` is `x(&|)`, where `&` goes back for more.
+            let after = c.emit(Node { op: .Nothing })
+            let loop_at = c.emit(Node { op: .LoopBranch, a: p.node })
+            if twice { c.out.nodes[loop_at.to_u64()].a = c.emit(Node { op: .Nothing, next: p.node }) } else { got.node = loop_at }
+            c.link(p.node, loop_at)
+            c.link(loop_at, c.emit(Node { op: .Branch, a: after, next: after }))
+        }
+    }
+    if c.is_special(0, HASH) { fail BadPattern {} }
+    got
+}
+
+/// `N)`, `N,)`, `,M)` or `N,M)` after `(#c`.
+priv fn Compiler.counted(mut c: Compiler, inside: u32) -> u32 fails { BadPattern } {
+    let (min, _) = c.take_number()
+    let max = min
+    if c.peek(0) == ',' || c.peek(0) == base.tok.COMMA {
+        c.at += 1
+        let (n, any) = c.take_number()
+        max = if any { n } else { -1 }
+    }
+    if c.peek(0) != base.tok.OUTPAR { fail BadPattern {} }
+    c.at += 1
+    c.out.counts.push(Bounds { min: std.num.max(min, 0).to_u64(), max: if max < 0 { std.u64.MAX } else { max.to_u64() } })
+    let count = c.emit(Node { op: .Count, a: inside, b: c.out.counts.len().to_u32() - 1 })
+    let start = c.emit(Node { op: .CountStart, a: count })
+    c.link(inside, count)
+    let after = c.emit(Node { op: .Nothing })
+    c.link(start, after)
+    c.out.nodes[count.to_u64()].next = after
+    start
+}
+
+// ---- helpers for whoever makes the pattern ----
+
+@derive(Copy)
+pub struct Tokenize {
+    /// `SH_GLOB`: leave `<`, `(`, `|` and `)` alone.
+    pub sh_glob: bool = false
+    /// Mark a backslash with `BNULL_KEEP`, not `BNULL`.
+    pub keep_backslash: bool = false
+}
+
+/// Makes the characters of plain text special, for `$~x` and patterns that aren't on a command
+/// line. `zshtokenize` in `Src/glob.c`.
+pub fn tokenize(mut s: Vec<u8>, how: Tokenize) {
+    let mark = if how.keep_backslash { base.tok.BNULL_KEEP } else { base.tok.BNULL }
+    let slash = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        let quoted = slash
+        slash = false
+        if c == base.tok.META {
+            i += 2
+            continue
+        }
+        if c == base.tok.BNULL || c == base.tok.BNULL_KEEP || c == '\\' {
+            if quoted { s[i - 1] = mark } else { slash = true }
+        } else if c == '<' {
+            if !how.sh_glob {
+                if quoted {
+                    s[i - 1] = mark
+                } else if number_range_end(s, i) is .Some(end) {
+                    s[i] = base.tok.INANG
+                    s[end] = base.tok.OUTANG
+                    i = end
+                }
+            }
+        } else if token_of(c) is .Some(t) && !(how.sh_glob && (c == '(' || c == '|' || c == ')')) {
+            if quoted { s[i - 1] = mark } else { s[i] = t }
+        }
+        i += 1
+    }
+}
+
+priv fn number_range_end(s: [u8], at: u64) -> Option<u64> {
+    let i = at + 1
+    while i < s.len() && s[i] >= '0' && s[i] <= '9' { i += 1 }
+    if i >= s.len() || (s[i] != '-' && s[i] != base.tok.DASH) { return .None }
+    i += 1
+    while i < s.len() && s[i] >= '0' && s[i] <= '9' { i += 1 }
+    if i < s.len() && s[i] == '>' { .Some(i) } else { .None }
+}
+
+priv fn token_of(c: u8) -> Option<u8> {
+    match c {
+        '(' => .Some(base.tok.INPAR),
+        '|' => .Some(base.tok.BAR),
+        ')' => .Some(base.tok.OUTPAR),
+        '>' => .Some(base.tok.OUTANG),
+        '^' => .Some(base.tok.HAT),
+        '#' => .Some(base.tok.POUND),
+        '~' => .Some(base.tok.TILDE),
+        '[' => .Some(base.tok.INBRACK),
+        ']' => .Some(base.tok.OUTBRACK),
+        '*' => .Some(base.tok.STAR),
+        '?' => .Some(base.tok.QUEST),
+        '=' => .Some(base.tok.EQUALS),
+        '-' => .Some(base.tok.DASH),
+        '!' => .Some(base.tok.BANG),
+        _ => .None,
+    }
+}
+
+/// Whether a word has to be globbed. The `?` of a job name such as `%?foo` stops being special.
+pub fn has_wilds(mut s: Vec<u8>, r: Rules) -> bool {
+    if s.len() == 1 && (s[0] == base.tok.INBRACK || s[0] == base.tok.OUTBRACK) { return false }
+    if s.len() > 1 && s[0] == '%' && s[1] == base.tok.QUEST { s[1] = '?' }
+    for i in 0..s.len() {
+        let c = s[i]
+        let which: u64 = if c == base.tok.BAR { 2 }
+            else if c == base.tok.INPAR { INPAR }
+            else if c == base.tok.QUEST { 6 }
+            else if c == base.tok.STAR { 7 }
+            else if c == base.tok.INBRACK { 8 }
+            else if c == base.tok.INANG { 9 }
+            else if c == base.tok.HAT && r.extended { HAT }
+            else if c == base.tok.POUND && r.extended { HASH }
+            else { continue }
+        if !r.disabled.has(which) && !(which == INPAR && r.sh) { return true }
+        if which == INPAR && i > 0 && r.ksh {
+            for k in KSH_QUEST..19u64 { if r.special[k] == s[i - 1] { return true } }
+        }
+    }
+    false
+}

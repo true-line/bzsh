@@ -1,0 +1,273 @@
+// The numeric conversions of C's `printf`, as zsh 5.9 `Src/builtin.c` uses them.
+namespace format
+
+/// What stands between `%` and the letter.
+@derive(Copy)
+priv struct Spec {
+    group: bool = false,
+    zero: bool = false,
+    plus: bool = false,
+    left: bool = false,
+    space: bool = false,
+    alt: bool = false,
+    /// Negative means `left`.
+    width: i64 = 0,
+    /// Negative means none was given.
+    precision: i64 = -1,
+}
+
+/// Lays out `sign` and `body` in the field. `may_zero` says whether the `0` flag applies. As on macOS,
+/// but not Linux, it does for `%c` and `%q` too.
+priv fn push_field(mut out: Vec<u8>, sign: [u8], body: [u8], spec: Spec, may_zero: bool) {
+    let left = spec.left || spec.width < 0
+    let width = if spec.width < 0 { (-spec.width).to_u64() } else { spec.width.to_u64() }
+    let size = sign.len() + body.len()
+    let pad = if width > size { width - size } else { 0 }
+    let zeros = may_zero && spec.zero && !left
+    if !left && !zeros { push_many(mut out, ' ', pad) }
+    out.push_bytes(sign)
+    if zeros { push_many(mut out, '0', pad) }
+    out.push_bytes(body)
+    if left { push_many(mut out, ' ', pad) }
+}
+
+priv fn push_many(mut out: Vec<u8>, c: u8, count: u64) {
+    out.resize_u8(out.len() + count, c)
+}
+
+priv fn sign_of(negative: bool, spec: Spec) -> str {
+    if negative { "-" } else if spec.plus { "+" } else if spec.space { " " } else { "" }
+}
+
+/// Appends digits, with `separator` between groups of three.
+priv fn push_grouped(mut out: Vec<u8>, digits: [u8], separator: [u8]) {
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push_bytes(separator) }
+        out.push(digits[i])
+    }
+}
+
+/// `%d`, `%i`, `%u`, `%o`, `%x` and `%X`. `value` holds the bits; only `%d` and `%i` read a sign.
+priv fn push_integer(mut out: Vec<u8>, value: u64, letter: u8, spec: Spec, separator: [u8]) {
+    let signed = letter == 'd' || letter == 'i'
+    let negative = signed && value.to_i64() < 0
+    let n = if negative { 0u64.wrapping_sub(value) } else { value }
+    let radix: u64 = if letter == 'o' { 8 } else if (letter | 32) == 'x' { 16 } else { 10 }
+    let digits: Vec<u8> = []
+    let gap: u8 = if letter == 'X' { 'A' - 10 } else { 'a' - 10 }
+    let rest = n
+    while rest > 0 {
+        let d = (rest % radix).to_u8()
+        digits.push(if d < 10 { '0' + d } else { gap + d })
+        rest = rest / radix
+    }
+    let least = if spec.precision < 0 { 1 } else { spec.precision.to_u64() }
+    if digits.len() < least { digits.resize_u8(least, '0') }
+    if radix == 8 && spec.alt && (digits.len() == 0 || digits[digits.len() - 1] != '0') { digits.push('0') }
+    digits.reverse()
+    let sign: str = if signed { sign_of(negative, spec) }
+        else if radix == 16 && spec.alt && n != 0 { if letter == 'X' { "0X" } else { "0x" } }
+        else { "" }
+    let zeros = spec.precision < 0
+    if spec.group && radix == 10 && separator.len() > 0 {
+        let grouped: Vec<u8> = []
+        push_grouped(mut grouped, digits, separator)
+        push_field(mut out, sign, grouped, spec, zeros)
+    } else {
+        push_field(mut out, sign, digits, spec, zeros)
+    }
+}
+
+/// The exact decimal value of a double: `d.ddd` times ten to `exponent`. Zero is one `0`.
+priv struct Decimal { digits: Vec<u8>, exponent: i64 }
+
+priv const LIMB: u64 = 1_000_000_000
+
+priv fn multiply(mut limbs: Vec<u64>, by: u64) {
+    let carry: u64 = 0
+    for i in 0..limbs.len() {
+        let n = limbs[i] * by + carry
+        limbs[i] = n % LIMB
+        carry = n / LIMB
+    }
+    if carry > 0 { limbs.push(carry) }
+}
+
+priv fn Decimal.of(x: f64) -> Decimal {
+    let bits = x.to_bits()
+    let raw = (bits >> 52 & 0x7ff).to_i64()
+    let fraction = bits & 0xf_ffff_ffff_ffff
+    if raw == 0 && fraction == 0 { return Decimal { digits: ['0'], exponent: 0 } }
+    let mantissa = if raw == 0 { fraction } else { fraction | 1u64 << 52 }
+    let power = (if raw == 0 { 1 } else { raw }) - 1075
+    // Drop factors of two so that common numbers stay short.
+    while mantissa & 1 == 0 { mantissa = mantissa >> 1; power += 1 }
+    let limbs: Vec<u64> = [mantissa % LIMB, mantissa / LIMB]
+    // Times 2^power, or times 5^-power and then divided by 10^-power, which only moves the point.
+    let (factor, step, chunk): (u64, i64, u64) = if power >= 0 { (2, 29, 536_870_912) } else { (5, 13, 1_220_703_125) }
+    let left = power.abs()
+    while left >= step { multiply(mut limbs, chunk); left -= step }
+    while left > 0 { multiply(mut limbs, factor); left -= 1 }
+    let digits: Vec<u8> = []
+    for limb in limbs {
+        let n = limb
+        for _ in 0..9u64 { digits.push('0' + (n % 10).to_u8()); n = n / 10 }
+    }
+    while digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+    digits.reverse()
+    Decimal { exponent: digits.len().to_i64() - 1 + (if power < 0 { power } else { 0 }), digits: move digits }
+}
+
+/// Keeps `count` digits, adding zeros or rounding half to even. A `count` of 0 or less leaves one
+/// digit, `0` or `1`, just left of where the kept digits would have started.
+priv fn Decimal.round(mut d: Decimal, count: i64) {
+    let have = d.digits.len().to_i64()
+    if count >= have {
+        push_many(mut d.digits, '0', (count - have).to_u64())
+        return
+    }
+    let up = false
+    if count >= 0 {
+        let at = count.to_u64()
+        let odd = at > 0 && d.digits[at - 1] % 2 == 1
+        up = d.digits[at] > '5' || (d.digits[at] == '5' && (odd || at + 1 < d.digits.len()))
+        // The digits end in zeros only for zero itself, so anything after the 5 counts.
+        d.digits.truncate(at)
+    } else { d.digits.clear() }
+    let i = d.digits.len()
+    while up && i > 0 {
+        i -= 1
+        if d.digits[i] == '9' { d.digits[i] = '0' } else {
+            d.digits[i] = d.digits[i] + 1
+            up = false
+        }
+    }
+    if d.digits.len() == 0 {
+        d.digits.push(if up { '1' } else { '0' })
+        d.exponent = if up { d.exponent + 1 } else { 0 }
+    } else if up {
+        // 99.9 became 100: the zeros are there, only the 1 is missing.
+        d.digits[0] = '1'
+        d.exponent += 1
+    }
+}
+
+/// `%e`, `%f`, `%g` and their capitals, for a finite number.
+priv fn push_float(mut out: Vec<u8>, x: f64, letter: u8, spec: Spec, point: [u8], separator: [u8]) {
+    let d = Decimal.of(x)
+    let precision = if spec.precision < 0 { 6 } else { spec.precision }
+    let zero = x == 0.0
+    let kind = letter | 32
+    let scientific = kind == 'e'
+    let trim = false
+    if kind == 'g' {
+        if precision == 0 { precision = 1 }
+        d.round(precision)
+        trim = !spec.alt
+        scientific = d.exponent < -4 || d.exponent >= precision
+        precision -= if scientific { 1 } else { d.exponent + 1 }
+    } else if scientific {
+        d.round(precision + 1)
+    }
+    let body: Vec<u8> = []
+    let fraction: Vec<u8> = []
+    if scientific {
+        body.push(d.digits[0])
+        fraction = d.digits.view_of()[1..].to_vec()
+    } else {
+        if kind == 'f' {
+            let keep = d.exponent + 1 + precision
+            d.round(keep)
+            // Rounded away to nothing.
+            if keep <= 0 && d.digits[0] == '0' { zero = true }
+        }
+        let whole: Vec<u8> = []
+        let places = precision.to_u64()
+        if zero {
+            whole.push('0')
+            push_many(mut fraction, '0', places)
+        } else {
+            if d.exponent < 0 { whole.push('0'); push_many(mut fraction, '0', (-d.exponent - 1).to_u64()) }
+            for i in 0..d.digits.len() {
+                if i.to_i64() <= d.exponent { whole.push(d.digits[i]) } else { fraction.push(d.digits[i]) }
+            }
+            while whole.len().to_i64() <= d.exponent { whole.push('0') }
+            fraction.resize_u8(places, '0')
+        }
+        push_grouped(mut body, whole, if spec.group { separator } else { separator[..0] })
+    }
+    if trim { while fraction.len() > 0 && fraction[fraction.len() - 1] == '0' { fraction.truncate(fraction.len() - 1) } }
+    if fraction.len() > 0 || spec.alt { body.push_bytes(point) }
+    body.push_bytes(fraction)
+    if scientific {
+        body.push(if letter == 'E' || letter == 'G' { 'E' } else { 'e' })
+        body.push(if d.exponent < 0 { '-' } else { '+' })
+        let e = d.exponent.abs()
+        if e < 10 { body.push('0') }
+        body.push_bytes("$e")
+    }
+    push_field(mut out, sign_of(x.to_bits() >> 63 == 1, spec), body, spec, true)
+}
+
+/// `strtod`, but only if it reads the whole text. `.None` means that this needs arithmetic.
+priv fn constant(s: [u8], point: [u8]) -> Option<f64> {
+    if s.len() == 0 { return .Some(0.0) }
+    let i: u64 = 0
+    while i < s.len() && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+    let at = i
+    let negative = at < s.len() && s[at] == '-'
+    if at < s.len() && (negative || s[at] == '+') { at += 1 }
+    if at + 2 < s.len() && s[at] == '0' && s[at + 1] | 32 == 'x' {
+        let .Some(x) = hex_constant(s[at + 2..], point) else { return .None }
+        return .Some(if negative { -x } else { x })
+    }
+    let plain: Vec<u8> = []
+    while i < s.len() {
+        if point.len() > 0 && s[i..].starts_with(point) {
+            plain.push('.')
+            i += point.len()
+        } else if s[i] == '.' { return .None } else {
+            plain.push(s[i])
+            i += 1
+        }
+    }
+    try { .Some(std.num.parse_f64_bytes(plain)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// What follows `0x`: hexadecimal digits with a point, and `p` with a power of two.
+priv fn hex_constant(s: [u8], point: [u8]) -> Option<f64> {
+    let n: u64 = 0
+    let power: i64 = 0
+    let any = false
+    let after_point = false
+    let i: u64 = 0
+    while i < s.len() {
+        if !after_point && point.len() > 0 && s[i..].starts_with(point) {
+            after_point = true
+            i += point.len()
+            continue
+        }
+        let .Some(d) = digit(s[i], 16) else { break }
+        any = true
+        if n >> 58 == 0 {
+            n = n << 4 | d
+            if after_point { power -= 4 }
+        } else {
+            // Too long to hold: remember only that something is there, for the rounding.
+            if d != 0 { n = n | 1 }
+            if !after_point { power += 4 }
+        }
+        i += 1
+    }
+    if !any { return .None }
+    if i < s.len() {
+        if s[i] | 32 != 'p' || i + 1 == s.len() || !(is_digit(s[i + 1]) || s[i + 1] == '-' || s[i + 1] == '+') { return .None }
+        let e = number(s[i + 1..], 10)
+        if e.used != s.len() - i - 1 || digit(s[s.len() - 1], 10) is .None { return .None }
+        power += std.num.clamp(e.value, -100_000, 100_000)
+    }
+    let x = n.to_f64()
+    while power > 0 && x != 0.0 && x < std.f64.INFINITY { x = x * 2.0; power -= 1 }
+    while power < 0 && x != 0.0 { x = x * 0.5; power += 1 }
+    .Some(x)
+}

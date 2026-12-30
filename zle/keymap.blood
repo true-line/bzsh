@@ -1,0 +1,449 @@
+// Ported from zsh 5.9 `Src/Zle/zle_keymap.c` and the tables in `zle_bindings.c`. See LICENSE-zsh.
+namespace zle
+
+/// What a key sequence does.
+@derive(Eq)
+pub enum Bind {
+    To(Thingy),
+    /// Types these bytes instead: `bindkey -s`.
+    Send(Vec<u8>),
+}
+
+priv struct Key {
+    bind: Bind,
+    /// How many longer sequences start with this one.
+    longer: u64,
+}
+
+/// Key sequences are real bytes.
+priv struct Keymap {
+    /// `.None` if longer sequences start with this byte or it types something. It is in `more` then.
+    first: Vec<Option<Thingy>>,
+    more: Map<Vec<u8>, Key>,
+    /// The name that this map had first, for `bindkey -lL`. `main` doesn't count.
+    primary: Option<Vec<u8>> = .None,
+    fixed: bool = false,
+}
+
+@derive(Copy)
+priv struct Name { map: u32, fixed: bool }
+
+/// What the terminal's arrow keys send, if it says.
+pub struct Arrows {
+    pub up: Option<Vec<u8>> = .None,
+    pub down: Option<Vec<u8>> = .None,
+    pub left: Option<Vec<u8>> = .None,
+    pub right: Option<Vec<u8>> = .None,
+}
+
+pub struct Keymaps {
+    /// Several names can have one map.
+    priv maps: Vec<Option<Keymap>> = [],
+    priv names: Map<Vec<u8>, Name> = Map.new(),
+    /// `$KEYMAP`
+    pub selected: Vec<u8> = b"main",
+    priv current: u32 = 0,
+    /// Asked before the current one: in visual mode, after an operator, and while a name is typed.
+    priv local: Option<u32> = .None,
+    /// `command` as it was made. It is used even when the name goes to another map.
+    priv command: u32 = 0,
+    /// The same for `isearch`.
+    pub search: u32 = 0,
+    /// Maps that a name was borrowed from. They stay even without a name.
+    priv lent: Vec<u32> = [],
+    priv arrows: Arrows = .{},
+    priv vi: bool = false,
+}
+
+priv fn undefined() -> Thingy { Command.UndefinedKey.thingy() }
+
+priv fn empty_map() -> Keymap { Keymap { first: Vec.filled(256, .Some(undefined())), more: Map.new() } }
+
+/// `vi`: whether `$VISUAL` or `$EDITOR` has `vi` in it.
+pub fn Keymaps.new(arrows: Arrows, vi: bool) -> Keymaps {
+    let k = Keymaps { arrows: arrows.clone(), vi }
+    k.reset()
+    k
+}
+
+pub fn Keymaps.find(k: Keymaps, name: [u8]) -> Option<u32> {
+    if k.names.lookup(name.to_vec()) is .Some(n) { .Some(n.map) } else { .None }
+}
+
+/// Every name, sorted.
+pub fn Keymaps.all_names(k: Keymaps) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [n.clone() for n in k.names.keys_view()]
+    out.sort_by { a, b => std.bytes.cmp(a, b) }
+    out
+}
+
+priv fn add_map(mut k: Keymaps, move map: Keymap) -> u32 {
+    // Takes the place of one that no name has any more.
+    for i in 0..k.maps.len() {
+        let id = i.to_u32()
+        if id == k.command || id == k.search || id == k.current || k.local == .Some(id) || k.lent.any(|x| x == id) { continue }
+        if !has_name(k, id) { k.maps[i] = .Some(move map); return id }
+    }
+    k.maps.push(.Some(move map))
+    (k.maps.len() - 1).to_u32()
+}
+
+priv fn has_name(k: Keymaps, map: u32) -> bool {
+    for n in k.names.values_view() { if n.map == map { return true } }
+    false
+}
+
+@derive(Copy, Eq, Show)
+priv enum Linked { Yes, Protected, Missing }
+
+/// Gives a map a name, which may have been another map's.
+priv fn link(mut k: Keymaps, map: u32, name: [u8], fixed: bool) -> Linked {
+    let old = k.names.lookup(name.to_vec())
+    if old is .Some(n) {
+        if n.fixed { return .Protected }
+        if n.map == map { return .Yes }
+        unname(mut k, name)
+    }
+    k.names.insert(name.to_vec(), Name { map, fixed })
+    if k.maps[map.to_u64()] is .Some(m) && m.primary is .None && name != b"main" {
+        set_primary(mut k, map, .Some(name.to_vec()))
+    }
+    .Yes
+}
+
+priv fn set_primary(mut k: Keymaps, map: u32, move name: Option<Vec<u8>>) {
+    if std.mem.take(mut k.maps[map.to_u64()]) is .Some(m) {
+        m.primary = move name
+        k.maps[map.to_u64()] = .Some(move m)
+    }
+}
+
+/// Takes a name away, and finds the map another first name if that was it.
+priv fn unname(mut k: Keymaps, name: [u8]) {
+    let .Some(n) = k.names.remove(name.to_vec()) else { return }
+    let .Some(m) = k.maps[n.map.to_u64()] else { return }
+    if m.primary != .Some(name.to_vec()) { return }
+    let next: Option<Vec<u8>> = .None
+    for other in k.all_names() {
+        if other != b"main" && k.find(other) == .Some(n.map) { next = .Some(other.clone()); break }
+    }
+    set_primary(mut k, n.map, move next)
+}
+
+priv fn unlink(mut k: Keymaps, name: [u8]) -> Linked {
+    let .Some(n) = k.names.lookup(name.to_vec()) else { return .Missing }
+    if n.fixed { return .Protected }
+    unname(mut k, name)
+    .Yes
+}
+
+/// Lets `name` stand for the map `other`, until `give_back`. False if there is no such map.
+/// (C: `savekeymap`)
+pub fn Keymaps.borrow(mut k: Keymaps, name: [u8], other: [u8]) -> bool {
+    let (Option.Some(old), Option.Some(new)) = (k.find(name), k.find(other)) else { return false }
+    k.lent.push(old)
+    let _ = link(mut k, new, name, false)
+    true
+}
+
+/// Undoes the last `borrow`, which was of `name`.
+pub fn Keymaps.give_back(mut k: Keymaps, name: [u8]) {
+    if k.lent.try_pop() is .Some(old) { let _ = link(mut k, old, name, false) }
+}
+
+/// What a key sequence does in a map.
+pub fn Keymaps.lookup(k: Keymaps, map: u32, seq: [u8]) -> Bind {
+    if k.maps[map.to_u64()] is .Some(m) {
+        if seq.len() == 1 && m.first[seq[0].to_u64()] is .Some(t) { return .To(t) }
+        if m.more.get_view(seq.to_vec()) is .Some(key) { return key.bind.clone() }
+    }
+    .To(undefined())
+}
+
+/// Whether a longer sequence starts with this one.
+priv fn is_start(k: Keymaps, map: u32, seq: [u8]) -> bool {
+    if seq.len() == 0 { return true }
+    let .Some(m) = k.maps[map.to_u64()] else { return false }
+    if seq.len() == 1 && m.first[seq[0].to_u64()] is .Some(_) { return false }
+    if m.more.get_view(seq.to_vec()) is .Some(key) { key.longer > 0 } else { false }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Bound { Yes, Protected, Empty }
+
+/// Binds a key sequence. Binding it to `undefined-key` takes it out.
+priv fn bind_key(mut k: Keymaps, map: u32, seq: [u8], bind: Bind) -> Bound {
+    // Out of its place while it changes.
+    let .Some(m) = std.mem.take(mut k.maps[map.to_u64()]) else { return .Protected }
+    let r = change_map(mut m, seq, bind)
+    k.maps[map.to_u64()] = .Some(move m)
+    r
+}
+
+priv fn change_map(mut m: Keymap, seq: [u8], bind: Bind) -> Bound {
+    if m.fixed { return .Protected }
+    if seq.len() == 0 { return .Empty }
+    let f = seq[0].to_u64()
+    if seq.len() == 1 && bind is .To(t) {
+        let alone = if m.more.get_view(seq.to_vec()) is .Some(key) { key.longer == 0 } else { true }
+        if alone {
+            let _ = m.more.remove(seq.to_vec())
+            m.first[f] = .Some(t)
+            return .Yes
+        }
+    } else if m.first[f] is .Some(t) {
+        // The byte starts something longer now.
+        m.more.insert([seq[0]], Key { bind: .To(t), longer: 0 })
+        m.first[f] = .None
+    }
+    let old = m.more.remove(seq.to_vec())
+    if bind != .To(undefined()) {
+        let longer: u64 = if old is .Some(key) { key.longer } else { 0 }
+        m.more.insert(seq.to_vec(), Key { bind: bind.clone(), longer })
+        if old is .None { count_starts(mut m, seq) }
+        return .Yes
+    }
+    let .Some(key) = old else { tidy(mut m, f); return .Yes }
+    if key.longer > 0 {
+        m.more.insert(seq.to_vec(), Key { bind: bind.clone(), longer: key.longer })
+        return .Yes
+    }
+    // Shorter sequences that are there only for this one go too.
+    let n = seq.len() - 1
+    while n > 0 {
+        let .Some(shorter) = m.more.remove(seq[..n].to_vec()) else { break }
+        shorter.longer -= 1
+        let stays = shorter.longer > 0 || shorter.bind != .To(undefined())
+        if stays { m.more.insert(seq[..n].to_vec(), move shorter); break }
+        n -= 1
+    }
+    tidy(mut m, f)
+    .Yes
+}
+
+/// Counts a new sequence in each one that it starts with, up to one that was already counted.
+priv fn count_starts(mut m: Keymap, seq: [u8]) {
+    let n = seq.len() - 1
+    while n > 0 {
+        let start = seq[..n].to_vec()
+        if m.more.remove(start.clone()) is .Some(key) {
+            key.longer += 1
+            m.more.insert(move start, move key)
+            break
+        }
+        m.more.insert(move start, Key { bind: .To(undefined()), longer: 1 })
+        n -= 1
+    }
+}
+
+/// Moves a byte that no longer starts anything back to the quick table.
+priv fn tidy(mut m: Keymap, f: u64) {
+    if m.first[f] is .Some(_) { return }
+    let one: Vec<u8> = [f.to_u8()]
+    if m.more.get_view(one) is .Some(key) {
+        if key.longer > 0 || key.bind is .Send(_) { return }
+        if key.bind is .To(t) { m.first[f] = .Some(t) }
+        let _ = m.more.remove(one)
+    } else {
+        m.first[f] = .Some(undefined())
+    }
+}
+
+/// Everything bound in a map, sorted by the keys.
+priv fn bindings(k: Keymaps, map: u32) -> Vec<(Vec<u8>, Bind)> {
+    let out: Vec<(Vec<u8>, Bind)> = []
+    let .Some(m) = k.maps[map.to_u64()] else { return out }
+    for i in 0..256u64 {
+        if m.first[i] is .Some(t) && t != undefined() { out.push(([i.to_u8()], .To(t))) }
+    }
+    for s in m.more.keys_view() {
+        if m.more.get_view(s) is .Some(key) { out.push((s.clone(), key.bind.clone())) }
+    }
+    out.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    out
+}
+
+/// `^@` to `^_`
+priv const EMACS: [Command; 32] = [
+    .SetMarkCommand, .BeginningOfLine, .BackwardChar, .UndefinedKey, .DeleteCharOrList, .EndOfLine,
+    .ForwardChar, .SendBreak, .BackwardDeleteChar, .ExpandOrComplete, .AcceptLine, .KillLine, .ClearScreen,
+    .AcceptLine, .DownLineOrHistory, .AcceptLineAndDownHistory, .UpLineOrHistory, .PushLine,
+    .HistoryIncrementalSearchBackward, .HistoryIncrementalSearchForward, .TransposeChars, .KillWholeLine,
+    .QuotedInsert, .BackwardKillWord, .UndefinedKey, .Yank, .UndefinedKey, .UndefinedKey, .UndefinedKey,
+    .UndefinedKey, .UndefinedKey, .Undo,
+]
+
+/// After escape
+priv const META: [Command; 128] = [
+    .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey, .ListChoices, .UndefinedKey, .UndefinedKey,
+    .SendBreak, .BackwardKillWord, .SelfInsertUnmeta, .SelfInsertUnmeta, .UndefinedKey, .ClearScreen,
+    .SelfInsertUnmeta, .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey,
+    .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey,
+    .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey, .CopyPrevWord, .ExpandHistory,
+    .ExpandHistory, .QuoteRegion, .UndefinedKey, .SpellWord, .UndefinedKey, .UndefinedKey, .QuoteLine,
+    .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey, .NegArgument, .InsertLastWord,
+    .UndefinedKey, .DigitArgument, .DigitArgument, .DigitArgument, .DigitArgument, .DigitArgument,
+    .DigitArgument, .DigitArgument, .DigitArgument, .DigitArgument, .DigitArgument, .UndefinedKey,
+    .UndefinedKey, .BeginningOfBufferOrHistory, .UndefinedKey, .EndOfBufferOrHistory, .WhichCommand,
+    .UndefinedKey, .AcceptAndHold, .BackwardWord, .CapitalizeWord, .KillWord, .UndefinedKey, .ForwardWord,
+    .GetLine, .RunHelp, .UndefinedKey, .UndefinedKey, .UndefinedKey, .DownCaseWord, .UndefinedKey,
+    .HistorySearchForward, .UndefinedKey, .HistorySearchBackward, .PushLine, .UndefinedKey, .SpellWord,
+    .TransposeWords, .UpCaseWord, .UndefinedKey, .CopyRegionAsKill, .UndefinedKey, .UndefinedKey,
+    .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey, .InsertLastWord, .UndefinedKey,
+    .AcceptAndHold, .BackwardWord, .CapitalizeWord, .KillWord, .UndefinedKey, .ForwardWord, .GetLine,
+    .RunHelp, .UndefinedKey, .UndefinedKey, .UndefinedKey, .DownCaseWord, .UndefinedKey,
+    .HistorySearchForward, .UndefinedKey, .HistorySearchBackward, .PushLine, .UndefinedKey, .SpellWord,
+    .TransposeWords, .UpCaseWord, .UndefinedKey, .CopyRegionAsKill, .ExecuteNamedCmd, .YankPop,
+    .ExecuteLastNamedCmd, .UndefinedKey, .ViGotoColumn, .UndefinedKey, .UndefinedKey, .BackwardKillWord,
+]
+
+/// `^@` to `^_`
+priv const VIINS: [Command; 32] = [
+    .UndefinedKey, .SelfInsert, .SelfInsert, .SelfInsert, .ListChoices, .SelfInsert, .SelfInsert, .ListExpand,
+    .ViBackwardDeleteChar, .ExpandOrComplete, .AcceptLine, .SelfInsert, .ClearScreen, .AcceptLine,
+    .SelfInsert, .SelfInsert, .SelfInsert, .ViQuotedInsert, .Redisplay, .SelfInsert, .SelfInsert, .ViKillLine,
+    .ViQuotedInsert, .ViBackwardKillWord, .UndefinedKey, .SelfInsert, .SelfInsert, .ViCmdMode, .SelfInsert,
+    .SelfInsert, .SelfInsert, .SelfInsert,
+]
+
+priv const VICMD: [Command; 128] = [
+    .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey, .ListChoices, .UndefinedKey, .UndefinedKey,
+    .ListExpand, .ViBackwardChar, .UndefinedKey, .AcceptLine, .UndefinedKey, .ClearScreen, .AcceptLine,
+    .DownHistory, .UndefinedKey, .UpHistory, .UndefinedKey, .Redo, .UndefinedKey, .UndefinedKey,
+    .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey, .Beep,
+    .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey, .ViForwardChar, .UndefinedKey, .ViSetBuffer,
+    .PoundInsert, .ViEndOfLine, .ViMatchBracket, .UndefinedKey, .ViGotoMarkLine, .UndefinedKey, .UndefinedKey,
+    .UndefinedKey, .ViDownLineOrHistory, .ViRevRepeatFind, .ViUpLineOrHistory, .ViRepeatChange,
+    .ViHistorySearchBackward, .ViDigitOrBeginningOfLine, .DigitArgument, .DigitArgument, .DigitArgument,
+    .DigitArgument, .DigitArgument, .DigitArgument, .DigitArgument, .DigitArgument, .DigitArgument,
+    .ExecuteNamedCmd, .ViRepeatFind, .ViUnindent, .ListChoices, .ViIndent, .ViHistorySearchForward,
+    .UndefinedKey, .ViAddEol, .ViBackwardBlankWord, .ViChangeEol, .ViKillEol, .ViForwardBlankWordEnd,
+    .ViFindPrevChar, .ViFetchHistory, .UndefinedKey, .ViInsertBol, .ViJoin, .UndefinedKey, .UndefinedKey,
+    .UndefinedKey, .ViRevRepeatSearch, .ViOpenLineAbove, .ViPutBefore, .UndefinedKey, .ViReplace,
+    .ViChangeWholeLine, .ViFindPrevCharSkip, .UndefinedKey, .VisualLineMode, .ViForwardBlankWord,
+    .ViBackwardDeleteChar, .ViYankWholeLine, .UndefinedKey, .UndefinedKey, .UndefinedKey, .UndefinedKey,
+    .ViFirstNonBlank, .UndefinedKey, .ViGotoMark, .ViAddNext, .ViBackwardWord, .ViChange, .ViDelete,
+    .ViForwardWordEnd, .ViFindNextChar, .UndefinedKey, .ViBackwardChar, .ViInsert, .DownLineOrHistory,
+    .UpLineOrHistory, .ViForwardChar, .ViSetMark, .ViRepeatSearch, .ViOpenLineBelow, .ViPutAfter,
+    .UndefinedKey, .ViReplaceChars, .ViSubstitute, .ViFindNextCharSkip, .Undo, .VisualMode, .ViForwardWord,
+    .ViDeleteChar, .ViYank, .UndefinedKey, .UndefinedKey, .ViGotoColumn, .UndefinedKey, .ViSwapCase,
+    .ViBackwardChar,
+]
+
+/// `default_bindings`: the maps that zsh starts with, and none of the others.
+pub fn Keymaps.reset(mut k: Keymaps) {
+    k.maps = []
+    k.names = Map.new()
+    k.local = .None
+    let insert = empty_map()
+    let emacs = empty_map()
+    let command = empty_map()
+    let safe = empty_map()
+    for i in 0..256u64 {
+        insert.first[i] = .Some(if i < 32 { VIINS[i].thingy() } else { Command.SelfInsert.thingy() })
+        emacs.first[i] = .Some(if i < 32 { EMACS[i].thingy() } else { Command.SelfInsert.thingy() })
+        if i < 128 { command.first[i] = .Some(VICMD[i].thingy()) }
+        safe.first[i] = .Some(if i == 10 || i == 13 { Command.AcceptLine.fixed() } else { Command.SelfInsert.fixed() })
+    }
+    insert.first[127] = .Some(VIINS[8].thingy())
+    emacs.first[127] = .Some(EMACS[8].thingy())
+    safe.fixed = true
+    let a = k.arrows.clone()
+    for m in 0..2u64 {
+        let left: Command = if m == 0 { .ViBackwardChar } else { .BackwardChar }
+        let right: Command = if m == 0 { .ViForwardChar } else { .ForwardChar }
+        if m == 0 {
+            bind_arrows(mut insert, a, .UpLineOrHistory, .DownLineOrHistory, .Some((left, right)))
+            bind_arrows(mut command, a, .UpLineOrHistory, .DownLineOrHistory, .Some((left, right)))
+        } else {
+            bind_arrows(mut emacs, a, .UpLineOrHistory, .DownLineOrHistory, .Some((left, right)))
+        }
+    }
+    let operator = empty_map()
+    let visual = empty_map()
+    bind_objects(mut operator, a)
+    bind_objects(mut visual, a)
+    bind_command(mut operator, b"\x1b", .ViCmdMode)
+    let in_visual: Vec<(str, Command)> = [
+        ("\x1b", .DeactivateRegion), ("o", .ExchangePointAndMark), ("p", .PutReplaceSelection), ("u", .ViDownCase),
+        ("U", .ViUpCase), ("x", .ViDelete), ("~", .ViOperSwapCase),
+    ]
+    for (s, c) in in_visual { bind_command(mut visual, std.bytes.of_str(s), c) }
+    let after_g: Vec<(str, Command)> = [
+        ("ga", .WhatCursorPosition), ("ge", .ViBackwardWordEnd), ("gE", .ViBackwardBlankWordEnd),
+        ("gg", .BeginningOfBufferOrHistory), ("gu", .ViDownCase), ("gU", .ViUpCase), ("g~", .ViOperSwapCase),
+    ]
+    for (s, c) in after_g { bind_command(mut command, std.bytes.of_str(s), c) }
+    let _ = change_map(mut command, b"g~~", .Send(b"g~g~".to_vec()))
+    let _ = change_map(mut command, b"guu", .Send(b"gugu".to_vec()))
+    let _ = change_map(mut command, b"gUU", .Send(b"gUgU".to_vec()))
+    let after_x: Vec<(u8, Command)> = [
+        ('*', .ExpandWord), ('g', .ListExpand), ('G', .ListExpand), (14, .InferNextHistory), (11, .KillBuffer),
+        (6, .ViFindNextChar), (15, .OverwriteMode), (21, .Undo), (22, .ViCmdMode), (10, .ViJoin),
+        (2, .ViMatchBracket), ('s', .HistoryIncrementalSearchForward), ('r', .HistoryIncrementalSearchBackward),
+        ('u', .Undo), (24, .ExchangePointAndMark), ('=', .WhatCursorPosition),
+    ]
+    for (b, c) in after_x { bind_command(mut emacs, [24, b], c) }
+    bind_command(mut emacs, b"\x1b[200~", .BracketedPaste)
+    bind_command(mut insert, b"\x1b[200~", .BracketedPaste)
+    bind_command(mut command, b"\x1b[200~", .BracketedPaste)
+    for i in 0..128u64 {
+        if META[i] != .UndefinedKey { bind_command(mut emacs, [0x1b, i.to_u8()], META[i]) }
+    }
+    let ins = named(mut k, move insert, b"viins")
+    let ema = named(mut k, move emacs, b"emacs")
+    let _ = named(mut k, move command, b"vicmd")
+    let _ = named(mut k, move operator, b"viopp")
+    let _ = named(mut k, move visual, b"visual")
+    let id = named(mut k, move safe, b".safe")
+    k.names.insert(b".safe".to_vec(), Name { map: id, fixed: true })
+    let _ = link(mut k, if k.vi { ins } else { ema }, b"main", false)
+    k.search = named(mut k, empty_map(), b"isearch")
+    let typing = empty_map()
+    typing.first[10] = .Some(Command.AcceptLine.thingy())
+    typing.first[13] = .Some(Command.AcceptLine.thingy())
+    typing.first[7] = .Some(Command.SendBreak.thingy())
+    k.command = named(mut k, move typing, b"command")
+    k.current = k.find(k.selected) ?? k.find(b"main") ?? id
+}
+
+/// Adds a map under a new name.
+priv fn named(mut k: Keymaps, move map: Keymap, name: [u8]) -> u32 {
+    k.maps.push(.Some(move map))
+    let id = (k.maps.len() - 1).to_u32()
+    let _ = link(mut k, id, name, false)
+    id
+}
+
+priv fn bind_command(mut m: Keymap, seq: [u8], c: Command) { let _ = change_map(mut m, seq, .To(c.thingy())) }
+
+/// What moves and what an operator can take.
+priv fn bind_objects(mut m: Keymap, a: Arrows) {
+    bind_arrows(mut m, a, .UpLine, .DownLine, .None)
+    let keys: Vec<(str, Command)> = [
+        ("k", .UpLine), ("j", .DownLine), ("aa", .SelectAShellWord), ("ia", .SelectInShellWord), ("aw", .SelectAWord),
+        ("iw", .SelectInWord), ("aW", .SelectABlankWord), ("iW", .SelectInBlankWord),
+    ]
+    for (s, c) in keys { bind_command(mut m, std.bytes.of_str(s), c) }
+}
+
+priv fn bind_arrows(mut m: Keymap, a: Arrows, up: Command, down: Command, sides: Option<(Command, Command)>) {
+    bind_arrow(mut m, a.up, 'A', up)
+    bind_arrow(mut m, a.down, 'B', down)
+    if sides is .Some(s) {
+        bind_arrow(mut m, a.left, 'D', s.0)
+        bind_arrow(mut m, a.right, 'C', s.1)
+    }
+}
+
+/// `add_cursor_key`
+priv fn bind_arrow(mut m: Keymap, sent: Option<Vec<u8>>, letter: u8, c: Command) {
+    let seq: Vec<u8> = [0x1b, '[', letter]
+    if sent is .Some(s) && s.len() > 1 { seq = s.clone() }
+    bind_command(mut m, seq, c)
+    // Terminals send either form, depending on their mode.
+    if seq.len() == 3 && seq[0] == 0x1b && (seq[1] == '[' || seq[1] == 'O') {
+        seq[1] = if seq[1] == '[' { 'O' } else { '[' }
+        bind_command(mut m, seq, c)
+    }
+}

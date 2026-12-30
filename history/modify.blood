@@ -1,0 +1,353 @@
+// Ported from the `:` modifiers in zsh 5.9 `Src/hist.c`. See LICENSE-zsh.
+namespace history
+
+/// Applies the modifiers at `r` to `line`, up to the `}` if the reference is in braces. `colon` says
+/// that the first `:` has been read already.
+priv fn modify(
+    mut h: History,
+    text: [u8],
+    mut r: Reader,
+    mut line: Vec<u8>,
+    braced: bool,
+    colon: bool,
+    opts: base.Options,
+    ask: Ask -> Option<Vec<u8>>,
+) fails { Refused } {
+    let ahead = colon
+    loop {
+        let c = if ahead { ':' } else { take(text, mut r) }
+        ahead = false
+        if c != ':' {
+            if c != '}' || !braced { untake(mut r) }
+            if c != '}' && braced { fail refuse("'}' expected", b"") }
+            return
+        }
+        let all = false
+        c = take(text, mut r)
+        if c == 'g' {
+            all = true
+            c = take(text, mut r)
+            if c != 's' && c != '&' { fail refuse("'s' or '&' modifier expected after 'g'", b"") }
+        }
+        if c == 's' {
+            let args = read_replacement(mut h, text, mut r)
+            all = all || args.all
+            ahead = args.colon
+        }
+        // What C calls `herrflush` runs for every failure from here on.
+        let ok = true
+        match c {
+            'p' => { r.show = true },
+            's' | '&' => {
+                r.keep_rest = true
+                let (.Some(from), .Some(to)) = (h.from.clone(), h.to.clone()) else {
+                    fail refuse("no previous substitution", b"")
+                }
+                let .Some(done) = replace(line, from, to, all, opts, ask) else {
+                    fail refuse("substitution failed", b"")
+                }
+                line = move done
+                r.keep_rest = false
+            },
+            'c' => {
+                if ask(.Command { word: line.clone() }) is .Some(path) { line = path.clone() } else { ok = false }
+            },
+            'P' => {
+                let path = from_root(line, ask)
+                line = absolute(ask(.Resolve { path: path.clone() }) ?? path)
+            },
+            'h' => { let n = read_count(text, mut r); ok = keep_head(mut line, n) },
+            't' => { let n = read_count(text, mut r); ok = keep_tail(mut line, n) },
+            _ => { ok = simple(c, mut line, opts, ask) ?? {
+                r.keep_rest = true
+                fail refuse("illegal modifier: ", shown(c))
+            } },
+        }
+        if !ok {
+            r.keep_rest = true
+            fail refuse("modifier failed: ", [c])
+        }
+    }
+}
+
+/// A modifier that takes no argument. `.None` if there is no such modifier, `false` if it fails.
+priv fn simple(c: u8, mut s: Vec<u8>, opts: base.Options, ask: Ask -> Option<Vec<u8>>) -> Option<bool> {
+    match c {
+        'a' => {
+            if !s.is_empty() { s = absolute(from_root(s, ask)) }
+            .Some(true)
+        },
+        'A' => {
+            if !s.is_empty() {
+                let path = absolute(from_root(s, ask))
+                s = ask(.Resolve { path: path.clone() }) ?? path
+            }
+            .Some(true)
+        },
+        'e' => .Some(keep_extension(mut s)),
+        'r' => .Some(drop_extension(mut s)),
+        'q' => { s = quote(s); .Some(true) },
+        'x' => { s = quote_words(s); .Some(true) },
+        'Q' => { s = unquote(s); .Some(true) },
+        'l' => { s = change_case(s, .Lower, opts.is_on(.Multibyte)); .Some(true) },
+        'u' => { s = change_case(s, .Upper, opts.is_on(.Multibyte)); .Some(true) },
+        _ => .None,
+    }
+}
+
+/// Digits after `:h` or `:t`, 0 if there are none.
+priv fn read_count(text: [u8], mut r: Reader) -> u64 {
+    let n: u64 = 0
+    let c = take(text, mut r)
+    while is_digit(c) {
+        n = std.u64.saturating_add(std.u64.saturating_mul(n, 10), (c - '0').to_u64())
+        c = take(text, mut r)
+    }
+    untake(mut r)
+    n
+}
+
+// ---- substitution ----
+
+@derive(Copy)
+priv struct Args {
+    /// `:G`
+    all: bool,
+    /// A `:` was read that belongs to the next modifier.
+    colon: bool,
+}
+
+/// `/l/r/` and what may follow, into `h.from` and `h.to`.
+priv fn read_replacement(mut h: History, text: [u8], mut r: Reader) -> Args {
+    let mark = take(text, mut r)
+    let from = read_until(text, mut r, mark)
+    let to = read_until(text, mut r, mark)
+    if !from.is_empty() { h.from = .Some(move from) } else if h.from is .None { return Args { all: false, colon: false } }
+    h.to = .Some(move to)
+    if take(text, mut r) != ':' || r.end { untake(mut r); return Args { all: false, colon: false } }
+    if take(text, mut r) == 'G' { return Args { all: true, colon: false } }
+    untake(mut r)
+    Args { all: false, colon: true }
+}
+
+priv fn read_until(text: [u8], mut r: Reader, mark: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    loop {
+        let c = take(text, mut r)
+        if r.end || c == mark { return out }
+        if c == '\n' { untake(mut r); return out }
+        if c == '\\' {
+            c = take(text, mut r)
+            if r.end { return out }
+        }
+        out.push(c)
+    }
+}
+
+/// `:s` on `s`. `.None` if there was nothing to replace.
+pub fn replace(
+    s: [u8],
+    from: [u8],
+    to: [u8],
+    all: bool,
+    opts: base.Options,
+    ask: Ask -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let what = if from.is_empty() { s } else { from }
+    let many = all && !from.is_empty()
+    if opts.is_on(.HistSubstPattern) {
+        return ask(.Replace { text: s.to_vec(), pattern: what.to_vec(), with: to.to_vec(), all: many })
+    }
+    if what.is_empty() { return .Some(filled(to, what)) }
+    let at = find_bytes(s, what, 0)?
+    let with = filled(to, what)
+    let out: Vec<u8> = []
+    let done: u64 = 0
+    loop {
+        add(mut out, s[done..at])
+        add(mut out, with)
+        done = at + what.len()
+        if !many { break }
+        let .Some(next) = find_bytes(s, what, done) else { break }
+        at = next
+    }
+    add(mut out, s[done..s.len()])
+    .Some(move out)
+}
+
+/// `to` with each `&` made `from`, and backslashes taken off.
+priv fn filled(to: [u8], from: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < to.len() {
+        if to[i] == '\\' && i + 1 < to.len() {
+            i += 1
+            out.push(to[i])
+        } else if to[i] == '&' {
+            add(mut out, from)
+        } else if to[i] != '\\' {
+            out.push(to[i])
+        }
+        i += 1
+    }
+    out
+}
+
+// ---- file names ----
+
+priv fn from_root(s: [u8], ask: Ask -> Option<Vec<u8>>) -> Vec<u8> {
+    if !s.is_empty() && s[0] == '/' { return s.to_vec() }
+    let here = ask(.Cwd) ?? ['/']
+    if here.is_empty() || here[here.len() - 1] != '/' { here.push('/') }
+    add(mut here, s)
+    here
+}
+
+/// `:a`: a path from the root without `.`, `..` and spare slashes. It doesn't look at the disk.
+pub fn absolute(path: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = ['/']
+    let i: u64 = 0
+    while i < path.len() {
+        if path[i] == '/' { i += 1; continue }
+        let from = i
+        while i < path.len() && path[i] != '/' { i += 1 }
+        let part = path[from..i]
+        if part == b"." { continue }
+        if part == b".." {
+            while out.len() > 1 && out[out.len() - 1] != '/' { out.truncate(out.len() - 1) }
+            if out.len() > 1 { out.truncate(out.len() - 1) }
+            continue
+        }
+        if out.len() > 1 { out.push('/') }
+        add(mut out, part)
+    }
+    out
+}
+
+/// `:h`: the directory, or with `count` that many parts from the front.
+pub fn keep_head(mut s: Vec<u8>, count: u64) -> bool {
+    let end = s.len()
+    while end > 0 && s[end - 1] == '/' { end -= 1 }
+    if count == 0 { while end > 0 && s[end - 1] != '/' { end -= 1 } }
+    if end == 0 {
+        let rooted = !s.is_empty() && s[0] == '/'
+        s = [if rooted { '/' } else { '.' }]
+        return false
+    }
+    if count > 0 {
+        let left = count
+        let i: u64 = 0
+        while i + 1 < end {
+            if s[i] == '/' {
+                left -= 1
+                if left == 0 { s.truncate(std.num.max(i, 1)); return true }
+                while i + 1 < s.len() && s[i + 1] == '/' { i += 1 }
+            }
+            i += 1
+        }
+        return true
+    }
+    // `end` is just past the last slash of the directory.
+    while end > 1 && s[end - 1] == '/' { end -= 1 }
+    if end == 1 && s[0] == '/' && s.len() > 1 && s[1] == '/' && (s.len() == 2 || s[2] != '/') { end = 2 }
+    s.truncate(end)
+    true
+}
+
+/// `:t`: the last part, or the last `count` parts.
+pub fn keep_tail(mut s: Vec<u8>, count: u64) -> bool {
+    let end = s.len()
+    while end > 0 && s[end - 1] == '/' { end -= 1 }
+    s.truncate(end)
+    let left = std.num.max(count, 1)
+    let i = end
+    while i > 0 {
+        i -= 1
+        if s[i] != '/' { continue }
+        left -= 1
+        if left == 0 { s = s.view_of()[i + 1..s.len()].to_vec(); return true }
+        if i == 0 { return true }
+        while i > 0 && s[i - 1] == '/' { i -= 1 }
+        if i == 0 { break }
+    }
+    false
+}
+
+/// Where the extension's dot is.
+priv fn dot_of(s: [u8]) -> Option<u64> {
+    let i = s.len()
+    while i > 0 && s[i - 1] != '/' {
+        i -= 1
+        if s[i] == '.' { return .Some(i) }
+    }
+    .None
+}
+
+/// `:r`
+pub fn drop_extension(mut s: Vec<u8>) -> bool {
+    let .Some(i) = dot_of(s) else { return false }
+    s.truncate(i)
+    true
+}
+
+/// `:e`
+pub fn keep_extension(mut s: Vec<u8>) -> bool {
+    let .Some(i) = dot_of(s) else { s.clear(); return false }
+    s = s.view_of()[i + 1..s.len()].to_vec()
+    true
+}
+
+// ---- quoting ----
+
+/// `:q`: as one word.
+priv fn quote(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = ['\'']
+    let inside = false
+    for i in 0..s.len() {
+        let c = s[i]
+        if c == '\'' {
+            inside = !inside
+            add(mut out, b"'\\''")
+        } else if is_blank(c) && !inside && (i == 0 || s[i - 1] != '\\') {
+            add(mut out, ['\'', c, '\''])
+        } else {
+            out.push(c)
+        }
+    }
+    out.push('\'')
+    out
+}
+
+/// `:x`: as words split at white space.
+priv fn quote_words(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = ['\'']
+    for c in s {
+        if c == '\'' { add(mut out, b"'\\''") } else if is_blank(c) { add(mut out, ['\'', c, '\'']) } else { out.push(c) }
+    }
+    out.push('\'')
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Case { Lower, Upper }
+
+/// `:l` and `:u`. Text that isn't UTF-8 only has its ASCII letters changed.
+priv fn change_case(s: [u8], to: Case, multibyte: bool) -> Vec<u8> {
+    if multibyte {
+        let decoded = try std.text.from_utf8(base.tok.unmetafy(s))
+        if decoded is .Ok(t) {
+            let changed: str = ""
+            for c in t.chars() {
+                std.text.push_char(mut changed, if to == .Lower { std.text.lower_char(c) } else { std.text.upper_char(c) })
+            }
+            return base.tok.metafy(std.bytes.of_str(changed))
+        }
+    }
+    let out = s.to_vec()
+    for i in 0..out.len() {
+        let c = out[i]
+        if to == .Lower && c >= 'A' && c <= 'Z' { out[i] = c + 32 }
+        if to == .Upper && c >= 'a' && c <= 'z' { out[i] = c - 32 }
+    }
+    out
+}

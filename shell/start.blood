@@ -1,0 +1,626 @@
+// Ported from zsh 5.9 `Src/init.c`. See LICENSE-zsh.
+namespace shell
+
+/// What the command line asked for.
+priv struct Start {
+    /// The text after `-c`.
+    command: Option<Vec<u8>>,
+    script: Option<Vec<u8>>,
+    /// Standard input was asked for with `-s`, or there was nothing else to run.
+    stdin: bool,
+    /// What this program was called as.
+    program: Vec<u8>,
+}
+
+/// Runs the shell as a program: `args` is the command line, with the program's name first, and
+/// `env` the environment as `NAME=value`. Returns the exit status. Raw bytes, not metafied.
+pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let typed = [base.tok.metafy(a) for a in args]
+    let arg0 = if typed.len() > 0 { typed[0].clone() } else { b"zsh".to_vec() }
+    let base_name = file_name(arg0)
+    // By zsh's first-letter rule our own name would mean bash.
+    let e = if base_name == b"bzsh" { base.Emulation.Zsh } else { base.Emulation.from_name(base_name) }
+    // It decides which parameters there are, so this can't wait for the other options.
+    if typed.len() > 2 && typed[1] == b"--emulate" { e = base.Emulation.from_name(typed[2]) }
+    let sh = Shell.new(b"zsh", base.Options.new(e))
+    // Messages about the command line have no line number and always start with "zsh: ".
+    sh.options.set(.ShinStdin, true)
+    if bzsys.is_elevated() { sh.options.set(.Privileged, true) }
+    add_defaults(mut sh, env)
+    for e in env { import(mut sh, e) }
+    sh.find_encoding()
+    bzsys.use_locale()
+    sh.options.set(.HashDirs, false)
+    start_pwd(mut sh)
+    set_identity(mut sh)
+    for (name, value) in [("NULLCMD", "cat"), ("READNULLCMD", "more")] {
+        if sh.params.get(name) is .None { sh.assign(std.bytes.of_str(name), std.bytes.of_str(value)) }
+    }
+    sh.assign(b"TIMEFMT", std.bytes.of_str(DEFAULT_TIMEFMT))
+    sh.arg0 = []
+    sh.assign(b"ZSH_ARGZERO", arg0.clone())
+    // How `login` and terminals ask for a login shell.
+    if arg0.len() > 0 && arg0[0] == '-' { sh.options.set(.Login, true) }
+    let on_terminal = bzsys.is_tty(0)
+    for o in [base.Opt.Zle, .Monitor] { sh.options.set(o, on_terminal) }
+    if read_command_line(mut sh, typed) is .Some(start) {
+        // The startup files may still change everything.
+        let restricted = sh.options.is_on(.Restricted)
+        sh.options.set(.Restricted, false)
+        if bzsys.in_installer() != .No { sh.options.set(.Privileged, true) }
+        if on_terminal && start.command is .None && start.script is .None { sh.options.set(.Interactive, true) }
+        if sh.options.is_on(.Interactive) && !names_option(typed, .HashDirs) { sh.options.set(.HashDirs, true) }
+        if !sh.options.is_on(.Interactive) || !on_terminal { for o in [base.Opt.Zle, .Monitor] { sh.options.set(o, false) } }
+        sh.take_entry_signals()
+        if sh.options.is_on(.Interactive) && on_terminal { sh.open_terminal() }
+        if start.stdin && arg0.len() > 0 { sh.name = arg0.clone() }
+        if sh.arg0.len() == 0 { sh.arg0 = if start.script is .Some(path) { path.clone() } else { move arg0 } }
+        add_facts(mut sh, if base_name == b"bzsh" { b"zsh".to_vec() } else { move base_name })
+        if start.command is .Some(text) { sh.assign("ZSH_EXECUTION_STRING", text.clone()) }
+        if start.script is .Some(path) { sh.assign("ZSH_SCRIPT", path.clone()); sh.assign("ZSH_ARGZERO", path.clone()) }
+        default_prompts(mut sh, start.command is .None && start.script is .None && sh.options.is_on(.Interactive))
+        sh.specials.origin = .None
+        if bzsys.was_ignored(.Hup) { sh.options.set(.Hup, false) } else { sh.catch_hangup() }
+        sh.modules.last_mail = bzsys.now()
+        run_startup_files(mut sh, sh.options.is_on(.Login))
+        if restricted { let _ = sh.change_option(base.Setting { opt: .Restricted, on: true }, true) }
+        sh.specials.origin = .Some(if start.command is .Some(_) { "cmdarg" } else { "toplevel" })
+        if !sh.exiting { run_start(mut sh, start) }
+        // The command of `-c` counts as running until the shell is gone.
+        if start.command is .None { sh.specials.origin = .None }
+        let gone = sh.desk is .Some(d) && d.gone
+        sh.note_hangup()
+        if sh.hung_up { sh.status = 1 }
+        sh.hang_up_jobs(gone || sh.hung_up)
+        run_logout_files(mut sh)
+        sh.run_exit_trap()
+        run_exit_hook(mut sh)
+        sh.end_ptys()
+        sh.end_ftp()
+        sh.release_terminal()
+    }
+    // The system frees memory faster than we would.
+    bzsys.exit_now(sh.status & 255)
+    sh.close()
+}
+
+/// Sets the parameters that `main` sets, for tools that run a shell of their own.
+pub fn Shell.add_parameters(mut sh: Shell, env: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    add_defaults(mut sh, env)
+    for e in env { import(mut sh, e) }
+    start_pwd(mut sh)
+    set_identity(mut sh)
+    for (name, value) in [("NULLCMD", "cat"), ("READNULLCMD", "more")] { sh.assign(std.bytes.of_str(name), std.bytes.of_str(value)) }
+    sh.assign(b"TIMEFMT", std.bytes.of_str(DEFAULT_TIMEFMT))
+    add_facts(mut sh, b"zsh".to_vec())
+}
+
+/// Whether the command line names an option, so that its default doesn't count.
+priv fn names_option(typed: [Vec<u8>], opt: base.Opt) -> bool {
+    for t in typed { if base.Setting.from_name(t) is .Some(s) && s.opt == opt { return true } }
+    false
+}
+
+priv fn file_name(path: [u8]) -> Vec<u8> {
+    let from: u64 = 0
+    for i in 0..path.len() { if path[i] == '/' { from = i + 1 } }
+    if from == 0 && path.len() > 0 && path[0] == '-' { from = 1 }
+    path[from..].to_vec()
+}
+
+priv fn is_name(c: u8) -> bool {
+    c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+/// Takes one variable from the environment, if its name can be a parameter.
+priv fn import(mut sh: Shell, entry: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let eq: u64 = 0
+    while eq < entry.len() && entry[eq] != '=' { eq += 1 }
+    if eq == 0 || eq == entry.len() || (entry[0] >= '0' && entry[0] <= '9') { return }
+    for c in entry[..eq] { if !is_name(c) { return } }
+    let text = base.tok.metafy(entry[eq + 1..])
+    let name = entry[..eq].to_vec()
+    // Not taken from outside, for safety.
+    if is_private(name) || (name == b"PS4" && sh.options.is_on(.Privileged)) { return }
+    try {
+        if sh.params.find(name) is .Some(p) && p.data is .Int { .. } {
+            sh.params.set_int(name, plain_number(text))?
+            sh.wrote(name)
+        } else {
+            sh.params.set_scalar(name, move text)?
+        }
+        if sh.params.find(name) is .Some(p) {
+            let attrs = p.attrs
+            attrs.exported = true
+            sh.params.set_attrs(name, attrs)
+        }
+    } catch {
+        Refused { message } => { sh.warn(message) },
+    }
+}
+
+/// What prompts are unless the environment or a script says otherwise.
+priv fn default_prompts(mut sh: Shell, interactive: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let other = sh.options.emulation == .Sh || sh.options.emulation == .Ksh
+    let first = if !interactive { "" } else if !other { "%m%# " } else if bzsys.user() == 0 { "# " } else { "$$ " }
+    let second = if !interactive { "" } else if other { "> " } else { "%_> " }
+    for (names, value) in [
+        (["PS1", "PROMPT", "prompt"], first), (["PS2", "PROMPT2", ""], second), (["PS3", "PROMPT3", ""], "?# "),
+        (["PS4", "PROMPT4", ""], if other { "+ " } else { "+%N:%i> " }), (["SPROMPT", "", ""], "zsh: correct '%R' to '%r' [nyae]? "),
+    ] {
+        // Any of its names may come from the environment, and then all have that value.
+        let text = std.bytes.of_str(value)
+        for i in 0..3u64 { if sh.params.get(names[i]) is .Some(p) { text = p.text() } }
+        for i in 0..3u64 { if sh.params.find(names[i]) is .Some(_) { sh.assign(std.bytes.of_str(names[i]), text.clone()) } }
+    }
+}
+
+/// `parseargs` and `parseopts`. `.None` means there is nothing to run and `$?` is set.
+priv fn read_command_line(mut sh: Shell, args: Vec<Vec<u8>>) -> Option<Start> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let wants_command = false
+    let stdin = false
+    let at: u64 = 1
+    let ended = false
+    while !ended && at < args.len() && args[at].len() > 0 && (args[at][0] == '-' || args[at][0] == '+') {
+        let arg = args[at].clone()
+        let on = arg[0] == '-'
+        // A lone `-` ends the options, as `--` does.
+        if arg.len() == 1 || arg == b"--" { at += 1; break }
+        let i: u64 = 1
+        while i < arg.len() {
+            let c = arg[i]
+            if c == '-' {
+                if i != 1 { return bad_start(mut sh, "bad option string: '", arg, "'") }
+                let long = arg[2..].to_vec()
+                if long == b"version" { return show_version(mut sh) }
+                if long == b"emulate" {
+                    at += 1
+                    if at >= args.len() { return bad_start(mut sh, "--emulate: argument required", [], "") }
+                    if at > 2 { return bad_start(mut sh, "--emulate: must precede other options", [], "") }
+                    sh.options.emulate(base.Emulation.from_name(args[at]), true)
+                    sh.options.set(.ShinStdin, true)
+                    break
+                }
+                for j in 0..long.len() { if long[j] == '-' { long[j] = '_' } }
+                if !start_option(mut sh, base.Setting.from_name(long), on, mut stdin) {
+                    return bad_start(mut sh, "no such option: ", long, "")
+                }
+                break
+            } else if c == 'c' {
+                wants_command = true
+            } else if c == 'b' && !sh.options.is_on(.ShOptionLetters) {
+                ended = true
+            } else if c == 'o' {
+                let name = arg[i + 1..].to_vec()
+                if name.len() == 0 {
+                    at += 1
+                    if at >= args.len() { return bad_start(mut sh, "string expected after -o", [], "") }
+                    name = args[at].clone()
+                }
+                if !start_option(mut sh, base.Setting.from_name(name), on, mut stdin) {
+                    return bad_start(mut sh, "no such option: ", name, "")
+                }
+                break
+            } else if c == ' ' || (c >= '\t' && c <= '\r') {
+                for d in arg[i..] {
+                    if d != ' ' && (d < '\t' || d > '\r') { return bad_start(mut sh, "bad option string: '", arg, "'") }
+                }
+                break
+            } else {
+                let s = base.Setting.from_letter(c, sh.options.is_on(.ShOptionLetters))
+                if !start_option(mut sh, s, on, mut stdin) { return bad_start(mut sh, "bad option: -", [c], "") }
+            }
+            i += 1
+        }
+        at += 1
+    }
+    let start = Start { command: .None, script: .None, stdin, program: if args.len() > 0 { args[0].clone() } else { b"zsh".to_vec() } }
+    if wants_command {
+        if at >= args.len() { return bad_start(mut sh, "string expected after -c", [], "") }
+        start.command = .Some(args[at].clone())
+        at += 1
+    }
+    if at < args.len() {
+        if !stdin {
+            if wants_command { sh.arg0 = args[at].clone() } else { start.script = .Some(args[at].clone()) }
+            at += 1
+        }
+        while at < args.len() { sh.args.push(args[at].clone()); at += 1 }
+    } else if !wants_command { start.stdin = true }
+    .Some(move start)
+}
+
+/// Sets one option from the command line. False if there is no such option.
+priv fn start_option(mut sh: Shell, setting: Option<base.Setting>, on: bool, mut stdin: bool) -> bool needs { bzsys.Posix } {
+    let .Some(s) = setting else { return false }
+    let value = s.on == on
+    // Kept apart until it is known what will run: messages look at the option.
+    if s.opt == .ShinStdin { stdin = value; return true }
+    if s.opt == .Privileged && !value { return sh.change_option(s, on) }
+    sh.options.set(s.opt, value)
+    true
+}
+
+priv fn bad_start(mut sh: Shell, before: str, name: [u8], after: str) -> Option<Start> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let m = joined(before, name)
+    m.push_bytes(after)
+    sh.warn(m)
+    sh.status = 1
+    .None
+}
+
+priv fn show_version(mut sh: Shell) -> Option<Start> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = write_out(mut sh, "bzsh 0.1.0 (a port of zsh 5.9)\n")
+    .None
+}
+
+priv fn write_out(mut sh: Shell, text: [u8]) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    try { bzsys.write_all(1, text)?; 0 } catch { std.os.Errno { code } => {
+        sh.warn(joined("write error: ", error_text(code)))
+        1
+    } }
+}
+
+/// A script is looked for in `$path` too, with `pathscript`.
+priv fn read_script(mut sh: Shell, mut path: Vec<u8>) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let first: Option<Vec<u8>> = try { .Some(read_file(path)?) } catch { std.os.Errno { code } => { if !sh.options.is_on(.PathScript) { fail std.os.Errno { code } }; .None } }
+    if first is .Some(text) { return text.clone() }
+    for place in in_path(sh, path, false, .None) {
+        let found: Option<Vec<u8>> = try { .Some(read_file(place)?) } catch { std.os.Errno { .. } => .None }
+        if found is .Some(text) { path = place.clone(); return text.clone() }
+    }
+    fail std.os.Errno { code: std.os.ENOENT }
+}
+
+priv fn run_start(mut sh: Shell, start: Start) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.options.is_on(.Interactive) && start.command is .None && start.script is .None && bzsys.is_tty(0) {
+        run_editing(mut sh)
+        return
+    }
+    if start.command is .Some(text) {
+        sh.options.set(.ShinStdin, start.stdin)
+        run_text(mut sh, text, true)
+        return
+    }
+    if start.script is .Some(given) {
+        let path = given.clone()
+        sh.options.set(.ShinStdin, false)
+        let text = read_script(mut sh, mut path) catch { std.os.Errno { .. } => {
+            // This message starts with the program's own path.
+            let shown = std.mem.replace(mut sh.name, start.program.clone())
+            sh.warn(joined("can't open input file: ", path))
+            sh.name = move shown
+            sh.status = 127
+            return
+        } }
+        sh.name = path.clone()
+        sh.arg0 = path.clone()
+        sh.file = path.clone()
+        let _ = run_file(mut sh, move text)
+        return
+    }
+    if sh.options.is_on(.Interactive) { run_interactive(mut sh) } else { run_input(mut sh) }
+}
+
+/// The whole file, metafied.
+priv fn read_file(path: [u8]) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let name = base.tok.unmetafy(path)
+    name.push(0)
+    let fd = bzsys.open(name, .Read)?
+    let out: Vec<u8> = []
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    while true {
+        let n = try { bzsys.read(fd, mut buf)? } catch { std.os.Errno { code } => {
+            if code == std.os.EINTR { continue }
+            close_quietly(fd)
+            fail std.os.Errno { code }
+        } }
+        if n == 0 { break }
+        out.push_bytes(buf[..n])
+    }
+    close_quietly(fd)
+    base.tok.metafy(out)
+}
+
+/// Prints why text did not parse, and gives up on what is running.
+fn Shell.bad_syntax(mut sh: Shell, messages: Vec<syntax.Message>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let line = sh.line
+    for m in messages {
+        sh.line = m.line.to_u32()
+        sh.warn(m.text)
+    }
+    sh.line = line
+    sh.failed = true
+    sh.status = 1
+}
+
+/// Parses and runs a string, as `-c` and `eval` do.
+priv fn run_text(mut sh: Shell, text: [u8], last: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let p = sh.parse_code(text, 1) catch {
+        syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return },
+    }
+    if sh.options.is_on(.Exec) { sh.run_owned(move p, last) }
+}
+
+/// Parses text that the shell has as a whole. `line` is that of its start.
+fn Shell.parse_code(sh: Shell, text: [u8], line: u64) -> base.ast.Program fails { syntax.SyntaxError } {
+    let p = syntax.Parser.new(text.to_vec(), .Text, line)
+    let (_, _, comment) = sh.hist_chars()
+    p.comment_char = comment
+    p.all(sh.names, sh.options)?
+}
+
+/// Runs a script. Each command runs before the next is parsed, so options it sets take effect.
+/// Gives whether there was anything to run, or `.None` if the script stopped at a syntax error.
+priv fn run_file(mut sh: Shell, move text: Vec<u8>) -> Option<bool> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let parser = syntax.Parser.new(move text, .File, 1)
+    let ran = false
+    while !sh.stops() {
+        let (_, _, comment) = sh.hist_chars()
+        parser.comment_char = comment
+        let e = parser.event(sh.names, sh.options) catch {
+            syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return .None },
+        }
+        match e {
+            .Program { program } => { ran = true; if sh.options.is_on(.Exec) { sh.run_owned(move program, false) } },
+            .Blank => {},
+            .End | .More { .. } => { break },
+        }
+    }
+    .Some(ran)
+}
+
+/// Runs standard input, which the commands read too: no byte is taken before it is needed.
+priv fn run_input(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let parser = syntax.Parser.new([], .Lines, 1)
+    let ended = false
+    while !sh.stops() {
+        let (_, _, comment) = sh.hist_chars()
+        parser.comment_char = comment
+        let e = parser.event(sh.names, sh.options) catch {
+            syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return },
+        }
+        match e {
+            .Program { program } => { if sh.options.is_on(.Exec) { sh.run(program, false) }; if sh.failed && sh.options.is_on(.ContinueOnError) { sh.failed = false } },
+            .Blank => {},
+            .End | .More { .. } => {
+                if ended { return }
+                let line = read_line(0)
+                if line.len() == 0 { ended = true; parser.close_input() } else { parser.feed(line) }
+            },
+        }
+    }
+}
+
+/// One line with its newline, byte by byte. Empty at the end of the input.
+priv fn read_line(fd: i32) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let line: Vec<u8> = []
+    let one: Vec<u8> = [0]
+    while true {
+        let n = try { bzsys.read(fd, mut one)? } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EINTR { break }
+                if bzsys.hangup_due() { break }
+                continue
+            },
+        }
+        if n == 0 { break }
+        base.tok.push_meta(mut line, one[0])
+        if one[0] == '\n' { break }
+    }
+    line
+}
+
+// ---- eval and source ----
+
+priv fn run_eval(mut sh: Shell, args: [Vec<u8>]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let text: Vec<u8> = []
+    for i in 0..args.len() {
+        if i > 0 { text.push(' ') }
+        text.push_bytes(args[i])
+    }
+    if text.len() == 0 { sh.status = 0; return }
+    let renames = sh.options.is_on(.EvalLineno)
+    let name = sh.name.clone()
+    if renames { sh.name = b"(eval)".to_vec() }
+    let line = sh.line
+    let keeps_line = sh.keeps_line
+    let p = sh.parse_code(text, 1) catch {
+        syntax.SyntaxError { messages } => {
+            sh.bad_syntax(messages)
+            // A syntax error in `eval` is its status, not the end of the caller.
+            sh.failed = false
+            sh.name = move name
+            return
+        },
+    }
+    // What it starts comes after its own job.
+    if !sh.need_number() { sh.name = move name; return }
+    sh.keeps_line = !renames
+    sh.evals = sh.evals + 1
+    let file = name.clone()
+    let file_line = line
+    let depth = sh.calls.len()
+    if depth > 0 && sh.calls[depth - 1].kind != .Source {
+        // Its text counts as part of what holds the `eval`.
+        file = sh.calls[depth - 1].file.clone()
+        file_line = sh.calls[depth - 1].file_line + line
+        if sh.calls[depth - 1].kind == .Eval { file_line = std.num.max(file_line, 1) - 1 }
+    }
+    sh.calls.push(Frame { name: b"(eval)".to_vec(), caller: name.clone(), line, file: move file, file_line, kind: .Eval })
+    if p.body.items.len() == 0 { sh.status = 0 } else { sh.run(p, false) }
+    sh.evals = sh.evals - 1
+    sh.keeps_line = keeps_line
+    let _ = sh.calls.try_pop()
+    // An error ends the text, not the command line that `eval` is on.
+    if sh.failed && sh.status == 0 { sh.status = 1 }
+    sh.failed = false
+    sh.name = move name
+    sh.line = line
+}
+
+/// `.` and `source`.
+priv fn run_source(mut sh: Shell, command: [u8], args: [Vec<u8>]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if args.len() == 0 {
+        sh.warn_from(command, "not enough arguments")
+        sh.status = 1
+        return
+    }
+    let path = args[0].clone()
+    let has_slash = std.bytes.find_byte(path, 0, path.len(), '/') < path.len()
+    // `source` looks here first, `.` only in `$path` unless the name has a slash.
+    let text: Option<Sourced> = .None
+    let error: i32 = std.os.ENOENT
+    let places: Vec<Vec<u8>> = []
+    if has_slash || command == b"source" { places.push(path.clone()) }
+    if !has_slash { for c in move in_path(sh, path, false, .None) { places.push(move c) } }
+    for place in places {
+        if text is .None {
+            text = try { .Some(read_source(mut sh, place)?) } catch { std.os.Errno { code } => {
+                if has_slash { error = code }
+                .None
+            } }
+        }
+    }
+    let .Some(found) = move text else {
+        let m = joined(error_text(error), ": ")
+        m.push_bytes(path)
+        sh.warn_from(command, m)
+        sh.status = 127
+        if sh.options.is_on(.PosixBuiltins) { sh.failed = true }
+        return
+    }
+    if !sh.need_number() { return }
+    let own = args.len() > 1
+    let old_args: Vec<Vec<u8>> = if own { std.mem.replace(mut sh.args, args[1..].to_vec()) } else { [] }
+    let arg0 = sh.arg0.clone()
+    if sh.options.is_on(.FunctionArgzero) { sh.arg0 = path.clone() }
+    if !source_text(mut sh, path, move found) { sh.status = 126 }
+    if own { sh.args = move old_args }
+    sh.arg0 = move arg0
+}
+
+/// Runs what is in the file `path` in this shell. False if a syntax error ended it. (C: `source`)
+priv fn source_text(mut sh: Shell, path: Vec<u8>, move from: Sourced) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let name = std.mem.replace(mut sh.name, path.clone())
+    let file = std.mem.replace(mut sh.file, path.clone())
+    let line = std.mem.replace(mut sh.line, 1)
+    let loops = std.mem.replace(mut sh.loops, 0)
+    let around = std.mem.replace(mut sh.around, [])
+    // Comments and messages in a file are not those of typed text.
+    let typed = sh.options.is_on(.ShinStdin)
+    sh.options.set(.ShinStdin, false)
+    if sh.options.is_on(.SourceTrace) { sh.trace_line(b"<sourcetrace>") }
+    sh.sourcing = sh.sourcing + 1
+    sh.calls.push(Frame { name: sh.name.clone(), caller: name.clone(), line, file: sh.file.clone(), file_line: 0, kind: .Source })
+    let keeps_line = std.mem.replace(mut sh.keeps_line, false)
+    let ran: Option<bool> = .Some(true)
+    match move from {
+        .Text { text } => { ran = run_file(mut sh, move text) },
+        .Compiled { program } => { if sh.options.is_on(.Exec) { sh.run(program, false) } },
+    }
+    let parsed = ran is .Some(_)
+    // A file with nothing in it succeeds.
+    if ran == .Some(false) { sh.status = 0 }
+    sh.keeps_line = keeps_line
+    sh.sourcing = sh.sourcing - 1
+    let _ = sh.calls.try_pop()
+    sh.file = move file
+    sh.returning = false
+    if !parsed { sh.failed = false }
+    sh.options.set(.ShinStdin, typed)
+    sh.loops = loops
+    sh.around = move around
+    sh.name = move name
+    sh.line = line
+    parsed
+}
+
+// ---- startup files ----
+
+/// Where macOS keeps files that a company sets up for `/etc`; they come first.
+priv const MANAGED: str = "/private/var/db/ManagedConfigurationFiles/com.apple.zsh"
+
+/// Runs a file in `/etc` if it is there. (C: `check_managed_config`)
+priv fn source_system(mut sh: Shell, path: str) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let managed = joined(MANAGED, path)
+    let there = try { let _ = bzsys.file_info(managed, true)?; true } catch { std.os.Errno { .. } => false }
+    source_if_there(mut sh, if there { managed } else { std.bytes.of_str(path) })
+}
+
+/// Runs a file if it is there.
+priv fn source_if_there(mut sh: Shell, path: Vec<u8>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    // An installer that macOS vouches for runs no startup file at all. (C: `PARANOID`)
+    if sh.exiting || bzsys.in_installer() == .Known { return }
+    let text = read_source(mut sh, path) catch { std.os.Errno { .. } => { return } }
+    if !source_text(mut sh, path, move text) { sh.status = 0 }
+    // An error in one file does not keep the shell from starting.
+    sh.failed = false
+}
+
+/// A file in `$ZDOTDIR` or the home directory. (C: `sourcehome`)
+priv fn source_home(mut sh: Shell, name: str) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let other = sh.options.emulation == .Sh || sh.options.emulation == .Ksh
+    let dir: Option<Vec<u8>> = .None
+    if !other && sh.params.get("ZDOTDIR") is .Some(p) { dir = .Some(p.text()) }
+    if dir is .None && sh.params.get("HOME") is .Some(p) { dir = .Some(p.text()) }
+    if dir is .Some(d) { source_if_there(mut sh, joined(d, joined("/", name))) }
+}
+
+/// `/etc/zprofile` and the like, unless options keep them out.
+priv fn source_global(mut sh: Shell, path: str) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.options.is_on(.Rcs) && sh.options.is_on(.GlobalRcs) { source_system(mut sh, path) }
+}
+
+/// A user's own file, which a privileged shell doesn't trust.
+priv fn source_own(mut sh: Shell, name: str) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.options.is_on(.Rcs) && !sh.options.is_on(.Privileged) { source_home(mut sh, name) }
+}
+
+/// Runs the startup files. (C: `run_init_scripts`)
+priv fn run_startup_files(mut sh: Shell, login: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let quiet = std.mem.replace(mut sh.quiet, true)
+    let quiet_return = std.mem.replace(mut sh.quiet_return, true)
+    let interactive = sh.options.is_on(.Interactive)
+    if sh.options.emulation == .Sh || sh.options.emulation == .Ksh {
+        if login { source_system(mut sh, "/etc/profile") }
+        if sh.options.is_on(.Privileged) { source_system(mut sh, "/etc/suid_profile") } else {
+            if login { source_home(mut sh, ".profile") }
+            if interactive && sh.params.get("ENV") is .Some(p) {
+                let marked: Option<Vec<u8>> = try { .Some(syntax.mark_quoted(p.text(), sh.names, sh.options, 0)?) } catch { syntax.SyntaxError { .. } => .None }
+                if marked is .Some(text) && sh.expand_single(text) is .Some(path) { source_if_there(mut sh, path) }
+                sh.failed = false
+            }
+        }
+    } else {
+        source_system(mut sh, "/etc/zshenv")
+        source_own(mut sh, ".zshenv")
+        if login { source_global(mut sh, "/etc/zprofile"); source_own(mut sh, ".zprofile") }
+        if interactive { source_global(mut sh, "/etc/zshrc"); source_own(mut sh, ".zshrc") }
+        if login { source_global(mut sh, "/etc/zlogin"); source_own(mut sh, ".zlogin") }
+    }
+    sh.quiet = quiet
+    sh.quiet_return = quiet_return
+}
+
+/// `zshexit` and `$zshexit_functions`.
+priv fn run_exit_hook(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.no_exit_hook || sh.subshell > 0 { return }
+    let status = sh.status
+    sh.exiting = false
+    sh.failed = false
+    let last = run_hook(mut sh, "zshexit", [])
+    sh.status = if sh.exiting { last } else { status }
+}
+
+/// What an interactive login shell runs when it ends.
+priv fn run_logout_files(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !sh.options.is_on(.Rcs) || !sh.options.is_on(.Interactive) || !sh.options.is_on(.Login) || sh.subshell > 0 { return }
+    let status = sh.status
+    sh.exiting = false
+    sh.failed = false
+    source_own(mut sh, ".zlogout")
+    source_global(mut sh, "/etc/zlogout")
+    sh.status = status
+    sh.exiting = true
+}

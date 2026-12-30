@@ -1,0 +1,511 @@
+// Ported from zsh 5.9 `Src/module.c`. See LICENSE-zsh. Every module is part of the program, so loading
+// one only turns its features on.
+namespace shell
+
+/// The modules there are, with their features in zsh's order. `zsh/main` has none that can change.
+priv const MODULES: [(str, str); 33] = [
+    ("zsh/main", ""),
+    ("zsh/attr", "b:zdelattr b:zgetattr b:zlistattr b:zsetattr"),
+    // For a kind of capabilities that macOS never had. There zsh has them only in name, too.
+    ("zsh/cap", "b:cap b:getcap b:setcap"),
+    ("zsh/clone", "b:clone"),
+    ("zsh/complete", "b:compadd b:compset c:after c:between c:prefix c:suffix"),
+    ("zsh/complist", ""),
+    ("zsh/computil", "b:comparguments b:compdescribe b:compfiles b:compgroups b:compquote b:comptags b:comptry b:compvalues"),
+    ("zsh/datetime", "b:strftime p:EPOCHSECONDS p:EPOCHREALTIME p:epochtime"),
+    ("zsh/files", "b:chgrp b:chmod b:chown b:ln b:mkdir b:mv b:rm b:rmdir b:sync b:zf_chgrp b:zf_chmod b:zf_chown b:zf_ln b:zf_mkdir b:zf_mv b:zf_rm b:zf_rmdir b:zf_sync"),
+    ("zsh/langinfo", "p:langinfo"),
+    ("zsh/mapfile", "p:mapfile"),
+    ("zsh/mathfunc", "f:abs f:acos f:acosh f:asin f:asinh f:atan f:atanh f:cbrt f:ceil f:copysign f:cos f:cosh f:erf f:erfc f:exp f:expm1 f:fabs f:float f:floor f:fmod f:gamma f:hypot f:ilogb f:int f:j0 f:j1 f:jn f:ldexp f:lgamma f:log f:log10 f:log1p f:log2 f:logb f:nextafter f:rand48 f:rint f:scalb f:signgam f:sin f:sinh f:sqrt f:tan f:tanh f:y0 f:y1 f:yn"),
+    ("zsh/nearcolor", ""),
+    ("zsh/net/socket", "b:zsocket"),
+    ("zsh/net/tcp", "b:ztcp"),
+    ("zsh/param/private", "b:private"),
+    ("zsh/parameter", PARAMETER_FEATURES),
+    ("zsh/pcre", "b:pcre_compile b:pcre_match b:pcre_study C:pcre-match"),
+    ("zsh/regex", "C:regex-match"),
+    ("zsh/rlimits", "b:limit b:ulimit b:unlimit"),
+    ("zsh/sched", "b:sched p:zsh_scheduled_events"),
+    ("zsh/stat", "b:stat b:zstat"),
+    ("zsh/system", "b:syserror b:sysread b:syswrite b:sysopen b:sysseek b:zsystem f:systell p:errnos p:sysparams"),
+    ("zsh/termcap", "b:echotc p:termcap"),
+    ("zsh/terminfo", "b:echoti p:terminfo"),
+    ("zsh/watch", "b:log p:WATCH p:watch"),
+    ("zsh/zftp", "b:zftp"),
+    ("zsh/zle", "b:bindkey b:vared b:zle"),
+    ("zsh/zleparameter", "p:keymaps p:widgets"),
+    ("zsh/zprof", "b:zprof"),
+    ("zsh/zpty", "b:zpty"),
+    ("zsh/zselect", "b:zselect"),
+    ("zsh/zutil", "b:zformat b:zparseopts b:zregexparse b:zstyle"),
+]
+
+/// Modules whose features load them on first use.
+priv const LOADS_ITSELF: [str; 12] = ["zsh/complete", "zsh/computil", "zsh/param/private", "zsh/parameter", "zsh/rlimits", "zsh/sched", "zsh/termcap", "zsh/terminfo", "zsh/watch", "zsh/zle", "zsh/zleparameter", "zsh/zutil"]
+
+priv const PARAMETER_FEATURES: str = "p:aliases p:builtins p:commands p:dirstack p:dis_aliases p:dis_builtins p:dis_functions p:dis_functions_source p:dis_galiases p:dis_patchars p:dis_reswords p:dis_saliases p:funcfiletrace p:funcsourcetrace p:funcstack p:functions p:functions_source p:functrace p:galiases p:history p:historywords p:jobdirs p:jobstates p:jobtexts p:modules p:nameddirs p:options p:parameters p:patchars p:reswords p:saliases p:userdirs p:usergroups"
+
+/// What is known about a module, loaded or not.
+priv struct Module {
+    loaded: bool = false,
+    /// Being loaded, to notice a circle.
+    busy: bool = false,
+    alias: Option<Vec<u8>> = .None,
+    deps: Vec<Vec<u8>> = [],
+    /// Features that load it when they are used, sorted.
+    autoloads: Vec<Vec<u8>> = [],
+}
+
+/// Something that isn't there yet but loads a module when it is used.
+priv struct Stub { module: Vec<u8>, all: bool }
+
+/// The state of all modules, and of the builtins that came with them.
+pub struct Modules {
+    priv table: Map<Vec<u8>, Module>,
+    /// The features that are on.
+    priv on: Map<Vec<u8>, bool>,
+    priv stubs: Map<Vec<u8>, Stub>,
+    /// The place in the argument that `$OPTIND` names.
+    priv opt_at: u64,
+    /// Descriptors with a lock from `zsystem flock`.
+    priv locks: Vec<i32>,
+    /// The `$PATH` that the commands in the hash table were found along.
+    priv hashed_path: Vec<u8>,
+    /// The seed of `rand48()`.
+    priv seed: Vec<i64>,
+    /// The rules of each style, the most specific first and older before newer.
+    priv styles: Map<Vec<u8>, Vec<StyleRule>>,
+    /// The function from `zle -T tc`.
+    priv rewriter: Option<Vec<u8>> = .None,
+    /// What `sched` will run, the first one first.
+    priv events: Vec<Event>,
+    /// `ttyctl -f`: programs can't change the terminal's settings for the shell.
+    tty_frozen: bool,
+    /// The commands of `zpty`, newest first.
+    priv ptys: Vec<PtyCommand>,
+    /// The sockets of `ztcp`, oldest first.
+    priv sessions: Vec<Session>,
+    priv ftp: Ftp,
+    priv profile: Profile,
+    /// When `periodic` ran and when mail was looked for, in seconds since 1970.
+    last_periodic: i64 = 0,
+    last_mail: i64 = 0,
+    priv watching: Watching,
+}
+
+pub fn Modules.new() -> Modules {
+    let m = Modules { table: Map.new(), on: Map.new(), stubs: Map.new(), opt_at: 0, locks: [], hashed_path: [], seed: [], styles: Map.new(), events: [], tty_frozen: false, watching: Watching {}, ptys: [], sessions: [], ftp: Ftp {}, profile: Profile {} }
+    m.table.insert(b"zsh/main".to_vec(), Module { loaded: true })
+    for (name, features) in MODULES {
+        let loads = false
+        for m in LOADS_ITSELF { if m == name { loads = true } }
+        if !loads { continue }
+        let auto = split_plain(features)
+        for f in auto { m.stubs.insert(f.clone(), Stub { module: std.bytes.of_str(name), all: false }) }
+        m.table.insert(std.bytes.of_str(name), Module { autoloads: move auto })
+    }
+    m
+}
+
+/// A name to `match` on, as byte strings can't be patterns. Empty if it isn't text.
+priv fn word_str(s: [u8]) -> str {
+    let text: Option<str> = try { .Some(std.bytes.to_str(s)?) } catch { std.Malformed { .. } => .None }
+    text ?? ""
+}
+
+priv fn split_plain(s: str) -> Vec<Vec<u8>> { [std.bytes.of_str(w) for w in s.split(" ") if w.len() > 0] }
+
+/// The features of a module, or `.None` if there is no such module.
+priv fn features_of(name: [u8]) -> Option<Vec<Vec<u8>>> {
+    for (known, features) in MODULES { if std.bytes.of_str(known) == name { return .Some(split_plain(features)) } }
+    .None
+}
+
+fn Modules.is_on(m: Modules, feature: [u8]) -> bool { m.on.index_of_slice_opt(feature) is .Some(_) }
+
+/// Whether using this feature would load a module.
+fn Modules.has_stub(m: Modules, kind: u8, name: [u8]) -> bool { m.stubs.len() > 0 && m.stubs.index_of_slice_opt(feature_name(kind, name)) is .Some(_) }
+
+/// Forgets that using a feature would load a module.
+fn Modules.drop_stub(mut m: Modules, kind: u8, name: [u8]) {
+    if m.stubs.len() > 0 { let _ = m.stubs.remove(feature_name(kind, name)) }
+}
+
+fn Modules.is_loaded(m: Modules, name: [u8]) -> bool {
+    match m.table.index_of_slice_opt(name) { .Some(i) => m.table.values_view()[i].loaded, .None => false }
+}
+
+/// The name behind any aliases, and whether that module is known. (C: `find_module` with `FINDMOD_ALIASP`)
+fn Modules.find(m: Modules, name: [u8]) -> (Vec<u8>, bool) {
+    let at = name.to_vec()
+    while true {
+        let .Some(i) = m.table.index_of_slice_opt(at) else { return (at, false) }
+        let next: Option<Vec<u8>> = m.table.values_view()[i].alias.clone()
+        match move next { .Some(other) => { at = move other }, .None => { return (at, true) } }
+    }
+    (at, false)
+}
+
+/// Changes one module, which is created if need be.
+fn Modules.change(mut m: Modules, name: [u8], f: (mut Module) -> ()) {
+    if m.table.index_of_slice_opt(name) is .None { m.table.insert(name.to_vec(), Module {}) }
+    if m.table.index_of_slice_opt(name) is .Some(i) {
+        let all = m.table.values_view_mut()
+        f(mut all[i])
+    }
+}
+
+fn Modules.names(m: Modules) -> Vec<Vec<u8>> {
+    let out = [k.clone() for k in m.table.keys_view()]
+    out.sort()
+    out
+}
+
+fn Modules.get(m: Modules, name: [u8]) -> Module {
+    match m.table.index_of_slice_opt(name) { .Some(i) => m.table.values_view()[i].clone(), .None => Module {} }
+}
+
+/// Names that load a module when used, of kind `b`, `c`, `C`, `f` or `p`, sorted, with their modules.
+fn Modules.stubs_of(m: Modules, kind: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    m.stubs.for_each { k, s => { if k[0] == kind { out.push((k[2..].to_vec(), s.module.clone())) } } }
+    out.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    out
+}
+
+// ---- loading ----
+
+/// A feature to turn on or off: `b:zstat`, `+b:zstat`, `-b:zstat`, or a pattern for `-m`.
+priv struct Wish { text: Vec<u8>, on: bool, prog: Option<pattern.Prog> }
+
+priv fn wish(text: [u8]) -> Wish {
+    let signed = text.len() > 0 && (text[0] == '+' || text[0] == '-')
+    Wish { text: if signed { text[1..].to_vec() } else { text.to_vec() }, on: at_or_0(text, 0) != '-', prog: .None }
+}
+
+priv fn hits(w: Wish, feature: [u8], env: pattern.Env) -> bool {
+    match w.prog { .Some(p) => p.matches(feature, env), .None => w.text == feature }
+}
+
+priv fn feature_name(kind: u8, name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [kind, ':']
+    out.push_bytes(name)
+    out
+}
+
+/// Text with `'` closing what a backquote opened, as zsh's messages quote names.
+priv fn about(before: str, name: [u8], middle: str, other: [u8], after: str) -> Vec<u8> {
+    let m = joined(std.bytes.of_str(before), name)
+    m.push_bytes(middle)
+    m.push_bytes(other)
+    m.push_bytes(after)
+    m
+}
+
+/// C: `modname_ok`
+priv fn is_module_name(name: [u8]) -> bool {
+    for c in name { if !is_name(c) && c != '/' { return false } }
+    true
+}
+
+/// Loads a module, or changes the features of one that is loaded. `.None` turns everything on. Returns
+/// 0, 1 when it failed, or 2 when some features could not be added. (C: `require_module`)
+priv fn require(mut sh: Shell, name: [u8], wishes: Option<Vec<Wish>>, silent: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let (real, _) = sh.modules.find(name)
+    if sh.modules.is_loaded(real) { return set_features(mut sh, real, wishes, false, false) }
+    load(mut sh, real, wishes, silent)
+}
+
+/// C: `load_module`
+priv fn load(mut sh: Shell, name: [u8], wishes: Option<Vec<Wish>>, silent: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !is_module_name(name) {
+        if !silent { sh.fail_with(about("invalid module name `", name, "'", [], "")) }
+        return 1
+    }
+    let (real, known) = sh.modules.find(name)
+    let old = sh.modules.get(real)
+    if old.loaded { return 0 }
+    if old.busy {
+        sh.fail_with(joined("circular dependencies for module ;", real))
+        return 1
+    }
+    if known {
+        sh.modules.change(real) { m => { m.busy = true } }
+        let ok = true
+        for d in old.deps { if ok && load(mut sh, d, .None, silent) == 1 { ok = false } }
+        sh.modules.change(real) { m => { m.busy = false } }
+        if !ok { return 1 }
+    }
+    if features_of(real) is .None || (real == b"zsh/pcre" && !bzsys.has_pcre()) {
+        if !silent { sh.warn(joined("failed to load module: ", real)) }
+        return 1
+    }
+    sh.modules.change(real) { m => { m.loaded = true } }
+    let r = set_features(mut sh, real, wishes, silent, true)
+    if r == 1 {
+        clear_features(mut sh, real)
+        if known { sh.modules.change(real) { m => { m.loaded = false } } } else { let _ = sh.modules.table.remove(real) }
+    } else if real == b"zsh/watch" { start_watching(mut sh) } else if real == b"zsh/param/private" { sh.names.has_private = true } else if real == b"zsh/zprof" { clear_profile(mut sh.modules.profile, true) } else if real == b"zsh/zftp" { start_zftp(mut sh) }
+    r
+}
+
+/// C: `do_module_features`
+priv fn set_features(mut sh: Shell, name: [u8], wishes: Option<Vec<Wish>>, silent: bool, check_autoloads: bool) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if name == b"zsh/main" {
+        if wishes is .None { return 0 }
+        if !silent { sh.warn("module `zsh/main' does not support features") }
+        return 1
+    }
+    let all = features_of(name) ?? []
+    let gone: Vec<Vec<u8>> = []
+    if check_autoloads {
+        for a in sh.modules.get(name).autoloads {
+            if all.contains(a) { continue }
+            if !silent { sh.warn(about("module `", name, "' has no such feature: `", a, "': autoload cancelled")) }
+            let _ = autoload(mut sh, [], .Some(name.to_vec()), [a.clone()], 0, Auto { ignore: true, remove: true })
+            gone.push(a.clone())
+        }
+    }
+    let result: i32 = 0
+    let want: Vec<bool> = [sh.modules.is_on(f) for f in all]
+    match wishes {
+        .None => { for i in 0..want.len() { want[i] = true } },
+        .Some(list) => {
+            sh.refresh_env()
+            for w in list {
+                let cancelled = false
+                for g in gone { if hits(w, g, sh.env) { cancelled = true } }
+                if cancelled { result = 1; break }
+                let found = false
+                for i in 0..all.len() {
+                    if hits(w, all[i], sh.env) { want[i] = w.on; found = true; if w.prog is .None { break } }
+                }
+                if !found {
+                    if !silent { sh.warn(about("module `", name, if w.prog is .Some(_) { "' has no feature matching: `" } else { "' has no such feature: `" }, w.text, "'")) }
+                    return 1
+                }
+            }
+        },
+    }
+    let bad = false
+    for i in 0..all.len() { if want[i] != sh.modules.is_on(all[i]) && !turn(mut sh, name, all[i], want[i]) { bad = true } }
+    if bad { 2 } else { result }
+}
+
+/// Turns one feature on or off. (C: `setfeatureenables`)
+priv fn turn(mut sh: Shell, module: [u8], feature: [u8], on: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !on {
+        let _ = sh.modules.on.remove(feature.to_vec())
+        if feature[0] == 'p' { sh.params.remove_global(feature[2..]) }
+        return true
+    }
+    if feature[0] == 'p' {
+        if !param_is_free(mut sh, feature[2..], false) {
+            sh.warn_from(module, about("error when adding parameter `", feature[2..], "'", [], ""))
+            return false
+        }
+        if module == b"zsh/watch" { add_watch(mut sh, feature[2..]) } else { add_live(mut sh, feature[2..]) }
+    }
+    let _ = sh.modules.stubs.remove(feature.to_vec())
+    sh.modules.on.insert(feature.to_vec(), true)
+    true
+}
+
+/// Whether a module may add this parameter. With `quiet` there is only a message if a local one is in
+/// the way. (C: `checkaddparam`)
+priv fn param_is_free(mut sh: Shell, name: [u8], quiet: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(p) = sh.params.find(name) else { return true }
+    let is_local = p.level > 0
+    if !quiet || is_local {
+        sh.warn(about("Can't add module parameter `", name, "': ", if is_local { b"local parameter exists".to_vec() } else { b"parameter already exists".to_vec() }, ""))
+    }
+    false
+}
+
+priv fn clear_features(mut sh: Shell, name: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    for f in features_of(name) ?? [] { if sh.modules.is_on(f) { let _ = turn(mut sh, name, f, false) } }
+}
+
+/// C: `unload_named_module`
+priv fn unload(mut sh: Shell, cname: [u8], name: [u8], silent: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let (real, known) = sh.modules.find(name)
+    if !known {
+        if !silent { sh.warn_from(cname, joined("no such module ", name)) }
+        return silent
+    }
+    for other in sh.modules.names() {
+        let m = sh.modules.get(other)
+        if m.loaded && m.deps.contains(real) {
+            sh.warn_from(cname, about("module ", real, " is in use by another module and cannot be unloaded", [], ""))
+            return false
+        }
+    }
+    let old = sh.modules.get(real)
+    if old.loaded { clear_features(mut sh, real) }
+    if real == b"zsh/zpty" { sh.end_ptys() } else if real == b"zsh/zftp" { sh.end_ftp() } else if real == b"zsh/net/tcp" { sh.close_sessions() } else if real == b"zsh/param/private" { sh.names.has_private = false } else if real == b"zsh/zprof" { clear_profile(mut sh.modules.profile, false) }
+    sh.modules.change(real) { m => { m.loaded = false } }
+    if old.autoloads.len() > 0 { let _ = autoload(mut sh, "zsh", .Some(real), old.autoloads, 0, Auto { ignore: true }) }
+    else if old.deps.len() == 0 { let _ = sh.modules.table.remove(real) }
+    true
+}
+
+// ---- autoloading ----
+
+@derive(Copy)
+priv struct Auto { ignore: bool = false, remove: bool = false, all: bool = false }
+
+/// Marks features for autoloading, or takes the marks away. `kind` is that of every one of them, or 0
+/// if they say so themselves. False after a message. (C: `autofeatures`)
+priv fn autoload(mut sh: Shell, cname: [u8], module: Option<Vec<u8>>, features: Vec<Vec<u8>>, kind: u8, how: Auto) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let ok = true
+    let owner: Option<Vec<u8>> = .None
+    let has: Option<Vec<Vec<u8>>> = .None
+    if module is .Some(typed) {
+        let (real, known) = sh.modules.find(typed)
+        if !known { sh.modules.change(real) { _ => {} } }
+        if sh.modules.is_loaded(real) { has = features_of(real) }
+        owner = .Some(move real)
+    }
+    for f in features {
+        let add = !how.remove
+        let feature: Vec<u8> = if kind != 0 { feature_name(kind, f) } else {
+            if at_or_0(f, 0) == '-' { add = false }
+            wish(f).text
+        }
+        if feature.len() < 2 || feature[1] != ':' {
+            sh.warn_from(cname, about("bad format for autoloadable feature: `", feature, "'", [], ""))
+            ok = false
+            continue
+        }
+        let name = feature[2..].to_vec()
+        let what = match feature[0] {
+            'b' => "builtin",
+            'c' | 'C' => "condition",
+            'f' => "math function",
+            'p' => "parameter",
+            c => {
+                sh.warn_from(cname, about("bad autoloadable feature type: `", [c], "'", [], ""))
+                ok = false
+                continue
+            },
+        }
+        if std.bytes.find_byte(name, 0, name.len(), '/') < name.len() {
+            sh.warn_from(cname, joined(name, std.bytes.of_str(": `/' is illegal in a $what")))
+            ok = false
+            continue
+        }
+        let at = owner.clone()
+        if at is .None {
+            for m in sh.modules.names() { if at is .None && sh.modules.get(m).autoloads.contains(feature) { at = .Some(m.clone()) } }
+        }
+        let .Some(m) = at else {
+            if !how.ignore {
+                ok = false
+                sh.warn_from(cname, joined(name, std.bytes.of_str(": no such $what")))
+            }
+            continue
+        }
+        if add {
+            if has is .Some(list) {
+                if !list.contains(feature) {
+                    sh.warn_from(cname, about("module `", m, "' has no such feature: `", feature, "'"))
+                    ok = false
+                    continue
+                }
+                if sh.modules.is_on(feature) { continue }
+            }
+            sh.modules.change(m) { x => { if !x.autoloads.contains(feature) { x.autoloads.push(feature.clone()); x.autoloads.sort() } } }
+            let taken = sh.modules.is_on(feature) || (feature[0] == 'b' && is_own_builtin(name))
+            if feature[0] == 'p' {
+                if sh.params.find(name) is .Some(p) {
+                    let is_local = p.level > 0
+                    if !param_is_free(mut sh, name, how.ignore) && (!how.ignore || is_local) { ok = false }
+                    continue
+                }
+            } else if taken {
+                if !how.ignore { ok = false; sh.warn_from(cname, about("failed to add ", std.bytes.of_str(what), " `", name, "'")) }
+                continue
+            }
+            sh.modules.stubs.insert(feature.clone(), Stub { module: m.clone(), all: how.all })
+        } else {
+            let old = sh.modules.get(m).autoloads
+            if old.len() > 0 && !old.contains(feature) {
+                if !how.ignore { ok = false; sh.warn_from(cname, joined(name, std.bytes.of_str(": no such $what"))) }
+                continue
+            }
+            sh.modules.change(m) { x => { x.autoloads.retain { a => a != feature } } }
+            if sh.modules.stubs.remove(feature.clone()) is .Some(_) { continue }
+            if how.ignore { continue }
+            ok = false
+            let there = sh.modules.is_on(feature) || (feature[0] == 'b' && is_own_builtin(name)) || (feature[0] == 'p' && sh.params.find(name) is .Some(_))
+            sh.warn_from(cname, joined(name, std.bytes.of_str(if there { ": $what is already defined" } else { ": no such $what" })))
+        }
+    }
+    ok
+}
+
+/// Loads what provides `feature`, if something does. False if nothing does or it failed, and then
+/// `sh.failed` tells which. (C: `ensurefeature`)
+priv fn autoload_now(mut sh: Shell, kind: u8, name: [u8], what: str) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let feature = feature_name(kind, name)
+    let .Some(i) = sh.modules.stubs.index_of_slice_opt(feature) else { return false }
+    let stub = sh.modules.stubs.values_view()[i].clone()
+    if kind == 'p' || kind == 'f' { let _ = sh.modules.stubs.remove(feature.clone()) }
+    let wishes: Vec<Wish> = [wish(feature)]
+    // Its two parameters are one, so they come together.
+    if kind == 'p' && stub.module == b"zsh/watch" { wishes = [wish(b"p:WATCH"), wish(b"p:watch")] }
+    let _ = require(mut sh, stub.module, if stub.all { .None } else { .Some(move wishes) }, false)
+    if sh.modules.is_on(feature) { return true }
+    sh.fail_with(about("autoloading module ", stub.module, " failed to define $what: ", name, ""))
+    sh.status = 1
+    false
+}
+
+/// Brings in a parameter that a module provides. Call it when there is none with this name.
+fn Shell.load_param(mut sh: Shell, name: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.modules.stubs.len() == 0 { return false }
+    autoload_now(mut sh, 'p', name, "parameter")
+}
+
+// ---- finding builtins ----
+
+/// Whether it is one that needs no module.
+priv fn is_own_builtin(name: [u8]) -> bool { find_builtin(name) is .Some(i) && !TABLE[i].2.in_module }
+
+/// The place in `TABLE` of a builtin that is there and not turned off, even if its module isn't loaded.
+fn Shell.find_builtin(sh: Shell, name: [u8]) -> Option<u64> {
+    if sh.names.off_builtins.len() > 0 && sh.names.off_builtins.contains(name.to_vec()) { return .None }
+    let .Some(i) = find_builtin(name) else { return .None }
+    if !TABLE[i].2.in_module || sh.modules.is_on(feature_name('b', name)) || sh.modules.has_stub('b', name) { .Some(i) } else { .None }
+}
+
+/// `find_builtin`, ready to run: this loads the module that has it. After a failure it gives `false`,
+/// so that the command fails without another message.
+fn Shell.load_builtin(mut sh: Shell, name: [u8]) -> Option<u64> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let found = sh.find_builtin(name)
+    if found is .Some(i) && TABLE[i].2.in_module && !sh.modules.is_on(feature_name('b', name)) {
+        if !autoload_now(mut sh, 'b', name, "builtin") { return find_builtin("false") }
+    } else if found is .None && sh.modules.has_stub('b', name) && !sh.names.off_builtins.contains(name.to_vec()) {
+        // One that no module here has.
+        let _ = autoload_now(mut sh, 'b', name, "builtin")
+        return find_builtin("false")
+    }
+    found
+}
+
+/// Every builtin that is there, sorted. Those that a module would bring count too, with `false`.
+priv fn builtin_names(sh: Shell, off: bool) -> Vec<(Vec<u8>, bool)> {
+    let out: Vec<(Vec<u8>, bool)> = []
+    for (name, _, style) in TABLE {
+        let n = std.bytes.of_str(name)
+        if !style.in_module || sh.modules.is_on(feature_name('b', n)) { out.push((move n, true)) }
+    }
+    for name in PREFIXES { out.push((std.bytes.of_str(name), true)) }
+    for (name, _) in sh.modules.stubs_of('b') { out.push((name.clone(), false)) }
+    out.retain { b => sh.names.off_builtins.contains(b.0) == off }
+    out.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    out
+}
+
+/// Words that are builtins to zsh but not in `TABLE`, as they only change the command after them.
+priv const PREFIXES: [str; 4] = ["-", "builtin", "command", "noglob"]

@@ -1,0 +1,7 @@
+/// Arithmetic: what `$(( ))`, `(( ))`, `let` and array subscripts compute.
+Package {
+    name: "math"
+    src: "."
+    caps: []
+    deps: [Dep { name: "base" }]
+}

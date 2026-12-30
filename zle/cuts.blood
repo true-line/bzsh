@@ -1,0 +1,361 @@
+// Cut buffers and the kill ring. Ported from zsh 5.9 `Src/Zle/zle_utils.c` and `zle_misc.c`. See
+// LICENSE-zsh.
+namespace zle
+
+@derive(Eq)
+pub struct Cut {
+    pub text: Vec<u32>,
+    /// Whole lines, without the last newline.
+    pub lines: bool = false,
+}
+
+/// How many the kill ring holds until `$killring` is set.
+priv const RING: u64 = 8
+
+/// `"0`, where vi keeps the last text that was copied. The deleted ones come after it.
+priv const COPIED: u64 = 26
+
+pub struct Cuts {
+    /// What a paste gives: `$CUTBUFFER`. `.None` until something was cut.
+    pub main: Option<Cut> = .None,
+    /// Empty until the second cut.
+    pub ring: Vec<Option<Cut>> = [],
+    /// The newest in the ring.
+    pub newest: u64 = 0,
+    /// vi's `"a` to `"z` and `"0` to `"9`.
+    pub named: Vec<Option<Cut>> = Vec.filled(36, .None),
+}
+
+/// Where a paste comes from.
+@derive(Copy, Eq)
+priv enum Source { Main, Named(u64) }
+
+@derive(Copy, Eq)
+priv enum How {
+    /// After what the last command cut.
+    Back,
+    /// In front of it.
+    Front,
+    /// Instead of it.
+    Replace,
+    /// A copy: `y` in vi mode.
+    Copy,
+}
+
+priv fn source_of(e: Editor) -> Source { if e.modifier.buffer is .Some(n) { .Named(n) } else { .Main } }
+
+priv fn content(e: Editor, from: Source) -> Option<Cut> {
+    match from {
+        .Main => e.cuts.main.clone(),
+        .Named(n) => e.cuts.named[n].clone(),
+    }
+}
+
+/// `cuttext`
+priv fn keep(mut e: Editor, text: [u32], how: How) {
+    let lines = e.vi.lines
+    if (text.len() == 0 && !lines) || e.modifier.discard { return }
+    let fresh = Cut { text: text.to_vec(), lines }
+    if e.modifier.buffer is .Some(n) {
+        let old = std.mem.take(mut e.cuts.named[n])
+        if e.modifier.append && old is .Some(c) {
+            let all = c.text.clone()
+            let whole = lines || c.lines
+            if whole { all.push('\n') }
+            all.append_copy(fresh.text)
+            e.cuts.named[n] = .Some(Cut { text: move all, lines: whole })
+        } else {
+            e.cuts.named[n] = .Some(move fresh)
+        }
+    } else if how is .Copy {
+        e.cuts.named[COPIED] = .Some(move fresh)
+    } else {
+        // The deleted ones move along: `"1` to `"2`, and so on.
+        let _ = e.cuts.named.try_pop()
+        e.cuts.named.insert(COPIED + 1, .Some(move fresh)) ?? ()
+    }
+    if e.cuts.main is .None {
+        e.cuts.main = .Some(Cut { text: [] })
+    } else if e.last & KILL == 0 || how is .Replace {
+        if e.cuts.ring.is_empty() {
+            e.cuts.ring = Vec.filled(RING, .None)
+            e.cuts.newest = 0
+        } else {
+            e.cuts.newest = (e.cuts.newest + 1) % e.cuts.ring.len()
+        }
+        let at = e.cuts.newest
+        e.cuts.ring[at] = std.mem.replace(mut e.cuts.main, .Some(Cut { text: [] }))
+    }
+    let old: Vec<u32> = if e.cuts.main is .Some(c) { c.text.clone() } else { [] }
+    let all: Vec<u32> = if how is .Front | .Replace {
+        let t = text.to_vec()
+        t.append_copy(old)
+        t
+    } else {
+        old.append_copy(text.to_vec())
+        old
+    }
+    e.cuts.main = .Some(Cut { text: move all, lines })
+}
+
+/// `cut`: keeps the `n` characters from `at`.
+priv fn keep_at(mut e: Editor, at: i64, n: i64, how: How) {
+    let from = std.num.clamp(at, 0, len(e))
+    let to = std.num.clamp(at + n, from, len(e))
+    let text = e.line.view_of()[from.to_u64()..to.to_u64()].to_vec()
+    keep(mut e, text, how)
+}
+
+/// `backkill`
+priv fn kill_left(mut e: Editor, n: i64, how: How) {
+    let at = e.cursor - n
+    keep_at(mut e, at, n, how)
+    delete_left(mut e, n)
+}
+
+/// `forekill`
+priv fn kill_right(mut e: Editor, n: i64, how: How) {
+    let at = e.cursor
+    keep_at(mut e, at, n, how)
+    delete_right(mut e, n)
+}
+
+priv fn kill_whole_line(mut e: Editor) -> bool {
+    let n = e.modifier.count
+    if n < 0 { return false }
+    for _ in 0..n {
+        let at_end = e.cursor != 0 && e.cursor == len(e)
+        if at_end { e.cursor -= 1 }
+        e.cursor = bol(e)
+        let end = eol(e)
+        let size = end - e.cursor + (if end != len(e) { 1 } else { 0 })
+        kill_right(mut e, size, if at_end { .Front } else { .Back })
+        if len(e) == 0 { break }
+    }
+    e.clear_list = true
+    true
+}
+
+priv fn kill_buffer(mut e: Editor) -> bool {
+    e.cursor = 0
+    let n = len(e)
+    kill_right(mut e, n, .Back)
+    e.clear_list = true
+    true
+}
+
+priv fn backward_kill_line(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, kill_line) }
+    let end = e.cursor
+    for _ in 0..e.modifier.count {
+        if e.cursor == 0 { break }
+        if char(e, e.cursor - 1) == '\n' { e.cursor -= 1 } else { e.cursor = bol(e) }
+    }
+    let n = end - e.cursor
+    kill_right(mut e, n, .Front)
+    e.clear_list = true
+    true
+}
+
+priv fn kill_line(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, backward_kill_line) }
+    let start = e.cursor
+    for _ in 0..e.modifier.count {
+        if e.cursor >= len(e) { break }
+        if here(e) == '\n' { e.cursor += 1 } else { e.cursor = eol(e) }
+    }
+    let n = e.cursor - start
+    kill_left(mut e, n, .Back)
+    e.clear_list = true
+    true
+}
+
+priv fn kill_region(mut e: Editor) -> bool {
+    // An operator's movement can have left the mark at -1.
+    e.mark = std.num.clamp(e.mark, 0, len(e))
+    if e.selection is .Lines {
+        let (a, b) = region_lines(e)
+        e.cursor = a
+        e.selection = .None
+        keep_at(mut e, a, b - a, .Back)
+        cut_out(mut e, a, b - a)
+        if len(e) != 0 {
+            if e.cursor == len(e) { left(mut e) }
+            delete_right(mut e, reach_right(e, 1))
+            let _ = vi_first_non_blank(mut e)
+        }
+    } else if e.mark > e.cursor {
+        if e.is_command_mode() { e.mark = next(e, e.mark) }
+        kill_right(mut e, e.mark - e.cursor, .Back)
+    } else {
+        if e.is_command_mode() { right(mut e) }
+        let mark = e.mark
+        // The cursor can be past the end here, as in zsh, which then takes one character more.
+        kill_left(mut e, e.cursor - mark, .Front)
+    }
+    true
+}
+
+/// `text` is metafied.
+priv fn copy_region_as_kill(mut e: Editor, text: Option<Vec<u8>>) -> bool {
+    if text is .Some(t) {
+        let line = decode(t, e.rules.utf8)
+        keep(mut e, line, .Replace)
+        return true
+    }
+    e.mark = std.num.clamp(e.mark, 0, len(e))
+    let start = std.num.min(e.mark, e.cursor)
+    let end = std.num.max(e.mark, e.cursor)
+    if e.is_command_mode() { end = next(e, end) }
+    let how: How = if e.mark > e.cursor { .Back } else { .Front }
+    keep_at(mut e, start, end - start, how)
+    true
+}
+
+priv fn yank(mut e: Editor) -> bool {
+    let n = e.modifier.count
+    if n < 0 { return false }
+    let from = source_of(e)
+    e.yank_from = .Some(from)
+    let .Some(cut) = content(e, from) else { return false }
+    let size = cut.text.len().to_i64()
+    if size != 0 && n > (MAX_LINE - len(e)) / size { return false }
+    e.mark = e.cursor
+    e.yank_cursor = e.cursor
+    e.pasted_from = e.cursor
+    for _ in 0..(if size == 0 { std.num.min(n, 1) } else { n }) {
+        e.yank_ring = .None
+        insert(mut e, cut.text)
+        e.cursor += size
+        e.pasted_to = e.cursor
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum Side {
+    Before,
+    After,
+    /// Whole lines split the one they go into.
+    Split,
+}
+
+/// `pastebuf`
+priv fn paste(mut e: Editor, cut: Cut, count: i64, side: Side) {
+    let size = cut.text.len().to_i64()
+    if !cut.lines {
+        if side is .After && e.cursor != eol(e) { right(mut e) }
+        e.pasted_from = e.cursor
+        if size > 0 {
+            for _ in 0..count {
+                if !fits(e, size) { break }
+                insert(mut e, cut.text)
+                e.cursor += size
+            }
+        }
+        e.pasted_to = e.cursor
+        if e.cursor != 0 && e.is_command_mode() { left(mut e) }
+        return
+    }
+    let how = side
+    if side is .Split {
+        if e.cursor == 0 { how = .Before } else if e.cursor == len(e) { how = .After }
+    }
+    match how {
+        .Split => {
+            e.pasted_from = e.cursor
+            gap(mut e, size + 2)
+            put(mut e, e.cursor, '\n')
+            e.cursor += 1
+            fill(mut e, e.cursor, cut.text)
+            e.cursor += size
+            put(mut e, e.cursor, '\n')
+            e.pasted_to = e.cursor + 1
+        },
+        .After => {
+            e.cursor = eol(e)
+            e.pasted_from = e.cursor
+            gap(mut e, size + 1)
+            put(mut e, e.cursor, '\n')
+            e.cursor += 1
+            fill(mut e, e.cursor, cut.text)
+            e.pasted_to = e.cursor + size
+        },
+        .Before => {
+            e.cursor = bol(e)
+            e.pasted_from = e.cursor
+            gap(mut e, size + 1)
+            fill(mut e, e.cursor, cut.text)
+            put(mut e, e.cursor + size, '\n')
+            e.pasted_to = e.cursor + size + 1
+        },
+    }
+    let _ = vi_first_non_blank(mut e)
+}
+
+priv fn fill(mut e: Editor, at: i64, text: [u32]) {
+    for i in 0..text.len() { e.line[at.to_u64() + i] = text[i] }
+}
+
+priv fn vi_put(mut e: Editor, side: Side) -> bool {
+    let n = e.modifier.count
+    start_change(mut e, .Same)
+    if n < 0 { return false }
+    if e.modifier.discard { return true }
+    let from = source_of(e)
+    e.yank_from = .Some(from)
+    let .Some(cut) = content(e, from) else { return false }
+    e.yank_ring = .None
+    e.yank_cursor = e.cursor
+    paste(mut e, cut, n, side)
+    true
+}
+
+priv fn put_replace_selection(mut e: Editor) -> bool {
+    let n = e.modifier.count
+    start_change(mut e, .Same)
+    if n < 0 || e.modifier.discard { return false }
+    // Taken before the selection goes into the buffers.
+    let .Some(cut) = content(e, source_of(e)) else { return false }
+    e.modifier.counted = false
+    e.modifier.is_typing = false
+    e.modifier.negative = false
+    e.modifier.buffer = .None
+    e.modifier.append = false
+    e.modifier.shape = .AsMoved
+    let side: Side = .Split
+    if e.selection is .Lines && cut.lines {
+        side = if region_lines(e).1 == len(e) { .After } else { .Before }
+    }
+    let _ = kill_region(mut e)
+    paste(mut e, cut, n, side)
+    true
+}
+
+/// Goes from the first text round the ring, and back to it.
+priv fn yank_pop(mut e: Editor) -> bool {
+    let .Some(from) = e.yank_from else { return false }
+    if e.last & YANK == 0 || e.cuts.ring.is_empty() {
+        e.yank_from = .None
+        return false
+    }
+    let start = e.yank_ring
+    let size = e.cuts.ring.len()
+    loop {
+        e.yank_ring = if e.yank_ring is .Some(at) {
+            let older = (at + size - 1) % size
+            if older == e.cuts.newest { .None } else { .Some(older) }
+        } else {
+            .Some(e.cuts.newest)
+        }
+        if e.yank_ring == start { return false }
+        let cut = if e.yank_ring is .Some(at) { e.cuts.ring[at].clone() } else { content(e, from) }
+        let .Some(c) = cut else { continue }
+        if c.text.is_empty() || c.text[0] == 0 { continue }
+        e.cursor = e.pasted_from
+        delete_right(mut e, std.num.max(e.pasted_to - e.pasted_from, 0))
+        e.cursor = e.yank_cursor
+        paste(mut e, c, 1, if e.last & YANK_AFTER != 0 { .After } else { .Before })
+        return true
+    }
+}

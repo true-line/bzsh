@@ -1,0 +1,744 @@
+// Adding candidates: what `compadd` does once its options are read. Ported from zsh 5.9
+// `Src/Zle/compcore.c` (`addmatches`, `add_match_data`, `multiquote`, `get_user_var`) and
+// `Src/Zle/compmatch.c` (`comp_match`). See LICENSE-zsh.
+namespace complete
+
+/// The options of `compadd`. `struct cadata` in C.
+priv struct Add {
+    group: Option<Vec<u8>> = .None
+    order: Order = Order {}
+    traits: Traits = Traits {}
+    /// `-U` turns this off.
+    matching: bool = true
+    /// `-Q`: the candidates have their quotes already.
+    quoted: bool = false
+    /// `-C`
+    all: bool = false
+    /// `-a` and `-k`
+    arrays: bool = false
+    keys: bool = false
+    /// `-E`
+    dummies: i64 = -1
+    iprefix: Option<Vec<u8>> = .None
+    isuffix: Option<Vec<u8>> = .None
+    path: Option<Vec<u8>> = .None
+    path_end: Option<Vec<u8>> = .None
+    real_path: Option<Vec<u8>> = .None
+    prefix: Option<Vec<u8>> = .None
+    suffix: Option<Vec<u8>> = .None
+    remove_on: Option<Vec<u8>> = .None
+    remove_with: Option<Vec<u8>> = .None
+    /// `-d`, `-F`, `-X` and `-x`
+    shown: Option<Vec<u8>> = .None
+    ignore: Option<Vec<u8>> = .None
+    explain: Option<Vec<u8>> = .None
+    message: Option<Vec<u8>> = .None
+    /// `-A`, `-O` and `-D`
+    matched: Option<Vec<u8>> = .None
+    originals: Option<Vec<u8>> = .None
+    parallel: Vec<Vec<u8>> = []
+    /// `-M`, as places in `Completion.matchers`.
+    matchers: Vec<u64> = []
+}
+
+/// Quotes a string for each level of quoting around the word, or for all but the innermost.
+/// `multiquote` in C.
+priv fn quote_levels(s: [u8], stack: [Quoting], outer_only: bool, e: Env) -> Vec<u8> {
+    let out = s.to_vec()
+    for i in (if outer_only { 1u64 } else { 0u64 })..stack.len() {
+        let how: text.Quote = match stack[i] {
+            .Backslash => if e.commas { .InBraces } else { .Backslash },
+            .Single => .Single,
+            .Double => .Double,
+            .Dollars => .Dollars,
+        }
+        out = text.quote(out, how, e.text, e.options)
+    }
+    out
+}
+
+/// The same, but a `~` at the start stays as it is. `tildequote` in C.
+priv fn quote_path(s: [u8], stack: [Quoting], outer_only: bool, e: Env) -> Vec<u8> {
+    if byte_at(s, 0) != '~' { return quote_levels(s, stack, outer_only, e) }
+    let own = s.to_vec()
+    own[0] = 'x'
+    own = quote_levels(own, stack, outer_only, e)
+    own[0] = '~'
+    own
+}
+
+/// The words of an array, or of a list such as `(a b)`. `get_user_var` in C.
+priv fn words_of(name: [u8], ask: Ask -> Answer) -> Option<Vec<Vec<u8>>> {
+    if byte_at(name, 0) != '(' {
+        return if ask(.Array { name: name.to_vec(), only: false }) is .Words(w) { .Some(move w) } else { .None }
+    }
+    let out: Vec<Vec<u8>> = []
+    let word: Vec<u8> = []
+    let any = false
+    let i: u64 = 1
+    while i < name.len() {
+        let c = name[i]
+        if c == '\\' && i + 1 < name.len() {
+            word.push(name[i + 1])
+            any = true
+            i += 2
+            continue
+        }
+        if c == ',' || c == ' ' || c == '\t' || c == ')' {
+            if any { out.push(if byte_at(word, 0) == '\n' { word[1..].to_vec() } else { word.clone() }) }
+            word.clear()
+            any = false
+            if c == ')' { return if out.len() > 0 { .Some(move out) } else { .None } }
+        } else {
+            any = true
+            word.push(c)
+            if c == base.tok.META && i + 1 < name.len() {
+                i += 1
+                word.push(name[i])
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// How a candidate is quoted before it is compared with the line.
+@derive(Copy, Eq)
+priv enum Raw { Quoted, Plain, Path }
+
+/// What stays the same for all candidates of one `compadd`.
+priv struct Adding {
+    prefix: Piece
+    suffix: Piece
+    raw: Raw
+    pattern: Option<pattern.Prog>
+    /// The first brace that isn't in the path, and what `path` and `path_end` used of the line.
+    first_before: u64 = 0
+    first_after: u64 = 0
+    used_before: i64 = 0
+    used_after: i64 = 0
+    /// How much longer than that the two are.
+    add_before: i64 = 0
+    add_after: i64 = 0
+    /// Lists for the path, if it matched. `pline` and `sline`
+    path_line: u64 = 0
+    path_end_line: u64 = 0
+    /// The texts to put around each candidate.
+    iprefix: Piece = NO_PIECE
+    isuffix: Piece = NO_PIECE
+    open_quote: Piece = NO_PIECE
+    close_quote: Piece = NO_PIECE
+    pre: Piece = NO_PIECE
+    path: Piece = NO_PIECE
+    path_end: Piece = NO_PIECE
+    /// The four before the candidate as one, for when there is no `-P`.
+    all_before: Piece = NO_PIECE
+}
+
+priv struct Candidate { text: Vec<u8>, list: u64, exact: bool }
+
+/// Adds the strings that are left for the end of the line to the parts. `suffix` is their side.
+priv fn close_match(mut k: Work, suffix: bool) {
+    if k.sub_first == 0 { return }
+    let n = if suffix { Part { suffix: k.sub_first, flags: SUF } } else { Part { prefix: k.sub_first } }
+    let at = add_node(mut k.parts, move n)
+    if k.last != 0 { k.parts.nodes[k.last].next = at } else { k.first = at }
+    k.last = at
+}
+
+/// `comp_match` in C.
+priv fn match_candidate(mut c: Completion, s: [u8], a: Adding, e: Env, ask: Ask -> Answer) -> Option<Candidate> {
+    let quote_all = a.raw != .Quoted
+    if a.pattern is .Some(prog) {
+        let plain: Option<Vec<u8>> = .None
+        if !quote_all && has_quotes(s) {
+            if ask(.Unquote { text: s.to_vec() }) is .Text(t) { plain = .Some(move t) }
+        }
+        if !(if plain is .Some(t) { prog.matches(t, e.pattern) } else { prog.matches(s, e.pattern) }) { return .None }
+        let text = quote_as(s, c.vars.stack, a.raw, e)
+        let w = add_text(mut c.work.parts, s)
+        let b = build(mut c.work.parts, c.matchers, c.work.joining, e, w, w.len)
+        if !quote_all { c.unquoted = true }
+        return .Some(Candidate { text: move text, list: b.first, exact: false })
+    }
+    let k = std.mem.replace(mut c.work, new_work())
+    let own = quote_as(s, c.vars.stack, a.raw, e)
+    let w = range_of(add_text(mut k.parts, own))
+    let out = match_word(mut k, c.matchers, e, a, w)
+    c.work = move k
+    if !quote_all && out is .Some(_) { c.unquoted = true }
+    out
+}
+
+priv fn quote_as(s: [u8], stack: [Quoting], raw: Raw, e: Env) -> Vec<u8> {
+    match raw {
+        .Path => quote_path(s, stack, false, e),
+        .Plain => quote_levels(s, stack, false, e),
+        .Quoted => quote_levels(s, stack, true, e),
+    }
+}
+
+/// Whether removing quotes could change this.
+priv fn has_quotes(s: [u8]) -> bool {
+    for c in s { if c == '\\' || c == '\'' || c == '"' || c == '$' || c == '`' { return true } }
+    false
+}
+
+priv fn match_word(mut k: Work, ms: [Matcher], e: Env, a: Adding, w: Range) -> Option<Candidate> {
+    k.known.clear()
+    k.asked = 0
+    k.quoted = a.raw != .Quoted
+    let prefix = range_of(a.prefix)
+    let .Some(front) = match_str(mut k, ms, e, prefix, w, How {}, a.first_before, a.used_before) else { return .None }
+    let from = w.from + front.settled
+    let first: u64 = 0
+    if a.suffix.len == 0 {
+        let rest = Range { from, to: w.to }
+        add_str(mut k, rest, false)
+        let none = Range { from: 0, to: 0 }
+        add_part(mut k, ms, e, false, none, none, none, rest, (front.used - front.settled).to_i64(), false)
+        first = k.first
+    } else {
+        let before = std.mem.take(mut k.out)
+        close_match(mut k, false)
+        first = k.first
+        let last = k.last
+        let left = Range { from: w.from + front.used, to: w.to }
+        let how = How { suffix: true }
+        let .Some(end) = match_str(mut k, ms, e, range_of(a.suffix), left, how, a.first_after, a.used_after) else {
+            return .None
+        }
+        close_match(mut k, true)
+        // What is between the two, with the part of each that isn't settled.
+        let middle = Range { from, to: w.to - end.settled }
+        add_str(mut k, middle, true)
+        before.push_bytes(k.out)
+        k.out = move before
+        let used = (front.used - front.settled + end.used - end.settled).to_i64()
+        let b = build(mut k.parts, ms, k.joining, e, piece_of(middle), used)
+        k.parts.nodes[b.last].flags = k.parts.nodes[b.last].flags | MID
+        k.parts.nodes[b.last].from_suffix = (end.used - end.settled).to_i64()
+        let back = reverse_list(mut k.parts, k.first)
+        k.parts.nodes[b.last].next = back
+        if last != 0 { k.parts.nodes[last].next = b.first } else { first = b.first }
+    }
+    let t = k.parts.text.view_of()
+    let word = t[w.from..w.to]
+    let suffix = range_of(a.suffix)
+    let size = prefix.to - prefix.from
+    let exact = word.len() == size + (suffix.to - suffix.from) && word[..size] == t[prefix.from..prefix.to]
+        && word[size..] == t[suffix.from..suffix.to]
+    .Some(Candidate { text: k.out.clone(), list: first, exact })
+}
+
+/// Joins two lists, putting strings that would be next to each other in the same part.
+priv fn put_before(mut p: Parts, first: u64, last: u64, line: u64, kinds: u32) -> u64 {
+    let n: view Part = p.nodes[last]
+    if n.prefix == 0 || p.nodes[line].flags & kinds != 0 || !is_bare(p, last) {
+        p.nodes[last].next = line
+        return first
+    }
+    let strings = n.prefix
+    let end = last_of(p, strings)
+    p.nodes[end].next = p.nodes[line].prefix
+    p.nodes[line].prefix = strings
+    p.nodes[last].prefix = 0
+    if first == last { return line }
+    let q = first
+    while p.nodes[q].next != last { q = p.nodes[q].next }
+    p.nodes[q].next = line
+    first
+}
+
+/// Without an anchor.
+priv fn is_bare(p: Parts, i: u64) -> bool {
+    p.nodes[i].line.len == 0 && p.nodes[i].word.len == 0 && p.nodes[i].orig.len == 0
+}
+
+/// Adds the parts for what is around a candidate. The first half of `add_match_data` in C.
+priv fn surround(mut k: Work, ms: [Matcher], e: Env, a: Adding, list: u64) -> u64 {
+    mark_matched(mut k.parts, list)
+    let line = list
+    let tail = last_of(k.parts, line)
+    if a.path_end_line != 0 {
+        let copy = copy_list(mut k.parts, a.path_end_line, true)
+        k.parts.nodes[tail].next = copy
+        tail = last_of(k.parts, copy)
+    } else if a.path_end.len > 0 {
+        let b = build(mut k.parts, ms, k.joining, e, a.path_end, a.path_end.len)
+        let flags = k.parts.nodes[tail].flags
+        if flags & (SUF | MID) == 0 && is_bare(k.parts, tail) {
+            let strings = k.parts.nodes[tail].prefix
+            if strings != 0 {
+                let end = last_of(k.parts, strings)
+                k.parts.nodes[end].next = k.parts.nodes[b.first].prefix
+                k.parts.nodes[b.first].prefix = strings
+                k.parts.nodes[tail].prefix = 0
+            }
+            k.parts.nodes[b.first].flags = k.parts.nodes[b.first].flags | (flags & MATCHED) | MID
+            if line == tail {
+                line = b.first
+            } else {
+                let q = line
+                while k.parts.nodes[q].next != tail { q = k.parts.nodes[q].next }
+                k.parts.nodes[q].next = b.first
+            }
+        } else {
+            k.parts.nodes[tail].next = b.first
+        }
+        tail = b.last
+    }
+    if a.isuffix.len > 0 {
+        let b = build(mut k.parts, ms, k.joining, e, a.isuffix, a.isuffix.len)
+        k.parts.nodes[tail].next = b.first
+        tail = b.last
+    }
+    if a.close_quote.len > 0 {
+        let b = build(mut k.parts, ms, k.joining, e, a.close_quote, a.close_quote.len)
+        let n = k.parts.nodes[b.first].prefix
+        k.parts.nodes[b.first].flags = k.parts.nodes[b.first].flags | SUF
+        k.parts.nodes[b.first].suffix = n
+        k.parts.nodes[b.first].prefix = 0
+        k.parts.nodes[tail].next = b.first
+    }
+    // zsh is much more eager to insert the prefix, so it is handled in another way.
+    if a.pre.len > 0 {
+        if a.path_line != 0 {
+            let p = copy_list(mut k.parts, a.path_line, true)
+            line = put_before(mut k.parts, p, last_of(k.parts, p), line, SUF | MID)
+        } else if a.path.len > 0 {
+            let b = build(mut k.parts, ms, k.joining, e, a.path, a.path.len)
+            line = put_before(mut k.parts, b.first, b.last, line, SUF | MID)
+        }
+        for s in [a.pre, a.iprefix, a.open_quote] {
+            if s.len == 0 { continue }
+            let b = build(mut k.parts, ms, k.joining, e, s, s.len)
+            k.parts.nodes[b.last].next = line
+            line = b.first
+        }
+        return line
+    }
+    let first: u64 = 0
+    let last: u64 = 0
+    if a.all_before.len > 0 {
+        let b = build(mut k.parts, ms, k.joining, e, a.all_before, a.all_before.len)
+        first = b.first
+        last = b.last
+    }
+    if a.path_line != 0 {
+        let p = copy_list(mut k.parts, a.path_line, true)
+        if last != 0 { k.parts.nodes[last].next = p } else { first = p }
+        last = last_of(k.parts, p)
+    }
+    if first == 0 { return line }
+    put_before(mut k.parts, first, last, line, SUF)
+}
+
+/// Writes bytes that aren't part of a character as `$'\123'`.
+priv fn escape_bytes(move s: Vec<u8>, e: Env) -> Vec<u8> {
+    let ascii = for c in s { if c >= 128 { break false } } else { true }
+    if ascii || !e.text.utf8 { return s }
+    let o: base.Options = e.options.to_owned()
+    o.set(.Multibyte, true)
+    let out = Vec.with_capacity<u8>(s.len() + 8)
+    let i: u64 = 0
+    let end: u64 = 0
+    while i < s.len() {
+        let ch = text.read_char(s, i, e.text, o)
+        if ch.cut { end = s.len() }
+        if i < end || (ch.code >= 0xdc00 && ch.code < 0xdd00) {
+            let b: u8 = if s[i] == base.tok.META && i + 1 < s.len() { s[i + 1] ^ 32 } else { s[i] }
+            out.push_bytes(b"$'\\")
+            out.push('0' + (b >> 6))
+            out.push('0' + ((b >> 3) & 7))
+            out.push('0' + (b & 7))
+            out.push('\'')
+        } else {
+            out.push_bytes(s[i..i + ch.len])
+        }
+        i += ch.len
+    }
+    out
+}
+
+/// Adds one match. The rest of `add_match_data` in C.
+priv fn add_candidate(mut c: Completion, move found: Candidate, plain: [u8], shown: Option<Vec<u8>>, a: Adding, traits: Traits, common: u64, e: Env) {
+    let line = surround(mut c.work, c.matchers, e, a, found.list)
+    let m = Match {
+        text: escape_bytes(move found.text, e), plain: plain.to_vec(), shown: shown.clone(), traits, common,
+        before: [b.now for b in c.work.before], after: [b.now for b in c.work.after],
+    }
+    if c.pre is .Some(_) || c.post is .Some(_) {
+        if !fits_braces(c.work, m, c.new.common[common], c.accepted > 0, c.pre, c.post) { return }
+    }
+    let all = join_lists(mut c.work, c.matchers, e, c.shared.line, line)
+    c.shared.line = all
+    if c.texts[std.arena.Ordinal.index<Key>(.LastPrompt)].len() == 0 { c.last_prompt = false }
+    let path: view Common = c.new.common[common]
+    c.shortest = std.num.min(c.shortest, m.text.len() + path.path.len() + path.path_end.len())
+    if found.exact {
+        if c.shared.exact == .No {
+            if c.use_exact { c.shared.exact = .One }
+            if c.texts[std.arena.Ordinal.index<Key>(.ExactString)].len() == 0 {
+                let full = path.path.clone()
+                full.push_bytes(m.text)
+                full.push_bytes(path.path_end)
+                put_key(mut c, .ExactString, move full)
+            }
+            c.shared.exact_match = .Some(m.clone())
+        } else if c.use_exact {
+            let same = if c.shared.exact_match is .Some(x) { same_match(m, x, c.new.common) } else { false }
+            if !same {
+                c.shared.exact = .Several
+                c.shared.exact_match = .None
+                c.is_set[std.arena.Ordinal.index<Key>(.ExactString)] = false
+            }
+        }
+    }
+    add_match(mut c, move m)
+}
+
+/// The size at which lists that aren't used any more are dropped.
+priv const COMPACT_TEXT: u64 = 1048576
+priv const COMPACT_NODES: u64 = 16384
+
+priv fn either(a: Option<Vec<u8>>, b: Option<Vec<u8>>) -> Option<Vec<u8>> { if a is .Some(_) { a.clone() } else { b.clone() } }
+
+priv fn nth_of(words: Option<Vec<Vec<u8>>>, i: u64) -> Option<Vec<u8>> {
+    if words is .Some(w) { if i < w.len() { .Some(w[i].clone()) } else { .None } } else { .None }
+}
+
+/// A match that isn't a candidate. `addmatch` in C.
+priv fn add_plain(mut c: Completion, s: [u8], move shown: Option<Vec<u8>>, traits: Traits) {
+    c.new.common.push(Common {})
+    add_match(mut c, Match { text: s.to_vec(), plain: [], shown, traits, common: c.new.common.len() - 1 })
+}
+
+/// Makes the matchers of this `compadd` the active ones. `add_bmatchers` and `update_bmatchers` in C.
+priv fn use_matchers(mut c: Completion, ids: [u64]) {
+    let joining: Vec<u64> = []
+    for id in ids {
+        let m: view Matcher = c.matchers[id]
+        let star = m.side == .Right && !m.keep_line && !m.edge && m.star != .No && m.line.len() == 0
+        if star || (is_free(m) && m.star == .No && m.word.len() > 0 && m.line.len() > 0) { joining.push(id) }
+    }
+    for id in c.work.joining { joining.push(id) }
+    if c.added > 0 {
+        // As in C, one that isn't used any more takes those before it along.
+        let from: u64 = 0
+        for i in 0..joining.len() {
+            let known = false
+            for id in ids { known = known || id == joining[i] || same_matcher(c.matchers[id], c.matchers[joining[i]]) }
+            if !known { from = i + 1 }
+        }
+        joining = joining[from..].to_vec()
+    }
+    c.work.joining = move joining
+    c.work.active = ids.to_vec()
+}
+
+/// A pattern of `-F`. Those such as `*?.o` only have to be compared with the end.
+priv fn read_ignored(word: [u8], mut ends: Vec<Vec<u8>>, mut progs: Vec<pattern.Prog>, e: Env) {
+    let w = word.to_vec()
+    pattern.tokenize(mut w, pattern.Tokenize {})
+    base.tok.remove_nulls(mut w)
+    let (a, b) = (byte_at(w, 0), byte_at(w, 1))
+    if w.len() > 2 && ((a == base.tok.QUEST && b == base.tok.STAR) || (a == base.tok.STAR && b == base.tok.QUEST)) {
+        let rest = w[2..].to_vec()
+        if !pattern.has_wilds(mut rest, e.rules) {
+            ends.push(base.tok.untokenize(rest))
+            return
+        }
+    }
+    if compiled(w, e) is .Some(p) { progs.push(move p) }
+}
+
+priv fn is_ignored(s: [u8], common: Common, ends: [Vec<u8>], progs: [pattern.Prog], e: Env) -> bool {
+    let all = common.path.clone()
+    all.push_bytes(s)
+    all.push_bytes(common.path_end)
+    for x in ends { if x.len() < all.len() && all[all.len() - x.len()..] == x[..] { return true } }
+    for p in progs { if p.matches(all, e.pattern) { return true } }
+    false
+}
+
+priv fn reset_braces(mut k: Work, quoted: bool, a: Adding) {
+    for i in a.first_before..k.before.len() { k.before[i].now = if quoted { k.before[i].at } else { k.before[i].quoted_at } }
+    for i in a.first_after..k.after.len() { k.after[i].now = if quoted { k.after[i].at } else { k.after[i].quoted_at } }
+}
+
+priv fn compact_work(mut c: Completion, mut a: Adding) {
+    let lists = [c.shared.line, a.path_line, a.path_end_line]
+    let pieces = [
+        a.prefix, a.suffix, a.iprefix, a.isuffix, a.open_quote, a.close_quote, a.pre, a.path, a.path_end, a.all_before,
+    ]
+    compact(mut c.work.parts, mut lists, mut pieces)
+    c.shared.line = lists[0]
+    a.path_line = lists[1]
+    a.path_end_line = lists[2]
+    a.prefix = pieces[0]
+    a.suffix = pieces[1]
+    a.iprefix = pieces[2]
+    a.isuffix = pieces[3]
+    a.open_quote = pieces[4]
+    a.close_quote = pieces[5]
+    a.pre = pieces[6]
+    a.path = pieces[7]
+    a.path_end = pieces[8]
+    a.all_before = pieces[9]
+}
+
+/// Takes what `-P`, `-p` and `-s` cover off the text on the line, and reads the pattern if there is
+/// one. False if they don't fit, so that nothing can match.
+priv fn match_path(mut c: Completion, d: Add, mut a: Adding, common: Common, e: Env) -> bool {
+    let prefix: [u8] = c.vars.prefix.clone()
+    let suffix: [u8] = c.vars.suffix.clone()
+    let size = c.vars.prefix.len() + c.vars.qiprefix.len() + c.vars.iprefix.len()
+    let end_size = c.vars.suffix.len() + c.vars.qisuffix.len() + c.vars.isuffix.len()
+    if size != c.prefix_len || end_size != c.suffix_len { c.resized = true }
+    if d.prefix is .Some(p) {
+        let n: u64 = 0
+        while n < p.len() && n < prefix.len() && p[n] == prefix[n] { n += 1 }
+        if n == p.len() || n == prefix.len() { prefix = prefix[n..] }
+    }
+    let globbing = key_text(c, .PatternMatch).to_vec()
+    let flags: [u8] = prefix[..0]
+    if globbing.len() > 0 && d.path is .Some(_) && byte_at(prefix, 0) == '(' && byte_at(prefix, 1) == '#' {
+        let i = std.bytes.find_byte(prefix, 2, prefix.len(), ')')
+        if i < prefix.len() {
+            flags = prefix[..i + 1]
+            prefix = prefix[i + 1..]
+        }
+    }
+    let fits = true
+    c.work.quoted = !d.quoted
+    let part = How { part: true }
+    if d.path is .Some(_) {
+        let path: [u8] = common.path
+        let line = range_of(add_text(mut c.work.parts, prefix))
+        if match_str(mut c.work, c.matchers, e, line, range_of(a.path), part, 0, 0) is .Some(m) {
+            close_match(mut c.work, false)
+            a.path_line = c.work.first
+            prefix = prefix[m.used..]
+            a.used_before = m.used.to_i64()
+            a.add_before = path.len().to_i64() - a.used_before
+            a.first_before = m.brace
+        } else {
+            a.used_before = path.len().to_i64()
+            if std.bytes.starts_with(path, prefix) { prefix = prefix[prefix.len()..] }
+                else if std.bytes.starts_with(prefix, path) { prefix = prefix[path.len()..] }
+                else { fits = false }
+        }
+    }
+    if d.path_end is .Some(_) {
+        let path: [u8] = common.path_end
+        let line = range_of(add_text(mut c.work.parts, suffix))
+        if match_str(mut c.work, c.matchers, e, line, range_of(a.path_end), How { suffix: true, ..part }, 0, 0) is .Some(m) {
+            close_match(mut c.work, true)
+            a.path_end_line = reverse_list(mut c.work.parts, c.work.first)
+            suffix = suffix[..suffix.len() - m.used]
+            a.used_after = m.used.to_i64()
+            a.add_after = path.len().to_i64() - a.used_after
+            a.first_after = m.brace
+        } else {
+            a.used_after = path.len().to_i64()
+            if std.bytes.ends_with(path, suffix) { suffix = suffix[..0] }
+                else if std.bytes.ends_with(suffix, path) { suffix = suffix[..suffix.len() - path.len()] }
+                else { fits = false }
+        }
+    }
+    if globbing.len() > 0 {
+        // With `*`, there is one at the cursor.
+        let star = globbing[0] == '*'
+        let all = flags.to_vec()
+        all.push_bytes(prefix)
+        let at = all.len()
+        if star { all.push('x') }
+        all.push_bytes(suffix)
+        pattern.tokenize(mut all, pattern.Tokenize {})
+        if pattern.has_wilds(mut all, e.rules) {
+            if star { all[at] = base.tok.STAR }
+            base.tok.remove_nulls(mut all)
+            a.pattern = compiled(all, e)
+            if a.pattern is .Some(_) { c.pattern_used = true }
+        }
+    }
+    let tilde = !d.quoted && d.path is .None && d.traits.file
+    let own = if tilde { quote_path(prefix, c.vars.stack, true, e) } else { quote_levels(prefix, c.vars.stack, true, e) }
+    a.prefix = add_text(mut c.work.parts, own)
+    a.suffix = add_text(mut c.work.parts, quote_levels(suffix, c.vars.stack, true, e))
+    fits
+}
+
+/// `addmatches` in C. Returns the status of `compadd`: 0 if anything was added.
+priv fn add_all(mut c: Completion, move d: Add, move words: Vec<Vec<u8>>, e: Env, ask: Ask -> Answer) -> i32 {
+    if d.dummies >= 0 { d.order = Order { unsorted: true, drop_next: false, keep_all: true, ..d.order } }
+    if d.group is .Some(g) { begin_group(mut c, g, d.order) } else { begin_group(mut c, b"default", Order {}) }
+    let to_arrays = d.matched is .Some(_) || d.originals is .Some(_) || d.parallel.len() > 0
+    c.explain = .None
+    c.explain_at = .None
+    if either(d.message, d.explain) is .Some(text) {
+        c.explain = .Some(Explanation { text, always: d.message is .Some(_) })
+        if d.message is .Some(_) && !to_arrays { add_explanation(mut c, true) }
+    }
+    if words.len() == 0 && d.dummies == 0 && !d.all { return 1 }
+    if d.traits.parameter && c.in_parameter == 2 {
+        d.traits.braces = true
+        d.traits.nested = d.traits.nested || c.nested
+    }
+    let auto_quote: Option<Vec<u8>> = .None
+    if c.vars.quote.len() > 0 {
+        let q: [u8] = c.vars.quote
+        auto_quote = .Some(if q[0] == '`' { [] } else {
+            quote_levels(if q[0] == '$' { q[1..] } else { q }, c.vars.stack, true, e)
+        })
+    }
+    c.use_exact = key_text(c, .Exact) == b"accept"
+    if !to_arrays { if d.matching { c.matched = true } else { c.unmatched = true } }
+    // The arrays of `-D` that have anything in them.
+    let lists: Vec<Vec<Vec<u8>>> = []
+    let i: u64 = 0
+    while i < d.parallel.len() {
+        if ask(.Array { name: d.parallel[i].clone(), only: true }) is .Words(w) {
+            if w.len() > 0 {
+                lists.push(move w)
+                i += 1
+                continue
+            }
+        }
+        // As in zsh, the last one takes its place.
+        let last = d.parallel.len() - 1
+        d.parallel[i] = d.parallel[last].clone()
+        d.parallel.truncate(last)
+    }
+    use_matchers(mut c, d.matchers)
+    let ends: Vec<Vec<u8>> = []
+    let progs: Vec<pattern.Prog> = []
+    if d.ignore is .Some(name) {
+        for w in words_of(name, ask) ?? [] { read_ignored(w, mut ends, mut progs, e) }
+    }
+    let shown: Option<Vec<Vec<u8>>> = if d.shown is .Some(name) { words_of(name, ask) } else { .None }
+    let had_pattern = c.pattern_used
+    let common = Common {
+        open_len: c.vars.qiprefix.len(), close_len: c.vars.qisuffix.len(), auto_quote: auto_quote.clone(),
+        prefix: d.prefix.clone(), suffix: d.suffix.clone(), remove_with: d.remove_with.clone(),
+        remove_on: if d.remove_with is .Some(_) { .None } else { d.remove_on.clone() },
+    }
+    let iprefix: Vec<u8> = if d.matching { c.vars.iprefix.clone() } else { [] }
+    let isuffix: Vec<u8> = if d.matching { c.vars.isuffix.clone() } else { [] }
+    if d.iprefix is .Some(s) { iprefix.push_bytes(s) }
+    if d.isuffix is .Some(s) { isuffix.push_bytes(s) }
+    if d.path is .Some(s) {
+        common.path = if d.traits.file { quote_path(s, c.vars.stack, d.quoted, e) }
+            else { quote_levels(s, c.vars.stack, d.quoted, e) }
+    }
+    if d.path_end is .Some(s) { common.path_end = quote_levels(s, c.vars.stack, d.quoted, e) }
+    let a = Adding {
+        prefix: NO_PIECE, suffix: NO_PIECE, pattern: .None,
+        raw: if d.quoted { .Quoted } else if d.path is .Some(_) || !d.traits.file { .Plain } else { .Path },
+    }
+    a.path = add_text(mut c.work.parts, common.path)
+    a.path_end = add_text(mut c.work.parts, common.path_end)
+    reset_braces(mut c.work, d.quoted, Adding { prefix: NO_PIECE, suffix: NO_PIECE, raw: .Plain, pattern: .None })
+    if d.matching {
+        if !match_path(mut c, d, mut a, common, e) { words.clear() }
+    } else if key_text(c, .PatternMatch).len() > 0 {
+        let both = c.vars.prefix.clone()
+        both.push_bytes(c.vars.suffix)
+        pattern.tokenize(mut both, pattern.Tokenize {})
+        base.tok.remove_nulls(mut both)
+        if pattern.has_wilds(mut both, e.rules) { c.pattern_used = true }
+    }
+    a.iprefix = add_text(mut c.work.parts, iprefix)
+    a.isuffix = add_text(mut c.work.parts, isuffix)
+    a.open_quote = add_text(mut c.work.parts, c.vars.qiprefix)
+    a.close_quote = add_text(mut c.work.parts, c.vars.qisuffix)
+    if d.prefix is .Some(s) { a.pre = add_text(mut c.work.parts, s) }
+    let before = c.vars.qiprefix.clone()
+    before.push_bytes(iprefix)
+    if a.path_line == 0 { before.push_bytes(common.path) }
+    a.all_before = add_text(mut c.work.parts, before)
+    common.iprefix = c.vars.qiprefix.clone()
+    common.iprefix.push_bytes(iprefix)
+    common.isuffix = move isuffix
+    common.isuffix.push_bytes(c.vars.qisuffix)
+    if d.traits.file { common.real_path = either(d.real_path, d.path) ?? [] }
+    let list_text = key_text(c, .List)
+    d.traits.packed = has_text(list_text, b"packed")
+    d.traits.rows = has_text(list_text, b"rows")
+    let traits = d.traits
+    traits.no_space = (c.vars.stack.len() > 1 && c.vars.stack[0] == .Backslash)
+        || (auto_quote is .Some(_) && c.vars.stack.len() > 1 && c.vars.stack[1] == .Backslash)
+    let place = c.new.common.len()
+    c.new.common.push(move common)
+    if d.arrays && words.len() > 0 {
+        let all: Vec<Vec<u8>> = []
+        for name in words {
+            if ask(.Values { name: name.clone(), keys: d.keys }) is .Words(w) {
+                if all.len() == 0 { all = move w } else { for x in w { all.push(x.clone()) } }
+            }
+        }
+        words = move all
+    }
+    let added = c.added
+    let matched: Vec<Vec<u8>> = []
+    let originals: Vec<Vec<u8>> = []
+    let kept: Vec<Vec<Vec<u8>>> = [[] for _ in lists]
+    for nth in 0..words.len() {
+        let s: [u8] = words[nth]
+        if (ends.len() > 0 || progs.len() > 0) && is_ignored(s, c.new.common[place], ends, progs, e) {
+            c.ignored_count += 1
+            continue
+        }
+        if c.work.parts.nodes.len() > COMPACT_NODES || c.work.parts.text.len() > COMPACT_TEXT { compact_work(mut c, mut a) }
+        let mark = (c.work.parts.text.len(), c.work.parts.nodes.len())
+        reset_braces(mut c.work, d.quoted, a)
+        let found: Candidate = if d.matching {
+            let .Some(f) = match_candidate(mut c, s, a, e, ask) else {
+                c.work.parts.text.truncate(mark.0)
+                c.work.parts.nodes.truncate(mark.1)
+                continue
+            }
+            move f
+        } else {
+            let text = if d.quoted { s.to_vec() } else { quote_levels(s, c.vars.stack, false, e) }
+            let w = add_text(mut c.work.parts, text)
+            let b = build(mut c.work.parts, c.matchers, c.work.joining, e, w, -1)
+            Candidate { text: move text, list: b.first, exact: false }
+        }
+        if !to_arrays {
+            for i in a.first_before..c.work.before.len() { c.work.before[i].now += a.add_before }
+            for i in a.first_after..c.work.after.len() { c.work.after[i].now += a.add_after }
+            add_candidate(mut c, move found, s, nth_of(shown, nth), a, traits, place, e)
+            continue
+        }
+        if d.matched is .Some(_) { matched.push(move found.text) }
+        if d.originals is .Some(_) { originals.push(s.to_vec()) }
+        for i in 0..lists.len() { if nth < lists[i].len() { kept[i].push(lists[i][nth].clone()) } }
+        c.work.parts.text.truncate(mark.0)
+        c.work.parts.nodes.truncate(mark.1)
+    }
+    if d.matched is .Some(name) { let _ = ask(.SetArray { name: name.clone(), values: move matched }) }
+    if d.originals is .Some(name) { let _ = ask(.SetArray { name: name.clone(), values: move originals }) }
+    for i in 0..lists.len() {
+        let _ = ask(.SetArray { name: d.parallel[i].clone(), values: std.mem.take(mut kept[i]) })
+    }
+    if d.explain is .Some(_) { add_explanation(mut c, false) }
+    // `-d` goes on with these.
+    let next = words.len()
+    if d.all && !c.has_all {
+        let ended = if shown is .Some(w) { next > w.len() } else { true }
+        let show: Option<Vec<u8>> = if ended { .Some([]) } else { nth_of(shown, next) }
+        add_plain(mut c, b"<all>", move show, Traits { all: true, own_line: ended || d.traits.own_line, ..d.traits })
+        c.has_all = true
+        next += 1
+    }
+    for i in 0..std.num.max(d.dummies, 0).to_u64() {
+        add_plain(mut c, b"", nth_of(shown, next + i), Traits { dummy: true, ..d.traits })
+    }
+    if c.added == added {
+        c.pattern_used = had_pattern
+        return 1
+    }
+    0
+}

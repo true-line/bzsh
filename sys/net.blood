@@ -1,0 +1,64 @@
+// Sockets, for zsh/net/socket and zsh/net/tcp. `net.c` has the C side.
+namespace bzsys
+
+/// Where a socket is, or is to be. A path ends in NUL.
+pub enum Address { Path { path: Vec<u8> }, Inet { host: i64, port: i32 } }
+
+pub fn new_socket(a: Address) -> i32 needs { Files } fails { std.os.Errno } { Files.socket(if a is .Path { .. } { 1 } else { 0 })? }
+
+pub fn bind_socket(fd: i32, a: Address) needs { Files } fails { std.os.Errno } {
+    let _ = match a {
+        .Path { path } => Files.bind_unix(fd, path)?,
+        .Inet { host, port } => Files.bind_inet(fd, host, port)?,
+    }
+}
+
+pub fn listen(fd: i32) needs { Files } fails { std.os.Errno } { let _ = Files.listen(fd, 1)? }
+
+/// After `EINTR` the connection is still being made: go on with `end_connect`.
+pub fn connect(fd: i32, a: Address) needs { Files } fails { std.os.Errno } {
+    let _ = match a {
+        .Path { path } => Files.connect_unix(fd, path)?,
+        .Inet { host, port } => Files.connect_inet(fd, host, port)?,
+    }
+}
+
+pub fn end_connect(fd: i32) needs { Files } fails { std.os.Errno } { let _ = Files.connect_end(fd)? }
+
+/// The new descriptor, and who is at the other end.
+pub fn accept(fd: i32) -> (i32, Address) needs { Files } fails { std.os.Errno } {
+    let from: Vec<i64> = [-1, 0]
+    let path: Vec<u8> = Vec.filled(256, 0)
+    let got = Files.accept(fd, mut from, mut path)?
+    if from[0] >= 0 { return (got, .Inet { host: from[0], port: from[1].to_i32() }) }
+    path.truncate(std.bytes.find_byte(path, 0, path.len(), 0))
+    (got, .Path { path })
+}
+
+/// The port of a TCP service that has a name.
+pub fn service_port(name: [u8]) -> Option<i32> needs { Files } {
+    let text = name.to_vec()
+    text.push(0)
+    let n = Files.service_port(text)
+    if n > 0 { .Some(n) } else { .None }
+}
+
+/// The IPv4 addresses of a host.
+pub fn host_addresses(name: [u8]) -> Vec<i64> needs { Files } {
+    let text = name.to_vec()
+    text.push(0)
+    let out: Vec<i64> = Vec.filled(16, 0)
+    out.truncate(Files.host_addresses(text, mut out).to_u64())
+    out
+}
+
+/// The name of the host with this address, or else the address in digits.
+pub fn host_name_of(host: i64) -> Vec<u8> needs { Files } {
+    let out: Vec<u8> = Vec.filled(1025, 0)
+    Files.host_name_of(host, mut out)
+    out.truncate(std.bytes.find_byte(out, 0, out.len(), 0))
+    out
+}
+
+/// Whether something is open there.
+pub fn is_open(fd: i32) -> bool needs { Files } { try { let _ = fd_info(fd)?; true } catch { std.os.Errno { .. } => false } }

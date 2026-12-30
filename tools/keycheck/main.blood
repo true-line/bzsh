@@ -1,0 +1,148 @@
+/// Takes a file with one step on each line, a letter and then words in hexadecimal:
+/// `O` sets an option (`O` alone starts a new editor), `B` runs `bindkey` with its arguments, `Z` makes
+/// its words do what `beep` does, and `K` types keys on a new line. After the keys comes `^X^Z`, which
+/// prints the state. Fields end with `^]` and steps with `^\`.
+namespace keycheck
+
+priv fn word(s: [u8]) -> Vec<u8> {
+    if s == b"-" { return [] }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        out.push(nibble(s[i]) * 16 + nibble(s[i + 1]))
+        i += 2
+    }
+    out
+}
+
+priv fn nibble(c: u8) -> u8 { if c <= '9' { c - '0' } else { c - 'a' + 10 } }
+
+priv fn words(line: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let start: u64 = 2
+    for i in 2..line.len() + 1 {
+        if i == line.len() || line[i] == ' ' {
+            if i >= start && line.len() > 2 { out.push(word(line[start..i])) }
+            start = i + 1
+        }
+    }
+    out
+}
+
+priv fn field(mut out: Vec<u8>, s: [u8]) {
+    out.push_bytes(base.tok.unmetafy(s))
+    out.push(29)
+}
+
+priv fn state(mut e: zle.Editor, mut out: Vec<u8>) {
+    let t = e.text()
+    field(mut out, t.text)
+    let shape: u8 = match e.selection { .None => '0', .Chars => '1', .Lines => '2' }
+    let last = if e.previous is .Some(p) { e.widgets.name(p).to_vec() } else { [] }
+    field(mut out, std.bytes.of_str("${e.cursor} ${e.mark} ${letter(shape)} ${e.modifier.count} ${e.pasted_from} ${e.pasted_to}"))
+    field(mut out, e.keymaps.selected)
+    if last == b"dump" { last.clear() }
+    field(mut out, last)
+    field(mut out, std.bytes.of_str("${e.change_number()}"))
+    field(mut out, cut(e.cuts.main))
+    let n = e.cuts.ring.len()
+    for i in 0..n { field(mut out, cut(e.cuts.ring[(e.cuts.newest + n - i) % n])) }
+    for _ in n..8 { out.push(29) }
+    for i in 0..36u64 {
+        if e.cuts.named[i] is .Some(c) && !c.text.is_empty() {
+            field(mut out, std.bytes.of_str("buffer $i"))
+            field(mut out, cut(e.cuts.named[i]))
+        }
+    }
+}
+
+priv fn cut(c: Option<zle.Cut>) -> Vec<u8> { if c is .Some(x) { zle.encode(x.text) } else { [] } }
+
+priv fn letter(c: u8) -> str { std.text.from_utf8_lossy([c]) }
+
+priv fn answer(mut e: zle.Editor, q: zle.Ask, mut out: Vec<u8>) -> zle.Answer {
+    match q {
+        .Byte { timed } => if timed { .TimedOut } else { .End },
+        .Run { .. } => .Status(1),
+        .Function { .. } => { state(mut e, mut out); e.done = true; .Status(0) },
+        .Argument { text, cursor, count } => {
+            let (from, to) = syntax.argument_at(text, cursor, count, syntax.NoNames {}, base.Options.new(.Zsh))
+            .Range { from, to }
+        },
+        .Message(m) => { field(mut out, m); .Done },
+        _ => .Done,
+    }
+}
+
+priv fn start(vi: bool, o: base.Options) -> zle.Editor {
+    let e = zle.Editor.new(zle.Rules.new(b"*?_-.[]~=/&;!#$%^(){}<>", '!', o, true), .{}, vi)
+    let dump = e.widgets.intern(b"dump")
+    let _ = e.widgets.define(dump, .Function(b"dump".to_vec()))
+    e
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read(std.os.args()[0])?
+        std.sys.Stdio.write_out(run(text))?
+    }
+}
+
+priv fn run(text: [u8]) -> Vec<u8> {
+    let o = base.Options.new(.Zsh)
+    let e = start(false, o)
+    let out: Vec<u8> = []
+    let from: u64 = 0
+    for end in 0..text.len() {
+        if text[end] != '\n' { continue }
+        let line = text[from..end]
+        from = end + 1
+        if line.len() == 0 { continue }
+        let ws = words(line)
+        match line[0] {
+            'O' => {
+                if ws.is_empty() { o = base.Options.new(.Zsh); e = start(false, o); continue }
+                for w in ws { if base.Setting.from_name(w) is .Some(found) { o.set(found.opt, true) } }
+                e.rules = zle.Rules.new(b"*?_-.[]~=/&;!#$%^(){}<>", '!', o, true)
+            },
+            'Z' => for w in ws {
+                let t = e.widgets.intern(w)
+                let _ = e.widgets.define(t, .Command(.Beep))
+            },
+            'B' => {
+                let f = format.Flags.new()
+                let i: u64 = 0
+                while i < ws.len() && ws[i].len() > 1 && ws[i][0] == '-' {
+                    if ws[i] == b"--" { i += 1; break }
+                    let j: u64 = 1
+                    while j < ws[i].len() {
+                        if ws[i][j] == 'M' { i += 1; f.set('M'); f.set_value('M', base.tok.metafy(ws[i])); break }
+                        f.set(ws[i][j])
+                        j += 1
+                    }
+                    i += 1
+                }
+                let rest: Vec<Vec<u8>> = [base.tok.metafy(w) for w in ws.view_of()[i..]]
+                let l = e.bindkey(f, rest)
+                for m in l.errors { out.push_str("bindkey: "); out.push_bytes(base.tok.unmetafy(m)); out.push('\n') }
+                field(mut out, base.tok.metafy(l.out))
+                field(mut out, std.bytes.of_str("${l.status}"))
+            },
+            _ => {
+                e.previous = .None
+                e.begin(1, .None, .None) { x, q => answer(mut x, q, mut out) }
+                let keys: Vec<u8> = if ws.is_empty() { [] } else { ws[0].clone() }
+                for _ in 0..6 { keys.push_bytes(b"\x18\x1a") }
+                e.input = zle.Input.new()
+                e.input.push_back(keys)
+                loop {
+                    let turn = e.step { x, q => answer(mut x, q, mut out) }
+                    if turn != .Go { break }
+                }
+                if !e.done { out.push_str("broken"); out.push(29) }
+            },
+        }
+        if line[0] == 'B' || line[0] == 'K' { out.push('\n'); out.push(28) }
+    }
+    out
+}

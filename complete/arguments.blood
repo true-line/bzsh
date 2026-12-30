@@ -1,0 +1,807 @@
+// `comparguments`: which options and arguments can come at the cursor, for `_arguments`. Ported from
+// zsh 5.9 `Src/Zle/computil.c`. See LICENSE-zsh.
+namespace complete
+
+/// Where an argument is described.
+@derive(Copy, Eq)
+priv enum ArgAt { Normal(u64), Rest, Option { option: u64, arg: u64 } }
+
+/// What is known at one word. `struct castate` in C, whose names are in the comments.
+priv struct Spot {
+    /// The argument that comes here, and one that comes with the option that is here. `def` and `ddef`
+    arg: Option<ArgAt> = .None,
+    next_arg: Option<ArgAt> = .None,
+    /// `curopt` and `dopt`
+    option: Option<u64> = .None,
+    next_option: Option<u64> = .None,
+    /// An option can come here: 0 for no, or how many characters it has so far, but at most 2. `opt`
+    can_option: u8 = 1,
+    /// A normal argument can. `arg`
+    can_arg: bool = true,
+    /// `argbeg`, `optbeg`, `nargbeg`, `restbeg` and `argend`
+    arg_from: i64 = 1,
+    option_from: i64 = 1,
+    normal_from: i64 = 1,
+    rest_from: i64 = 1,
+    arg_to: i64,
+    /// `inopt`, `inarg`, `nth`, `singles` and `oopt`
+    after_option: bool = false,
+    in_arg: bool = true,
+    number: i64 = 1,
+    is_single: bool = false,
+    skipped: i64 = 0,
+    /// Options are still allowed. `actopts`, before the end
+    has_options: bool = true,
+}
+
+/// The line, read with one of the sets.
+priv struct ReadLine {
+    set: u64,
+    spot: Spot,
+    /// How many options can still come.
+    options: u64 = 1,
+    /// Normal arguments, and by the number of the option what was given to it.
+    words: Vec<Vec<u8>> = [],
+    given: Vec<Option<Vec<Vec<u8>>>>,
+}
+
+/// Specifications that were read before.
+priv struct KnownSpecs { argv: Vec<Vec<u8>>, specs: Specs }
+
+priv struct Arguments {
+    /// The one that was used last is at the end.
+    known: Vec<KnownSpecs> = [],
+    /// The line for each set that fits it, the last one first.
+    lines: Vec<ReadLine> = [],
+    /// How much of the word is an option with its argument right after it. `ca_doff`
+    ignored: u64 = 0,
+    /// `$CURRENT` when the line was read.
+    current: i64 = 0,
+}
+
+/// `MAX_CACACHE` and `MAX_CVCACHE`
+priv const MOST_KNOWN: u64 = 8
+
+priv fn run_arguments(mut h: Arguments, mut v: Vars, argv: [Vec<u8>], e: Env) -> Helped {
+    let word: [u8] = argv[0]
+    if word.len() != 2 || word[0] != '-' { return failed_with(b"invalid argument: ", word) }
+    let o = word[1]
+    if o != 'i' && o != 'I' && h.lines.len() == 0 { return failed_with(b"no parsed state", b"") }
+    let least: u64 = 0
+    let most: Option<u64> = .None
+    match o {
+        'i' => { least = 2 },
+        'D' | 'W' => { least = 3; most = .Some(3) },
+        'O' => { least = 4; most = .Some(4) },
+        'L' => { least = 3; most = .Some(4) },
+        's' | 'M' | 'n' => { least = 1; most = .Some(1) },
+        'a' => { most = .Some(0) },
+        _ => { return failed_with(b"invalid option: ", word) },
+    }
+    if check_count(argv, least, most) is .Some(bad) { return bad }
+    if o == 'i' { return read_arguments(mut h, v, argv[1..], e) }
+    let k = std.mem.take(mut h.known)
+    let last = k.len() - 1
+    let out = match o {
+        'D' => arguments_here(h, k[last].specs, mut v, argv),
+        'O' => options_here(h, k[last].specs, v, argv),
+        'L' => arguments_of(h, k[last].specs, mut v, argv),
+        's' => single_here(h, k[last].specs, argv[1]),
+        'M' => gave_text(argv[1], k[last].specs.rules.matcher.clone()),
+        'a' => {
+            let any = false
+            for l in h.lines {
+                let s: view ArgSet = k[last].specs.sets[l.set]
+                any = any || s.args.len() > 0 || s.rest is .Some(_)
+            }
+            yes_no(any)
+        },
+        'W' => given_words(h, k[last].specs, argv),
+        _ => gave([(argv[1].clone(), .Number(h.lines[0].spot.option_from + (if e.options.is_on(.KshArrays) { 0i64 } else { 1i64 })))]),
+    }
+    h.known = move k
+    out
+}
+
+/// `-i`
+priv fn read_arguments(mut h: Arguments, v: Vars, argv: [Vec<u8>], e: Env) -> Helped {
+    if v.current <= 1 || v.words.len() == 0 { return failed_quietly() }
+    let at: u64 = 0
+    while at < h.known.len() && h.known[at].argv != argv { at += 1 }
+    if at < h.known.len() {
+        move_last(mut h.known, at)
+    } else {
+        let specs = try { read_specs(argv)? } catch {
+            BadSpec { message } => {
+                h.lines = []
+                return Helped { status: 1, messages: if message is .Some(m) { [m.clone()] } else { [] } }
+            },
+        }
+        if h.known.len() >= MOST_KNOWN { drop_first(mut h.known) }
+        h.known.push(KnownSpecs { argv: argv.to_vec(), specs: move specs })
+    }
+    h.ignored = 0
+    h.current = v.current
+    h.lines = []
+    let words: Vec<Vec<u8>> = [plain_word(w) for w in v.words]
+    let last = h.known.len() - 1
+    let n = h.known[last].specs.sets.len()
+    let status: i32 = 0
+    for set in 0..n {
+        let line = ReadLine { set, spot: Spot { arg_to: words.len().to_i64() - 1 }, given: [] }
+        let fits = read_line(mut h.known[last].specs, mut line, mut h.ignored, words, v.current, e)
+        if fits { h.lines.push(move line) } else if set + 1 == n && h.lines.len() == 0 {
+            h.lines.push(move line)
+            status = 1
+        }
+    }
+    h.lines.reverse()
+    Helped { status }
+}
+
+priv fn plain_word(s: [u8]) -> Vec<u8> {
+    let own = s.to_vec()
+    base.tok.remove_nulls(mut own)
+    base.tok.untokenize(own)
+}
+
+priv fn spec_at(s: ArgSet, at: ArgAt) -> view ArgSpec from s {
+    match at {
+        .Normal(i) => s.args[i],
+        .Option { option, arg } => s.options[option].args[arg],
+        .Rest => if s.rest is .Some(r) { r } else { s.args[0] },
+    }
+}
+
+/// The argument of an option, if it has as many.
+priv fn option_arg(s: ArgSet, option: u64, arg: u64) -> Option<ArgAt> {
+    if arg < s.options[option].args.len() { .Some(.Option { option, arg }) } else { .None }
+}
+
+priv fn arg_after(s: ArgSet, at: ArgAt) -> Option<ArgAt> {
+    match at {
+        .Normal(i) => if i + 1 < s.args.len() { .Some(.Normal(i + 1)) } else { .None },
+        .Option { option, arg } => option_arg(s, option, arg + 1),
+        .Rest => .None,
+    }
+}
+
+priv fn rest_arg(s: ArgSet) -> Option<ArgAt> { if s.rest is .Some(r) && r.active { .Some(.Rest) } else { .None } }
+
+/// The definition for a normal argument. `ca_get_arg` in C.
+priv fn numbered_arg(s: ArgSet, number: i64) -> Option<ArgAt> {
+    if !s.takes_args { return .None }
+    let n = number
+    for i in 0..s.args.len() {
+        let a: view ArgSpec = s.args[i]
+        if !a.active { n += 1 } else if n >= a.least && n <= a.number { return .Some(.Normal(i)) }
+    }
+    rest_arg(s)
+}
+
+/// The option that a word is, or with `part` begins with, and where it ends. `ca_get_opt` in C.
+priv fn find_option(s: ArgSet, word: [u8], part: bool) -> Option<(u64, u64)> {
+    for i in 0..s.options.len() { if s.options[i].active && s.options[i].name == word { return .Some((i, word.len())) } }
+    if !part { return .None }
+    for i in 0..s.options.len() {
+        let o: view OptionSpec = s.options[i]
+        if !o.active || o.args.len() == 0 || o.joining == .Next || !starts(word, o.name) { continue }
+        let end = o.name.len()
+        if takes_equals(o.joining) && end < word.len() {
+            if word[end] != '=' { continue }
+            end += 1
+        }
+        return .Some((i, end))
+    }
+    .None
+}
+
+/// The option with one letter after `sign`. The last one counts.
+priv fn letter_option(s: ArgSet, sign: u8, c: u8) -> Option<u64> {
+    if c <= 0x20 || c > 0x7e || c == '-' { return .None }
+    let i = s.options.len()
+    while i > 0 {
+        i -= 1
+        let n: [u8] = s.options[i].name
+        if n.len() == 2 && n[1] == c && (n[0] == '-') == (sign == '-') { return .Some(i) }
+    }
+    .None
+}
+
+/// The same as `find_option` for letters in one word. Options whose arguments are in the next words go
+/// to `later`. `ca_get_sopt` in C.
+priv fn find_letters(s: ArgSet, word: [u8], mut later: Vec<u64>) -> Option<(u64, u64)> {
+    later.clear()
+    let last: Option<u64> = .None
+    let i: u64 = 1
+    while i < word.len() {
+        let .Some(o) = letter_option(s, word[0], word[i]) else { return .None }
+        if !s.options[o].active { return .None }
+        if s.options[o].args.len() > 0 {
+            if s.options[o].joining == .Next { later.push(o) } else {
+                i += 1
+                if takes_equals(s.options[o].joining) && byte_at(word, i) == '=' { i += 1 }
+                return .Some((o, i))
+            }
+        }
+        last = if s.options[o].name[0] == word[0] { .Some(o) } else { .None }
+        i += 1
+    }
+    if last is .Some(o) { .Some((o, i)) } else { .None }
+}
+
+/// Whether another set has this option.
+priv fn is_elsewhere(sets: [ArgSet], set: u64, word: [u8]) -> bool {
+    for i in 0..sets.len() {
+        if i == set { continue }
+        for o in sets[i].options { if o.name == word { return true } }
+    }
+    false
+}
+
+priv fn set_rest(mut s: ArgSet, on: bool) {
+    let .Some(r) = std.mem.replace(mut s.rest, .None) else { return }
+    r.active = on
+    s.rest = .Some(move r)
+}
+
+/// Whether something is in the group. `whole` is for a name without the `-` at its end.
+priv fn is_in_group(own: Option<Vec<u8>>, group: Option<[u8]>, whole: bool) -> bool {
+    let .Some(g) = group else { return true }
+    let .Some(name) = own else { return false }
+    starts(name, g) && name.len() == g.len() + (if whole { 1u64 } else { 0u64 })
+}
+
+/// For one option or argument, the name may go on, as in zsh.
+priv fn begins_with(own: Option<Vec<u8>>, group: Option<[u8]>) -> bool {
+    let .Some(g) = group else { return true }
+    own is .Some(name) && starts(name, g)
+}
+
+/// Turns off what the words of an exclusion list name: `-x`, `2`, `:`, `*`, `-`, or a group with one of
+/// those after it or on its own. `at` is the number of the word that excludes. `ca_inactive` in C.
+priv fn exclude(mut s: ArgSet, names: [Vec<u8>], at: i64, current: i64) {
+    if at > current { return }
+    // The word at the cursor may still get longer, so it only excludes single letters.
+    let letters = at == current
+    for name in names { exclude_one(mut s, name, letters) }
+}
+
+/// From here on there are no options.
+priv fn end_options(mut s: ArgSet, at: i64, current: i64) { if at <= current { exclude_one(mut s, b"-", false) } }
+
+priv fn exclude_one(mut s: ArgSet, name: [u8], letters: bool) {
+    let from: u64 = 0
+    let whole = false
+    while from < name.len() || name.len() == 0 {
+        let c = byte_at(name, from)
+        if c == '+' || c == '-' || c == ':' || c == '*' || (c >= '0' && c <= '9') { break }
+        let dash = find_from(name, from, '-') ?? name.len()
+        if dash + 1 >= name.len() {
+            whole = true
+            from = name.len()
+            break
+        }
+        from = dash + 1
+    }
+    let group: Option<[u8]> = if from > 0 { .Some(name[..from]) } else { .None }
+    let x = name[from..]
+    if whole || x == b":" {
+        if group is .None { s.takes_args = false } else {
+            for i in 0..s.args.len() { if is_in_group(s.args[i].group, group, whole) { s.args[i].active = false } }
+            if s.rest is .Some(r) && is_in_group(r.group, group, whole) { set_rest(mut s, false) }
+        }
+    }
+    if whole || x == b"-" {
+        for i in 0..s.options.len() {
+            if is_in_group(s.options[i].group, group, whole) && !(letters && s.options[i].name.len() > 2) { s.options[i].active = false }
+        }
+    }
+    if (whole || x == b"*") && s.rest is .Some(r) && is_in_group(r.group, group, whole) { set_rest(mut s, false) }
+    if whole { return }
+    if x[0] >= '0' && x[0] <= '9' {
+        let n = to_number(x)
+        for i in 0..s.args.len() { if s.args[i].number == n && begins_with(s.args[i].group, group) { s.args[i].active = false } }
+    } else if find_option(s, x, false) is .Some((o, _)) {
+        if begins_with(s.options[o].group, group) && !(letters && s.options[o].name.len() > 2) { s.options[o].active = false }
+    }
+}
+
+/// What a word gives to its option, which may have quotes in it. `ca_opt_arg` in C.
+priv fn joined_arg(o: OptionSpec, word: [u8]) -> Vec<u8> {
+    let i: u64 = 0
+    let n: u64 = 0
+    loop {
+        if byte_at(o.name, n) == '\\' { n += 1 }
+        let c = byte_at(word, i)
+        if c == '\\' || c == '\'' || c == '"' { i += 1 }
+        if n >= o.name.len() || i >= word.len() || o.name[n] != word[i] { break }
+        n += 1
+        i += 1
+    }
+    if i < word.len() && takes_equals(o.joining) {
+        if word[i] == '\\' { i += 1 }
+        if byte_at(word, i) == '=' { i += 1 }
+    }
+    word[std.num.min(i, word.len())..].to_vec()
+}
+
+priv fn is_option_like(w: [u8]) -> bool { byte_at(w, 0) == '-' || byte_at(w, 0) == '+' }
+
+priv fn takes_rest(k: ArgKind) -> bool { k is .Rest | .RestFromOption | .RestFromHere }
+
+/// Whether the option has its argument in the word that ends at `end`, or at least could.
+priv fn has_joined_arg(j: Joining, word: [u8], end: u64) -> bool {
+    match j {
+        .Next => false,
+        .Direct | .Equal => true,
+        .MaybeDirect => end < word.len(),
+        .MaybeEqual => end < word.len() || word[end - 1] == '=',
+    }
+}
+
+priv fn note_option(mut line: ReadLine, option: u64) { if line.given[option] is .None { line.given[option] = .Some([]) } }
+
+priv fn note_arg(mut line: ReadLine, option: u64, move s: Vec<u8>) {
+    let all = std.mem.replace(mut line.given[option], .None) ?? []
+    all.push(move s)
+    line.given[option] = .Some(move all)
+}
+
+/// Reads the words with one of the sets. `false` if they don't fit it. `ca_parse_line` in C.
+/// Words are counted from 1, as in `$words`.
+priv fn read_line(mut specs: Specs, mut line: ReadLine, mut ignored: u64, words: [Vec<u8>], current: i64, e: Env) -> bool {
+    let many = specs.sets.len() > 1
+    let set = std.mem.replace(mut specs.sets[line.set], ArgSet {})
+    for i in 0..set.options.len() { set.options[i].active = true }
+    for i in 0..set.args.len() { set.args[i].active = true }
+    set_rest(mut set, true)
+    set.takes_args = true
+    line.given = Vec.filled(set.options.len(), .None)
+    let fits = true
+    if words.len() < 2 {
+        line.spot.can_option = 0
+        line.spot.can_arg = false
+    } else {
+        fits = read_words(mut set, specs, mut line, mut ignored, words, current, many, e)
+    }
+    line.options = if line.spot.has_options { 1 } else { 0 }
+    if fits {
+        line.options = 0
+        for o in set.options { if o.active { line.options += 1 } }
+    }
+    specs.sets[line.set] = move set
+    fits
+}
+
+priv fn read_words(
+    mut set: ArgSet, specs: Specs, mut line: ReadLine, mut ignored: u64, words: [Vec<u8>], current: i64, many: bool, e: Env,
+) -> bool {
+    let single = specs.rules.single
+    let plain: Option<pattern.Prog> = if specs.rules.plain is .Some(p) { compiled(p, e) } else { .None }
+    let end = line.spot.arg_to
+    let s = Spot { arg_to: end }
+    let later: Vec<u64> = []
+    let ends_at: Option<pattern.Prog> = .None
+    let excludes: Vec<Vec<u8>> = []
+    for i in 1..words.len() {
+        // The number of this word. In C, `cur` is also the place of the next one.
+        let at = i.to_i64() + 1
+        let w: [u8] = words[i]
+        let here: Option<ArgAt> = .None
+        let normal: Option<ArgAt> = .None
+        let here_option: Option<u64> = .None
+        let was_option: Option<u64> = .None
+        let is_normal = false
+        let offset: u64 = 0
+        s.is_single = false
+        exclude(mut set, excludes, at - 1, current)
+        excludes = []
+        if specs.rules.ends && at != current && s.has_options && w == b"--" {
+            end_options(mut set, at, current)
+            s.has_options = false
+            continue
+        }
+        let known = false
+        if s.arg is .Some(a) {
+            // The word belongs to an option.
+            s.can_arg = false
+            if s.option is .Some(o) { note_arg(mut line, o, w.to_vec()) }
+            let kind = spec_at(set, a).kind
+            s.can_option = if kind == .Optional { 1 } else { 0 }
+            if kind == .Optional && spec_at(set, a).option is .Some(_) { s.skipped += 1 }
+            if takes_rest(kind) {
+                if spec_at(set, a).end is .Some(_) && ends_at is .Some(p) && p.matches(w, e.pattern) {
+                    s.arg = .None
+                    s.option = .None
+                    s.can_option = 1
+                    s.can_arg = true
+                    s.arg_to = at - 1
+                    line.spot.arg_to = at - 1
+                    known = true
+                }
+            } else {
+                s.arg = arg_after(set, a)
+                if s.arg is .Some(_) {
+                    s.arg_from = at
+                    s.arg_to = end
+                } else if take_first(mut later) is .Some(o) {
+                    s.option = .Some(o)
+                    s.arg = option_arg(set, o, 0)
+                    s.can_option = 0
+                    s.arg_from = at
+                    s.option_from = at
+                    s.after_option = true
+                    s.arg_to = end
+                    s.is_single = true
+                    note_option(mut line, o)
+                    known = true
+                } else {
+                    s.option = .None
+                    s.can_option = 1
+                }
+            }
+        } else {
+            s.can_option = 1
+            s.can_arg = true
+            s.option = .None
+        }
+        if !known {
+            if s.can_option > 0 { s.can_option = std.num.min(w.len(), 2).to_u8() }
+            let maybe = s.can_option == 2 && is_option_like(w)
+            let found: Option<(u64, u64)> = if maybe { find_option(set, w, true) } else { .None }
+            if found is .Some((o, to)) {
+                s.option = .Some(o)
+                let ok = match set.options[o].joining {
+                    .MaybeEqual => i + 1 < words.len() || w[to - 1] == '=',
+                    .Equal => w[to - 1] == '=' || to == w.len(),
+                    _ => true,
+                }
+                if !ok { found = .None }
+            } else if maybe { s.option = .None }
+            let letters: Option<(u64, u64)> = .None
+            let read: u64 = 0
+            if maybe && found is .None && single {
+                letters = find_letters(set, w, mut later)
+                if letters is .Some((_, to)) { read = to }
+                s.option = if letters is .Some((o, _)) { .Some(o) } else { .None }
+                if at != current && take_first(mut later) is .Some(o) {
+                    s.option = .Some(o)
+                    letters = .Some((o, if letters is .Some((_, to)) { to } else { w.len() }))
+                }
+            }
+            if found is .Some((o, to)) {
+                let j = set.options[o].joining
+                here = if j != .Equal || w[to - 1] == '=' { option_arg(set, o, 0) } else { .None }
+                s.arg = here
+                if here is .Some(_) { here_option = .Some(o) }
+                offset = to
+                s.option_from = at
+                s.arg_from = at
+                s.after_option = true
+                s.arg_to = end
+                s.is_single = single && to == w.len() && set.options[o].name.len() == 2 && set.options[o].name[1] != '-'
+                note_option(mut line, o)
+                exclude(mut set, set.options[o].excludes.clone(), at, current)
+                take_joined(set, mut s, mut line, o, w, to)
+                if s.arg is .Some(_) { s.can_option = 0 } else {
+                    if !single || set.options[o].name.len() > 2 { was_option = .Some(o) }
+                    s.option = .None
+                }
+            } else if letters is .Some((o, to)) {
+                note_option(mut line, o)
+                s.arg = option_arg(set, o, 0)
+                here = if set.options[o].joining == .Next && at == current { .None } else { s.arg }
+                // `None` here also means that nothing is known about the argument after it.
+                here_option = .Some(o)
+                offset = to
+                s.option_from = at
+                s.arg_from = at
+                s.after_option = true
+                s.arg_to = end
+                s.is_single = to == w.len()
+                for n in 1..std.num.max(read, 1) {
+                    if letter_option(set, w[0], w[n]) is .Some(one) {
+                        note_option(mut line, one)
+                        exclude(mut set, set.options[one].excludes.clone(), at, current)
+                    }
+                }
+                take_joined(set, mut s, mut line, o, w, to)
+                if s.arg is .Some(_) { s.can_option = 0 } else { s.option = .None }
+            } else if many && is_option_like(w) && at != current && is_elsewhere(specs.sets, line.set, w) {
+                return false
+            } else if s.can_arg && at <= current {
+                if at < current && s.has_options && plain is .Some(p) {
+                    if p.matches(w, e.pattern) { continue }
+                    end_options(mut set, at + 1, current)
+                    s.has_options = false
+                }
+                is_normal = true
+                // Normal arguments may also have come before the last option.
+                if s.after_option {
+                    s.after_option = false
+                    s.normal_from = at - 1
+                    s.arg_to = end
+                }
+                if set.args.len() == 0 && set.rest is .None && w.len() > 0 && !is_option_like(w) { return false }
+                normal = numbered_arg(set, s.number)
+                let kind: Option<ArgKind> = if normal is .Some(a) { .Some(spec_at(set, a).kind) } else { .None }
+                if kind is .Some(k) && (k is .RestFromOption | .RestFromHere) {
+                    // Something else describes the word at the cursor already.
+                    if line.spot.arg is .Some(_) { return true }
+                    s.arg = normal
+                    s.can_option = if at == s.normal_from + 1 && (!many || w.len() == 0 || is_option_like(w)) { 1 } else { 0 }
+                    s.option_from = s.normal_from
+                    s.arg_from = at - 1
+                    s.arg_to = end
+                    for other in words[i..] { line.words.push(other.clone()) }
+                    line.spot = s.clone()
+                    return true
+                }
+                line.words.push(w.to_vec())
+                if normal is .Some(a) {
+                    s.skipped = spec_at(set, a).number - s.number
+                    if at != current { excludes = spec_at(set, a).excludes.clone() }
+                }
+                if kind is .Some(.Rest) {
+                    if s.in_arg {
+                        s.rest_from = at
+                        s.in_arg = false
+                    }
+                } else { s.in_arg = true }
+                s.number += 1
+                s.arg = .None
+            }
+            if s.arg is .Some(a) {
+                let kind = spec_at(set, a).kind
+                if spec_at(set, a).end is .Some(p) { ends_at = compiled(p, e) } else if s.option is .Some(o) && (kind is .RestFromOption | .RestFromHere) {
+                    if at < current { line.spot = s.clone() }
+                    for other in words[i..] { note_arg(mut line, o, other.clone()) }
+                    line.spot.next_arg = .None
+                    line.spot.next_option = .None
+                    return true
+                }
+            }
+        }
+        if at + 1 == current {
+            line.spot = s.clone()
+        } else if at == current && line.spot.arg is .None {
+            line.spot.is_single = s.is_single
+            if here is .Some(_) {
+                line.spot.arg = here
+                if s.option is .Some(o) && set.options[o].joining == .Next {
+                    line.spot.next_arg = here
+                    line.spot.next_option = here_option
+                    line.spot.arg = .None
+                    line.spot.can_option = 1
+                    set.options[o].active = true
+                } else {
+                    ignored = offset
+                    line.spot.can_option = 0
+                }
+            } else {
+                line.spot.arg = normal
+                line.spot.can_option = if !is_normal || !many || w.len() == 0 || is_option_like(w) { 1 } else { 0 }
+                line.spot.next_arg = .None
+                line.spot.next_option = .None
+                line.spot.option_from = s.normal_from
+                line.spot.arg_from = s.rest_from
+                line.spot.arg_to = s.arg_to
+                line.spot.skipped = s.skipped
+                if was_option is .Some(o) { set.options[o].active = true }
+            }
+        }
+    }
+    true
+}
+
+/// Takes the argument that is in the same word as its option.
+priv fn take_joined(set: ArgSet, mut s: Spot, mut line: ReadLine, o: u64, w: [u8], to: u64) {
+    let .Some(a) = s.arg else { return }
+    if !has_joined_arg(set.options[o].joining, w, to) { return }
+    if !takes_rest(spec_at(set, a).kind) { s.arg = arg_after(set, a) }
+    note_arg(mut line, o, joined_arg(set.options[o], w))
+}
+
+// ---- what `_arguments` asks for ----
+
+/// Messages, actions and tags, without repeating any.
+priv struct Todo {
+    messages: Vec<Vec<u8>> = [],
+    actions: Vec<Vec<u8>> = [],
+    tags: Vec<Vec<u8>> = [],
+}
+
+priv fn Todo.sets(t: Todo, names: [Vec<u8>]) -> Helped {
+    let out: Vec<(Vec<u8>, New)> = []
+    let all: [Vec<Vec<u8>>] = [t.messages.clone(), t.actions.clone(), t.tags.clone()]
+    for i in 0..std.num.min(names.len(), 3) { out.push((names[i].clone(), .Words(all[i].clone()))) }
+    gave(move out)
+}
+
+/// `-D`: what to do for an argument here. The status says whether there is anything.
+priv fn arguments_here(h: Arguments, specs: Specs, mut v: Vars, argv: [Vec<u8>]) -> Helped {
+    let t = Todo {}
+    let any = false
+    ignore_prefix(mut v, h.ignored)
+    for l in h.lines {
+        let .Some(a) = l.spot.arg else { continue }
+        any = true
+        let how: Option<Joining> = if l.spot.option is .Some(o) { .Some(specs.sets[l.set].options[o].joining) } else { .None }
+        add_todo(mut t, mut v, h.lines[0], specs, l.set, a, how, h.ignored > 0)
+    }
+    if any { t.sets(argv[1..]) } else { failed_quietly() }
+}
+
+/// `-L`: the same for the argument of an option that isn't on the line in full.
+priv fn arguments_of(h: Arguments, specs: Specs, mut v: Vars, argv: [Vec<u8>]) -> Helped {
+    let t = Todo {}
+    let any = false
+    for l in h.lines {
+        let .Some((o, _)) = find_option(specs.sets[l.set], argv[1], false) else { continue }
+        let .Some(a) = option_arg(specs.sets[l.set], o, 0) else { continue }
+        any = true
+        add_todo(mut t, mut v, h.lines[0], specs, l.set, a, .Some(specs.sets[l.set].options[o].joining), true)
+    }
+    if any { t.sets(argv[2..]) } else { failed_quietly() }
+}
+
+/// Adds an argument, and those that can come here because that one is optional. Everything after the
+/// first one is looked up in the set of `first`, as in zsh. `ca_set_data` in C.
+priv fn add_todo(mut t: Todo, mut v: Vars, first: ReadLine, specs: Specs, set: u64, from: ArgAt, how: Option<Joining>, only: bool) {
+    let main: view ArgSet = specs.sets[first.set]
+    let now: view ArgSet = specs.sets[set]
+    let at: Option<ArgAt> = .Some(from)
+    let of_option = from is .Option { .. }
+    let number = first.spot.number
+    let narrowed = false
+    let missed = false
+    // 1 while everything was optional, 0 after something that wasn't, -1 once the rest was added.
+    let optional: i64 = 1
+    let last_optional = false
+    loop {
+        let more = if of_option { 0 } else { first.spot.skipped }
+        while at is .Some(place) {
+            let a: view ArgSpec = spec_at(now, place)
+            if !of_option && a.number >= 0 && !(a.least <= number + more && a.number >= number) { break }
+            last_optional = a.kind == .Optional
+            if !of_option && !last_optional && optional > 0 { optional = 0 }
+            // Next to an option in the same word there can't be a normal argument.
+            if only && a.option is .None { return }
+            let known = false
+            for i in 0..t.messages.len() { known = known || (t.messages[i] == a.message && t.actions[i] == a.action) }
+            if !known {
+                t.messages.push(a.message.clone())
+                t.actions.push(a.action.clone())
+                t.tags.push(tag_of(a))
+                if !narrowed && (a.kind is .RestFromOption | .RestFromHere) {
+                    narrowed = true
+                    keep_range(mut v, if a.kind == .RestFromOption { first.spot.option_from } else { first.spot.arg_from }, first.spot.arg_to)
+                }
+            }
+            // An option that needs its argument here gets nothing else.
+            if a.kind == .Normal && of_option && how is .Some(.Next | .MaybeDirect | .MaybeEqual) { return }
+            if only { break }
+            let next = arg_after(now, place)
+            if of_option {
+                if !last_optional { break }
+                at = next
+            } else if a.number >= 0 && next is .None && missed {
+                at = rest_arg(main)
+                now = main
+            } else {
+                let is_last = a.number != a.least && a.number == number
+                if next is .Some(n) {
+                    if spec_at(now, n).number != a.number + 1 { missed = true }
+                    at = next
+                } else if is_last || optional > 0 {
+                    at = rest_arg(main)
+                    now = main
+                    optional = -1
+                } else { at = .None }
+            }
+        }
+        if !only && of_option && (last_optional || first.spot.skipped != 0) {
+            of_option = false
+            at = numbered_arg(main, number)
+            now = main
+            continue
+        }
+        if of_option || optional <= 0 { return }
+        optional = -1
+        at = rest_arg(main)
+        now = main
+    }
+}
+
+priv fn tag_of(a: ArgSpec) -> Vec<u8> {
+    let out = a.group.clone() ?? []
+    if a.option is .Some(o) {
+        out.push_bytes(b"option")
+        out.push_bytes(o)
+        out.push('-')
+        if a.number > 0 && !takes_rest(a.kind) { out.push_bytes(number_text(a.number)) } else { out.push_bytes(b"rest") }
+    } else {
+        out.push_bytes(b"argument-")
+        if a.number > 0 { out.push_bytes(number_text(a.number)) } else { out.push_bytes(b"rest") }
+    }
+    out
+}
+
+/// Whether an option can come here.
+priv fn takes_option(l: ReadLine, s: ArgSet, ignored: u64, then: i64, current: i64) -> bool {
+    if l.options == 0 { return false }
+    let .Some(at) = l.spot.arg else { return l.spot.can_option > 0 }
+    let a: view ArgSpec = spec_at(s, at)
+    let from_here = a.kind is .RestFromOption | .RestFromHere
+    if l.spot.can_option == 0 && ignored == 0 && !(a.option is .Some(_) && (a.kind == .Optional || (from_here && a.number < 0))) { return false }
+    match a.kind {
+        .RestFromOption => then == l.spot.arg_from + 1,
+        .RestFromHere => current == 1,
+        _ => true,
+    }
+}
+
+/// `-O`: the options that can come here, by where their arguments go, for `_describe`.
+priv fn options_here(h: Arguments, specs: Specs, v: Vars, argv: [Vec<u8>]) -> Helped {
+    let lists: Vec<Vec<Vec<u8>>> = [[], [], [], []]
+    let any = false
+    for l in h.lines {
+        if !takes_option(l, specs.sets[l.set], h.ignored, h.current, v.current) { continue }
+        any = true
+        for o in specs.sets[l.set].options {
+            if !o.active || o.hidden { continue }
+            let which: u64 = match o.joining { .Next => 0, .Direct => 1, .MaybeDirect => 2, _ => 3 }
+            let s = quoted_colons(o.name)
+            if o.about is .Some(about) {
+                s.push(':')
+                s.push_bytes(about)
+            }
+            if !has_word(lists[which], s, false) { lists[which].push(move s) }
+        }
+    }
+    if !any { return Helped { status: if h.lines[0].spot.is_single { 2 } else { 1 } } }
+    gave([(argv[i + 1].clone(), .Words(lists[i].clone())) for i in 0..4u64])
+}
+
+/// `-s`: whether single letters are being completed, and how the last one takes its argument.
+priv fn single_here(h: Arguments, specs: Specs, name: [u8]) -> Helped {
+    for l in h.lines {
+        if !specs.rules.single || !l.spot.is_single || l.options == 0 { continue }
+        let how = ""
+        if l.spot.next_arg is .Some(_) && l.spot.next_option is .Some(o) {
+            how = match specs.sets[l.set].options[o].joining {
+                .Direct => "direct",
+                .Equal | .MaybeEqual => "equal",
+                _ => "next",
+            }
+        }
+        return gave_text(name, std.bytes.of_str(how))
+    }
+    failed_quietly()
+}
+
+/// `-W`: the normal arguments, and the options with theirs.
+priv fn given_words(h: Arguments, specs: Specs, argv: [Vec<u8>]) -> Helped {
+    let words: Vec<Vec<u8>> = []
+    let pairs: Vec<Vec<u8>> = []
+    let nuls = byte_at(argv[3], 0) != '0'
+    for l in h.lines {
+        for w in l.words { words.push(w.clone()) }
+        for i in 0..l.given.len() {
+            let .Some(all) = l.given[i].clone() else { continue }
+            let o: view OptionSpec = specs.sets[l.set].options[i]
+            pairs.push(joined_bytes([o.group.clone() ?? [], o.name]))
+            let out: Vec<u8> = []
+            for n in 0..all.len() {
+                if n > 0 { if nuls { base.tok.push_meta(mut out, 0) } else { out.push(':') } }
+                for c in all[n] {
+                    if !nuls && (c == ':' || c == '\\') { out.push('\\') }
+                    out.push(c)
+                }
+            }
+            pairs.push(move out)
+        }
+    }
+    gave([(argv[1].clone(), .Words(move words)), (argv[2].clone(), .Pairs(move pairs))])
+}

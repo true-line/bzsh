@@ -1,0 +1,11 @@
+// Every expected value here is what zsh 5.9 prints for the script, unless it says otherwise.
+namespace shell
+
+test "zsh/net/tcp and zsh/net/socket" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("zmodload zsh/net/tcp; ztcp -l 45381; l=$$REPLY; ztcp -at $$l; print $$?; ztcp 127.0.0.1 45381; c=$$REPLY; ztcp -a $$c; ztcp -a $$l; a=$$REPLY; print hello >&$$c; read -r x <&$$a; print back $$x >&$$a; read -r x <&$$c; print $$x; ztcp -c $$c; ztcp -c 77; ztcp -c; ztcp -L; ztcp 127.0.0.1 45381")? ==
+            "1\nzsh:ztcp:1: tcp connection not a listener\nback hello\nzsh:ztcp:1: fd 77 not found in tcp table\nzsh:ztcp:1: connection failed: connection refused\n=1"
+        assert output("zmodload zsh/net/socket; zsocket; zsocket -d 1 x; zsocket -d x y; zsocket -l /nonexist/x; zsocket /nonexist/x; zsocket -a 55")? ==
+            "zsh:zsocket:1: zsocket requires an argument\nzsh:zsocket:1: file descriptor 1 is in use by the shell\nzsh:zsocket:1: x is an invalid argument to -d\nzsh:zsocket:1: could not bind to /nonexist/x: no such file or directory\nzsh:zsocket:1: connection failed: no such file or directory\nzsh:zsocket:1: could not accept connection: bad file descriptor\n=1"
+    }
+}

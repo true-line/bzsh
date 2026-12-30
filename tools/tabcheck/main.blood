@@ -1,0 +1,139 @@
+/// `tabcheck SCRIPT STEPS`: runs a script that sets up completion, and then one key for each line of
+/// STEPS. A line is the letter of the key, and the text to start with, where `|` stands for the cursor;
+/// without text the line stays as it was. The keys whose letters are small call the function `fn`.
+///
+/// `tabcheck SCRIPT STEPS COLUMNS ROWS` prints the lists of matches instead, for `tests/compare_list.py`:
+/// the number of lines, what to print, and a byte 30.
+namespace tabcheck
+
+/// What the next key may remove, as the line editor keeps it.
+priv struct Suffix { len: u64, chars: Vec<u8> }
+
+priv fn Suffix.answer(mut s: Suffix, ask: complete.Ask) -> complete.Answer {
+    match ask {
+        .KeepSuffix => { s.len = 0; s.chars.clear() },
+        .MakeSuffix { func, chars, len } => {
+            s.len = len
+            s.chars = chars.clone() ?? (if func is .Some(_) { [] } else { b" \t\n;&|".to_vec() })
+        },
+        .AddSuffix { chars, .. } => { s.chars.push_bytes(chars) },
+        .RemoveSuffix { before, line } => {
+            let l = line.clone()
+            let n = std.num.min(s.len, l.cursor)
+            if std.bytes.find_byte(s.chars, 0, s.chars.len(), before) < s.chars.len() {
+                let rest = l.text[l.cursor..].to_vec()
+                l.text.truncate(l.cursor - n)
+                l.text.push_bytes(rest)
+                l.cursor -= n
+            }
+            s.len = 0
+            s.chars.clear()
+            return .Line(move l)
+        },
+        _ => {},
+    }
+    .None
+}
+
+priv fn tab_of(c: u8) -> shell.Tab {
+    match c {
+        'm' | 'M' => .Menu,
+        'r' | 'R' => .ReverseMenu,
+        'a' | 'A' => .AcceptAndMenu,
+        'l' | 'L' => .List,
+        'e' | 'E' => .Expand,
+        'o' | 'O' | 'p' | 'P' => .ExpandOrComplete,
+        'x' | 'X' => .MenuExpandOrComplete,
+        _ => .Complete,
+    }
+}
+
+pub fn main() fails { std.sys.IoError, syntax.SyntaxError } {
+    provide { std.sys.Host, bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let args = std.os.args()
+        let script = base.tok.metafy(std.sys.Fs.read(args[0])?)
+        let steps = std.sys.Fs.read(args[1])?
+        let program = syntax.parse(script, syntax.NoNames {}, base.Options.new(.Zsh), 1)?
+        let sh = shell.Shell.new(b"zsh", base.Options.new(.Zsh))
+        let env: Vec<Vec<u8>> = []
+        for v in std.sys.Env.vars_bytes() {
+            let entry = v.key.view_of().to_vec()
+            entry.push('=')
+            entry.push_bytes(v.value.view_of())
+            env.push(move entry)
+        }
+        sh.add_parameters(env)
+        sh.run(program, false)
+        sh.find_locale()
+        let suffix = Suffix { len: 0, chars: [] }
+        let out: Vec<u8> = []
+        let text: Vec<u8> = []
+        let cursor: u64 = 0
+        let from: u64 = 0
+        for end in 0..steps.len() {
+            if steps[end] != '\n' { continue }
+            let step = steps.view_of()[from..end].to_vec()
+            from = end + 1
+            if step.len() == 0 { continue }
+            if step.len() > 1 {
+                let given = step.view_of()[1..]
+                let bar = std.bytes.find_byte(given, 0, given.len(), '|')
+                text = base.tok.metafy(given[..bar])
+                cursor = text.len()
+                if bar < given.len() { text.push_bytes(base.tok.metafy(given[bar + 1..])) }
+                sh.forget_completion()
+                let _ = suffix.answer(.KeepSuffix)
+            }
+            let key = step[0]
+            let function: Option<Vec<u8>> = if key >= 'a' { .Some(b"fn".to_vec()) } else { .None }
+            let done = sh.complete_line(shell.Completing { tab: tab_of(key), text: text.clone(), cursor, function, prefix_only: (key | 32) == 'p' }) { a => suffix.answer(a) }
+            if args.len() > 3 {
+                if done.show_list {
+                    match sh.show_matches(number_in(args[2]), number_in(args[3]), .None) {
+                        .List { text: list, lines } => { out.push_str("${lines}\n"); out.push_bytes(list) },
+                        .Ask { question, .. } => { out.push_bytes(question) },
+                        .Nothing | .Refused => {},
+                        .Pages(pages) => print_pages(mut sh, mut pages, number_in(args[2]), number_in(args[3]), mut out),
+                    }
+                }
+                out.push(30)
+                continue
+            }
+            text = done.text.clone()
+            cursor = done.cursor
+            out.push_bytes(base.tok.unmetafy(text[..cursor]))
+            out.push('|')
+            out.push_bytes(base.tok.unmetafy(text[cursor..]))
+            out.push_str("|${done.status}\n")
+        }
+        let _ = sh.close()
+        std.sys.Stdio.write_out(out)?
+    }
+}
+
+/// `$KEYS` has a space for each page and an `l` for each line to see. After that, the list stops.
+priv fn print_pages(mut sh: shell.Shell, mut pages: listing.Paged, columns: u64, rows: u64, mut out: Vec<u8>) {
+    let keys = if sh.params.get(b"KEYS") is .Some(p) { p.text() } else { [] }
+    let lines = rows - 1
+    let n: u64 = 0
+    out.push_str("${pages.lines}\n")
+    loop {
+        match sh.next_page(mut pages, lines, 1, columns, rows) {
+            .More { text, prompt } => {
+                out.push_bytes(text)
+                out.push_bytes(prompt)
+                out.push_bytes(listing.clear_question(columns))
+                if n >= keys.len() { out.push_bytes(pages.stop()); return }
+                lines = if keys[n] == ' ' { rows - 1 } else { 1 }
+                n += 1
+            },
+            .Last { text, .. } => { out.push_bytes(text); return },
+        }
+    }
+}
+
+priv fn number_in(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in text { if c >= '0' && c <= '9' && n < 10000 { n = n * 10 + (c - '0').to_u64() } }
+    n
+}

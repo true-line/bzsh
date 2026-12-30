@@ -1,0 +1,318 @@
+namespace history
+
+// Expected values come from real zsh 5.9; the first tests are those of its `Test/W01history.ztst`.
+
+priv fn no_shell(ask: Ask) -> Option<Vec<u8>> {
+    match ask {
+        .Cwd => .Some(b"/here".to_vec()),
+        .Resolve { path } => .Some(path.clone()),
+        .Command { word } => if word == b"ls" { .Some(b"/bin/ls".to_vec()) } else { .None },
+        .Replace { .. } => .None,
+    }
+}
+
+priv fn interactive() -> base.Options {
+    let o = base.Options.new(.Zsh)
+    o.set(.Interactive, true)
+    o.set(.InteractiveComments, true)
+    o
+}
+
+/// Types a command and gives what the parser would read, or the message.
+priv fn say(mut h: History, text: str, o: base.Options) -> str {
+    let t = h.begin(100)
+    let failed: Option<Vec<u8>> = .None
+    for line in text.split("\n") {
+        try { let _ = h.read_line(mut t, std.bytes.of_str("$line\n"), .{}, o) { a => no_shell(a) }? } catch {
+            Refused { message } => { failed = .Some(message.clone()) },
+        }
+        if failed is .Some(_) { break }
+    }
+    let read = t.text().to_vec()
+    let _ = h.enter(move t, .Normal, false, o, 100)
+    let out = if failed is .Some(m) { m.clone() } else { read.view_of()[0..read.len() - 1].to_vec() }
+    std.text.from_utf8(out) catch { std.Malformed { .. } => "not UTF-8" }
+}
+
+priv fn last(h: History) -> str {
+    let .Some(.Past { slot }) = h.newest() else { return "none" }
+    std.text.from_utf8_slice(h.event(slot).text) catch { std.Malformed { .. } => "not UTF-8" }
+}
+
+/// The words of the last event with `|` between them.
+priv fn words(h: History) -> str {
+    let .Some(.Past { slot }) = h.newest() else { return "none" }
+    let e = h.event(slot)
+    let out: Vec<u8> = []
+    for w in e.words {
+        if !out.is_empty() { out.push('|') }
+        add(mut out, e.text.view_of()[w.from.to_u64()..w.to.to_u64()])
+    }
+    std.text.from_utf8(out) catch { std.Malformed { .. } => "not UTF-8" }
+}
+
+test "W01: word references and line numbers" {
+    let o = interactive()
+    let h = History.new(100, 100)
+    let _ = say(mut h, "print one two three four five six seven eight nine ten", o)
+    assert say(mut h, "print !:$$ !:10 !:9 !:1 !:0", o) == "print ten ten nine one print"
+    let _ = say(mut h, "print one two three four five six seven eight nine ten", o)
+    assert say(mut h, "print !:0-$$ !:1-2", o)
+        == "print print one two three four five six seven eight nine ten one two"
+    let g = History.new(100, 100)
+    let _ = say(mut g, "print line one of an arbitrary series", o)
+    let _ = say(mut g, "print issue two for some mystery sequence", o)
+    assert say(mut g, "print !-1:5-$$", o) == "print mystery sequence"
+    assert say(mut g, "print !1:2", o) == "print one"
+    assert say(mut g, "print !2:2", o) == "print two"
+    assert say(mut g, "print !-3:1-$$", o) == "print mystery sequence"
+}
+
+test "W01: substitution, command substitution and modifiers" {
+    let o = interactive()
+    let h = History.new(100, 100)
+    let _ = say(mut h, "print All metaphor, Malachi, stilts and all", o)
+    assert say(mut h, "print !1:2:s/,/\\\\\\\\?/ !1:2:s/m/shm/:s/,/\\!/", o) == "print metaphor\\? shmetaphor!"
+    assert last(h) == "print metaphor\\? shmetaphor!"
+    assert say(mut h, "print !1:2:&", o) == "print metaphor!"
+    assert say(mut h, "print -l !1:2-3:gs/a/o/", o) == "print -l metophor, Molochi,"
+    let g = History.new(100, 100)
+    let _ = say(mut g, "echo foo bar", o)
+    assert say(mut g, "echo $$(!!) again", o) == "echo $$(echo foo bar) again"
+    assert say(mut g, "echo more $$( !! )", o) == "echo more $$( echo $$(echo foo bar) again )"
+    let p = History.new(100, 100)
+    let _ = say(mut p, "echo /my/path/for/testing", o)
+    assert say(mut p, "echo !1:1:h10 !1:1:h3 !1:1:h2 !1:1:h1", o) == "echo /my/path/for/testing /my/path /my /"
+    assert say(mut p, "echo !1:1:t10 !1:1:t3 !1:1:t2 !1:1:t1 !1:1:t3:h2", o)
+        == "echo /my/path/for/testing path/for/testing for/testing testing path/for"
+    assert say(mut p, "echo !1:1:P", o) == "echo /my/path/for/testing"
+}
+
+test "W01: lines that end in backslashes" {
+    let texts = ["one\\", "two\\\\", "while false\ndo\ntrue\\\n && break\ndone", ": 5:3;x", "a b\\  "]
+    let out = std.bytes.Bytes.new()
+    for t in texts { encode(Event { text: std.bytes.of_str(t) }, false, mut out) }
+    assert out.view_of()[0..12] == b"one\\ \ntwo\\\\ "
+    let at: u64 = 0
+    for t in texts {
+        let .Some(line) = read_event(out, at)? else { fail std.NotFound {} }
+        let Line { text, next } = move line
+        assert decode(move text).text == std.bytes.of_str(t)
+        at = next
+    }
+    assert read_event(out, at)? is .None
+}
+
+test "failures carry zsh's messages" {
+    let o = interactive()
+    let h = History.new(100, 100)
+    let _ = say(mut h, "print one two three", o)
+    assert say(mut h, "print a b !foo c", o) == "event not found: foo"
+    // What was typed is remembered without the reference.
+    assert last(h) == "print a b c"
+    assert say(mut h, "print !!:9", o) == "no such word in event"
+    assert say(mut h, "print !99", o) == "no such event: 99"
+    assert say(mut h, "print !?nope?", o) == "no such event: nope"
+    assert say(mut h, "print !1:z", o) == "illegal modifier: z"
+    assert say(mut h, "print !1:", o) == "illegal modifier: \\n"
+    assert say(mut h, "print !1:%", o) == "Ambiguous history reference"
+    assert say(mut h, "print !{1", o) == "'}' expected"
+    assert say(mut h, "print !1:ga", o) == "'s' or '&' modifier expected after 'g'"
+    assert say(mut h, "print !1:&", o) == "no previous substitution"
+    assert say(mut h, "print !1:s/x/y/", o) == "substitution failed"
+    assert say(mut h, "print !1:1:r", o) == "modifier failed: r"
+    // One word is too little to remember, so the last event is still the first failure.
+    assert last(h) == "print a b c"
+}
+
+test "what is quoted isn't expanded, and a kept ! is escaped in the history" {
+    let o = interactive()
+    let h = History.new(100, 100)
+    let _ = say(mut h, "print one", o)
+    assert say(mut h, "print '!!' $$'!!\\'!!' !=x ! \\!x", o) == "print '!!' $$'!!\\'!!' !=x ! !x"
+    assert last(h) == "print '!!' $$'!!\\'!!' !=x ! \\!x"
+    assert say(mut h, "print \"!1:1\" \"$$(echo '!1')\" `echo '!1' !1:1`", o)
+        == "print \"one\" \"$$(echo '!1')\" `echo '!1' one`"
+    assert say(mut h, "print '!1\n!1' !1:1", o) == "print '!1\n!1' one"
+    assert say(mut h, "print a # !1:1", o) == "print a # !1:1"
+    assert say(mut h, "cat <<EOF !1:1\n!1 x\nEOF", o) == "cat <<EOF one\n!1 x\nEOF"
+    // `!"` ends expansion for the rest of the command.
+    assert say(mut h, "print !\" !!", o) == "print  !!"
+    assert last(h) == "print  \\!\\!"
+}
+
+test "references in all their forms" {
+    let o = interactive()
+    let h = History.new(100, 100)
+    let _ = say(mut h, "print /a/b.c/d.tar.gz", o)
+    let _ = say(mut h, "print one two three", o)
+    assert say(mut h, "^two^2^", o) == "print one 2 three"
+    assert say(mut h, "print !?wo?:% !%", o) == "print two two"
+    assert say(mut h, "print !{pr:0}s !pri:0", o) == "print prints print"
+    assert say(mut h, "print !1$$:r !1$$:e !1$$:t !1$$:h", o) == "print /a/b.c/d.tar gz d.tar.gz /a/b.c"
+    assert say(mut h, "print a !#", o) == "print a print a "
+    assert say(mut h, "print !2:q !2:x", o) == "print 'print' 'one' 'two' 'three' 'print' 'one' 'two' 'three'"
+    assert say(mut h, "print !2:1:u !1:u:l", o) == "print ONE print /a/b.c/d.tar.gz"
+    assert say(mut h, "print !2:0-:s//Q/ !2^:a", o) == "print print one tQ /here/one"
+    // The replacement goes on in the next line.
+    assert say(mut h, "print !2:1:s/one/x\\\ny/", o) == "print x\ny"
+}
+
+test "words of a command" {
+    let o = interactive()
+    let h = History.new(100, 100)
+    let cases = [
+        ("print a;b=(1 2) c=d >/dev/null 2>&1 <<<x", "print|a|;|b=(|1|2|)|c=d|>|/dev/null|2>&|1|<<<|x"),
+        ("print $${x:-a b} \"c d\"e f\\ g $$(a b) <(c d)", "print|$${x:-a b}|\"c d\"e|f\\ g|$$(a b)|<(c d)"),
+        ("case x in (a|b) print 1;; c) print 2;& esac", "case|x|in|(a|b)|print|1|;;|c|)|print|2|;&|esac"),
+        ("for ((i=0;i<2;i++)); do :; done", "for|((|i=0;|i<2;|i++))|;|do|:|;|done"),
+        ("f() { print a }", "f|()|{|print|a|}"),
+        ("((1+2)) && [[ a < b ]]", "((1+2))|&&|[[|a|<|b|]]"),
+        ("cat <<E\nx y\nE", "cat|<<|E|\n|x y\nE"),
+        ("print a # b c", "print|a"),
+    ]
+    for c in cases {
+        let _ = say(mut h, c.0, o)
+        assert words(h) == c.1
+    }
+    // For `print -S`.
+    assert command_words(b"a b;c >d # e", o).len() == 6
+}
+
+test "what is remembered" {
+    let o = interactive()
+    o.set(.HistIgnoreDups, true)
+    o.set(.HistIgnoreSpace, true)
+    o.set(.HistReduceBlanks, true)
+    let h = History.new(100, 100)
+    let _ = say(mut h, "print a", o)
+    let _ = say(mut h, "print   a", o)
+    assert h.len() == 1
+    assert last(h) == "print a"
+    let _ = say(mut h, " secret x", o)
+    assert last(h) == " secret x"
+    // It goes when the next command comes, and its number is used again.
+    let _ = say(mut h, "print  b   c  # d", o)
+    assert last(h) == "print b c  # d"
+    assert h.len() == 2 && h.current() == 2
+    assert say(mut h, "print !2:$$ !-2:1", o) == "print c a"
+}
+
+test "duplicates and expiry" {
+    let o = interactive()
+    let h = History.new(3, 2)
+    for t in ["a 1", "b 1", "a  1", "c 1"] { let _ = say(mut h, t, o) }
+    assert h.len() == 3 && h.first() == 2
+    assert h.find(1, .Exact) is .None
+    assert h.find(1, .Newer) == h.find(2, .Exact)
+    o.set(.HistExpireDupsFirst, true)
+    let _ = say(mut h, "b 1", o)
+    let _ = say(mut h, "b 1", o)
+    // 5 only counts as a duplicate once 6 is there, so 3 went before it and it goes next.
+    assert h.find(3, .Exact) is .None && h.find(5, .Exact) is .Some(_)
+    let _ = say(mut h, "d 1", o)
+    assert h.find(5, .Exact) is .None && h.find(4, .Exact) is .Some(_)
+    o.set(.HistIgnoreAllDups, true)
+    let _ = say(mut h, "c 1", o)
+    assert h.find(4, .Exact) is .None
+    assert h.offset(h.current(), -1, true) == 7
+    h.resize(1, true)
+    assert h.len() == 1 && last(h) == "c 1"
+}
+
+test "lists set aside" {
+    let o = interactive()
+    let h = History.new(10, 10)
+    let _ = say(mut h, "a 1", o)
+    h.set_aside(.Some(b"file".to_vec()), 5, 5, 1)
+    assert h.len() == 0 && h.current() == 0
+    h.set_aside(.None, 5, 5, 3)
+    assert h.how_many_back(0, 0) == 2
+    assert h.how_many_back(2, 9) == 1
+    assert h.how_many_back(3, 9) == 0
+    let _ = h.bring_back()
+    let .Some(.Some(name)) = h.bring_back() else { fail std.NotFound {} }
+    assert name == b"file" && last(h) == "a 1"
+    assert h.bring_back() is .None
+}
+
+priv fn never(_text: [u8]) -> bool { false }
+
+test "two shells share a file" {
+    provide { std.sys.Host, bzsys.Files, bzsys.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("hist")?
+        defer dir.close() ?? {}
+        let path = dir.join("history")?
+        let f = File { path: std.bytes.of_str(path), host: b"h".to_vec() }
+        let o = interactive()
+        o.set(.ShareHistory, true)
+        let a = History.new(100, 100)
+        let b = History.new(100, 100)
+        for step in [("a", "one 1"), ("b", "two 2"), ("a", "three 3"), ("b", "four 4")] {
+            let first = step.0 == "a"
+            let t = if first { a.begin(100) } else { b.begin(100) }
+            let line = std.bytes.of_str("${step.1}\n")
+            if first {
+                let _ = a.read_line(mut t, line, .{}, o) { x => no_shell(x) }?
+                let _ = a.enter_shared(move t, .Normal, false, f, o) { x => never(x) }
+            } else {
+                let _ = b.read_line(mut t, line, .{}, o) { x => no_shell(x) }?
+                let _ = b.enter_shared(move t, .Normal, false, f, o) { x => never(x) }
+            }
+        }
+        assert b.len() == 4 && a.len() == 3
+        // `!!` is this shell's own last command, though the other's came later.
+        assert say(mut a, "print !!:1 !-2:1", o) == "print 3 1"
+        assert say(mut b, "print !-2:1", o) == "print 2"
+        let text = std.sys.Fs.read_text(path)?
+        assert text.lines().len() == 4 && text.starts_with(": ") && text.ends_with(":0;four 4\n")
+        assert !std.sys.Fs.exists("$path.LOCK")?
+        assert bzsys.file_info(f.path, true)?.mode % 512 == 384
+    }
+}
+
+test "the file is cut to size, and trouble is reported as zsh does" {
+    provide { std.sys.Host, bzsys.Files, bzsys.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("hist")?
+        defer dir.close() ?? {}
+        let path = dir.join("history")?
+        let f = File { path: std.bytes.of_str(path), host: b"h".to_vec() }
+        std.sys.write_text(path, "a\nb\nc\nd\n: 7:2;e\n")?
+        let o = interactive()
+        let h = History.new(100, 3)
+        assert h.read_file(f, .{ own_file: true }, true, o).is_empty()
+        assert h.len() == 5
+        let _ = say(mut h, "f g", o)
+        assert h.write_file(f, .{ own_file: true }, true, o) { x => x == b"d" }.is_empty()
+        assert std.sys.Fs.read_text(path)? == "e\nf g\n"
+        std.sys.write_text(path, "a\nb\0c\nd\n")?
+        let told = h.read_file(f, .{}, true, o)
+        assert told.len() == 1 && told[0].with(b"") == std.bytes.of_str("corrupt history file $path")
+        // Someone else has the lock and the clock is far off, so waiting makes no sense.
+        let none = File { path: std.bytes.of_str("$path/x"), host: b"h".to_vec() }
+        let bad = h.write_file(none, .{}, true, o) { x => never(x) }
+        assert bad.len() == 1
+        assert bad[0].with(b"Not a directory") == std.bytes.of_str("locking failed for $path/x: not a directory")
+    }
+}
+
+test "the file is kept short before a line is typed" {
+    provide { std.sys.Host, bzsys.Files, bzsys.Posix } {
+        let dir = std.r#test.TempDir.with_prefix("hist")?
+        defer dir.close() ?? {}
+        let path = dir.join("history")?
+        let f = File { path: std.bytes.of_str(path), host: b"h".to_vec() }
+        let o = interactive()
+        o.set(.IncAppendHistoryTime, true)
+        let h = History.new(100, 2)
+        h.before_line(f, o) { _ => false }
+        assert std.sys.Fs.read_text(path)? == ""
+        for t in ["a", "b", "c"] {
+            let _ = say(mut h, t, o)
+            h.before_line(f, o) { _ => false }
+        }
+        assert std.sys.Fs.read_text(path)? == "a\nb\nc\n"
+        h.before_line(f, o) { _ => false }
+        assert std.sys.Fs.read_text(path)? == "b\nc\n"
+    }
+}

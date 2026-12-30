@@ -1,0 +1,36 @@
+// zsh only connects to ports that /etc/services has a name for, so the expected values for the made-up
+// server are what it prints for the same server at port 21, except where a comment says otherwise.
+namespace shell
+
+/// A server for one connection, in the background. After it, it prints the commands it got, once somebody connects again.
+priv const FTP_SERVER: str = "zmodload zsh/net/tcp zsh/zftp; ZFTP_TMOUT=20; ztcp -l 45391; l=$$REPLY; ztcp -l 45392; d=$$REPLY; serve() { local c x log; ztcp -a $$l; c=$$REPLY; print -u $$c '220 hi\\r'; while read -r -u $$c x; do x=$${x%$$'\\r'}; log+=\"<$$x>\"; case $$x in (USER*) print -u $$c '331 pw\\r';; (PASS*) print -u $$c '230 in\\r';; (SYST) print -u $$c '215 UNIX Type: L8\\r';; (PWD) print -u $$c '257 \"/a\"\"b\" here\\r';; (PASV) print -u $$c '227 ok (203,0,113,9,177,80)\\r';; (RETR*|STOR*) print -u $$c '150 go (6 bytes)\\r'; ztcp -a $$d; if [[ $$x = R* ]]; then print -n 'a\\r\\nb\\r\\n' >&$$REPLY; else log+=\"[$$(cat <&$$REPLY)]\"; fi; ztcp -c $$REPLY; print -u $$c '226-all\\r\\n226 done\\r';; (QUIT) print -u $$c '221 bye\\r'; break;; (421) print -u $$c '421 going\\r'; break;; (*) print -u $$c '200 fine\\r';; esac; done; ztcp -a $$l; print -r -- $$log; }; serve & "
+
+test "zftp without a server" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("zmodload zsh/zftp; zftp nosuch; zftp open a b c d e; zftp ls; print $$?; zftp test; print $$?; zftp session foo; print $$ZFTP_SESSION; zftp session; zftp rmsession nope; print $$?; zftp params; print $$?; zftp params h u pw ac; zftp params; zftp params -; zftp open; zftp local /nonexistent; print $$?; ZFTP_PREFS=x zftp local /nonexistent; zftp open '[abc'; zftp open localhost:nosvc")? ==
+            "zsh:zftp:1: no such subcommand: nosuch\nzsh:zftp:1: wrong no. of arguments for open\nzsh:zftp ls:1: not connected.\n1\n1\nfoo\ndefault\nfoo\n1\n1\nh\nu\n**\nac\nzsh:zftp open:1: no host specified\n1\nzsh:zftp:1: preference x not recognized\nzsh:zftp open:1: Invalid host format: abc\nzsh:zftp open:1: Can't find port for service `nosvc'\n=1"
+        assert output("zmodload zsh/zftp; print $$ZFTP_VERBOSE $$ZFTP_TMOUT $$ZFTP_PREFS $$ZFTP_SESSION; zmodload -u zsh/zftp; print $$? $$+ZFTP_SESSION; zftp")? == "450 60 PS default\n0 0\nzsh:1: command not found: zftp\n=127"
+    }
+}
+
+test "zftp with a server" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        // The address in the reply to `PASV` is another host's, where zsh would connect to. It also takes
+        // the name of the directory to end at the first quote.
+        assert output("${FTP_SERVER}zftp open 127.0.0.1:45391 me secret; print $$? $$ZFTP_TYPE $$ZFTP_PWD $$ZFTP_IP; zftp get x; zftp ascii; zftp get x; print -l 1 2 | zftp put y; print $$? $$ZFTP_CODE $$ZFTP_REPLY; zftp close; x=$$?; ztcp 127.0.0.1 45391; wait; ztcp -c; print $$x $$+ZFTP_HOST")? ==
+            "0 I /a\"b 127.0.0.1\na\r\nb\r\nall\na\nb\nall\nall\n0 226 226 done\n<USER me><PASS secret><SYST><PWD><TYPE I><PASV><RETR x><TYPE A><PASV><RETR x><PASV><STOR y>[1\r\n2\r]<QUIT>\n0 0\n=0"
+        // zsh would send two commands.
+        assert output("${FTP_SERVER}zftp open 127.0.0.1:45391 me secret; zftp cd $$'x\\r\\nDELE y'; print $$?; zftp quote 421; x=$$?; ztcp 127.0.0.1 45391; wait; ztcp -c; print $$x $$+ZFTP_HOST")? ==
+            "zsh:zftp send:1: line break in an argument\n1\n421 going\nzsh:zftp:1: remote server has closed connection\n<USER me><PASS secret><SYST><PWD><421>\n1 0\n=0"
+    }
+}
+
+test "replies about the data connection" {
+    assert pasv_port(b"ok (127,0,0,1,177,80).") == .Some(45392)
+    assert pasv_port(b"ok (127,0,0,1,177)") == .None
+    assert pasv_port(b"ok (127,0,0,1,300,80)") == .None
+    assert epsv_port(b"ok (|||45392|)") == .Some(45392)
+    assert epsv_port(b"ok (|||99999|)") == .None
+    assert epsv_port(b"ok (||45392|)") == .None
+    assert epsv_port(b"") == .None
+}

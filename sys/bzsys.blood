@@ -20,15 +20,45 @@ pub extern service Posix {
     fn setpgid(pid: i32, pgid: i32) -> i32 fails { std.os.Errno } = "setpgid";
     fn kill(pid: i32, signo: i32) -> i32 fails { std.os.Errno } = "kill";
     fn access(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "access";
+    fn regex(@ptr re: [u8], @ptr text: [u8], any_case: i32, mut out: [i64], mut msg: [u8]) -> i64 = "bzsys_regex";
+    fn look_at(@ptr path: [u8], follow: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_look_at";
+    fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "bzsys_chdir";
+    fn ready(fd: i32, ms: i64) -> i32 = "bzsys_ready";
+    fn umask(mask: i32) -> i32 = "bzsys_umask";
+    fn stack_left() -> i64 = "bzsys_stack_left";
+    fn euid() -> u32 = "bzsys_euid";
+    fn egid() -> u32 = "bzsys_egid";
+    fn is_elevated() -> i32 = "bzsys_is_elevated";
+    fn drop_privileges() -> i32 fails { std.os.Errno } = "bzsys_drop_privileges";
+    fn in_installer() -> i32 = "bzsys_in_installer";
+
+    fn reap(pid: i32, nohang: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_reap";
+    fn usage(children: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_usage";
+    fn clock_us(mut us: i64) -> i32 fails { std.os.Errno } = "bzsys_clock_us";
+    fn set_title(title: [u8]) = "bzsys_set_title";
+    fn child_max() -> i64 = "bzsys_child_max";
+    fn signal_count() -> i32 = "bzsys_signal_count";
+    fn signal_name(signo: i32, mut out: [u8]) -> i64 = "bzsys_signal_name";
+    fn signal_number(name: [u8]) -> i32 = "bzsys_signal_number";
 
     fn signo(tag: i32) -> i32 fails { std.os.Errno } = "bzsys_signo";
     fn signal(tag: i32, action: i32) -> i32 fails { std.os.Errno } = "bzsys_signal";
+    fn signal_take(tag: i32) -> i32 = "bzsys_signal_take";
     fn signals_take() -> u32 = "bzsys_signals_take";
+    fn hangup_due() -> i32 = "bzsys_hangup_due";
+    fn signal_ignored(tag: i32) -> i32 = "bzsys_signal_ignored";
+    fn number_ignored(signo: i32) -> i32 = "bzsys_number_ignored";
+    fn forget_ignored() = "bzsys_forget_ignored";
+    fn trap_signal(signo: i32, action: i32) -> i32 fails { std.os.Errno } = "bzsys_trap_signal";
+    fn traps_take() -> u64 = "bzsys_traps_take";
     fn signal_fd() -> i32 fails { std.os.Errno } = "bzsys_signal_fd";
 
     fn pipe(mut r: i32, mut w: i32) -> i32 fails { std.os.Errno } = "bzsys_pipe";
     fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "bzsys_dup2";
     fn dup_high(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_dup_high";
+    fn open(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "bzsys_open";
+    fn temp(data: [u8]) -> i32 fails { std.os.Errno } = "bzsys_temp";
+    fn strerror(code: i32, mut buf: [u8]) -> i64 = "bzsys_strerror";
     fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
     fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "bzsys_read";
     fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "bzsys_write";
@@ -37,8 +67,21 @@ pub extern service Posix {
     fn tcgetpgrp(tty: i32) -> i32 fails { std.os.Errno } = "tcgetpgrp";
     fn set_foreground(tty: i32, pgid: i32) -> i32 fails { std.os.Errno } = "bzsys_set_foreground";
     fn tty_save(tty: i32, mut buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_save";
+    fn tty_make_usable(mut buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_make_usable";
     fn tty_restore(tty: i32, buf: [u8]) -> i32 fails { std.os.Errno } = "bzsys_tty_restore";
+    fn tty_edit(tty: i32, saved: [u8], flow: i32, mut out: [i32]) -> i32 fails { std.os.Errno } = "bzsys_tty_edit";
+    fn wait_any(fds: [i32], mut found: [i32], ms: i64) -> i32 fails { std.os.Errno } = "bzsys_wait_any";
+    fn share(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_share";
+    fn make_blocking(fd: i32) -> i32 fails { std.os.Errno } = "bzsys_make_blocking";
+    fn tty_keys(tty: i32, by_key: i32, quiet: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_keys";
+    fn tty_open() -> i32 fails { std.os.Errno } = "bzsys_tty_open";
     fn tty_raw(tty: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_raw";
+    fn local_now(mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_local_now";
+    fn time_text(seconds: i64, @ptr format: [u8], mut buf: [u8]) -> i64 = "bzsys_time_text";
+    fn host_name(mut buf: [u8]) -> i64 = "bzsys_host_name";
+    fn user_name(mut buf: [u8]) -> i64 = "bzsys_user_name";
+    fn user_home(@ptr name: [u8], mut buf: [u8]) -> i64 = "bzsys_user_home";
+    fn tty_name(mut buf: [u8]) -> i64 = "bzsys_tty_name";
     fn tty_size(tty: i32, mut rows: i32, mut cols: i32) -> i32 fails { std.os.Errno } = "bzsys_tty_size";
 }
 
@@ -145,6 +188,22 @@ pub fn exec(path: str, argv: Vec<str>, env: Option<Vec<str>>) needs { Posix } fa
 /// Ends the process at once, without running `defer`s.
 pub fn exit_now(code: i32) needs { Posix } { Posix.exit_now(code) }
 
+/// `exec` for byte strings that need not be UTF-8. `argv` and `env` hold NUL-terminated strings back
+/// to back, and `path` ends in NUL.
+pub fn exec_raw(path: [u8], argv: [u8], env: [u8]) needs { Posix } fails { std.os.Errno } {
+    let _ = Posix.exec(path, argv, env, 0)?
+}
+
+/// `spawn` for byte strings, laid out as for `exec_raw`.
+pub fn spawn_raw(path: [u8], argv: [u8], env: [u8], group: Group, foreground: Option<i32>) -> i32 needs { Posix } fails { std.os.Errno } {
+    Posix.spawn(path, argv, env, 0, [], group.raw(), foreground ?? -1)?
+}
+
+/// `spawn_raw` in this process's group, with `out` as the program's standard output.
+pub fn spawn_output(path: [u8], argv: [u8], env: [u8], out: i32) -> i32 needs { Posix } fails { std.os.Errno } {
+    Posix.spawn(path, argv, env, 0, [out, 1], -1, -1)?
+}
+
 pub fn pid() -> i32 needs { Posix } { Posix.getpid() }
 
 /// Signal numbers here are the platform's own, as `$?` and `kill -l` need them.
@@ -201,6 +260,51 @@ pub fn poll_child(target: i32) -> Option<Waited> needs { Posix } fails { std.os.
 
 pub fn is_executable(path: str) -> bool needs { Posix } {
     try { let _ = Posix.access(c_path(path)?, 1)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// `access` on a path that ends in NUL.
+pub fn may_access(path: [u8], mode: i32) -> bool needs { Posix } {
+    try { let _ = Posix.access(path, mode)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Fills in mode, size, device, inode, user, group, and the times of the last change and the last use
+/// in nanoseconds. The path ends in NUL.
+pub fn look_at(path: [u8], follow: bool, mut out: [i64]) -> bool needs { Posix } {
+    try { let _ = Posix.look_at(path, if follow { 1 } else { 0 }, mut out)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// The path ends in NUL.
+pub fn chdir(path: [u8]) needs { Posix } fails { std.os.Errno } { let _ = Posix.chdir(path)? }
+
+/// Waits until `fd` has something to read or is at its end, for at most `ms` milliseconds; -1 waits
+/// for ever. False if the time ran out.
+pub fn ready(fd: i32, ms: i64) -> bool needs { Posix } { Posix.ready(fd, ms) > 0 }
+
+/// Sets the mask for new files and returns the old one.
+pub fn umask(mask: i32) -> i32 needs { Posix } { Posix.umask(mask) }
+
+/// Whether this thread is about to run out of stack.
+pub fn stack_is_low() -> bool needs { Posix } {
+    let left = Posix.stack_left()
+    left >= 0 && left < 131072
+}
+
+/// The effective user and group.
+pub fn user() -> u32 needs { Posix } { Posix.euid() }
+pub fn group() -> u32 needs { Posix } { Posix.egid() }
+
+/// Whether this process has rights that the user who started it lacks.
+pub fn is_elevated() -> bool needs { Posix } { Posix.is_elevated() != 0 }
+
+/// Gives those rights up for good. Fails if any could be taken back.
+pub fn drop_privileges() needs { Posix } fails { std.os.Errno } { let _ = Posix.drop_privileges()? }
+
+/// Whether macOS runs this for an installer package, whose rights the user's files must not get.
+@derive(Copy, Eq, Show)
+pub enum Installer { No, Said, Known }
+
+pub fn in_installer() -> Installer needs { Posix } {
+    match Posix.in_installer() { 0 => .No, 1 => .Said, _ => .Known }
 }
 
 // ---- signals ----
@@ -261,7 +365,31 @@ pub fn SignalSet.has(set: SignalSet, s: Signal) -> bool {
     ((set.bits >> s.tag().to_u32()) & 1) == 1
 }
 
+/// Whether this caught signal arrived since the last call. The others stay for `take_signals`.
+pub fn take_signal(s: Signal) -> bool needs { Posix } { Posix.signal_take(s.tag()) != 0 }
+
+/// Whether `HUP` came, has no trap and hasn't been taken yet: what blocks should give up.
+pub fn hangup_due() -> bool needs { Posix } { Posix.hangup_due() != 0 }
+
+/// Whether the signal was ignored when this process started, as by `nohup`.
+pub fn was_ignored(s: Signal) -> bool needs { Posix } { Posix.signal_ignored(s.tag()) != 0 }
+
+/// The same for any signal by number. False once `trap_signal` changed it.
+pub fn number_ignored(signo: i32) -> bool needs { Posix } { Posix.number_ignored(signo) != 0 }
+
+/// Gives those signals their default action, here and in children.
+pub fn forget_ignored() needs { Posix } { Posix.forget_ignored() }
+
 pub fn take_signals() -> SignalSet needs { Posix } { SignalSet { bits: Posix.signals_take() } }
+
+/// Sets what a signal with any number does, for `trap`. What a handler recorded that is taken away
+/// again happens after all. Nothing can be done about `KILL` and `STOP`.
+pub fn trap_signal(signo: i32, a: Action) needs { Posix } {
+    let _ = try { Posix.trap_signal(signo, std.arena.Ordinal.index(a).to_i32())? } catch { std.os.Errno { .. } => 0 }
+}
+
+/// The signals caught since the last call, as a bit for each number.
+pub fn take_traps() -> u64 needs { Posix } { Posix.traps_take() }
 
 /// A descriptor that turns readable when a caught signal arrives, for `poll`.
 pub fn signal_fd() -> i32 needs { Posix } fails { std.os.Errno } { Posix.signal_fd()? }
@@ -282,6 +410,36 @@ pub fn pipe() -> Pipe needs { Posix } fails { std.os.Errno } {
     Pipe { r, w }
 }
 
+/// In the order `bzsys_open` in `bzsys.c` numbers them.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Open {
+    Read,
+    /// Creates the file if needed and keeps what is in it.
+    ReadWrite,
+    Truncate,
+    /// Fails with `EEXIST` on a regular file that is already there.
+    Fresh,
+    Append,
+    /// Like `Append`, but the file must exist.
+    AppendExisting,
+}
+
+/// Opens a file on a close-on-exec descriptor numbered 10 or higher. `path` ends in NUL.
+pub fn open(path: [u8], how: Open) -> i32 needs { Posix } fails { std.os.Errno } {
+    Posix.open(path, std.arena.Ordinal.index(how).to_i32())?
+}
+
+/// A nameless file holding `data`, open for reading from the start.
+pub fn temp(data: [u8]) -> i32 needs { Posix } fails { std.os.Errno } { Posix.temp(data)? }
+
+/// The platform's message for an error number.
+pub fn error_text(code: i32) -> Vec<u8> needs { Posix } {
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let n = Posix.strerror(code, mut buf)
+    buf.truncate(n.to_u64())
+    buf
+}
+
 /// Makes `to` a copy of `from` in this process.
 pub fn dup2(from: i32, to: i32) needs { Posix } fails { std.os.Errno } {
     let _ = Posix.dup2(from, to)?
@@ -289,6 +447,9 @@ pub fn dup2(from: i32, to: i32) needs { Posix } fails { std.os.Errno } {
 
 /// Copies `fd` to a close-on-exec descriptor numbered 10 or higher, to restore it later.
 pub fn dup_high(fd: i32) -> i32 needs { Posix } fails { std.os.Errno } { Posix.dup_high(fd)? }
+
+/// Lets the programs we start see a descriptor that would close.
+pub fn share(fd: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.share(fd)? }
 
 pub fn close(fd: i32) needs { Posix } fails { std.os.Errno } {
     let _ = Posix.close(fd)?
@@ -324,7 +485,10 @@ pub fn set_foreground(tty: i32, pgid: i32) needs { Posix } fails { std.os.Errno 
 /// Makes this process a job-control shell on `tty`: waits until it is in the foreground, leads its
 /// own group and owns the terminal. Keyboard stop signals are ignored and Ctrl-C is caught.
 pub fn take_terminal(tty: i32) -> i32 needs { Posix } fails { std.os.Errno } {
-    while foreground(tty)? != Posix.getpgrp() {
+    // Stops this shell until it is in front. A group that nobody can continue isn't stopped, so give up
+    // after a while, as zsh does.
+    for round in 0..100 {
+        if foreground(tty)? == Posix.getpgrp() { break }
         kill(-Posix.getpgrp(), .Ttin)?
     }
     on_signal(.Int, .Catch)?
@@ -353,10 +517,63 @@ pub fn restore_mode(tty: i32, m: TtyMode) needs { Posix } fails { std.os.Errno }
     let _ = Posix.tty_restore(tty, m.raw)?
 }
 
+/// Turns line input and echo back on in saved settings, in case a program left them off.
+pub fn TtyMode.make_usable(mut m: TtyMode) needs { Posix } fails { std.os.Errno } {
+    let _ = Posix.tty_make_usable(mut m.raw)?
+}
+
+/// Opens the terminal for reading and writing: that of standard input or output, or else the one that
+/// controls the process. The descriptor closes on exec and is numbered 10 or higher.
+pub fn open_terminal() -> i32 needs { Posix } fails { std.os.Errno } { Posix.tty_open()? }
+
+/// Input comes byte by byte, not line by line.
+pub fn by_key_mode(tty: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.tty_keys(tty, 1, 0)? }
+
+/// What is typed doesn't show.
+pub fn quiet_mode(tty: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.tty_keys(tty, 0, 1)? }
+
 /// Line-editor mode: no echo, input byte by byte, Ctrl-C and Ctrl-Z as ordinary bytes.
 pub fn raw_mode(tty: i32) needs { Posix } fails { std.os.Errno } {
     let _ = Posix.tty_raw(tty)?
 }
+
+/// What the line editor has to know about the terminal's settings.
+@derive(Copy, Eq, Show)
+pub struct EditMode {
+    /// The end-of-file character, or 0 if there is none.
+    pub eof: u8,
+    /// The terminal driver turns tabs into spaces.
+    pub expands_tabs: bool,
+}
+
+/// zsh's line-editor mode, made from the settings that commands get. No echo, input byte by byte with
+/// carriage return and newline exchanged, and Ctrl-C as the only keyboard signal. Ctrl-S and Ctrl-Q
+/// stop and start output only if `flow`.
+pub fn edit_mode(tty: i32, saved: TtyMode, flow: bool) -> EditMode needs { Posix } fails { std.os.Errno } {
+    let out: Vec<i32> = [0, 0]
+    let _ = Posix.tty_edit(tty, saved.raw, if flow { 1 } else { 0 }, mut out)?
+    EditMode { eof: out[0].to_u8(), expands_tabs: out[1] != 0 }
+}
+
+/// What `wait_any` finds.
+pub const READY: i32 = 1
+pub const ERROR: i32 = 2
+pub const HANGUP: i32 = 4
+pub const NOT_OPEN: i32 = 8
+
+/// Waits until one of `fds` has something to read or is broken, for at most `ms` milliseconds; below 0
+/// waits for ever. Gives how many there are, and what each of them has. Fails with `EINTR` when a caught
+/// signal arrives.
+pub fn wait_any(fds: [i32], mut found: [i32], ms: i64) -> i32 needs { Posix } fails { std.os.Errno } {
+    if found.len() < fds.len() { fail std.os.Errno { code: std.os.EINVAL } }
+    Posix.wait_any(fds, mut found, ms)?
+}
+
+/// Sleeps, unless a caught signal arrives.
+pub fn pause(ms: u64) needs { Posix } { let _ = Posix.ready(-1, std.num.min(ms, 1000000).to_i64()) }
+
+/// Undoes non-blocking mode, which other programs may leave on a shared terminal.
+pub fn make_blocking(fd: i32) needs { Posix } fails { std.os.Errno } { let _ = Posix.make_blocking(fd)? }
 
 @derive(Copy, Eq, Show)
 pub struct TtySize {
@@ -369,4 +586,55 @@ pub fn tty_size(tty: i32) -> TtySize needs { Posix } fails { std.os.Errno } {
     let cols: i32 = 0
     let _ = Posix.tty_size(tty, mut rows, mut cols)?
     TtySize { rows, cols }
+}
+
+// ---- what prompts show ----
+
+/// The local time: seconds since 1970, nanoseconds, year, month from 0, day, hour, minute, second,
+/// and weekday from 0 for Sunday.
+pub fn local_now(mut out: [i64]) -> bool needs { Posix } {
+    try { let _ = Posix.local_now(mut out)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// `strftime` for a local time. The format ends in NUL.
+pub fn time_text(seconds: i64, format: [u8]) -> Vec<u8> needs { Posix } {
+    let buf: Vec<u8> = Vec.filled(1024, 0)
+    let n = Posix.time_text(seconds, format, mut buf)
+    buf.truncate(n.to_u64())
+    buf
+}
+
+pub fn host_name() -> Vec<u8> needs { Posix } {
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let n = Posix.host_name(mut buf)
+    buf.truncate(n.to_u64())
+    buf
+}
+
+/// The name of the real user, or nothing.
+pub fn user_name() -> Vec<u8> needs { Posix } {
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let n = Posix.user_name(mut buf)
+    buf.truncate(n.to_u64())
+    buf
+}
+
+/// The home directory of the user `name`, if there is one.
+pub fn home_of_user(name: [u8]) -> Option<Vec<u8>> needs { Posix } {
+    if name.len() == 0 || std.bytes.find_byte(name, 0, name.len(), 0) < name.len() { return .None }
+    let z = name.to_vec()
+    z.push(0)
+    let buf: Vec<u8> = Vec.filled(1024, 0)
+    let n = Posix.user_home(z, mut buf)
+    if n <= 0 { return .None }
+    buf.truncate(n.to_u64())
+    .Some(buf)
+}
+
+/// The path of the terminal on standard input, output or error, or nothing.
+pub fn tty_name() -> Vec<u8> needs { Posix } {
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let n = Posix.tty_name(mut buf)
+    buf.truncate(n.to_u64())
+    buf
 }

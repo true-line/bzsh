@@ -1,0 +1,168 @@
+// `vared`: edits the value of a parameter. Ported from `bin_vared` in zsh 5.9
+// `Src/Zle/zle_main.c`. See LICENSE-zsh.
+namespace shell
+
+/// What `vared` starts with, or `.None` after a message.
+priv fn value_to_edit(mut sh: Shell, name: [u8], target: [u8], creates: bool, list: bool) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let at: u64 = 0
+    let v = fetch(mut sh, target, mut at, if creates && list { 0 } else { 1 }, Want { keys: true, values: true }, false)
+    if sh.failed { return .None }
+    let rest = std.num.min(at, target.len())
+    if v is .Some(x) && !x.unset {
+        if rest < target.len() { sh.warn_from(name, joined("not an identifier: `", joined(target, "'"))); return .None }
+        if !x.list { return .Some(str_value(sh, x)) }
+        sh.refresh_env()
+        let env = sh.text_env()
+        let words = [quote_separators(sh, w) for w in arr_value(sh, x)]
+        return .Some(text.join(words, text.first_ifs(env, sh.options)))
+    }
+    if !creates { sh.warn_from(name, joined("no such variable: ", target)); return .None }
+    if rest < target.len() || target.len() == 0 { sh.warn_from(name, joined("invalid parameter name: ", target)); return .None }
+    .Some([])
+}
+
+/// A backslash before each separator and each backslash, so that the words can be told apart.
+priv fn quote_separators(sh: Shell, w: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < w.len() {
+        let n = sep_len(w, i, sh.env, false)
+        if w[i] == '\\' { n = 1 }
+        if n > 0 { out.push('\\') }
+        n = std.num.max(n, 1)
+        out.push_bytes(w[i..i + n])
+        i += n
+    }
+    out
+}
+
+/// Puts the edited text in the parameter.
+priv fn store_edited(mut sh: Shell, target: [u8], line: [u8], creates: bool, hash: bool, list: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if creates {
+        if !forget(mut sh, b"vared", target) { return }
+        let empty: Data = if hash { .Hash { map: std.OrderedMap.new() } } else if list { .Array { items: [] } } else { .Scalar { text: [] } }
+        let problem = try { sh.params.declare(target, move empty, Attrs {}, true)?; Option<Vec<u8>>.None } catch { Refused { message } => .Some(message.clone()) }
+        if problem is .Some(m) { sh.fail_with(m); return }
+    }
+    let takes_words = sh.params.find(target) is .Some(p) && p.data is .Array { .. } | .Hash { .. }
+    if takes_words {
+        let words = text.split_words(line, .KeepQuoted, sh.text_env(), sh.options)
+        sh.store(target, .Items { items: move words }, false)
+    } else { sh.assign(target, line.to_vec()) }
+}
+
+/// The terminal to edit on, when the shell has none of its own or `-t` names one. `.None` after a
+/// message.
+priv fn terminal_for(mut sh: Shell, name: [u8], path: Option<Vec<u8>>) -> Option<i32> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let tty = try {
+        if path is .Some(p) { bzsys.sys_open(base.tok.unmetafy(p), [.ReadWrite, .CloseOnExec], 0)? } else { bzsys.open_terminal()? }
+    } catch { std.os.Errno { .. } => { sh.warn_from(name, "can't access terminal"); return .None } }
+    if bzsys.is_tty(tty) { return .Some(tty) }
+    sh.warn_from(name, joined(path ?? [], ": not a terminal"))
+    close_quietly(tty)
+    .None
+}
+
+/// `vared`
+priv fn run_vared(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    if (sh.options.is_on(.Interactive) && !sh.options.is_on(.Zle)) || text_of(sh, "TERM") == b"emacs" { sh.warn_from(name, "ZLE not enabled"); return }
+    if sh.editing { sh.warn_from(name, "ZLE cannot be used recursively (yet)"); return }
+    let hash = flags.has('A')
+    let list = hash || flags.has('a')
+    if hash && flags.has('a') { sh.warn_from(name, "specify only one of -a and -A"); return }
+    let creates = flags.has('c')
+    if list && !creates { sh.warn_from(name, if hash { "-A ignored" } else { "-a ignored" }) }
+    let target = args[0].clone()
+    let .Some(start) = value_to_edit(mut sh, name, target, creates, list) else { return }
+    let own: Option<i32> = .None
+    if sh.jobs.tty is .None || sh.desk is .None || flags.has('t') {
+        own = terminal_for(mut sh, name, flags.value('t'))
+        if own is .None { return }
+    }
+    sh.need_editor()
+    let entry = if own is .Some(tty) {
+        let e = edit_on(mut sh, name, flags, target, move start, tty)
+        close_quietly(tty)
+        e
+    } else { edit_value(mut sh, name, flags, target, move start) }
+    if sh.exiting { return }
+    match entry {
+        .Line(line) => {
+            let text = line.clone()
+            if text.len() > 0 && text[text.len() - 1] == '\n' { let _ = text.try_pop() }
+            sh.status = 0
+            let off = std.mem.replace(mut sh.warned_off, sh.warned_off || flags.has('g'))
+            store_edited(mut sh, target, text, creates, hash, list)
+            sh.warned_off = off
+        },
+        // Giving up ends more than this command.
+        .Broken => {
+            sh.failed = true
+            if sh.status != 130 { sh.status = 1; return }
+            // A script dies from Ctrl-C, so that whoever started it can tell. The terminal is in order by now.
+            let trapped = sh.trapped((bzsys.signal_number("INT") ?? 2).to_u64())
+            if !sh.options.is_on(.Interactive) && !trapped { let _ = try { bzsys.kill(bzsys.pid(), .Int)?; true } catch { std.os.Errno { .. } => false } }
+        },
+        .End => { sh.status = 1 },
+    }
+}
+
+/// `edit_value` on a terminal that is not the shell's.
+priv fn edit_on(mut sh: Shell, name: [u8], flags: format.Flags, target: [u8], move start: Vec<u8>, tty: i32) -> Entry needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let mode: Option<bzsys.TtyMode> = try { .Some(bzsys.save_mode(tty)?) } catch { std.os.Errno { .. } => .None }
+    if mode is .None { return .End }
+    let old_mode = std.mem.replace(mut sh.tty_mode, move mode)
+    let had_mode = old_mode is .Some(_)
+    let desk = desk_on(sh, tty)
+    let old_desk = std.mem.replace(mut sh.desk, move desk)
+    let entry: Entry = if sh.desk is .Some(_) { edit_value(mut sh, name, flags, target, move start) } else { .End }
+    sh.desk = move old_desk
+    sh.tty_mode = move old_mode
+    // A shell without a terminal of its own leaves these signals alone.
+    if !had_mode { for signal in ["INT", "WINCH"] {
+        if bzsys.signal_number(signal) is .Some(n) && !sh.trapped(n.to_u64()) { untrap_signal(sh, n.to_u64()) }
+    } }
+    entry
+}
+
+/// Lets the user edit `start` on `sh.desk`.
+priv fn edit_value(mut sh: Shell, name: [u8], flags: format.Flags, target: [u8], move start: Vec<u8>) -> Entry needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(e) = std.mem.replace(mut sh.editor, .None) else { return .End }
+    let .Some(d) = std.mem.replace(mut sh.desk, .None) else { sh.editor = .Some(move e); return .End }
+    let borrowed: Vec<Vec<u8>> = []
+    for map in [b"main".to_vec(), b"vicmd".to_vec()] {
+        if flags.value(if map == b"main" { 'M' } else { 'm' }) is .Some(other) {
+            if e.keymaps.borrow(map, other) { borrowed.push(map.clone()) } else { sh.warn_from(name, joined("no such keymap: ", other)) }
+        }
+    }
+    measure_window(mut sh, mut d)
+    // These belong to the text that was in the buffer before.
+    let next_event = std.mem.replace(mut d.next_event, .None)
+    let next_cursor = std.mem.replace(mut d.next_cursor, .None)
+    sh.buffer.push(move start)
+    d.before = []
+    d.near = .None
+    d.vared = .Some(target.to_vec())
+    d.own_prompts = .Some((flags.value('p') ?? [], flags.value('r') ?? []))
+    let how = Typing {
+        first: flags.has('e'), init: flags.value('i') ?? b"zle-line-init".to_vec(), finish: flags.value('f') ?? b"zle-line-finish".to_vec(),
+        has_history: flags.has('h'), ignore_eof: false,
+    }
+    // The command that runs is an event by now, so the text to edit comes after it.
+    let typing: Option<bool> = if how.has_history { .Some(sh.history.set_typing(true)) } else { .None }
+    sh.editing = true
+    let entry = type_line(mut sh, mut e, mut d, how)
+    if typing is .Some(old) { let _ = sh.history.set_typing(old) }
+    sh.editing = false
+    if entry is .Broken { sh.assign("ZLE_VARED_ABORTED", zle.encode(e.line)) }
+    d.vared = .None
+    d.own_prompts = .None
+    d.next_event = next_event
+    d.next_cursor = next_cursor
+    while borrowed.try_pop() is .Some(map) { e.keymaps.give_back(map) }
+    sh.editor = .Some(move e)
+    sh.desk = .Some(move d)
+    sh.leave_editing()
+    entry
+}

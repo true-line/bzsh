@@ -1,0 +1,495 @@
+// Finding the word at the cursor, for completion. Ported from the first half of `get_comp_string` in
+// zsh 5.9 `Src/Zle/zle_tricky.c`, and from `gotword` and what goes with it in `Src/lex.c`. See
+// LICENSE-zsh.
+//
+// zsh takes the cursor for the start of the line if it is inside a word, once it looks for assignments
+// and subscripts. So `a=fo|o` counts as a subscript there. Here it is a value.
+namespace syntax
+
+/// What the lexer looks for. Places are bytes from the start of the line, and may lie past its end.
+priv struct Seek {
+    /// Look for the word. `LEXFLAGS_ZLE`
+    on: bool = false
+    /// Look for expressions, too.
+    math: bool = false
+    cursor: i64 = 0
+    /// The length without what was added at the cursor. `zlemetall`
+    len: i64 = 0
+    /// How much that was. `addedx`
+    added: i64 = 0
+    /// How much was left to read where the word starts. `wordbeg`
+    start: i64 = 0
+    /// Where the word is. `wb` and `we`
+    from: i64 = 0
+    to: i64 = 0
+    /// How much was left after the `(` of the command substitution around the cursor, and after its `)`.
+    /// `parbegin` and `parend`
+    open: i64 = -1
+    close: i64 = -1
+    in_math: bool = false
+}
+
+/// How much is left to read. `inbufct`
+priv fn Parser.left(p: Parser) -> i64 {
+    let n = p.buf.len() - p.pos
+    let i = p.top
+    let flags = p.flags
+    while i > 0 && flags & IN_CONT != 0 {
+        i -= 1
+        n += p.levels[i].buf.len() - p.levels[i].pos
+        flags = p.levels[i].flags
+    }
+    n.to_i64()
+}
+
+/// Whether the cursor is at or after the place that was read last. `gone` is what `left` gives.
+priv fn Seek.is_ahead(s: Seek, left: i64) -> bool { s.cursor >= s.len + 1 - left }
+
+priv fn Parser.is_seeking(p: Parser) -> bool { p.seek.on && p.flags & IN_ALIAS == 0 }
+
+/// The first character of a token was read.
+fn Parser.seek_token(mut p: Parser) { if p.is_seeking() { p.seek.start = p.left() } }
+
+/// A token with text was read. True if the cursor is in it, or before it. `gotword`
+fn Parser.seek_word(mut p: Parser) -> bool {
+    if !p.is_seeking() { return false }
+    let end = p.seek.len + 1 - p.left() + (if p.seek.added == 2 { 1 } else { 0 })
+    if p.seek.cursor > end { return false }
+    let start = p.seek.len - p.seek.start + p.seek.added
+    if p.seek.cursor >= start {
+        p.seek.from = start
+        p.seek.to = end
+    } else {
+        p.seek.from = p.seek.cursor + p.seek.added
+        p.seek.to = std.num.max(p.seek.to, p.seek.from)
+    }
+    p.seek.on = false
+    // As in zsh, comments are possible from here on.
+    p.no_comments = false
+    true
+}
+
+/// A command substitution starts here. `SETPARBEGIN`
+fn Parser.seek_open(mut p: Parser) {
+    if p.is_seeking() && p.seek.is_ahead(p.left()) { p.seek.open = p.left() }
+}
+
+/// And here it ends. `SETPAREND`
+fn Parser.seek_close(mut p: Parser) {
+    if !p.is_seeking() || p.seek.open < 0 || p.seek.close >= 0 { return }
+    if p.seek.is_ahead(p.left()) { p.seek.open = -1 } else { p.seek.close = p.left() }
+}
+
+/// Whether the cursor may be in an expression that starts here.
+fn Parser.seek_math(p: Parser) -> bool { p.seek.math && p.seek.cursor > p.seek.len + p.seek.added - p.left() }
+
+/// The expression ended.
+fn Parser.seek_math_end(mut p: Parser) {
+    if p.seek.cursor <= p.seek.len + 1 - p.left() { p.seek.in_math = true }
+}
+
+/// What the cursor is in. `inwhat`
+@derive(Copy, Eq, Show)
+pub enum Place { Nothing, Math, Condition, Assignment, Parameter }
+
+/// The word at the cursor, as the lexer sees it.
+pub struct AtCursor {
+    /// The word with tokens. It isn't set for `Math`.
+    pub text: Vec<u8> = []
+    /// Where it is on the line.
+    pub from: i64
+    pub to: i64
+    /// The cursor in `text`, without what the lexer took out before it. `zlemetacs_qsub - wb`
+    pub at: i64
+    pub place: Place = .Nothing
+    /// The command starts here. `lincmd`
+    pub is_command: bool = false
+    /// `linredir`
+    pub is_redirect: bool = false
+    /// The operator that was read last, with its digit. `rdstr`
+    pub redirect: Option<Vec<u8>> = .None
+    /// The others of the command, such as `>:file`. `rdstrs`
+    pub redirections: Vec<Vec<u8>> = []
+    /// `cmdstr`
+    pub command: Option<Vec<u8>> = .None
+    /// The parameter that is assigned to. `varname`
+    pub name: Option<Vec<u8>> = .None
+    pub in_subscript: bool = false
+    /// `linarr`
+    pub in_array: bool = false
+    /// `clwords` and `clwpos`
+    pub words: Vec<Vec<u8>> = []
+    pub word_at: u64 = 0
+}
+
+/// What `cursor_word` has seen of the current command.
+priv struct Walk {
+    words: Vec<Vec<u8>> = []
+    /// The words up to here, and how many redirections came before the first. `wordpos` and `redirpos`
+    at: u64 = 0
+    redirects: u64 = 0
+    /// The word with the cursor: `clwpos`, `tt` and `tt0`.
+    word_at: Option<u64> = .None
+    text: Option<Vec<u8>> = .None
+    kind: Option<Tok> = .None
+    /// What the lexer took out of it before the cursor. `qsub`
+    gone: i64 = 0
+    /// The state where it is. `cp`, `rd` and `ia`
+    was_command: bool = false
+    was_redirect: bool = false
+    was_array: bool = false
+    command: Option<Vec<u8>> = .None
+    command_kind: Option<Tok> = .None
+    name: Option<Vec<u8>> = .None
+    redirect: Option<Vec<u8>> = .None
+    redirections: Vec<Vec<u8>> = []
+    /// 2 after `repeat`, 3 in its body, and 1 after another word that commands follow. `ins`
+    body: u8 = 0
+    /// The same before the last token. `oins`
+    last_body: u8 = 0
+    /// `linarr` and `parct`
+    in_array: bool = false
+    parens: u64 = 0
+    /// An assignment whose quotes aren't closed. `varq`
+    unfinished: bool = false
+    in_condition: bool = false
+}
+
+/// Finds the word at `cursor` on a metafied line. `prefix_only` leaves what comes after the cursor out of
+/// it. `None` if the cursor is where no word can be.
+pub fn cursor_word<N: Names>(line: [u8], cursor: u64, prefix_only: bool, names: N, o: base.Options) -> Option<AtCursor> {
+    let added = added_at(line, cursor, prefix_only)
+    let out = walk_line(line, cursor, added, false, names, o)
+    // Without the added letter there may be one.
+    if out is .None && added > 0 { walk_line(line, cursor, 0, true, names, o) } else { move out }
+}
+
+/// How much to insert at the cursor, so that there is a word: `x`, and a space if `prefix_only` has to end
+/// it. `addx` in C.
+priv fn added_at(line: [u8], cursor: u64, prefix_only: bool) -> u64 {
+    if cursor >= line.len() { return 1 }
+    let c = line[cursor]
+    if c == '\n' || (is_blank(c) && (cursor == 0 || line[cursor - 1] != '\\')) { return 1 }
+    if c == ')' || c == '`' || c == '}' || c == ';' || c == '|' || c == '&' || c == '>' || c == '<' { return 1 }
+    if prefix_only && !is_blank(c) { 2 } else { 0 }
+}
+
+priv fn walk_line<N: Names>(line: [u8], cursor: u64, added: u64, again: bool, names: N, o: base.Options) -> Option<AtCursor> {
+    // The line with what was added.
+    let text = line[..cursor].to_vec()
+    if added > 0 { text.push('x') }
+    if added > 1 { text.push(' ') }
+    text.push_bytes(line[cursor..])
+    let len = line.len()
+    let from: u64 = 0
+    // As in zsh, the second search ends at the next command.
+    let w = Walk { text: if again { .Some([]) } else { .None } }
+    let seek = Seek {}
+    loop {
+        seek = Seek {
+            on: true, math: true, cursor: cursor.to_i64(), len: len.to_i64(), added: added.to_i64(), from: cursor.to_i64(),
+            to: cursor.to_i64(),
+        }
+        let rest = text.view_of()[from..].to_vec()
+        rest.push(' ')
+        let p = Parser.new(move rest, .Text, 1)
+        p.opts = Flags.of(o, .Text)
+        p.no_comments = !o.is_on(.InteractiveComments)
+        p.m.no_aliases = o.is_on(.CompleteAliases)
+        p.seek = seek
+        while w.step(mut p, names, text) {
+            let t = p.m.tok
+            if t == .Bad || t == .End || (t == .Sep && !(p.seek.on && w.kind is .None)) { break }
+        }
+        seek = p.seek
+        w.in_condition = w.in_condition && !seek.in_math
+        if seek.open < 0 { break }
+        // The cursor is in a command substitution, so begin again there.
+        let at = (len + added + 1).to_i64() - seek.open
+        let i = at.to_u64()
+        if i >= 3 && i < text.len() && text[i] == '(' && text[i - 1] == '(' && text[i - 2] == '$' { break }
+        if seek.close >= 0 {
+            len -= seek.close.to_u64()
+            text.truncate(len + added)
+        }
+        from = i
+        let old = std.mem.replace(mut w, Walk {})
+        w.redirect = move old.redirect
+        w.redirections = move old.redirections
+    }
+    w.result(seek, cursor.to_i64(), len.to_i64(), o)
+}
+
+/// Reads one token. False if this is the end. The body of the loop in `get_comp_string`.
+priv fn Walk.step<N: Names>(mut w: Walk, mut p: Parser, names: N, line: [u8]) -> bool {
+    let skip = false
+    let redirecting = p.m.after_redirect && w.body == 0
+    let commanding = !p.m.after_redirect && ((p.m.cmd_pos && w.body == 0 && p.m.cond == 0) || (w.last_body == 2 && w.at == 2)
+        || (w.body == 3 && w.at == 1) || (w.command_kind is .None && p.m.cond == 0))
+    let old_body = w.body
+    w.last_body = old_body
+    if w.in_array { p.m.cmd_pos = false }
+    if w.command_kind == .Some(.Typeset) { p.m.typeset = !w.in_array }
+    p.lex_alone(names)
+    if p.m.tok == .Bad {
+        if !p.m.has_word { return false }
+        // It may only lack the end of its quotes.
+        let marks: u64 = 0
+        for c in p.word { if c == base.tok.SNULL || c == base.tok.DNULL { marks += 1 } }
+        if marks & 1 == 1 {
+            w.unfinished = commanding && p.word.contains('=')
+            p.m.tok = if w.unfinished { .Assign } else { .Word }
+        }
+    } else if p.m.tok == .Assign {
+        w.unfinished = false
+    }
+    let tok = p.m.tok
+    if tok == .AssignArray {
+        w.in_array = true
+        w.name = .Some(p.word.clone())
+    } else if tok == .InPar {
+        w.parens += 1
+    } else if tok == .OutPar {
+        if w.parens > 0 {
+            w.parens -= 1
+        } else if w.in_array {
+            w.in_array = false
+            p.m.cmd_pos = true
+        }
+    }
+    if p.m.after_redirect && tok.is_redirect() {
+        let r: Vec<u8> = []
+        if p.m.fd >= 0 { r.push('0' + p.m.fd.to_u8()) }
+        r.push_str(tok.text())
+        w.redirect = .Some(move r)
+        if w.at == w.redirects { w.redirects += 1 }
+        let s = p.seek
+        let left = p.left()
+        if s.cursor < s.len - left && s.cursor >= s.start && s.from == s.to {
+            // The cursor is in the middle of a redirection. Take that for a word.
+            p.seek.to = s.len - left - s.added
+            p.seek.from = if s.added > 0 && p.seek.to > s.from { s.from + 1 } else { s.cursor }
+        }
+    }
+    if tok == .DoubleInPar { p.m.has_word = false }
+    if tok == .End { return false }
+    if (w.body > 0 && (tok == .Do || tok == .Sep)) || (w.body == 2 && w.at == 2) || (w.body == 3 && w.at == 3)
+        || tok == .Bar || tok == .Amp || tok == .BarAmp || tok == .AmpBar
+        || ((tok == .OrOr || tok == .AndAnd) && p.m.cond == 0) || (w.text is .Some(_) && p.m.cmd_pos) {
+        // Another command starts.
+        if w.text is .Some(_) { return false }
+        if w.body < 2 { skip = true }
+        w.at = 0
+        w.body = 0
+        w.redirects = 0
+        w.kind = .None
+        w.was_command = false
+        w.was_redirect = false
+    }
+    if commanding && tok is .Word | .For | .Foreach | .Select | .Repeat | .Case | .Typeset {
+        w.body = if tok == .Repeat { 2 } else if tok is .Word | .Typeset { 0 } else { 1 }
+        w.command = .Some(p.word.clone())
+        w.command_kind = .Some(tok)
+        if w.at != w.redirects && w.word_at is .None {
+            w.at = 0
+            w.redirects = 0
+        }
+    } else if tok == .Sep {
+        w.body = if w.command_kind is .Some(.Word) | .Some(.Typeset) { 0 } else { 1 }
+    }
+    if !p.seek.on && w.kind is .None {
+        w.found(p, line, commanding, redirecting)
+    } else if redirecting {
+        if p.m.has_word && w.redirect is .Some(r) {
+            let s = r.clone()
+            s.push(':')
+            s.push_bytes(p.word)
+            w.redirections.push(move s)
+        }
+        return true
+    }
+    let word: Vec<u8> = if p.m.cond > 0 && tok == .OrOr { b"||" } else if p.m.cond > 0 && tok == .AndAnd { b"&&" }
+        else if p.m.has_word { p.word.clone() } else { return true }
+    if skip { return true }
+    if old_body == 2 && w.at == 0 && word == b"do" { w.body = 3 }
+    while word.len() > 0 && word[word.len() - 1] == ' '
+        && (word.len() < 2 || (word[word.len() - 2] != base.tok.BNULL && word[word.len() - 2] != base.tok.META)) {
+        word.truncate(word.len() - 1)
+    }
+    if w.word_at == .Some(w.at) && p.seek.added > 0 && word.len() > 0 {
+        let i = p.seek.cursor - w.gone - p.seek.from
+        cut_byte(mut word, std.num.min(std.num.max(i, 0).to_u64(), word.len() - 1))
+    }
+    if w.at < w.words.len() { w.words[w.at] = move word } else { w.words.push(move word) }
+    w.at += 1
+    true
+}
+
+priv fn cut_byte(mut s: Vec<u8>, i: u64) {
+    if i >= s.len() { return }
+    let tail = s[i + 1..].to_vec()
+    s.truncate(i)
+    s.push_bytes(tail)
+}
+
+/// The lexer has reached the word with the cursor.
+priv fn Walk.found(mut w: Walk, p: Parser, line: [u8], commanding: bool, redirecting: bool) {
+    let s = p.seek
+    // The lexer drops a backslash before a newline.
+    w.gone = 0
+    let quotes = (0u64, 0u64, 0u64)
+    let i = s.from
+    let end = std.num.min(s.to, line.len().to_i64())
+    while i < end {
+        let c = line[i.to_u64()]
+        let next: u8 = if i + 1 < line.len().to_i64() { line[i.to_u64() + 1] } else { 0 }
+        if c == '`' && quotes.2 & 1 == 0 { quotes.0 += 1 }
+            else if c == '"' && quotes.2 & 1 == 0 && quotes.0 & 1 == 0 { quotes.1 += 1 }
+            else if c == '\'' && quotes.1 & 1 == 0 { quotes.2 += 1 }
+            else if c == '\\' && next != 0 && quotes.2 & 1 == 0 {
+                if next == '\n' { w.gone += 2 }
+                i += 1
+            }
+        i += 1
+    }
+    if p.m.has_word {
+        let t = p.word.clone()
+        if p.opts.rc_quotes {
+            // And the second of two single quotes.
+            let end = s.cursor - s.from - w.gone
+            let inside = false
+            for i in 0..std.num.min(std.num.max(end, 0).to_u64(), t.len()) {
+                if t[i] == base.tok.SNULL { inside = !inside } else if inside && t[i] == '\'' { w.gone += 1 }
+            }
+        }
+        let at = s.cursor - s.from - w.gone
+        if s.added > 0 && at >= 0 { cut_byte(mut t, at.to_u64()) }
+        w.text = .Some(move t)
+    }
+    w.kind = .Some(p.m.tok)
+    w.word_at = .Some(w.at)
+    w.was_command = commanding
+    w.was_redirect = redirecting
+    w.was_array = w.in_array
+    w.in_condition = p.m.cond > 0
+}
+
+/// What comes after the loop in `get_comp_string`, up to where it looks for subscripts.
+priv fn Walk.result(move w: Walk, seek: Seek, cursor: i64, len: i64, o: base.Options) -> Option<AtCursor> {
+    let count = if w.text is .Some(_) || w.at == 0 { w.at } else { w.at - 1 }
+    w.words.truncate(count)
+    let out = AtCursor {
+        from: seek.from, to: seek.to, at: 0, place: if seek.in_math { .Math } else if w.in_condition { .Condition } else { .Nothing },
+        is_command: w.was_command, is_redirect: w.was_redirect, redirect: move w.redirect,
+        redirections: move w.redirections, command: move w.command, name: move w.name, in_array: w.was_array,
+        words: move w.words, word_at: w.word_at ?? 0,
+    }
+    if w.was_array {
+        out.is_command = false
+        out.is_redirect = false
+        out.place = .Assignment
+    }
+    if out.place != .Math {
+        match w.kind {
+            .None | .Some(.End) => {
+                out.from = cursor
+                out.to = cursor
+                out.word_at = out.words.len()
+            },
+            .Some(.Word) | .Some(.Typeset) => { out.text = if out.word_at < out.words.len() { out.words[out.word_at].clone() } else { [] } },
+            .Some(.Assign) => {
+                let t = w.text ?? []
+                if w.unfinished && out.word_at < out.words.len() { t = out.words[out.word_at].clone() }
+                if !out.read_assignment(t, cursor - w.gone, Flags.of(o, .Text)) { return .None }
+            },
+            _ => { return .None },
+        }
+    }
+    out.to = std.num.min(out.to, len)
+    out.at = cursor - w.gone - out.from
+    .Some(move out)
+}
+
+/// Finds out which part of `name[subscript]=value` the cursor is in. False if it is in none.
+priv fn AtCursor.read_assignment(mut a: AtCursor, t: [u8], cursor: i64, o: Flags) -> bool {
+    a.is_command = true
+    let n = ident_end(t, 0, o)
+    a.name = .Some(t[..n].to_vec())
+    let i = if n < t.len() && t[n] == '+' { n + 1 } else { n }
+    let end = skip_brackets(t, i)
+    let level: i64 = 0
+    for c in t[i..end] { if c == base.tok.INBRACK { level += 1 } else if c == base.tok.OUTBRACK { level -= 1 } }
+    if level > 0 || end.to_i64() > cursor - a.from {
+        a.place = .Math
+        a.in_subscript = true
+        return true
+    }
+    if end >= t.len() || t[end] != '=' { return false }
+    if cursor > a.from + end.to_i64() {
+        a.text = t[end + 1..].to_vec()
+        a.from += end.to_i64() + 1
+        a.place = .Assignment
+    } else {
+        let p = if end > 0 && t[end - 1] == '+' { end - 1 } else { end }
+        a.text = t[..p].to_vec()
+        a.to = a.from + p.to_i64()
+        a.place = .Parameter
+    }
+    true
+}
+
+/// The words of a line with the cursor in one of them, for `compset -q`.
+pub struct Split {
+    /// With tokens.
+    pub words: Vec<Vec<u8>>
+    pub current: u64
+    /// Where that one is.
+    pub from: u64
+    pub to: u64
+}
+
+/// Splits a line at the cursor. The loop of `set_comp_sep` in `Src/Zle/compcore.c`.
+pub fn split_at_cursor(line: [u8], cursor: u64, o: base.Options) -> Option<Split> {
+    let text = line[..cursor].to_vec()
+    text.push('x')
+    text.push_bytes(line[cursor..])
+    text.push(' ')
+    let p = Parser.new(move text, .Text, 1)
+    p.opts = Flags.of(o, .Text)
+    p.no_comments = !o.is_on(.InteractiveComments)
+    p.m.no_aliases = true
+    p.seek = Seek {
+        on: true, cursor: cursor.to_i64(), len: line.len().to_i64(), added: 1, from: cursor.to_i64(), to: cursor.to_i64(),
+    }
+    let words: Vec<Vec<u8>> = []
+    let current: Option<u64> = .None
+    loop {
+        p.lex_alone(NoNames {})
+        if p.m.tok == .End { break }
+        if p.m.tok == .Bad {
+            if !p.m.has_word { break }
+            let marks: u64 = 0
+            for c in p.word { if c == base.tok.SNULL || c == base.tok.DNULL { marks += 1 } }
+            if marks & 1 == 1 {
+                p.m.tok = .Word
+                // The space at the end isn't part of the text.
+                let n = p.word.len()
+                if p.word[n - 1] == ' ' { p.word.truncate(n - 1) }
+            }
+        }
+        if p.m.has_word && p.word.len() > 0 { words.push(p.word.clone()) }
+        if current is .None && !p.seek.on && words.len() > 0 {
+            let i = words.len() - 1
+            current = .Some(i)
+            // A backslash and newline before the cursor are gone from the word, so look for the letter.
+            let at = std.num.max(p.seek.cursor - p.seek.from, 0).to_u64()
+            while at > 0 && (at >= words[i].len() || words[i][at] != 'x') { at -= 1 }
+            cut_byte(mut words[i], at)
+        }
+        if p.m.tok == .Bad { break }
+    }
+    let .Some(i) = current else { return .None }
+    let len = line.len().to_i64()
+    let from = std.num.min(std.num.max(p.seek.from, 0), len)
+    .Some(Split { words, current: i, from: from.to_u64(), to: std.num.min(std.num.max(p.seek.to, from), len).to_u64() })
+}

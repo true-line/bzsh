@@ -1,0 +1,754 @@
+// Matching. Ported from `patmatch` in zsh 5.9 `Src/pattern.c`, see LICENSE-zsh and the notice in
+// compile.blood.
+namespace pattern
+
+// C matches the rest of a pattern by recursion. This keeps its own stack of places to try next, in
+// the order C tries them, so it finds the same match and the same groups, and a long string can't
+// overflow the stack.
+//
+// Trying every way through a pattern takes exponential time for ones like `(a|a)#b`. Whether the
+// rest can match depends only on where we are: the node, the place in the text, the errors made and
+// the loops we are in. So after `PATIENCE` choices we start to note each such state, and a state
+// seen before is not tried again. Short matches never pay for it.
+
+/// How to match, apart from what the pattern says.
+@derive(Copy)
+pub struct How {
+    /// The match has to reach the end of the text.
+    pub to_end: bool = true
+    /// A `.` at the start is only matched by a `.`.
+    pub hide_dots: bool = false
+    /// The text starts, or ends, where `(#s)` or `(#e)` should match.
+    pub at_start: bool = true
+    pub at_end: bool = true
+    /// Skip the quick test for text that must be there, because the caller tries many places.
+    pub scanning: bool = false
+    /// Errors already made in earlier parts of the path, and a limit below what the pattern allows.
+    pub errors: u8 = 0
+    pub max_errors: Option<u8> = .None
+}
+
+priv const PATIENCE: u64 = 512
+priv const ANY_PLACE: u64 = std.u64.MAX
+
+/// Runs patterns, and holds what the last match found. Keep one to reuse its memory.
+pub struct Matcher {
+    /// Where the match ended. It always starts at 0.
+    pub end: u64 = 0
+    pub errors: u8 = 0
+    priv groups: [Span; 9] = [Span { from: ANY_PLACE, to: 0 }; 9]
+    priv todo: Vec<Frame> = []
+    priv undo: Vec<Undo> = []
+    priv loops: Vec<Loop> = [Loop { parent: 0, node: 0 }]
+    priv seen: Map<State, u8> = []
+    priv lowest: Map<State, Lowest> = []
+    priv loop_ids: Map<LoopKey, u32> = []
+    priv excluded: Map<ExcludeKey, Vec<bool>> = []
+    /// The answer to `Goal.ExcludeAny`, for each place in the text.
+    priv ends: Vec<bool> = []
+    priv spare: Vec<Matcher> = []
+    /// Choices made by the searches since `clear`.
+    priv choices: u64 = 0
+    /// The last try of `find` failed.
+    priv failed: bool = false
+}
+
+/// Where we are.
+@derive(Copy)
+priv struct Here {
+    node: u32
+    /// How much of an `Exactly` is already matched; only after an error.
+    skip: u32 = 0
+    at: u64
+    flags: Flags
+    errors: u8
+    /// The innermost repeat or exclusion we are inside, in `Matcher.loops`.
+    looping: u32 = 0
+}
+
+/// Something to try if what we are doing fails.
+@derive(Copy)
+priv struct Frame {
+    here: Here
+    range: Range
+    /// For a range: every place from `here.at` back to `low` is worth trying, in a run that ends
+    /// at `high`.
+    low: u64
+    high: u64
+    loops: u32
+    undo: u32
+}
+
+@derive(Copy, Eq)
+priv enum Range { One, Bytes, Chars }
+
+@derive(Copy)
+priv struct Undo { group: u32, old: Span }
+
+/// A repeat or exclusion we are inside. They form a list, and entry 0 means none.
+@derive(Copy)
+priv struct Loop {
+    parent: u32
+    /// Its `Count`, or the `Branch` that has exclusions.
+    node: u32
+    is_repeat: bool = true
+    /// Where this turn, or the text that may be excluded, began.
+    from: u64 = 0
+    /// Errors made before this turn.
+    errors: u8 = 0
+    /// Turns so far.
+    count: u64 = 0
+    /// A turn matched nothing, so it can stand for any number that are missing.
+    padded: bool = false
+    /// A number for what a `State` needs to know of it, or 0 if it has none yet.
+    id: u32 = 0
+}
+
+@derive(Copy, Eq, Hash)
+priv struct LoopKey { parent: u32, node: u32, from: u64, count: u64, padded: bool }
+
+/// `still` is how many of the repeats we are in, from the innermost, have matched nothing this turn,
+/// and `free` how many of those made no errors either.
+@derive(Copy, Eq, Hash)
+priv struct State { node: u32, tag: u32, at: u64, looping: u32, still: u32, free: u32 }
+
+/// Every place from `at` to the end of a run has been tried with this many errors.
+@derive(Copy)
+priv struct Lowest { at: u64, errors: u8 }
+
+@derive(Copy, Eq, Hash)
+priv struct ExcludeKey { node: u32, from: u64 }
+
+/// What counts as success.
+@derive(Copy, Eq)
+priv enum Goal {
+    /// The end of the pattern.
+    Match,
+    /// The end of an exclusion, at the end of the text.
+    ExcludeAll,
+    /// Every place where an exclusion can end.
+    ExcludeAny,
+    /// The first place where a match can end.
+    Shortest,
+}
+
+@derive(Copy)
+priv struct Search {
+    p: view Prog
+    text: [u8]
+    path: [u8]
+    how: How
+    env: view Env
+    goal: Goal
+}
+
+@derive(Copy, Eq)
+priv enum Step {
+    Go,
+    /// Failed, though allowing an error could help.
+    Miss,
+    Dead,
+}
+
+pub fn Matcher.new() -> Matcher { Matcher {} }
+
+/// What `(#b)` group `i`, from 0, matched; `.None` if it took no part.
+pub fn Matcher.group(m: Matcher, i: u64) -> Option<Span> {
+    if i < 9 && m.groups[i].from != ANY_PLACE { .Some(m.groups[i]) } else { .None }
+}
+
+/// Whether metafied text matches from start to end. `pattry` in C.
+pub fn Prog.matches(p: Prog, s: [u8], env: Env) -> bool {
+    let m = Matcher.new()
+    let how = How {}
+    if std.bytes.find_byte(s, 0, s.len(), base.tok.META) == s.len() { return m.run(p, s, how, env) }
+    let raw = base.tok.unmetafy(s)
+    m.run(p, raw, how, env)
+}
+
+/// Matches real bytes, not metafied ones. `pattryrefs` in C.
+pub fn Matcher.run(mut m: Matcher, p: Prog, text: [u8], how: How, env: Env) -> bool {
+    m.run_path(p, b"", text, how, env)
+}
+
+/// The same for the last part of a file name, given the path before it. It only matters when
+/// `Prog.needs_path`.
+pub fn Matcher.run_path(mut m: Matcher, p: Prog, path: [u8], text: [u8], how: How, env: Env) -> bool {
+    m.errors = how.errors
+    m.end = 0
+    m.groups = [Span { from: ANY_PLACE, to: 0 }; 9]
+    if p.kind != .Nodes {
+        if how.hide_dots && text.len() > 0 && text[0] == '.' { return false }
+        if p.kind == .Any {
+            m.end = text.len()
+            return true
+        }
+        m.end = p.text.len()
+        return starts_with(text, 0, p.text) && (text.len() == p.text.len() || !how.to_end)
+    }
+    if p.must is .Some(w) && !how.scanning {
+        if std.bytes.find(text, 0, text.len(), p.text[w.from..w.to]) == text.len() { return false }
+    }
+    let s = Search { p, text, path, how, env, goal: .Match }
+    m.clear()
+    m.search(s, Here { node: 1, at: 0, flags: p.start, errors: how.errors })
+}
+
+/// Tries to match from `at` on, for a pattern whose kind is `Nodes`. `m.end` and the groups count
+/// from the start of the text. With `resume`, a state that failed in the searches just before this
+/// one isn't tried again, so they must have been for the same thing and have failed.
+priv fn match_from(mut m: Matcher, p: Prog, text: [u8], at: u64, how: How, env: Env, resume: bool) -> bool {
+    m.errors = 0
+    if p.groups > 0 { m.groups = [Span { from: ANY_PLACE, to: 0 }; 9] }
+    if !resume { m.clear() }
+    m.search(Search { p, text, path: b"", how, env, goal: .Match }, Here { node: 1, at, flags: p.start, errors: 0 })
+}
+
+@inline
+priv fn starts_with(text: [u8], at: u64, what: [u8]) -> bool {
+    if what.len() > text.len() - at { return false }
+    for i in 0..what.len() { if text[at + i] != what[i] { return false } }
+    true
+}
+
+priv fn Matcher.clear(mut m: Matcher) {
+    m.choices = 0
+    if m.seen.len() > 0 { m.seen.clear() }
+    if m.lowest.len() > 0 { m.lowest.clear() }
+    if m.loop_ids.len() > 0 { m.loop_ids.clear() }
+    if m.excluded.len() > 0 { m.excluded.clear() }
+}
+
+/// Begin with `clear`. With `Goal.ExcludeAny` the answer is in `m.ends` and the result means nothing.
+priv fn Matcher.search(mut m: Matcher, s: Search, first: Here) -> bool {
+    m.todo.clear()
+    m.undo.clear()
+    m.loops.truncate(1)
+    let text = s.text
+    let len = text.len()
+    let h = first
+    let choices = m.choices
+    // The first `.` of a file name needs a real one.
+    let hidden = s.how.hide_dots && len > 0 && text[0] == '.'
+    // For `Goal.Shortest`: the best end so far, which nothing that starts later can beat.
+    let limit = ANY_PLACE
+    while true {
+        if h.at >= limit {
+            choices += 1
+            if !m.retreat(s, mut h, choices > PATIENCE) { return true }
+            continue
+        }
+        let n = s.p.nodes[h.node.to_u64()]
+        let step: Step = .Go
+        let next = n.next
+        match n.op {
+            .Nothing => {}
+            .Exactly => {
+                let from = (n.a + h.skip).to_u64()
+                let to = (n.a + n.b).to_u64()
+                if n.clean && !is_loose(h.flags) {
+                    if starts_with(text, h.at, s.p.text[from..to]) { h.at += to - from } else { step = .Dead }
+                } else {
+                    let (at, i) = compare(text, h.at, s.p.text[0..to], from, h.flags)
+                    h.at = at
+                    h.skip = i.to_u32() - n.a
+                    if i < to { step = .Miss }
+                }
+            }
+            .Any | .AnyOf | .AnyBut => {
+                if hidden && h.at == 0 { step = .Dead }
+                else if h.at == len || !one_matches(s, n, h.at, h.flags) { step = .Miss }
+                else { h.at += decode(text, h.at, h.flags.utf8).len }
+            }
+            .Star | .OneHash | .TwoHash => {
+                choices += 1
+                while n.op == .Star && s.p.nodes[next.to_u64()].op == .Star {
+                    h.node = next
+                    next = s.p.nodes[next.to_u64()].next
+                }
+                if hidden && h.at == 0 && (n.op == .Star || s.p.nodes[n.a.to_u64()].op != .Exactly) {
+                    step = .Dead
+                } else {
+                    step = m.run_back(s, mut h, n, next, choices > PATIENCE)
+                }
+            }
+            .Number => {
+                choices += 1
+                step = .Miss
+                if !m.is_new(choices > PATIENCE, h, 0) {
+                    step = .Dead
+                } else if number_ends(text, h.at, s.p.ranges[n.a.to_u64()]) is .Some(ends) {
+                    // If no number of digits works, there may still be an error to allow.
+                    if can_err(s, h) { m.push(Here { at: h.at + 1, errors: h.errors + 1, ..h }, .One, 0, 0) }
+                    m.push(Here { at: ends.to, ..h }, .Bytes, ends.from, ends.to)
+                    step = .Dead
+                }
+            }
+            .SetFlags => h.flags = s.p.flag_sets[n.a.to_u64()]
+            .IsStart => if h.at != 0 || !s.how.at_start { step = .Miss }
+            .IsEnd => if h.at != len || !s.how.at_end { step = .Miss }
+            .Open => {
+                m.save_group(n.a)
+                m.groups[n.a.to_u64()].from = h.at
+            }
+            .Close => {
+                m.save_group(n.a)
+                m.groups[n.a.to_u64()].to = h.at
+            }
+            .Branch => {
+                let other = s.p.nodes[next.to_u64()].op
+                if is_branch(other) {
+                    choices += 1
+                    if m.is_new(choices > PATIENCE, h, 0) {
+                        let alt = next
+                        while is_exclude(s.p.nodes[alt.to_u64()].op) { alt = s.p.nodes[alt.to_u64()].next }
+                        if is_branch(s.p.nodes[alt.to_u64()].op) { m.push(Here { node: alt, ..h }, .One, 0, 0) }
+                        if is_exclude(other) { m.enter(mut h, Loop { parent: h.looping, node: h.node, is_repeat: false, from: h.at }) }
+                    } else {
+                        step = .Dead
+                    }
+                }
+                next = n.a
+            }
+            .LoopBranch => {
+                choices += 1
+                let l = m.loops[h.looping.to_u64()]
+                // Coming round again, or for the first time?
+                let again = h.looping != 0 && l.node == h.node
+                let out = if again { l.parent } else { h.looping }
+                if again && l.from == h.at {
+                    // The last turn matched nothing, and so would another.
+                    h.looping = out
+                } else if m.is_new(choices > PATIENCE, Here { looping: out, ..h }, 0) {
+                    m.push(Here { node: next, looping: out, ..h }, .One, 0, 0)
+                    let id = if again { l.id } else { 0 }
+                    m.enter(mut h, Loop { parent: out, node: h.node, from: h.at, errors: h.errors, id })
+                    next = n.a
+                } else {
+                    step = .Dead
+                }
+            }
+            .ExcSync => {
+                choices += 1
+                let l = m.loops[h.looping.to_u64()]
+                let last = h.flags.errors == 0 && s.is_last(next)
+                if (last && h.at != len) || !m.is_new(choices > PATIENCE, h, 0) || m.is_excluded(s, l, h, last) {
+                    step = .Dead
+                } else {
+                    h.looping = l.parent
+                }
+            }
+            .ExcEnd => {
+                if s.goal == .ExcludeAny { m.ends[h.at] = true } else if h.at == len { return true }
+                step = .Miss
+            }
+            .CountStart => {
+                m.enter(mut h, Loop { parent: h.looping, node: n.a })
+                next = n.a
+            }
+            .Count => {
+                choices += 1
+                let l = m.loops[h.looping.to_u64()]
+                let want = s.p.counts[n.b.to_u64()]
+                let still = l.count > 0 && l.from == h.at
+                if want.min > want.max {
+                    step = .Dead
+                } else if still && (l.padded || l.count >= want.min) {
+                    // Another turn would match nothing again.
+                    h.looping = l.parent
+                } else {
+                    let turn = Loop { from: h.at, errors: h.errors, padded: l.padded || (still && l.errors == h.errors), id: 0, ..l }
+                    let enough = turn.padded || l.count >= want.min
+                    m.enter(mut h, turn)
+                    if !m.is_new(choices > PATIENCE, h, 0) {
+                        step = .Dead
+                    } else if l.count < want.max {
+                        if enough { m.push(Here { node: next, looping: l.parent, ..h }, .One, 0, 0) }
+                        // With no upper limit, turns past the lower one are all alike.
+                        if want.max != std.u64.MAX || l.count < want.min || l.count == 0 { turn.count += 1 }
+                        m.loops[h.looping.to_u64()] = turn
+                        next = n.a
+                    } else if enough {
+                        h.looping = l.parent
+                    } else {
+                        step = .Dead
+                    }
+                }
+            }
+            .End => {
+                if s.goal == .Shortest {
+                    limit = h.at
+                    m.end = h.at
+                    continue
+                }
+                if h.at == len || !s.how.to_end {
+                    m.end = h.at
+                    m.errors = h.errors
+                    return true
+                }
+                step = .Miss
+            }
+            .Exclude | .ExcludePath => step = .Dead
+        }
+        if step == .Go {
+            h.node = next
+            h.skip = 0
+            continue
+        }
+        if step == .Miss && can_err(s, h) {
+            choices += 1
+            if m.is_new(choices > PATIENCE, h, h.skip + 1) {
+                h.errors += 1
+                if n.op == .Exactly {
+                    m.push_guesses(s, h, n)
+                } else if h.at < len {
+                    // Pretend a character of the text isn't there.
+                    h.at += decode(text, h.at, h.flags.utf8).len
+                    continue
+                }
+            }
+        }
+        choices += 1
+        if !m.retreat(s, mut h, choices > PATIENCE) {
+            m.choices = choices
+            return limit != ANY_PLACE
+        }
+    }
+    false
+}
+
+/// The shortest match from `at` on, for a pattern that allows no errors and is known to match there.
+/// Puts the end in `m.end`, and leaves the groups in disorder.
+///
+/// C tries every length in turn, which is slow, but right for errors: a shorter text allows others.
+priv fn find_shortest(mut m: Matcher, p: Prog, text: [u8], at: u64, how: How, env: Env) {
+    m.clear()
+    let _ = m.search(Search { p, text, path: b"", how, env, goal: .Shortest }, Here { node: 1, at, flags: p.start, errors: 0 })
+}
+
+/// Whether nothing can follow, so only the end of the text will do.
+priv fn Search.is_last(s: Search, node: u32) -> bool {
+    match s.p.nodes[node.to_u64()].op {
+        .End => s.how.to_end,
+        .ExcEnd => s.goal == .ExcludeAll,
+        _ => false,
+    }
+}
+
+@inline
+priv fn can_err(s: Search, h: Here) -> bool {
+    h.errors < h.flags.errors && h.errors < (s.how.max_errors ?? 255)
+}
+
+@inline
+priv fn one_matches(s: Search, n: Node, at: u64, f: Flags) -> bool {
+    match n.op {
+        .AnyOf | .AnyBut => {
+            let d = decode(s.text, at, f.utf8)
+            set_has(s.p.sets[n.a.to_u64()], d.code, d.form, s.env) == (n.op == .AnyOf)
+        }
+        .Exactly => {
+            let to = (n.a + n.b).to_u64()
+            compare(s.text, at, s.p.text[0..to], n.a.to_u64(), f).1 == to
+        }
+        _ => true,
+    }
+}
+
+// ---- comparing text ----
+
+/// Matches as many characters of `what` from `i` as it can. Answers where it got to in each.
+priv fn compare(text: [u8], from: u64, what: [u8], start: u64, f: Flags) -> (u64, u64) {
+    let at = from
+    let i = start
+    while i < what.len() && at < text.len() {
+        let a = decode(text, at, f.utf8)
+        let b = decode(what, i, f.utf8)
+        if !same(a.code, b.code, f.case) { break }
+        at += a.len
+        i += b.len
+    }
+    (at, i)
+}
+
+/// `a` is from the text and `b` from the pattern.
+@inline
+priv fn same(a: u32, b: u32, case: Case) -> bool {
+    a == b || (case == .Ignore && lower(a) == lower(b)) || (case == .LowerMatchesUpper && b != a && upper(b) == a && lower(a) != a)
+}
+
+/// Where a number that starts here can end, for `<N-M>`: every place from the first to the second.
+priv fn number_ends(text: [u8], at: u64, r: Bounds) -> Option<Span> {
+    let value: u64 = 0
+    let low: Option<u64> = .None
+    let high = at
+    let i = at
+    while i < text.len() && text[i] >= '0' && text[i] <= '9' {
+        let digit = (text[i] - '0').to_u64()
+        value = if value > (std.u64.MAX - digit) / 10 { std.u64.MAX } else { value * 10 + digit }
+        i += 1
+        if value > r.max { break }
+        high = i
+        if low is .None && value >= r.min { low = .Some(i) }
+    }
+    if low is .Some(from) { .Some(Span { from, to: high }) } else { .None }
+}
+
+/// The last place from `at` back to `low` where text that begins with `b` could be.
+priv fn last_start(text: [u8], low: u64, at: u64, b: u8, f: Flags) -> Option<u64> {
+    let letter = (b | 32) >= 'a' && (b | 32) <= 'z'
+    // Some wide characters have these as their lower case, and a stray byte could be in one.
+    if f.case == .Ignore && (b >= 128 || (b | 32) == 'i' || (b | 32) == 'k') { return .Some(at) }
+    if f.case == .LowerMatchesUpper && b >= 128 || f.utf8 && b >= 128 && b < 0xc0 { return .Some(at) }
+    let other = if letter && f.case != .Exact { b ^ 32 } else { b }
+    let q = at + 1
+    while q > low {
+        q -= 1
+        if q < text.len() && (text[q] == b || text[q] == other) { return .Some(q) }
+    }
+    .None
+}
+
+// ---- repeats of one character ----
+
+/// `*`, `x#` and `x##`: go as far as possible, and leave the shorter ways to try later.
+priv fn Matcher.run_back(mut m: Matcher, s: Search, mut h: Here, n: Node, next: u32, note: bool) -> Step {
+    let len = s.text.len()
+    let utf8 = h.flags.utf8
+    let high = len
+    if n.op != .Star {
+        let one = s.p.nodes[n.a.to_u64()]
+        high = h.at
+        while high < len && one_matches(s, one, high, h.flags) { high += decode(s.text, high, utf8).len }
+    }
+    let low = h.at
+    if n.op == .TwoHash {
+        if high == low { return .Dead }
+        low += decode(s.text, low, utf8).len
+    }
+    let after = s.p.nodes[next.to_u64()]
+    if after.op == .End && s.goal == .Shortest {
+        h.at = low
+        return .Go
+    }
+    if after.op == .End && (n.op == .Star || h.flags.errors == 0) {
+        h.at = high
+        return .Go
+    }
+    if after.op == .Exactly && after.b > 0 && h.flags.errors == 0 && h.flags.case == .Exact && s.is_last(after.next) {
+        // Text at the end can only be in one place.
+        let want = after.b.to_u64()
+        if want > len - low || want < len - high { return .Dead }
+        h.at = len - want
+        return .Go
+    }
+    let begin = high
+    if note && m.lowest.lookup(m.run_state(h, high)) is .Some(l) && l.errors <= h.errors {
+        if l.at > low {
+            begin = before(s.text, low, l.at, utf8)
+        } else if m.has_moved(h) {
+            return .Dead
+        } else {
+            begin = low
+        }
+    }
+    m.push(Here { at: begin, ..h }, .Chars, low, high)
+    .Dead
+}
+
+/// Goes back to the last place with something left to try.
+priv fn Matcher.retreat(mut m: Matcher, s: Search, mut h: Here, note: bool) -> bool {
+    while m.todo.len() > 0 {
+        let top = m.todo.len() - 1
+        let f = m.todo[top]
+        h = f.here
+        while m.undo.len() > f.undo.to_u64() {
+            let last = m.undo.len() - 1
+            let u = m.undo[last]
+            m.groups[u.group.to_u64()] = u.old
+            m.undo.truncate(last)
+        }
+        m.loops.truncate(f.loops.to_u64())
+        if f.range == .One {
+            m.todo.truncate(top)
+            return true
+        }
+        h.node = s.p.nodes[f.here.node.to_u64()].next
+        let after = s.p.nodes[h.node.to_u64()]
+        let found = true
+        if after.op == .Exactly && after.b > 0 && h.flags.errors == 0 {
+            // Skip places where the text after it can't begin.
+            match last_start(s.text, f.low, h.at, s.p.text[after.a.to_u64()], h.flags) {
+                .Some(at) => h.at = at
+                .None => {
+                    h.at = f.low
+                    found = false
+                }
+            }
+        }
+        if h.at > f.low {
+            m.todo[top].here.at = if f.range == .Chars { before(s.text, f.low, h.at, h.flags.utf8) } else { h.at - 1 }
+        } else {
+            m.todo.truncate(top)
+        }
+        if note {
+            let at_star = Here { node: f.here.node, ..h }
+            if f.range == .Chars {
+                // Where a turn of a repeat has matched nothing yet is a case of its own.
+                if m.has_moved(h) { m.note_lowest(m.run_state(at_star, f.high), h.at, h.errors) }
+            } else if found {
+                // What follows depends on the place, not on where the digits began.
+                found = m.is_new(true, at_star, std.u32.MAX)
+            }
+        }
+        if found { return true }
+    }
+    false
+}
+
+priv fn Matcher.note_lowest(mut m: Matcher, key: State, at: u64, errors: u8) {
+    let now = Lowest { at, errors }
+    if m.lowest.lookup(key) is .Some(l) && l.errors <= errors { now.at = std.num.min(l.at, at) }
+    m.lowest.insert(key, now)
+}
+
+priv fn Matcher.push(mut m: Matcher, here: Here, range: Range, low: u64, high: u64) {
+    m.todo.push(Frame { here, range, low, high, loops: m.loops.len().to_u32(), undo: m.undo.len().to_u32() })
+}
+
+priv fn Matcher.save_group(mut m: Matcher, group: u32) { m.undo.push(Undo { group, old: m.groups[group.to_u64()] }) }
+
+priv fn Matcher.enter(mut m: Matcher, mut h: Here, l: Loop) {
+    h.looping = m.loops.len().to_u32()
+    m.loops.push(l)
+}
+
+/// The ways to allow an error in plain text, in C's order: skip a character of the text, swap two,
+/// skip one of each, skip one of the pattern. `h` already counts the error.
+priv fn Matcher.push_guesses(mut m: Matcher, s: Search, h: Here, n: Node) {
+    let utf8 = h.flags.utf8
+    let what = s.p.text[0..(n.a + n.b).to_u64()]
+    let i = (n.a + h.skip).to_u64()
+    let b = decode(what, i, utf8)
+    let past = h.skip + b.len.to_u32()
+    m.push(Here { skip: past, ..h }, .One, 0, 0)
+    if h.at >= s.text.len() { return }
+    let a = decode(s.text, h.at, utf8)
+    let at = h.at + a.len
+    m.push(Here { skip: past, at, ..h }, .One, 0, 0)
+    if at < s.text.len() && i + b.len < what.len() {
+        let a2 = decode(s.text, at, utf8)
+        let b2 = decode(what, i + b.len, utf8)
+        if same(a.code, b2.code, h.flags.case) && same(a2.code, b.code, h.flags.case) {
+            m.push(Here { skip: past + b2.len.to_u32(), at: at + a2.len, ..h }, .One, 0, 0)
+        }
+    }
+    m.push(Here { at, ..h }, .One, 0, 0)
+}
+
+// ---- states already tried ----
+
+/// Notes that we are here. False if we have been here before with no more errors than now, in
+/// which case trying again can't help. Answers true without noting anything unless `note`.
+@inline
+priv fn Matcher.is_new(mut m: Matcher, note: bool, h: Here, tag: u32) -> bool {
+    if note { m.note_state(h, tag) } else { true }
+}
+
+priv fn Matcher.note_state(mut m: Matcher, h: Here, tag: u32) -> bool {
+    let key = m.state(h, tag)
+    if m.seen.lookup(key) is .Some(errors) && errors <= h.errors { return false }
+    m.seen.insert(key, h.errors)
+    true
+}
+
+priv fn Matcher.state(mut m: Matcher, h: Here, tag: u32) -> State {
+    let still: u32 = 0
+    let free: u32 = 0
+    let i = h.looping
+    while i != 0 {
+        let l = m.loops[i.to_u64()]
+        if l.is_repeat {
+            // The repeats outside this one began no later.
+            if l.from != h.at { break }
+            still += 1
+            if l.errors == h.errors { free += 1 }
+        }
+        i = l.parent
+    }
+    State { node: h.node, tag, at: h.at, looping: m.loop_id(h.looping), still, free }
+}
+
+/// The key in `lowest` for a run that ends at `high`.
+priv fn Matcher.run_state(mut m: Matcher, h: Here, high: u64) -> State {
+    State { node: h.node, tag: 0, at: high, looping: m.loop_id(h.looping), still: 0, free: 0 }
+}
+
+/// Whether every repeat we are in has matched something this turn.
+priv fn Matcher.has_moved(m: Matcher, h: Here) -> bool {
+    let i = h.looping
+    while i != 0 {
+        let l = m.loops[i.to_u64()]
+        if l.is_repeat { return l.from != h.at }
+        i = l.parent
+    }
+    true
+}
+
+/// Gives equal repeats equal numbers, leaving out where a turn began.
+priv fn Matcher.loop_id(mut m: Matcher, i: u32) -> u32 {
+    if i == 0 { return 0 }
+    let l = m.loops[i.to_u64()]
+    if l.id != 0 { return l.id }
+    let key = LoopKey { parent: m.loop_id(l.parent), node: l.node, from: if l.is_repeat { 0 } else { l.from }, count: l.count, padded: l.padded }
+    let id = m.loop_ids.lookup(key) ?? (m.loop_ids.len().to_u32() + 1)
+    m.loop_ids.insert(key, id)
+    m.loops[i.to_u64()].id = id
+    id
+}
+
+// ---- exclusions ----
+
+/// Whether any `~` after the branch in `l` matches the text from where it began to here.
+///
+/// C runs the rest of the pattern first, then tests the exclusion against the shortest text tried
+/// so far, which is wrong when shorter ones are tried first: `(a|ab)~a` should match `ab`.
+priv fn Matcher.is_excluded(mut m: Matcher, s: Search, l: Loop, h: Here, last: bool) -> bool {
+    let node = s.p.nodes[l.node.to_u64()].next
+    while is_exclude(s.p.nodes[node.to_u64()].op) {
+        let n = s.p.nodes[node.to_u64()]
+        if m.excludes(s, node, n, l.from, h, last) { return true }
+        node = n.next
+    }
+    false
+}
+
+priv fn Matcher.excludes(mut m: Matcher, s: Search, node: u32, n: Node, from: u64, h: Here, last: bool) -> bool {
+    let key = ExcludeKey { node, from }
+    if !last && m.excluded.get_view(key) is .Some(ends) { return ends[h.at] }
+    let sub = if m.spare.len() > 0 { m.spare.pop() ?? Matcher.new() } else { Matcher.new() }
+    sub.clear()
+    let begin = Here { node: n.a, at: from, flags: Flags { errors: 0, ..h.flags }, errors: 0 }
+    let how = How { hide_dots: false, max_errors: .None, ..s.how }
+    let goal: Goal = if last { .ExcludeAll } else { .ExcludeAny }
+    let shift: u64 = 0
+    let found = false
+    if n.op == .ExcludePath && s.path.len() > 0 {
+        let whole = s.path.to_vec()
+        whole.push_bytes(s.text)
+        shift = s.path.len()
+        begin.at = 0
+        sub.ends = if last { [] } else { Vec.filled(whole.len() + 1, false) }
+        found = sub.search(Search { text: whole, path: b"", how, goal, p: s.p, env: s.env }, begin)
+    } else {
+        sub.ends = if last { [] } else { Vec.filled(s.text.len() + 1, false) }
+        found = sub.search(Search { text: s.text, path: b"", how, goal, p: s.p, env: s.env }, begin)
+    }
+    if !last {
+        let ends = sub.ends[shift..sub.ends.len()].to_vec()
+        found = ends[h.at]
+        m.excluded.insert(key, move ends)
+    }
+    m.spare.push(move sub)
+    found
+}

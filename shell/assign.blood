@@ -1,0 +1,515 @@
+// Ported from `assignsparam`, `assignaparam`, `assignstrvalue`, `setarrvalue` and `arrhashsetfn` in
+// zsh 5.9 `Src/params.c`, and `addvars` in `Src/exec.c`. See LICENSE-zsh.
+namespace shell
+
+/// What an assignment stores. In a list, `[key]=value` is three items as in C: `MARKER`, or `MARKER`
+/// and `+` for `[key]+=value`, then the key, then the value.
+priv enum New { Text { text: Vec<u8> }, Items { items: Vec<Vec<u8>> } }
+
+/// `target=new` or, with `adds`, `target+=new`. `target` may have a subscript.
+fn Shell.store(mut sh: Shell, target: [u8], move new: New, adds: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let append = adds
+    let open: u64 = 0
+    while open < target.len() && !is_open(target[open]) { open += 1 }
+    let name = target[..open]
+    let has_index = open < target.len()
+    let kind = if new is .Text { .. } { "scalar" } else { "array" }
+    sh.params.wake(name)
+    let is_new = !has_index && sh.params.get(name) is .None
+    if !has_index && new is .Text { text } && (name == b"histchars" || name == b"HISTCHARS" || name == b"KEYBOARD_HACK") && sh.params.find(name) is .Some(p) && p.attrs.special {
+        let all = if append { joined(p.text(), text) } else { text.clone() }
+        append = false
+        let .Some(kept) = few_chars(mut sh, name, all) else { return }
+        new = .Text { text: move kept }
+    }
+    if name == b"HOME" && !has_index && !append && sh.options.is_on(.ChaseLinks) && new is .Text { text } { new = .Text { text: tidy(text) } }
+    try {
+        if !has_index && !append && keeps_type(sh, name, new) {
+            match move new {
+                .Text { text } => { sh.params.set_scalar(name, move text)? },
+                .Items { items } => { sh.params.set_array(name, move items)? },
+            }
+        } else if has_index && new is .Text { text } && store_key(mut sh, target, name, text, append) {
+            // Done.
+        } else if name == b"argv" || name == b"@" || name == b"*" || (is_digit(at_or_0(name, 0)) && name != b"0") {
+            store_args(mut sh, target, name, has_index, move new, append)?
+        } else if name == b"0" && !has_index && !sh.options.is_on(.PosixArgzero) && new is .Text { text } {
+            sh.arg0 = if append { joined(sh.arg0, text) } else { text.clone() }
+        } else if name == b"pipestatus" && !has_index && sh.params.find(name) is .None {
+            // The assignment is a command itself, so nothing would be left of the value.
+        } else if sh.params.find(name) is .None && !sh.load_param(name) && sh.computed(name) is .Some(_) {
+            fail refuse("read-only variable: ", name, "")
+        } else if has_index { store_part(mut sh, target, name, move new, append)? } else { store_whole(mut sh, name, move new, append)? }
+    } catch { Refused { message } => { if message.len() > 0 { sh.fail_with(message) } } }
+    if sh.is_live(name) && !sh.failed { sh.wrote(name) }
+    if name == b"dirstack" && sh.is_live(name) { if sh.params.get(name) is .Some(p) && p.data is .Array { items } { sh.dirs = items.clone() } }
+    // What was found along the old path may not be what the new one has.
+    if name == b"PATH" || name == b"path" { sh.commands = Map.new() }
+    if !sh.failed && !has_index { sh.check_scope(name, kind, is_new) }
+    if sh.options.is_on(.AllExport) && !sh.failed && sh.params.find(name) is .Some(p) && !p.attrs.exported && !(has_index && p.data is .Hash { .. }) {
+        let attrs = p.attrs
+        attrs.exported = true
+        sh.params.set_attrs(name, attrs)
+    }
+    if name == b"HISTSIZE" || name == b"SAVEHIST" { take_history_sizes(mut sh) }
+    if names_locale(name) { sh.find_locale() }
+}
+
+/// Warnings for assignments in a function that reach outside it. (C: `check_warn_pm`)
+fn Shell.check_scope(mut sh: Shell, name: [u8], kind: str, is_new: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.warned_off || !sh.options.is_on(if is_new { .WarnCreateGlobal } else { .WarnNestedVar }) { return }
+    let .Some(p) = sh.params.find(name) else { return }
+    if p.attrs.special || (is_new && (sh.params.level() <= sh.fork_level || p.level != 0)) || (!is_new && p.level >= sh.params.level()) { return }
+    let i = sh.calls.len()
+    while i > 0 {
+        i -= 1
+        if sh.calls[i].kind != .Function { continue }
+        let m = joined(kind, joined(" parameter ", joined(name, if is_new { " created globally in function " } else { " set in enclosing scope in function " })))
+        m.push_bytes(sh.calls[i].name)
+        sh.warn(m)
+        return
+    }
+}
+
+/// What `$histchars` or `$KEYBOARD_HACK` becomes when `text` is assigned: only so many characters count,
+/// and only ASCII. `.None` after a warning. (C: `histcharssetfn`, `keyboardhacksetfn`)
+priv fn few_chars(mut sh: Shell, name: [u8], text: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let most: u64 = if name == b"KEYBOARD_HACK" { 1 } else { 3 }
+    let plain = base.tok.unmetafy(text)
+    if most == 1 && plain.len() > 1 { sh.warn("Only one KEYBOARD_HACK character can be defined") }
+    let kept = plain[..std.num.min(plain.len(), most)].to_vec()
+    for c in kept {
+        if c >= 128 { sh.warn(if most == 1 { "KEYBOARD_HACK can only contain ASCII characters" } else { "HISTCHARS can only contain ASCII characters" }); return .None }
+    }
+    .Some(move kept)
+}
+
+/// The characters for the history, for `^old^new` and for comments. 0 is for one that is off.
+fn Shell.hist_chars(sh: Shell) -> (u8, u8, u8) {
+    let .Some(p) = sh.params.find("histchars") else { return ('!', '^', '#') }
+    let s = p.text()
+    (at_or_0(s, 0), at_or_0(s, 1), at_or_0(s, 2))
+}
+
+/// Whether this puts a string into a string or a list into an array, which needs no more thought.
+priv fn keeps_type(sh: Shell, name: [u8], new: New) -> bool {
+    if name.len() == 0 || is_digit(name[0]) || name == b"argv" { return false }
+    let .Some(p) = sh.params.get(name) else { return false }
+    match new {
+        .Text { .. } => p.data is .Scalar { .. },
+        .Items { items } => p.data is .Array { .. } && !has_pairs(items),
+    }
+}
+
+/// The message is out already.
+priv fn quietly() -> Refused { Refused { message: [] } }
+
+priv fn not_a_list(name: [u8]) -> Refused { refuse("", name, ": attempt to assign array value to non-array") }
+
+priv fn is_marker(w: [u8]) -> bool { w.len() > 0 && w[0] == base.tok.MARKER }
+
+/// Whether a list has `[key]=value` in it.
+fn has_pairs(items: [Vec<u8>]) -> bool {
+    for w in items { if is_marker(w) { return true } }
+    false
+}
+
+/// `name=value` as a command. (C: `addvars`)
+fn Shell.assign_one(mut sh: Shell, a: base.ast.Assign) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match a.value {
+        .Scalar { word } => {
+            let new: New = .Text { text: [] }
+            if sh.options.is_on(.GlobAssign) && base.tok.has_token(word) {
+                let .Some(files) = glob_assigned(mut sh, a.name, word) else { return }
+                // One file makes a string, several make a list.
+                new = if files.len() > 1 { .Items { items: move files } } else { .Text { text: files.pop() ?? [] } }
+            } else {
+                let .Some(text) = expand_assigned(mut sh, word) else { return }
+                new = .Text { text: move text }
+            }
+            if sh.traces() { trace_assign(mut sh, a.name, a.append, new) }
+            sh.store(a.name, move new, a.append)
+        },
+        .Array { words } => {
+            let .Some(items) = expand_elements(mut sh, words) else { return }
+            if sh.traces() { trace_assign(mut sh, a.name, a.append, .Items { items: items.clone() }) }
+            sh.store(a.name, .Items { items: move items }, a.append)
+        },
+        .Absent => {},
+    }
+}
+
+/// The value of `name=word` with `globassign`. A pattern unsets the parameter first, so that what it
+/// was doesn't matter.
+priv fn glob_assigned(mut sh: Shell, name: [u8], word: [u8]) -> Option<Vec<Vec<u8>>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Some(one) = expand_assigned_word(mut sh, word) else { return .None }
+    if !pattern.has_wilds(mut one, pattern.Rules.new(sh.options, pattern.Disabled.new(), sh.utf8())) { return .Some([base.tok.untokenize(one)]) }
+    let tally = glob.Tally {}
+    let .Some(files) = glob_word(mut sh, one, mut tally) else { return .None }
+    if tally == (glob.Tally { failed: true }) { sh.fail_with("no match"); return .None }
+    let _ = try { sh.params.unset(name)?; true } catch { Refused { message } => { sh.fail_with(message); return .None } }
+    .Some(files)
+}
+
+/// `a + b`, as the type of `a`.
+priv fn sum_of(a: math.Number, b: math.Number) -> math.Number {
+    match a {
+        .Int { value } => .Int { value: value.wrapping_add(b.to_int()) },
+        .Float { value } => .Float { value: value + b.to_float() },
+    }
+}
+
+/// What kind of value is there already.
+priv enum Old {
+    Nothing,
+    Text { text: Vec<u8> },
+    Number { n: math.Number, text: Vec<u8> },
+    List,
+    Hash,
+}
+
+priv fn old_kind(sh: Shell, name: [u8]) -> Old {
+    let .Some(p) = sh.params.get(name) else {
+        // An unset special one is still a number.
+        if sh.params.find(name) is .Some(q) && q.attrs.special && q.data is .Int { .. } { return .Number { n: .Int { value: 0 }, text: b"0".to_vec() } }
+        if sh.params.find(name) is .Some(q) && q.attrs.special && q.data is .Float { .. } { return .Number { n: .Float { value: 0.0 }, text: b"0".to_vec() } }
+        return .Nothing
+    }
+    match p.data {
+        .Scalar { .. } => .Text { text: p.text() },
+        .Int { value } => .Number { n: .Int { value }, text: p.text() },
+        .Float { value, .. } => .Number { n: .Float { value }, text: p.text() },
+        .Array { .. } => .List,
+        .Hash { .. } => .Hash,
+    }
+}
+
+priv fn store_number(mut sh: Shell, name: [u8], old: math.Number, text: [u8], append: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { Refused } {
+    let .Some(n) = sh.arith(text) else { fail quietly() }
+    if append { n = sum_of(old, n) }
+    let _ = sh.params.set_number(name, n, 0, .{}, if append { -1 } else { sh.math.base }, false)?
+}
+
+priv fn store_whole(mut sh: Shell, name: [u8], move new: New, append: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { Refused } {
+    let ksh = sh.options.is_on(.KshArrays)
+    // Special and tied parameters never change their type.
+    let fixed = false
+    let unique = false
+    sh.freshen(name)
+    if sh.params.find(name) is .Some(p) {
+        fixed = p.attrs.special || p.attrs.private || (p.is_set && p.tied is .Some(_))
+        unique = p.attrs.unique
+    }
+    match move new {
+        .Text { text } => {
+            match move old_kind(sh, name) {
+                .Nothing => { sh.params.set_scalar(name, move text)? },
+                .Text { text: old } => {
+                    if append { old.push_bytes(text); text = move old }
+                    sh.params.set_scalar(name, move text)?
+                },
+                .Number { n, .. } => { store_number(mut sh, name, n, text, append)? },
+                .List => {
+                    if !fixed && !append && !ksh { sh.params.declare(name, .Scalar { text: move text }, Attrs {}, true)?; return }
+                    let v = whole(name)
+                    if ksh { v.end = 1 }
+                    let items = sh.params.take_items(name)?
+                    let bad = put_text(mut items, v, move text, append, ksh)
+                    sh.params.set_array(name, move items)?
+                    if move bad is .Some(e) { fail e }
+                },
+                .Hash => {
+                    sh.params.may_change(name)?
+                    if fixed || ksh { fail refuse("", name, if fixed { ": attempt to set slice of associative array" } else { ": attempt to set associative array to scalar" }) }
+                    sh.params.declare(name, .Scalar { text: move text }, Attrs {}, true)?
+                },
+            }
+        },
+        .Items { items } => {
+            let pairs = has_pairs(items)
+            match move old_kind(sh, name) {
+                .Hash => { store_hash(mut sh, name, move items, append)?; return },
+                .List => {
+                    let all: Vec<Vec<u8>> = []
+                    if pairs {
+                        if append && sh.params.get(name) is .Some(p) && p.data is .Array { items: from } { all = from.clone() }
+                        place(mut sh, mut all, move items)?
+                    } else if append {
+                        all = sh.params.take_items(name)?
+                        all.append_move(move items)
+                    } else { all = move items }
+                    sh.params.set_array(name, move all)?
+                    return
+                },
+                .Nothing => {},
+                .Text { text } | .Number { text, .. } => {
+                    if sh.params.get(name) is .Some(p) && p.attrs.readonly { fail refuse("read-only variable: ", name, "") }
+                    if fixed { fail if pairs { refuse("invalid use of [key]=value assignment syntax", "", "") } else { not_a_list(name) } }
+                    if append {
+                        let all: Vec<Vec<u8>> = [move text]
+                        all.append_move(move items)
+                        items = move all
+                    }
+                    sh.params.declare(name, .Array { items: [] }, Attrs { unique }, true)?
+                },
+            }
+            if pairs {
+                let all: Vec<Vec<u8>> = []
+                place(mut sh, mut all, move items)?
+                items = move all
+            }
+            sh.params.set_array(name, move items)?
+        },
+    }
+}
+
+/// `name=( ... )` for an associative array: keys and values in turn, or only `[key]=value`.
+priv fn store_hash(mut sh: Shell, name: [u8], move items: Vec<Vec<u8>>, append: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { Refused } {
+    let step: u64 = 2
+    if has_pairs(items) {
+        step = 3
+        let i: u64 = 0
+        while i < items.len() {
+            if !is_marker(items[i]) { fail refuse("bad [key]=value syntax for associative array", "", "") }
+            i += 3
+        }
+    } else if items.len() % 2 != 0 { fail refuse("bad set of key/value pairs for associative array", "", "") }
+    if sh.is_live(name) {
+        sh.params.may_change(name)?
+        let flat: Vec<Vec<u8>> = []
+        for i in 0..items.len() {
+            if step == 3 && i % 3 == 0 { continue }
+            let adds = step == 3 && i % 3 == 2 && items[i - 2].len() > 1
+            if adds && sh.params.get(name) is .Some(p) && p.element(.Key { key: items[i - 1].clone() }) is .Some(old) { flat.push(joined(old, items[i])) } else { flat.push(items[i].clone()) }
+        }
+        live_set_all(mut sh, name, flat, append)?
+        return
+    }
+    if !append && step == 2 { sh.params.set_array(name, move items)?; return }
+    if !append { sh.params.set_array(name, [])? }
+    let i: u64 = 0
+    while i < items.len() {
+        let value = items[i + step - 1].clone()
+        let key = items[i + step - 2].clone()
+        if step == 3 && items[i].len() > 1 && sh.params.get(name) is .Some(p) && p.element(.Key { key: key.clone() }) is .Some(old) {
+            value = joined(old, value)
+        }
+        sh.params.set_element(name, .Key { key: move key }, move value)?
+        i += step
+    }
+}
+
+/// Puts a list with `[subscript]=value` in it into `all`. An element without a subscript follows the
+/// one before it, or comes first.
+priv fn place(mut sh: Shell, mut all: Vec<Vec<u8>>, move items: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { Refused } {
+    let ksh = sh.options.is_on(.KshArrays)
+    let subs: Vec<u64> = []
+    let next: u64 = 0
+    let most = all.len()
+    let i: u64 = 0
+    while i < items.len() {
+        if is_marker(items[i]) {
+            let n = sh.arith_int(items[i + 1]) ?? 0
+            if sh.failed { fail quietly() }
+            if n < 0 || (!ksh && n == 0) { fail refuse("bad subscript for direct array assignment: ", items[i + 1], "") }
+            if !ksh { n -= 1 }
+            if n > MAX_GAP { fail refuse("array too large", "", "") }
+            subs.push(n.to_u64())
+            next = n.to_u64() + 1
+            i += 3
+        } else { next += 1; i += 1 }
+        most = std.num.max(most, next)
+    }
+    if all.len() < most {
+        all.reserve(most - all.len())
+        for _ in all.len()..most { all.push([]) }
+    }
+    next = 0
+    i = 0
+    let k: u64 = 0
+    while i < items.len() {
+        if is_marker(items[i]) {
+            next = subs[k]
+            k += 1
+            if items[i].len() == 1 { all[next].clear() }
+            all[next].push_bytes(items[i + 2])
+            i += 3
+        } else {
+            all[next] = items[i].clone()
+            i += 1
+        }
+        next += 1
+    }
+}
+
+/// `name[key]=text` for a plain associative array and a key that takes no working out. False, with
+/// nothing changed, for anything else.
+priv fn store_key(mut sh: Shell, target: [u8], name: [u8], text: [u8], append: bool) -> bool {
+    let inside = target[name.len() + 1..]
+    let .Some((key, used)) = plain_key(sh, inside) else { return false }
+    used + 1 == inside.len() && sh.params.replace_key(name, key, text, append)
+}
+
+/// `name[subscript]=new`
+priv fn store_part(mut sh: Shell, target: [u8], name: [u8], move new: New, append: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { Refused } {
+    if sh.params.get(name) is .None { sh.params.declare(name, .Array { items: [] }, Attrs {}, true)? }
+    if new is .Text { .. } && sh.params.get(name) is .Some(p) && p.attrs.readonly { fail refuse("read-only variable: ", name, "") }
+    if !is_hash(sh, whole(name)) { sh.freshen(name) }
+    let kind = old_kind(sh, name)
+    if kind is .Hash && new is .Items { .. } { fail refuse("", name, ": attempt to set slice of associative array") }
+    let at: u64 = 0
+    let got = fetch(mut sh, target, mut at, 1, Want { assigning: true }, false)
+    if sh.failed { fail quietly() }
+    let .Some(v) = move got else { fail refuse("not an identifier: ", target, "") }
+    store_at(mut sh, name, move kind, v, move new, append)?
+}
+
+/// Stores into the part of `name` that `v` covers.
+priv fn store_at(mut sh: Shell, name: [u8], move kind: Old, v: Lookup, move new: New, append: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { Refused } {
+    let ksh = sh.options.is_on(.KshArrays)
+    let adding = append
+    match move new {
+        .Items { items } => {
+            if has_pairs(items) && !(kind is .List) { fail refuse("invalid use of [key]=value assignment syntax", "", "") }
+            if has_pairs(items) {
+                let all: Vec<Vec<u8>> = []
+                if append && sh.params.get(name) is .Some(p) && p.data is .Array { items: from } { all = from.clone() }
+                place(mut sh, mut all, move items)?
+                items = move all
+                adding = false
+            }
+            if sh.params.get(name) is .Some(p) && p.attrs.readonly { fail refuse("read-only variable: ", name, "") }
+            if !(kind is .List) { fail not_a_list(name) }
+            if v.empty { fail refuse("", name, ": assignment to invalid subscript range") }
+            let old = sh.params.take_items(name)?
+            let bad = put_list(mut old, v, move items, adding, ksh)
+            sh.params.set_array(name, move old)?
+            if move bad is .Some(e) { fail e }
+        },
+        .Text { text } => {
+            match move kind {
+                .Nothing => {},
+                .Hash => {
+                    if v.list { fail refuse("", name, ": attempt to set slice of associative array") }
+                    if !v.element { fail refuse("", name, ": attempt to set associative array to scalar") }
+                    let value: Vec<u8> = []
+                    if append && v.own is .Some(d) { value = data_text(d, 0, .{}) }
+                    value.push_bytes(text)
+                    if sh.is_live(name) { live_set(mut sh, name, v.name, move value); return }
+                    sh.params.set_element(name, .Key { key: v.name.clone() }, move value)?
+                },
+                .Number { n, .. } => {
+                    if append && !covers_all(v) { fail refuse("attempt to add to slice of a numeric variable", "", "") }
+                    if v.empty { fail refuse("", name, ": assignment to invalid subscript range") }
+                    store_number(mut sh, name, n, text, append)?
+                },
+                .List => {
+                    if v.empty { fail refuse("", name, ": assignment to invalid subscript range") }
+                    let old = sh.params.take_items(name)?
+                    let bad = put_text(mut old, v, move text, append, ksh)
+                    sh.params.set_array(name, move old)?
+                    if move bad is .Some(e) { fail e }
+                },
+                .Text { text: old } => {
+                    if v.empty { fail refuse("", name, ": assignment to invalid subscript range") }
+                    sh.params.set_scalar(name, put_chars(old, v, text, append, ksh, sh.utf8()))?
+                },
+            }
+        },
+    }
+}
+
+/// Neither a subscript that picks something nor a position.
+priv fn covers_all(v: Lookup) -> bool { v.start == 0 && v.end == -1 }
+
+/// `old` with the part that `v` covers replaced, or with `text` added after that part.
+priv fn put_chars(old: [u8], v: Lookup, text: [u8], append: bool, ksh: bool, utf8: bool) -> Vec<u8> {
+    let n = old.len().to_i64()
+    if covers_all(v) { return if append { joined(old, text) } else { text.to_vec() } }
+    let start = v.start
+    let end = v.end
+    if append {
+        start = if end > 0 { end } else { n + end + 1 }
+        end = start
+    }
+    if v.inverse && !ksh { start -= 1; end -= 1 }
+    if start < 0 { start = std.num.max(start + n, 0) }
+    start = std.num.min(start, n)
+    if end < 0 {
+        end += n
+        if end < 0 { end = 0 } else if end < n { end += char_len(old, end.to_u64(), utf8).to_i64() }
+    }
+    end = std.num.min(end, n)
+    let out = old[..start.to_u64()].to_vec()
+    out.push_bytes(text)
+    // An end before the start repeats what is between them, as in C.
+    out.push_bytes(old[end.to_u64()..])
+    out
+}
+
+/// Puts one string into an array, or adds it to the last element that `v` covers.
+priv fn put_text(mut items: Vec<Vec<u8>>, v: Lookup, move text: Vec<u8>, append: bool, ksh: bool) -> Option<Refused> {
+    let start = v.start
+    let end = v.end
+    if append {
+        if covers_all(v) && !ksh { items.push(move text); return .None }
+        if covers_all(v) { end = 1 }
+        start = if end > 0 { end - 1 } else { end }
+        let old = if v.inverse { int_text(start, 0, .{}) } else { item_at(items, start) }
+        old.push_bytes(text)
+        text = move old
+    }
+    put_items(mut items, start, end, v.inverse && !ksh, [move text])
+}
+
+/// Puts a list into an array in place of what `v` covers, or after it.
+priv fn put_list(mut items: Vec<Vec<u8>>, v: Lookup, move with: Vec<Vec<u8>>, append: bool, ksh: bool) -> Option<Refused> {
+    let start = v.start
+    let end = v.end
+    if append {
+        if covers_all(v) { items.append_move(move with); return .None }
+        if end > 0 { start = end; end -= 1 } else { end += items.len().to_i64(); start = end + 1 }
+    }
+    put_items(mut items, start, end, v.inverse && !ksh, move with)
+}
+
+/// C: `setarrvalue`. `inverse` is for a position that `(i)` or `(I)` gave, which counts from 1.
+priv fn put_items(mut items: Vec<Vec<u8>>, start: i64, end: i64, inverse: bool, move with: Vec<Vec<u8>>) -> Option<Refused> {
+    if start == 0 && end == -1 { items = move with; return .None }
+    let first = if inverse && start > 0 { start - 1 } else { start }
+    let last = if inverse { end - 1 } else { end }
+    try { replace_range(mut items, Range { start: first, end: last }, move with)?; .None } catch { Refused { message } => .Some(Refused { message: message.clone() }) }
+}
+
+/// The positional parameters.
+priv fn store_args(mut sh: Shell, target: [u8], name: [u8], has_index: bool, move new: New, append: bool)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { Refused } {
+    let ksh = sh.options.is_on(.KshArrays)
+    let adding = append
+    let v = whole(name)
+    if is_digit(name[0]) || has_index {
+        let at: u64 = 0
+        let got = fetch(mut sh, target, mut at, 1, Want { assigning: true }, false)
+        if sh.failed { fail quietly() }
+        let .Some(found) = move got else { fail refuse("not an identifier: ", target, "") }
+        v = move found
+    } else if ksh && new is .Text { .. } { v.end = 1 }
+    let bad: Option<Refused> = .None
+    match move new {
+        .Text { text } => {
+            if v.empty { fail refuse("", name, ": assignment to invalid subscript range") }
+            bad = put_text(mut sh.args, v, move text, append, ksh)
+        },
+        .Items { items } => {
+            if has_pairs(items) {
+                let all: Vec<Vec<u8>> = if append { sh.args.clone() } else { Vec.new<Vec<u8>>() }
+                place(mut sh, mut all, move items)?
+                items = move all
+                adding = false
+            }
+            if v.empty { fail refuse("", name, ": assignment to invalid subscript range") }
+            bad = put_list(mut sh.args, v, move items, adding, ksh)
+        },
+    }
+    if move bad is .Some(e) { fail e }
+}

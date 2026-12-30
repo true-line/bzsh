@@ -1,0 +1,190 @@
+// Text objects. Ported from zsh 5.9 `Src/Zle/textobjects.c`. See LICENSE-zsh, and this notice from it:
+//
+// textobjects.c - ZLE widgets implementing Vim style text objects
+//
+// This file is part of zsh, the Z shell.
+//
+// Copyright (c) 2014 Oliver Kiddle
+// All rights reserved.
+//
+// Permission is hereby granted, without written agreement and without
+// license or royalty fees, to use, copy, modify, and distribute this
+// software and to distribute modified versions of this software for any
+// purpose, provided that the above copyright notice and the following
+// two paragraphs appear in all copies of this software.
+//
+// In no event shall Oliver Kiddle or the Zsh Development Group be liable
+// to any party for direct, indirect, special, incidental, or consequential
+// damages arising out of the use of this software and its documentation,
+// even if Oliver Kiddle and the Zsh Development Group have been advised of
+// the possibility of such damage.
+//
+// Oliver Kiddle and the Zsh Development Group specifically disclaim any
+// warranties, including, but not limited to, the implied warranties of
+// merchantability and fitness for a particular purpose.  The software
+// provided hereunder is on an "as is" basis, and Oliver Kiddle and the
+// Zsh Development Group have no obligation to provide maintenance,
+// support, updates, enhancements, or modifications.
+namespace zle
+
+/// The kind of a character for vi's words, or for those that only white space ends.
+priv fn object_kind(e: Editor, at: i64, blank: bool) -> Kind {
+    let k = kind(e, char(e, at))
+    if blank && k != .Blank { .Other } else { k }
+}
+
+/// `all` is for the "a" objects, which take the white space along. `blank` is for words that only
+/// white space ends.
+priv fn select_word(mut e: Editor, all: bool, blank: bool) -> bool {
+    let n = e.modifier.count
+    let class = object_kind(e, e.cursor, blank)
+    // Whether white space must still be taken from the front.
+    let front = all && class != .Blank
+    if e.selection is .None || e.cursor == e.mark || e.mark == -1 {
+        e.mark = e.cursor
+        while e.mark > 0 {
+            let p = prev(e, e.mark)
+            if char(e, p) == '\n' || object_kind(e, p, blank) != class { break }
+            e.mark = p
+        }
+        while e.cursor < len(e) {
+            right(mut e)
+            let p = e.cursor
+            // White space goes on over one newline.
+            if all && class is .Blank && p < len(e) && char(e, p) == '\n' { p = next(e, p) }
+            if char(e, p) == '\n' || object_kind(e, p, blank) != class { break }
+        }
+        if all {
+            let after = object_kind(e, e.cursor, blank)
+            if after is .Blank || class is .Blank {
+                over_kind(mut e, after, blank)
+                if n < 2 { front = false }
+            }
+        }
+    } else {
+        // Again in visual mode: goes on from the next character.
+        if e.cursor > e.mark {
+            if e.cursor < len(e) { right(mut e) }
+        } else if e.cursor != 0 {
+            left(mut e)
+        }
+        if e.cursor < e.mark {
+            select_back(mut e, all, blank)
+            return true
+        }
+        n += 1
+        front = false
+    }
+    if e.selection is .Lines { e.selection = .Chars }
+    while n > 1 {
+        n -= 1
+        if e.cursor >= len(e) { break }
+        if here(e) == '\n' { right(mut e) }
+        let kind = object_kind(e, e.cursor, blank)
+        over_kind(mut e, kind, blank)
+        if all {
+            if e.cursor < len(e) && here(e) == '\n' { right(mut e) }
+            let after = object_kind(e, e.cursor, blank)
+            if kind is .Blank || after is .Blank {
+                if n == 1 && after is .Blank { front = false }
+                over_kind(mut e, after, blank)
+            }
+        }
+    }
+    if front {
+        let p = e.mark
+        while p > 0 {
+            p = prev(e, p)
+            // Not what a line is indented with.
+            if char(e, p) == '\n' { break }
+            if !is_blank(e, char(e, p)) { e.mark = next(e, p); break }
+        }
+    }
+    // vi's visual mode counts the character under the cursor. Its operators and emacs mode don't.
+    if e.vi.operator is .None {
+        if !e.is_command_mode() { e.selection = .Chars } else if e.cursor != 0 && e.cursor > e.mark { left(mut e) }
+    }
+    true
+}
+
+/// `selectargument`. `inner` leaves out the blanks in front and a pair of quotes.
+priv fn select_argument(mut e: Editor, inner: bool, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let n = e.modifier.count
+    if n < 1 || 2 * n > len(e) + 1 { return false }
+    if !e.is_command_mode() {
+        e.selection = .Chars
+        e.mark = e.cursor
+    }
+    let now = e.text()
+    // The lines before this one, which it goes on from.
+    let whole = encode(e.before)
+    let before = whole.len()
+    whole.push_bytes(now.text)
+    let .Range { from, to } = ask(mut e, .Argument { text: move whole, cursor: before + now.cursor, count: n.to_u64() }) else { return false }
+    let utf8 = e.rules.utf8
+    e.mark = decode_at(now.text, if from > before { from - before } else { 0 }, utf8).1.to_i64()
+    e.cursor = decode_at(now.text, if to > before { to - before } else { 0 }, utf8).1.to_i64()
+    if inner {
+        while e.mark < e.cursor && is_blank(e, char(e, e.mark)) { e.mark = next(e, e.mark) }
+        let start = e.mark
+        let first = char(e, start)
+        let close: u32 = if first == '$' {
+            start = next(e, start)
+            match char(e, start) { '\'' => '\'', '(' => ')', '{' => '}', _ => 0 }
+        } else if first == '`' || first == '\'' || first == '"' { first } else { 0 }
+        let end = prev(e, e.cursor)
+        if close != 0 && char(e, end) == close {
+            e.cursor = end
+            e.mark = next(e, start)
+        }
+    }
+    // vi's operators don't count the character under the cursor.
+    if e.vi.operator is .None && e.is_command_mode() && e.cursor > 0 { left(mut e) }
+    true
+}
+
+/// Goes on at least one character, up to a newline or another kind.
+priv fn over_kind(mut e: Editor, kind: Kind, blank: bool) {
+    while e.cursor < len(e) {
+        right(mut e)
+        if here(e) == '\n' || object_kind(e, e.cursor, blank) != kind { break }
+    }
+}
+
+/// The same with the cursor before the mark, which moves the cursor back.
+priv fn select_back(mut e: Editor, all_: bool, blank: bool) {
+    let all = all_
+    for _ in 0..e.modifier.count {
+        let p = e.cursor
+        if all && (object_kind(e, p, blank) is .Blank || char(e, p) == '\n') {
+            all = false
+            while p > 0 {
+                p = prev(e, p)
+                if char(e, p) == '\n' { break }
+                e.cursor = p
+                if object_kind(e, p, blank) != .Blank { break }
+            }
+        } else if e.cursor != 0 && here(e) == '\n' {
+            p = prev(e, p)
+            if char(e, p) != '\n' { e.cursor = p }
+        }
+        p = e.cursor
+        let class = object_kind(e, p, blank)
+        while char(e, p) != '\n' && object_kind(e, p, blank) == class {
+            e.cursor = p
+            if p == 0 { break }
+            p = prev(e, p)
+        }
+        if all && e.cursor != 0 {
+            p = prev(e, e.cursor)
+            if object_kind(e, p, blank) is .Blank {
+                while p > 0 {
+                    p = prev(e, p)
+                    if char(e, p) == '\n' || object_kind(e, p, blank) != .Blank { break }
+                    e.cursor = p
+                }
+            }
+        }
+        if e.cursor == 0 { break }
+    }
+}

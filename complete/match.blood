@@ -1,0 +1,576 @@
+// Whether a candidate matches what is on the line, and the text and parts that it gives if it does.
+// Ported from zsh 5.9 `Src/Zle/compmatch.c` (`match_str`, `add_match_*`, `comp_match`).
+// See LICENSE-zsh.
+namespace complete
+
+/// A part of `Parts.text`.
+@derive(Copy, Eq, Hash)
+priv struct Range { from: u64, to: u64 }
+
+priv fn range_of(s: Piece) -> Range { Range { from: s.at, to: s.at + std.num.max(s.len, 0).to_u64() } }
+/// A null pointer with a length.
+priv fn unnamed(r: Range) -> Piece { Piece { at: 0, len: (r.to - r.from).to_i64() } }
+priv fn piece_of(r: Range) -> Piece { Piece { at: r.from, len: (r.to - r.from).to_i64() } }
+
+/// What a match is for. `test` in C.
+@derive(Copy, Eq, Hash)
+priv enum Aim {
+    /// Build the text and the parts.
+    Build,
+    /// Only find out whether it matches.
+    Ahead,
+    /// The same, for the text before an anchor.
+    Behind,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct How {
+    /// Match backwards from the ends.
+    suffix: bool = false
+    aim: Aim = .Build
+    /// It is enough if a part of the line is used.
+    part: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Question { line: Range, word: Range, how: How }
+
+/// A piece of a brace expansion that was taken out of the word on the line. `struct brinfo` in C.
+@derive(Eq, Show)
+pub struct Brace {
+    /// Such as `{a,`.
+    pub text: Vec<u8>
+    /// Where it goes: from the start of the word for one before the cursor, else from the end.
+    pub at: i64
+    /// The same once the word is quoted.
+    pub quoted_at: i64
+    /// The place in the current candidate. `curpos`
+    priv now: i64 = 0
+}
+
+pub fn Brace.new(text: [u8], at: i64, quoted_at: i64) -> Brace { Brace { text: text.to_vec(), at, quoted_at } }
+
+/// What matching works with. The four `match*` variables in C, and the lists that go with them.
+priv struct Work {
+    parts: Parts
+    /// The specifications that apply to the current candidates. `mstack`
+    active: Vec<u64>
+    /// Those that can also combine candidates with each other. `bmatchers`
+    joining: Vec<u64>
+    before: Vec<Brace>
+    after: Vec<Brace>
+    /// `useqbr`: `Brace.quoted_at` counts.
+    quoted: bool
+    /// The text that the candidate gives. `matchbuf`
+    out: Vec<u8>
+    first: u64
+    last: u64
+    sub_first: u64
+    sub_last: u64
+    /// Answers for the current candidate. zsh works these out again each time, which takes
+    /// exponential time for some specifications with several `*`.
+    known: Map<Question, bool>
+    asked: u64
+}
+
+priv fn new_work() -> Work {
+    Work {
+        parts: new_parts(), active: [], joining: [], before: [], after: [], quoted: false, out: [], first: 0,
+        last: 0, sub_first: 0, sub_last: 0, known: Map.new(), asked: 0,
+    }
+}
+
+priv fn start_match(mut k: Work) {
+    k.out.clear()
+    k.first = 0
+    k.last = 0
+    k.sub_first = 0
+    k.sub_last = 0
+}
+
+/// `add_match_str` in C.
+priv fn add_str(mut k: Work, s: Range, suffix: bool) {
+    if s.from >= s.to { return }
+    if suffix {
+        let all = k.parts.text.view_of()[s.from..s.to].to_vec()
+        all.push_bytes(k.out)
+        k.out = move all
+    } else {
+        k.out.push_bytes(k.parts.text.view_of()[s.from..s.to])
+    }
+}
+
+/// `add_match_part` in C. `line` and `word` are the anchor, `orig` is what the line has for the whole
+/// part, and `s` the text next to the anchor that isn't added yet.
+priv fn add_part(
+    mut k: Work, ms: [Matcher], e: Env, to_left: bool, line: Range, word: Range, orig: Range, s: Range, on_line: i64,
+    suffix: bool,
+) {
+    // If the anchors are equal, keep one.
+    let same = k.parts.text.view_of()[line.from..line.to] == k.parts.text.view_of()[word.from..word.to]
+    let b = build(mut k.parts, ms, k.joining, e, piece_of(s), on_line)
+    if b.rest != 0 && to_left {
+        let n = k.parts.nodes[b.rest].prefix
+        k.parts.nodes[b.rest].flags = k.parts.nodes[b.rest].flags | SUF
+        k.parts.nodes[b.rest].suffix = n
+        k.parts.nodes[b.rest].prefix = 0
+    }
+    let first = b.first
+    let last = b.last
+    if suffix {
+        last = first
+        first = reverse_list(mut k.parts, first)
+    }
+    if k.sub_first != 0 {
+        if suffix {
+            let q = k.parts.nodes[last].prefix
+            if q != 0 {
+                q = last_of(k.parts, q)
+                k.parts.nodes[q].next = k.sub_first
+            } else {
+                k.parts.nodes[last].prefix = k.sub_first
+            }
+            k.parts.nodes[k.sub_last].next = 0
+        } else {
+            k.parts.nodes[k.sub_last].next = k.parts.nodes[first].prefix
+            k.parts.nodes[first].prefix = k.sub_first
+        }
+        k.sub_first = 0
+        k.sub_last = 0
+    }
+    let line_piece = piece_of(line)
+    if same { line_piece.at = 0 }
+    let orig_piece = piece_of(orig)
+    if k.parts.nodes[last].line.len != 0 || k.parts.nodes[last].word.len != 0 {
+        let to = add_node(mut k.parts, Part { line: line_piece, word: piece_of(word), orig: orig_piece, flags: NEW })
+        k.parts.nodes[last].next = to
+        last = to
+    } else {
+        k.parts.nodes[last].line = line_piece
+        k.parts.nodes[last].word = piece_of(word)
+        k.parts.nodes[last].orig = orig_piece
+    }
+    if orig.from != 0 { k.parts.nodes[last].flags = k.parts.nodes[last].flags & ~NEW }
+    if k.last != 0 { k.parts.nodes[k.last].next = first } else { k.first = first }
+    k.last = last
+}
+
+/// `add_match_sub` in C. `keep_line` takes only what is on the line.
+priv fn add_sub(mut k: Work, ms: [Matcher], e: Env, keep_line: bool, line: Piece, word: Piece) {
+    let w = if keep_line { NO_PIECE } else { word }
+    if w.len == 0 && line.len == 0 { return }
+    let b = build(mut k.parts, ms, k.joining, e, w, line.len)
+    if b.first != b.last {
+        let p = b.first
+        while k.parts.nodes[p].next != b.last { p = k.parts.nodes[p].next }
+        if k.sub_first != 0 {
+            k.parts.nodes[k.sub_last].next = k.parts.nodes[b.first].prefix
+            k.parts.nodes[b.first].prefix = k.sub_first
+        }
+        k.sub_first = b.last
+        k.sub_last = b.last
+        if k.last != 0 { k.parts.nodes[k.last].next = b.first } else { k.first = b.first }
+        k.parts.nodes[p].next = 0
+        k.last = p
+        return
+    }
+    let n = add_node(mut k.parts, Part { line, word: w, flags: if keep_line { LINE } else { 0 } })
+    if k.sub_last != 0 { k.parts.nodes[k.sub_last].next = n } else { k.sub_first = n }
+    k.sub_last = n
+}
+
+/// Where a match has got to.
+priv struct Walk {
+    line: Range
+    word: Range
+    how: How
+    l: u64
+    w: u64
+    /// Bytes used so far.
+    line_used: u64 = 0
+    word_used: u64 = 0
+    /// How many of the last ones were taken because they are the same on both sides.
+    exact: u64 = 0
+    word_exact: u64 = 0
+    /// The edge of what isn't added yet. `ow`
+    open: u64
+    /// `bc`, and the value it began with.
+    count: i64
+    base: i64
+    /// The next brace.
+    brace: u64
+    /// The matcher that has just matched nothing, plus one.
+    idle: u64 = 0
+    /// `he`
+    twice: bool = false
+}
+
+priv fn Walk.line_left(s: Walk) -> u64 { if s.how.suffix { s.l - s.line.from } else { s.line.to - s.l } }
+priv fn Walk.word_left(s: Walk) -> u64 { if s.how.suffix { s.w - s.word.from } else { s.word.to - s.w } }
+
+/// Whether nothing has been used yet, for an anchor that is the edge of the word.
+priv fn Walk.at_edge(s: Walk, m: Matcher) -> bool {
+    if m.edge { return (if m.keep_line { s.word_used } else { s.line_used }) == 0 }
+    s.line_used == 0 && s.word_used == 0
+}
+
+priv fn between(a: u64, b: u64) -> Range { if a < b { Range { from: a, to: b } } else { Range { from: b, to: a } } }
+
+/// The next `n` characters in the direction of the match.
+priv fn Walk.ahead(s: Walk, t: [u8], at: u64, n: u64, all: Range, e: Env) -> Option<u64> {
+    if s.how.suffix { back(t, at, n, all.from, e) } else { forward(t, at, n, all.to, e) }
+}
+
+/// Notes the place of each brace up to here: the end of what `used_bytes` counts, or its own place.
+priv fn pass_braces(mut k: Work, mut s: Walk, used_bytes: Option<i64>) {
+    if s.how.aim != .Build { return }
+    let to = k.out.len().to_i64() + s.base
+    if s.how.suffix {
+        pass_list(mut k.after, k.quoted, mut s, to, used_bytes)
+    } else {
+        pass_list(mut k.before, k.quoted, mut s, to, used_bytes)
+    }
+}
+
+priv fn pass_list(mut list: Vec<Brace>, quoted: bool, mut s: Walk, to: i64, used_bytes: Option<i64>) {
+    while s.brace < list.len() {
+        let at = if quoted { list[s.brace].quoted_at } else { list[s.brace].at }
+        if s.count < at { return }
+        list[s.brace].now = to + (used_bytes ?? (at - s.count))
+        s.brace += 1
+    }
+}
+
+/// Takes a character that is the same on both sides, or that only has a backslash more in the word.
+priv fn take_same(mut k: Work, mut s: Walk, exact: bool) -> bool {
+    if s.word_left() == 0 { return false }
+    let t = k.parts.text.view_of()
+    let n: u64 = 1
+    if s.how.suffix {
+        if t[s.l - 1] != t[s.w - 1] {
+            // As in C, this looks at the characters after the two.
+            let a: u8 = if s.l < s.line.to { t[s.l] } else { 0 }
+            let b: u8 = if s.w < s.word.to { t[s.w] } else { 0 }
+            if s.word_left() < 2 || t[s.w - 1] != '\\' || a != b { return false }
+            n = 2
+        }
+        s.l -= 1
+        s.w -= n
+    } else {
+        if t[s.l] != t[s.w] {
+            if s.word_left() < 2 || t[s.w] != '\\' || t[s.w + 1] != t[s.l] { return false }
+            n = 2
+        }
+        s.l += 1
+        s.w += n
+    }
+    s.line_used += 1
+    s.word_used += n
+    s.count += 1
+    if exact {
+        s.exact += 1
+        s.word_exact += n
+    }
+    let open = between(s.open, s.w)
+    pass_braces(mut k, mut s, .Some((open.to - open.from).to_i64()))
+    s.idle = 0
+    s.twice = false
+    true
+}
+
+@derive(Copy)
+priv struct Matched {
+    /// Bytes of the word, or of the line for `How.part`.
+    used: u64
+    /// The same without what comes after the last anchor.
+    settled: u64
+    /// The first brace that isn't passed yet.
+    brace: u64
+}
+
+priv fn looks(mut k: Work, ms: [Matcher], e: Env, line: Range, word: Range, how: How) -> bool {
+    k.asked += 1
+    if k.asked < 200 { return match_str(mut k, ms, e, line, word, how, 0, 0) is .Some(_) }
+    let q = Question { line, word, how }
+    if k.known.lookup(q) is .Some(yes) { return yes }
+    let yes = match_str(mut k, ms, e, line, word, how, 0, 0) is .Some(_)
+    k.known.insert(q, yes)
+    yes
+}
+
+/// `match_parts` in C.
+priv fn same_anchor(mut k: Work, ms: [Matcher], e: Env, line: Range, word: Range, part: bool) -> bool {
+    looks(mut k, ms, e, line, word, How { suffix: false, aim: .Ahead, part })
+}
+
+/// `match_str` in C. `brace` is the first brace to place, and `base` what comes before this in the
+/// text.
+priv fn match_str(
+    mut k: Work, ms: [Matcher], e: Env, line: Range, word: Range, how: How, brace: u64, base: i64,
+) -> Option<Matched> {
+    let build = how.aim == .Build
+    let w = if how.suffix { word.to } else { word.from }
+    let s = Walk { line, word, how, l: if how.suffix { line.to } else { line.from }, w, open: w, count: base, base, brace }
+    if build {
+        start_match(mut k)
+        let list: [Brace] = if how.suffix { k.after } else { k.before }
+        if brace < list.len() && base >= list[brace].at {
+            if how.suffix { k.after[brace].now = base } else { k.before[brace].now = base }
+            s.brace += 1
+        }
+    }
+    while s.line_left() > 0 {
+        if !how.suffix && (!how.part || !build) && take_same(mut k, mut s, true) { continue }
+        loop {
+            if use_matcher(mut k, ms, e, mut s) { break }
+            if (build || how.suffix) && take_same(mut k, mut s, false) { break }
+            if s.word_left() == 0 { return finish(mut k, s) }
+            if s.exact == 0 || how.part { return .None }
+            // Go back to before the characters that were the same, and prefer a matcher this time.
+            s.line_used -= s.exact
+            s.word_used -= s.word_exact
+            s.count -= s.exact.to_i64()
+            if how.suffix {
+                s.l += s.exact
+                s.w += s.word_exact
+            } else {
+                s.l -= s.exact
+                s.w -= s.word_exact
+            }
+            s.exact = 0
+            s.word_exact = 0
+        }
+    }
+    finish(mut k, s)
+}
+
+priv fn finish(mut k: Work, s: Walk) -> Option<Matched> {
+    if !s.how.part && s.line_left() > 0 { return .None }
+    let open = between(s.open, s.w)
+    let used = if s.how.part { s.line_used } else { s.word_used }
+    let settled = s.word_used - (open.to - open.from)
+    if s.how.aim == .Build && s.how.suffix && k.first != 0 { shift_lists(mut k) }
+    .Some(Matched { used, settled, brace: s.brace })
+}
+
+/// For a suffix, each anchor ends up one node away from the strings that belong to it.
+priv fn shift_lists(mut k: Work) {
+    let first: view Part = k.parts.nodes[k.first]
+    let has_prefix = first.prefix != 0
+    if has_prefix || first.suffix != 0 {
+        // The link is replaced below. It only says which side the strings go on.
+        let mark: u64 = k.first
+        let n = if has_prefix { Part { next: k.first, prefix: mark } } else { Part { next: k.first, suffix: mark } }
+        k.first = add_node(mut k.parts, move n)
+    }
+    let i = k.first
+    while k.parts.nodes[i].next != 0 {
+        let next = k.parts.nodes[i].next
+        let n: view Part = k.parts.nodes[next]
+        let s = if n.prefix != 0 { n.prefix } else { n.suffix }
+        if k.parts.nodes[i].suffix != 0 { k.parts.nodes[i].suffix = s } else { k.parts.nodes[i].prefix = s }
+        i = next
+    }
+    k.parts.nodes[i].prefix = 0
+    k.parts.nodes[i].suffix = 0
+}
+
+@derive(Copy, Eq)
+priv enum Tried {
+    No,
+    Yes,
+    /// It used nothing up for the second time, so go on without a matcher.
+    Idle,
+}
+
+priv fn use_matcher(mut k: Work, ms: [Matcher], e: Env, mut s: Walk) -> bool {
+    let fresh = s.line_used == 0 || s.word_used == 0
+    for i in 0..k.active.len() {
+        let id = k.active[i]
+        let m: view Matcher = ms[id]
+        if s.idle == id + 1 { continue }
+        if m.star != .No && fresh {
+            // A `*` at the start of the rest would go on for ever.
+            if s.how.aim == .Ahead || (s.how.aim == .Behind && m.left.len() == 0 && m.right.len() == 0) { continue }
+        }
+        match if m.star == .No { use_plain(mut k, ms, e, mut s, id) } else { use_star(mut k, ms, e, mut s, id) } {
+            .No => {},
+            .Yes => { return true },
+            .Idle => { return false },
+        }
+    }
+    false
+}
+
+/// A matcher with a word pattern that isn't `*`.
+priv fn use_plain(mut k: Work, ms: [Matcher], e: Env, mut s: Walk, id: u64) -> Tried {
+    let m: view Matcher = ms[id]
+    let t = k.parts.text.view_of()
+    let .Some(l) = s.ahead(t, s.l, m.line.len(), s.line, e) else { return .No }
+    let .Some(w) = s.ahead(t, s.w, m.word.len(), s.word, e) else { return .No }
+    let on_line = between(s.l, l)
+    let in_word = between(s.w, w)
+    if m.side == .None && m.line.len() == m.word.len() && t[on_line.from..on_line.to] == t[in_word.from..in_word.to] {
+        return .No
+    }
+    let (left, right) = (m.left.len(), m.right.len())
+    if m.side == .Left {
+        let .Some(a) = back(t, on_line.from, left, s.line.from, e) else { return .No }
+        let .Some(b) = back(t, in_word.from, left, s.word.from, e) else { return .No }
+        let .Some(c) = back(t, b, right, s.word.from, e) else { return .No }
+        if left > 0 {
+            if !fits(m.left, t, a, s.line.to, e) || !fits(m.left, t, b, s.word.to, e) { return .No }
+            if !fits(m.right, t, c, s.word.to, e) { return .No }
+        } else if s.how.suffix || !s.at_edge(m) {
+            return .No
+        }
+    }
+    if m.side == .Right {
+        if forward(t, on_line.to, right, s.line.to, e) is .None { return .No }
+        if forward(t, in_word.to, left + right, s.word.to, e) is .None { return .No }
+        if right > 0 {
+            if !fits(m.right, t, on_line.to, s.line.to, e) || !fits(m.right, t, in_word.to, s.word.to, e) { return .No }
+            if left > 0 && !fits(m.left, t, back(t, in_word.to, left + right, 1, e) ?? 1, s.word.to, e) { return .No }
+        } else if !s.how.suffix || !s.at_edge(m) {
+            return .No
+        }
+    }
+    if !both_fit(m, t, on_line.from, s.line.to, in_word.from, s.word.to, e) { return .No }
+    if s.how.aim == .Build {
+        let open = between(s.open, s.w)
+        add_str(mut k, open, s.how.suffix)
+        add_str(mut k, if m.keep_line { on_line } else { in_word }, s.how.suffix)
+        add_sub(mut k, ms, e, false, NO_PIECE, piece_of(open))
+        add_sub(mut k, ms, e, m.keep_line, piece_of(on_line), piece_of(in_word))
+    }
+    move_on(mut k, mut s, l, w)
+    s.idle = 0
+    s.twice = false
+    .Yes
+}
+
+priv fn move_on(mut k: Work, mut s: Walk, l: u64, w: u64) {
+    let on_line = between(s.l, l)
+    let in_word = between(s.w, w)
+    s.l = l
+    s.w = w
+    s.line_used += on_line.to - on_line.from
+    s.word_used += in_word.to - in_word.from
+    s.count += (on_line.to - on_line.from).to_i64()
+    s.exact = 0
+    pass_braces(mut k, mut s, .None)
+    s.open = w
+}
+
+/// A matcher with `*` or `**`. It takes the line pattern and the anchor from the line, and from the word
+/// the anchor and everything up to where the rest matches.
+priv fn use_star(mut k: Work, ms: [Matcher], e: Env, mut s: Walk, id: u64) -> Tried {
+    let m: view Matcher = ms[id]
+    let suffix = s.how.suffix
+    let to_left = m.side == .Left
+    let anchor: [Element] = if to_left { m.left } else { m.right }
+    let other: [Element] = if to_left { m.right } else { m.left }
+    // Whether the anchor comes first in the direction of the match, before the line pattern.
+    let near = to_left != suffix
+    let (first, second) = if near { (anchor.len(), m.line.len()) } else { (m.line.len(), anchor.len()) }
+    let t = k.parts.text.view_of()
+    let .Some(l1) = s.ahead(t, s.l, first, s.line, e) else { return .No }
+    let .Some(l2) = s.ahead(t, l1, second, s.line, e) else { return .No }
+    if s.ahead(t, s.w, anchor.len() + other.len(), s.word, e) is .None { return .No }
+    let on_line = if near { between(l1, l2) } else { between(s.l, l1) }
+    let line_anchor = if near { between(s.l, l1) } else { between(l1, l2) }
+    if !fits(m.line, t, on_line.from, s.line.to, e) { return .No }
+    let word_anchor = between(s.w, s.ahead(t, s.w, anchor.len(), s.word, e) ?? s.w)
+    let one = m.star == .One
+    let others = other.len().to_i64()
+    let part = s.how.part
+    let used = s.word_used.to_i64()
+    if anchor.len() > 0 {
+        if !fits(anchor, t, line_anchor.from, s.line.to, e) { return .No }
+        if near {
+            if !fits(anchor, t, word_anchor.from, s.word.to, e) { return .No }
+            let room = if suffix { used - piece_of(word_anchor).len } else { used }
+            if others > 0 && others <= room && !fits(other, t, back(t, word_anchor.from, other.len(), 1, e) ?? 1, s.word.to, e) {
+                return .No
+            }
+            if !same_anchor(mut k, ms, e, line_anchor, word_anchor, part) { return .No }
+        }
+    } else if !near || !s.at_edge(m) {
+        return .No
+    }
+    // Look for a place in the word from which the rest of the line matches.
+    let p = s.w
+    let to = s.w
+    let found = false
+    let rest_of_anchor = if suffix && !near { Range { from: line_anchor.from, to: line_anchor.from } } else { line_anchor }
+    loop {
+        let t = k.parts.text.view_of()
+        let .Some(q) = s.ahead(t, p, anchor.len(), s.word, e) else { break }
+        let here = between(p, q)
+        let gone = piece_of(between(s.w, p)).len
+        let size = piece_of(here).len
+        let good = false
+        if near {
+            let room = gone + used - (if suffix { size } else { 0 })
+            good = anchor.len() == 0 || s.how.aim == .Build || !fits(anchor, t, here.from, s.word.to, e)
+                || (others > 0 && others <= room && !fits(other, t, back(t, here.from, other.len(), 1, e) ?? 1, s.word.to, e))
+        } else if fits(anchor, t, here.from, s.word.to, e) {
+            let room = gone + used - (if suffix { size } else { 0 })
+            good = (others == 0 || (others <= room && fits(other, t, back(t, here.from, other.len(), 1, e) ?? 1, s.word.to, e)))
+                && (one || same_anchor(mut k, ms, e, rest_of_anchor, here, part))
+        }
+        if good {
+            if !near && one && !same_anchor(mut k, ms, e, rest_of_anchor, here, part) { break }
+            found = if suffix {
+                looks(mut k, ms, e, Range { from: s.line.from, to: l2 }, Range { from: s.word.from, to: here.from }, How { suffix, aim: .Behind, part })
+            } else {
+                let l = if near { l2 } else { l1 }
+                looks(mut k, ms, e, Range { from: l, to: s.line.to }, Range { from: if near { q } else { p }, to: s.word.to }, How { suffix, aim: .Ahead, part })
+            }
+            if found || (one && !near) {
+                to = q
+                break
+            }
+        }
+        let .Some(next) = s.ahead(k.parts.text, p, 1, s.word, e) else { break }
+        p = next
+    }
+    if !found { return .No }
+    let taken = between(s.l, l2)
+    if s.how.aim == .Build && (!s.twice || taken.from < taken.to) {
+        let open = between(s.open, s.w)
+        let all = if suffix { Range { from: to, to: s.open } } else { Range { from: s.open, to } }
+        // The text that the `*` stands for.
+        let middle = if near { between(if suffix { word_anchor.from } else { word_anchor.to }, to) } else { between(s.w, p) }
+        let anchor_at = if near { word_anchor } else { between(p, to) }
+        if m.keep_line {
+            add_str(mut k, open, suffix)
+            add_str(mut k, taken, suffix)
+            add_sub(mut k, ms, e, false, unnamed(open), piece_of(open))
+            add_sub(mut k, ms, e, false, unnamed(taken), piece_of(taken))
+        } else {
+            add_str(mut k, all, suffix)
+            let open_len = piece_of(open).len
+            if suffix {
+                add_part(mut k, ms, e, to_left, line_anchor, anchor_at, on_line, open, open_len, true)
+                add_sub(mut k, ms, e, false, NO_PIECE, piece_of(middle))
+            } else if near {
+                add_sub(mut k, ms, e, false, unnamed(open), piece_of(open))
+                add_part(mut k, ms, e, to_left, line_anchor, anchor_at, on_line, middle, -1, false)
+            } else {
+                add_part(mut k, ms, e, to_left, line_anchor, anchor_at, on_line, Range { from: s.open, to: p }, open_len, false)
+            }
+        }
+    }
+    let nothing = taken.from == taken.to && to == s.w
+    move_on(mut k, mut s, l2, to)
+    if !nothing {
+        s.idle = 0
+        s.twice = false
+        return .Yes
+    }
+    s.idle = id + 1
+    if s.twice { return .Idle }
+    s.twice = true
+    .Yes
+}

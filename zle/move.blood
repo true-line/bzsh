@@ -1,0 +1,371 @@
+// Ported from zsh 5.9 `Src/Zle/zle_move.c` and the line movements in `zle_hist.c`. See LICENSE-zsh.
+namespace zle
+
+// A command is true when it worked. When it is false the terminal beeps.
+
+priv fn beginning_of_line(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, end_of_line) }
+    let _ = lines_back(mut e)
+    true
+}
+
+/// Goes to the start of the line, once for each count. Gives how many were left over.
+priv fn lines_back(mut e: Editor) -> i64 {
+    let n = e.modifier.count
+    while n > 0 {
+        if e.cursor == 0 { break }
+        let at = prev(e, e.cursor)
+        if char(e, at) == '\n' {
+            e.cursor = at
+            if at == 0 { break }
+        }
+        e.cursor = bol(e)
+        n -= 1
+    }
+    n
+}
+
+priv fn end_of_line(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, beginning_of_line) }
+    let _ = lines_on(mut e)
+    true
+}
+
+priv fn lines_on(mut e: Editor) -> i64 {
+    let n = e.modifier.count
+    while n > 0 {
+        if e.cursor >= len(e) { e.cursor = len(e); break }
+        if e.is_command_mode() { e.cursor += 1 }
+        if e.cursor == len(e) { break }
+        if here(e) == '\n' {
+            e.cursor += 1
+            if e.cursor == len(e) { break }
+        }
+        e.cursor = eol(e)
+        n -= 1
+    }
+    n
+}
+
+/// Runs a history command with another count.
+priv fn with_count(mut e: Editor, n: i64, command: Command, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let old = e.modifier.count
+    e.modifier.count = n
+    let ok = do_command(mut e, command, [], ask) == 0
+    e.modifier.count = old
+    ok
+}
+
+priv fn beginning_of_line_hist(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let n = e.modifier.count
+    if n < 0 {
+        e.modifier.count = -n
+        let ok = end_of_line_hist(mut e, ask)
+        e.modifier.count = n
+        return ok
+    }
+    let rest = lines_back(mut e)
+    if rest == 0 { return true }
+    let ok = with_count(mut e, rest, .UpHistory, ask)
+    e.cursor = 0
+    ok
+}
+
+priv fn end_of_line_hist(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let n = e.modifier.count
+    if n < 0 {
+        e.modifier.count = -n
+        let ok = beginning_of_line_hist(mut e, ask)
+        e.modifier.count = n
+        return ok
+    }
+    let rest = lines_on(mut e)
+    if rest == 0 { true } else { with_count(mut e, rest, .DownHistory, ask) }
+}
+
+priv fn forward_char(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, backward_char) }
+    e.cursor += reach_right(e, e.modifier.count)
+    true
+}
+
+priv fn backward_char(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, forward_char) }
+    e.cursor -= reach_left(e, e.modifier.count)
+    true
+}
+
+priv fn set_mark_command(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { e.selection = .None; return true }
+    e.mark = e.cursor
+    e.selection = .Chars
+    true
+}
+
+priv fn exchange_point_and_mark(mut e: Editor) -> bool {
+    if e.modifier.count == 0 { e.selection = .Chars; return true }
+    let at = e.mark
+    e.mark = e.cursor
+    e.cursor = std.num.clamp(at, 0, len(e))
+    if e.modifier.count > 0 { e.selection = .Chars }
+    true
+}
+
+priv fn visual_mode(mut e: Editor, whole: bool) -> bool {
+    if e.vi.operator != .None {
+        e.is_prefix = true
+        e.modifier.shape = if whole { .Lines } else { .Chars }
+        return true
+    }
+    let kind: Region = if whole { .Lines } else { .Chars }
+    if e.selection == kind { e.selection = .None; return true }
+    if e.selection is .None { e.mark = e.cursor }
+    e.selection = kind
+    true
+}
+
+priv fn vi_goto_column(mut e: Editor) -> bool {
+    let n = e.modifier.count
+    let start = bol(e)
+    let end = eol(e)
+    if n >= 0 {
+        e.cursor = start
+        let i: i64 = 1
+        while i < n && e.cursor < end { right(mut e); i += 1 }
+    } else {
+        e.cursor = end
+        let i = n
+        while i < 0 && e.cursor > start { left(mut e); i += 1 }
+    }
+    true
+}
+
+priv fn vi_match_bracket(mut e: Editor) -> bool {
+    let from = e.cursor
+    if (e.cursor == len(e) || here(e) == '\n') && e.cursor > 0 { left(mut e) }
+    let is_range = e.vi.operator != .None
+    if is_range { e.mark = e.cursor }
+    let other: u32 = 0
+    let forward = true
+    loop {
+        if e.cursor >= len(e) || here(e) == '\n' { e.cursor = from; return false }
+        match here(e) {
+            '{' => { other = '}'; break },
+            '(' => { other = ')'; break },
+            '[' => { other = ']'; break },
+            '}' => { other = '{'; forward = false; break },
+            ')' => { other = '('; forward = false; break },
+            ']' => { other = '['; forward = false; break },
+            _ => right(mut e),
+        }
+    }
+    let own = here(e)
+    // Going back, the bracket it started on is part of the range.
+    if is_range && !forward { e.mark = next(e, e.mark) }
+    let depth: u64 = 1
+    while e.cursor >= 0 && e.cursor < len(e) && depth > 0 {
+        if forward { right(mut e) } else { left(mut e) }
+        let c = here(e)
+        if c == other { depth -= 1 } else if c == own { depth += 1 }
+    }
+    if e.cursor < 0 || e.cursor >= len(e) { e.cursor = from; return false }
+    if forward && is_range { right(mut e) }
+    true
+}
+
+priv fn vi_forward_char(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, vi_backward_char) }
+    let limit = eol(e)
+    if e.is_command_mode() && e.vi.operator is .None { limit = prev(e, limit) }
+    if e.cursor >= limit { return false }
+    let i: i64 = 0
+    while i < e.modifier.count && e.cursor < limit { right(mut e); i += 1 }
+    true
+}
+
+priv fn vi_backward_char(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, vi_forward_char) }
+    if e.cursor == bol(e) { return false }
+    let i: i64 = 0
+    while i < e.modifier.count && e.cursor > 0 {
+        left(mut e)
+        if here(e) == '\n' { e.cursor += 1; break }
+        i += 1
+    }
+    true
+}
+
+priv fn vi_end_of_line(mut e: Editor) -> bool {
+    let from = e.cursor
+    if e.modifier.count < 1 { return false }
+    for _ in 0..e.modifier.count {
+        if e.cursor > len(e) { e.cursor = from; return false }
+        e.cursor = eol(e) + 1
+    }
+    left(mut e)
+    e.column = 1 << 30
+    true
+}
+
+priv fn vi_beginning_of_line(mut e: Editor) -> bool { e.cursor = bol(e); true }
+
+priv fn vi_first_non_blank(mut e: Editor) -> bool {
+    e.cursor = bol(e)
+    while e.cursor < len(e) && is_blank(e, here(e)) { right(mut e) }
+    true
+}
+
+/// A search for one character in the line: `f`, `t` and their opposites.
+@derive(Copy)
+priv struct Find {
+    char: u32,
+    forward: bool,
+    /// Stop just short of it.
+    short: bool,
+}
+
+priv fn vi_find(mut e: Editor, forward: bool, short: bool, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let .Some(char) = vi_key(mut e, ask) else { return false }
+    let f = Find { char, forward, short }
+    e.vi.find = .Some(f)
+    find_char(mut e, f, false)
+}
+
+priv fn find_char(mut e: Editor, f: Find, again: bool) -> bool {
+    let from = e.cursor
+    let n = e.modifier.count
+    if n < 0 {
+        e.modifier.count = -n
+        let ok = find_char(mut e, Find { forward: !f.forward, ..f }, true)
+        e.modifier.count = n
+        return ok
+    }
+    if again && f.short {
+        if f.forward {
+            if e.cursor < len(e) && char(e, e.cursor + 1) == f.char { right(mut e) }
+        } else if e.cursor > 0 && char(e, e.cursor - 1) == f.char {
+            left(mut e)
+        }
+    }
+    for _ in 0..n {
+        loop {
+            if f.forward { right(mut e) } else { left(mut e) }
+            if e.cursor < 0 || e.cursor >= len(e) || here(e) == '\n' { e.cursor = from; return false }
+            if here(e) == f.char { break }
+        }
+    }
+    if f.short { if f.forward { left(mut e) } else { right(mut e) } }
+    if f.forward && e.vi.operator != .None { right(mut e) }
+    true
+}
+
+priv fn vi_repeat_find(mut e: Editor) -> bool {
+    let .Some(f) = e.vi.find else { return false }
+    find_char(mut e, f, true)
+}
+
+priv fn vi_rev_repeat_find(mut e: Editor) -> bool {
+    if e.modifier.count < 0 { return turned(mut e, vi_repeat_find) }
+    let .Some(f) = e.vi.find else { return false }
+    find_char(mut e, Find { forward: !f.forward, ..f }, true)
+}
+
+/// Where `'` and a second `'` go back to.
+priv const LAST_PLACE: u64 = 26
+
+priv fn vi_set_mark(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let .Some(c) = full_char(mut e, false, ask) else { return false }
+    if c < 'a' || c > 'z' { return false }
+    e.vi.marks[(c - 'a').to_u64()] = (e.cursor, e.event)
+    true
+}
+
+priv fn vi_goto_mark(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let from = e.cursor
+    let event = e.event
+    let .Some(c) = full_char(mut e, false, ask) else { return false }
+    let which: Option<u64> = if c == '\'' || c == '`' { .Some(LAST_PLACE) }
+        else if c >= 'a' && c <= 'z' { .Some((c - 'a').to_u64()) }
+        else { .None }
+    let place = if which is .Some(i) {
+        e.vi.marks[i]
+    } else if c == '.' && e.undo.at > 0 {
+        let last = e.undo.at - 1
+        (e.undo.changes[last].to, e.undo.changes[last].event)
+    } else {
+        return false
+    }
+    if place.1 == 0 { return false }
+    if place.1 != e.event { let _ = e.show_event(place.1, ask) }
+    e.cursor = std.num.min(place.0, len(e))
+    e.vi.marks[LAST_PLACE] = (from, event)
+    true
+}
+
+/// Moves up by the count. Gives how many lines were missing, less than 0 for a negative count.
+priv fn up_line(mut e: Editor) -> i64 {
+    let n = e.modifier.count
+    if n < 0 {
+        e.modifier.count = -n
+        let rest = down_line(mut e)
+        e.modifier.count = n
+        return -rest
+    }
+    if e.column == -1 { e.column = e.cursor - bol(e) }
+    e.cursor = bol(e)
+    while n > 0 && e.cursor != 0 {
+        e.cursor -= 1
+        e.cursor = bol(e)
+        n -= 1
+    }
+    if n == 0 { to_column(mut e) }
+    n
+}
+
+priv fn down_line(mut e: Editor) -> i64 {
+    let n = e.modifier.count
+    if n < 0 {
+        e.modifier.count = -n
+        let rest = up_line(mut e)
+        e.modifier.count = n
+        return -rest
+    }
+    if e.column == -1 { e.column = e.cursor - bol(e) }
+    while n > 0 {
+        let end = eol(e)
+        if end == len(e) { break }
+        e.cursor = end + 1
+        n -= 1
+    }
+    if n == 0 { to_column(mut e) }
+    n
+}
+
+/// From the start of a line to the column that vertical movement keeps.
+priv fn to_column(mut e: Editor) {
+    let end = eol(e)
+    e.cursor += e.column
+    if e.cursor >= end {
+        e.cursor = end
+        if e.cursor > bol(e) && e.is_command_mode() { left(mut e) }
+    } else {
+        settle(mut e)
+    }
+}
+
+/// Moves by lines, and in the history once there are no more.
+priv fn line_or(mut e: Editor, up: bool, other: Command, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let from = e.cursor
+    let rest = if up { up_line(mut e) } else { down_line(mut e) }
+    if rest == 0 { return true }
+    e.cursor = from
+    if e.vi.operator != .None || !e.has_history { return false }
+    with_count(mut e, rest, other, ask)
+}
+
+priv fn vi_line_or_history(mut e: Editor, up: bool, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let column = e.column
+    let _ = line_or(mut e, up, if up { .UpHistory } else { .DownHistory }, ask)
+    e.column = column
+    vi_first_non_blank(mut e)
+}

@@ -1,0 +1,232 @@
+// The parts that candidates have in common are kept as linked lists of nodes, as in C, because
+// joining two of them moves whole sections around. Ported from zsh 5.9 `Src/Zle/compmatch.c`
+// (`get_cline`, `cp_cline`, `cline_setlens`, `bld_parts`). See LICENSE-zsh.
+namespace complete
+
+/// A piece of `Parts.text`. At 0 it stands for C's null pointer, which can still have a length.
+@derive(Copy, Eq)
+priv struct Piece { at: u64, len: i64 }
+
+priv const NO_PIECE: Piece = Piece { at: 0, len: 0 }
+
+// `CLF_*` in C.
+/// Some candidates have characters here that others don't.
+priv const MISS: u32 = 1
+priv const DIFF: u32 = 2
+priv const SUF: u32 = 4
+priv const MID: u32 = 8
+/// Not on the line yet.
+priv const NEW: u32 = 16
+/// `line` counts, not `word`.
+priv const LINE: u32 = 32
+priv const JOIN: u32 = 64
+priv const MATCHED: u32 = 128
+
+/// `struct cline` in C. An anchor, with lists of strings before it (`prefix`) or after it (`suffix`).
+/// Links are indexes, and 0 ends a list.
+priv struct Part {
+    next: u64 = 0
+    prefix: u64 = 0
+    suffix: u64 = 0
+    flags: u32 = 0
+    line: Piece = NO_PIECE
+    word: Piece = NO_PIECE
+    orig: Piece = NO_PIECE
+    from_suffix: i64 = 0
+    min: i64 = 0
+    max: i64 = 0
+}
+
+priv struct Parts {
+    /// Every string, each with a NUL after it. The first is empty.
+    text: Vec<u8>
+    nodes: Vec<Part>
+}
+
+priv fn new_parts() -> Parts { Parts { text: [0], nodes: [Part {}] } }
+
+priv fn add_text(mut p: Parts, s: [u8]) -> Piece {
+    let at = p.text.len()
+    p.text.push_bytes(s)
+    p.text.push(0)
+    Piece { at, len: s.len().to_i64() }
+}
+
+priv fn add_node(mut p: Parts, move n: Part) -> u64 {
+    p.nodes.push(move n)
+    p.nodes.len() - 1
+}
+
+@inline
+priv fn has(p: Parts, i: u64, flag: u32) -> bool { p.nodes[i].flags & flag != 0 }
+
+priv fn last_of(p: Parts, first: u64) -> u64 {
+    let i = first
+    while p.nodes[i].next != 0 { i = p.nodes[i].next }
+    i
+}
+
+/// `cp_cline` in C. `deep` copies the lists inside it as well.
+priv fn copy_list(mut p: Parts, first: u64, deep: bool) -> u64 {
+    let head: u64 = 0
+    let last: u64 = 0
+    let i = first
+    while i != 0 {
+        let n = p.nodes[i].clone()
+        let next = n.next
+        n.next = 0
+        if deep {
+            n.prefix = copy_list(mut p, n.prefix, false)
+            n.suffix = copy_list(mut p, n.suffix, false)
+        }
+        let to = add_node(mut p, move n)
+        if last == 0 { head = to } else { p.nodes[last].next = to }
+        last = to
+        i = next
+    }
+    head
+}
+
+priv fn reverse_list(mut p: Parts, first: u64) -> u64 {
+    let out: u64 = 0
+    let i = first
+    while i != 0 {
+        let next = p.nodes[i].next
+        p.nodes[i].next = out
+        out = i
+        i = next
+    }
+    out
+}
+
+priv fn shown_len(n: Part) -> i64 { if n.flags & LINE != 0 { n.line.len } else { n.word.len } }
+
+/// `cline_sublen` in C.
+priv fn part_len(p: Parts, i: u64) -> i64 {
+    let n: view Part = p.nodes[i]
+    let len = shown_len(n)
+    if n.orig.len != 0 && (if n.flags & SUF != 0 { n.suffix } else { n.prefix }) == 0 { return len + n.orig.len }
+    let j = n.prefix
+    while j != 0 { len += shown_len(p.nodes[j]); j = p.nodes[j].next }
+    j = n.suffix
+    while j != 0 { len += shown_len(p.nodes[j]); j = p.nodes[j].next }
+    len
+}
+
+priv fn set_lengths(mut p: Parts, first: u64, both: bool) {
+    let i = first
+    while i != 0 {
+        let len = part_len(p, i)
+        p.nodes[i].min = len
+        if both { p.nodes[i].max = len }
+        i = p.nodes[i].next
+    }
+}
+
+priv fn mark_matched(mut p: Parts, first: u64) {
+    let i = first
+    while i != 0 {
+        p.nodes[i].flags = p.nodes[i].flags | MATCHED
+        mark_matched(mut p, p.nodes[i].prefix)
+        mark_matched(mut p, p.nodes[i].suffix)
+        i = p.nodes[i].next
+    }
+}
+
+/// Splits a string at the anchors of `*` patterns. `rest` is the last node if it isn't an anchor.
+@derive(Copy)
+priv struct Built { first: u64, last: u64, rest: u64 }
+
+/// `bld_parts` in C. `on_line` is how many characters on the line matched the string.
+priv fn build(mut p: Parts, ms: [Matcher], used: [u64], e: Env, s: Piece, on_line: i64) -> Built {
+    let first: u64 = 0
+    let last: u64 = 0
+    let end = s.at + s.len.to_u64()
+    let left = on_line
+    let open = on_line
+    let from = s.at
+    let i = s.at
+    let anchors = false
+    for u in used { anchors = anchors || ms[u].star != .No }
+    while anchors && i < end {
+        let found: Option<u64> = .None
+        for u in used {
+            let m: view Matcher = ms[u]
+            if m.star == .No || m.right.len() == 0 { continue }
+            let .Some(to) = forward(p.text, i, m.right.len(), end, e) else { continue }
+            if !fits(m.right, p.text, i, end, e) { continue }
+            if m.left.len() > 0 {
+                let .Some(l) = back(p.text, i, m.left.len(), s.at, e) else { continue }
+                if !fits(m.left, p.text, l, end, e) { continue }
+            }
+            found = .Some(to)
+            break
+        }
+        let .Some(to) = found else {
+            let next = i + text.read_char(p.text, i, e.text, e.options).len
+            left -= (next - i).to_i64()
+            i = next
+            continue
+        }
+        let before = (i - from).to_i64()
+        let len = (to - i).to_i64()
+        let node = Part { line: Piece { at: 0, len }, word: Piece { at: i, len }, flags: if left <= 0 { NEW } else { 0 } }
+        if before > 0 { node.prefix = add_node(mut p, stretch(from, before, open)) }
+        let at = add_node(mut p, move node)
+        if last == 0 { first = at } else { p.nodes[last].next = at }
+        last = at
+        i = to
+        left -= len
+        open -= before
+        from = i
+    }
+    left -= (end - i).to_i64()
+    let rest: u64 = 0
+    if from < end || first == 0 {
+        let node = Part { flags: if left <= 0 { NEW } else { 0 } }
+        if from < end { node.prefix = add_node(mut p, stretch(from, (end - from).to_i64(), open)) }
+        rest = add_node(mut p, move node)
+        if last == 0 { first = rest } else { p.nodes[last].next = rest }
+        last = rest
+    }
+    Built { first, last, rest }
+}
+
+priv fn stretch(at: u64, len: i64, open: i64) -> Part {
+    let on = std.num.min(std.num.max(open, 0), len)
+    Part { line: Piece { at: 0, len: on }, word: Piece { at, len } }
+}
+
+/// Copies the lists that are still in use, so that the rest can go. C uses a heap for all of it.
+priv fn compact(mut p: Parts, mut lists: [u64], mut pieces: [Piece]) {
+    let new = Parts { text: Vec.with_capacity<u8>(4096), nodes: Vec.with_capacity<Part>(256) }
+    new.text.push(0)
+    new.nodes.push(Part {})
+    for i in 0..lists.len() { lists[i] = move_list(p, lists[i], mut new) }
+    for i in 0..pieces.len() { pieces[i] = move_piece(p, pieces[i], mut new) }
+    p = move new
+}
+
+priv fn move_piece(p: Parts, s: Piece, mut to: Parts) -> Piece {
+    if s.at == 0 || s.len < 0 { s } else { add_text(mut to, p.text.view_of()[s.at..s.at + s.len.to_u64()]) }
+}
+
+priv fn move_list(p: Parts, first: u64, mut to: Parts) -> u64 {
+    let head: u64 = 0
+    let last: u64 = 0
+    let i = first
+    while i != 0 {
+        let n = p.nodes[i].clone()
+        i = n.next
+        n.next = 0
+        n.prefix = move_list(p, n.prefix, mut to)
+        n.suffix = move_list(p, n.suffix, mut to)
+        n.line = move_piece(p, n.line, mut to)
+        n.word = move_piece(p, n.word, mut to)
+        n.orig = move_piece(p, n.orig, mut to)
+        let at = add_node(mut to, move n)
+        if last == 0 { head = at } else { to.nodes[last].next = at }
+        last = at
+    }
+    head
+}

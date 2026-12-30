@@ -1,0 +1,73 @@
+// What the editor has for choosing from a list of matches. Ported from `boot_` and `menuselect_bindings` in
+// zsh 5.9 `Src/Zle/complist.c`, and `getkeycmd` and `ungetkeycmd` in `Src/Zle/zle_keymap.c`. See LICENSE-zsh.
+namespace zle
+
+/// The keymaps that lists use.
+@derive(Copy, Eq, Show)
+pub enum ListMap {
+    /// `menuselect`: moves about in a list.
+    Select,
+    /// `listscroll`: shows more of a long list.
+    Scroll,
+}
+
+/// A command that was read while a list is on the screen. `Editor.input.keys` has its keys.
+@derive(Copy, Eq, Show)
+pub enum Picked {
+    Command(Command),
+    /// Something else, such as a shell function. Its name is `Editor.widgets.name`.
+    Other(Thingy),
+    /// The end of the input, or an interrupt.
+    End,
+}
+
+pub fn ListMap.name(m: ListMap) -> str { match m { .Select => "menuselect", .Scroll => "listscroll" } }
+
+/// Adds or takes away what comes with `zsh/complist`: `menu-select` and the keymaps.
+pub fn Editor.set_menus(mut e: Editor, on: bool) {
+    if e.menus == on { return }
+    e.menus = on
+    e.widgets.show(.MenuSelect, on)
+    for m in [ListMap.Select, .Scroll] {
+        if on { let _ = list_map(mut e, m) } else { unname(mut e.keymaps, std.bytes.of_str(m.name())) }
+    }
+}
+
+/// The keymap, which is made again if `bindkey -d` took it away.
+priv fn list_map(mut e: Editor, which: ListMap) -> u32 {
+    let name = std.bytes.of_str(which.name())
+    if e.keymaps.find(name) is .Some(id) { return id }
+    let m = empty_map()
+    let keys: Vec<(str, Command)> = match which {
+        .Select => [
+            ("\t", .CompleteWord), ("\n", .AcceptLine), ("\r", .AcceptLine), ("\x1b[A", .UpLineOrHistory), ("\x1b[B", .DownLineOrHistory),
+            ("\x1b[C", .ForwardChar), ("\x1b[D", .BackwardChar), ("\x1bOA", .UpLineOrHistory), ("\x1bOB", .DownLineOrHistory),
+            ("\x1bOC", .ForwardChar), ("\x1bOD", .BackwardChar),
+        ],
+        .Scroll => [
+            ("\t", .CompleteWord), (" ", .CompleteWord), ("\n", .AcceptLine), ("\r", .AcceptLine), ("\x1b[B", .DownLineOrHistory),
+            ("\x1bOB", .DownLineOrHistory),
+        ],
+    }
+    for (s, c) in keys { bind_command(mut m, std.bytes.of_str(s), c) }
+    let id = add_map(mut e.keymaps, move m)
+    let _ = link(mut e.keymaps, id, name, true)
+    id
+}
+
+/// Reads one command. Keys that the list's map doesn't have mean what they mean in the current map.
+pub fn Editor.read_for_list(mut e: Editor, which: ListMap, ask: (mut Editor, Ask) -> Answer) -> Picked {
+    let map = list_map(mut e, which)
+    select_local(mut e, .Some(map))
+    let found = read_command(mut e, ask)
+    select_local(mut e, .None)
+    let .Some(t) = found else { return .End }
+    // A name with a dot is another one, as in zsh.
+    if t.id.to_u64() < COUNT && names_command(t) is .Some(c) { .Command(c) } else { .Other(t) }
+}
+
+/// Puts the keys of the last command back, so that the editor reads them again.
+pub fn Editor.unread_command(mut e: Editor) {
+    let keys = e.input.keys.clone()
+    e.input.push_back(keys)
+}

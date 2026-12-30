@@ -1,0 +1,146 @@
+// Ported from `spacesplit`, `sepsplit`, `sepjoin`, `findword` and `wordcount` in zsh 5.9
+// `Src/utils.c`. See LICENSE-zsh. All text is metafied.
+namespace shell
+
+/// How many bytes the character at `at` takes.
+@inline
+priv fn char_len(s: [u8], at: u64, utf8: bool) -> u64 {
+    let c = s[at]
+    if c < base.tok.META { return 1 }
+    char_len_wide(s, at, utf8)
+}
+
+priv fn char_len_wide(s: [u8], at: u64, utf8: bool) -> u64 {
+    let (lead, first) = raw_byte(s, at)
+    let more: u64 = if !utf8 || lead < 0xc2 || lead > 0xf4 { 0 } else if lead < 0xe0 { 1 } else if lead < 0xf0 { 2 } else { 3 }
+    let n = first
+    for k in 0..more {
+        if at + n >= s.len() { return first }
+        let (c, len) = raw_byte(s, at + n)
+        if c & 0xc0 != 0x80 { return first }
+        if k == 0 && ((lead == 0xe0 && c < 0xa0) || (lead == 0xed && c > 0x9f) || (lead == 0xf0 && c < 0x90)
+            || (lead == 0xf4 && c > 0x8f)) { return first }
+        n += len
+    }
+    n
+}
+
+@inline
+priv fn raw_byte(s: [u8], at: u64) -> (u8, u64) {
+    if s[at] == base.tok.META && at + 1 < s.len() { (s[at + 1] ^ 32, 2) } else { (s[at], 1) }
+}
+
+/// `MB_METASTRLEN`
+priv fn char_count(s: [u8], utf8: bool) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() { i += char_len(s, i, utf8); n += 1 }
+    n
+}
+
+/// The length of the separator at `at`, or 0 if there is none. `space` counts only white space.
+priv fn sep_len(s: [u8], at: u64, env: pattern.Env, space: bool) -> u64 {
+    if at >= s.len() { return 0 }
+    let (c, len) = raw_byte(s, at)
+    if c < 128 { return if env.classes.is(c, if space { .SepSpace } else { .Sep }) { len } else { 0 } }
+    if space || env.ifs.len() == 0 { return 0 }
+    let n = char_len(s, at, true)
+    let raw = base.tok.unmetafy(s[at..at + n])
+    for w in env.ifs {
+        let one: Vec<u8> = []
+        let _ = one.push_scalar(w)
+        if one == raw { return n }
+    }
+    0
+}
+
+priv fn skip_space(s: [u8], at: u64, env: pattern.Env) -> u64 {
+    let i = at
+    loop {
+        let n = sep_len(s, i, env, true)
+        if n == 0 { return i }
+        i += n
+    }
+    i
+}
+
+/// Where `sep` is next, from `at` on, or `.None`. An empty separator is found after every character.
+priv fn find_sep(s: [u8], at: u64, sep: [u8], utf8: bool) -> Option<u64> {
+    if sep.len() == 0 { return if at < s.len() { .Some(at + char_len(s, at, utf8)) } else { .None } }
+    let i = at
+    while i < s.len() {
+        if i + sep.len() <= s.len() && s[i..i + sep.len()] == sep { return .Some(i) }
+        i += char_len(s, i, utf8)
+    }
+    .None
+}
+
+/// Splits on `sep`, or on `$IFS` if there is none.
+priv fn split_text(value: [u8], sep: Option<Vec<u8>>, keep_empty: bool, e: text.Env, o: base.Options) -> Vec<Vec<u8>> {
+    if sep is .Some(by) { return text.split_on(value, by, e, o) }
+    text.split_words(value, if keep_empty { .Keep } else { .Mark }, e, o)
+}
+
+/// Joins with `sep`, or with the first character of `$IFS`.
+priv fn join(items: [Vec<u8>], sep: Option<Vec<u8>>, ifs: [u8], utf8: bool) -> Vec<u8> {
+    let by: Vec<u8> = match sep {
+        .Some(s) => s.clone(),
+        .None => if ifs.len() == 0 { [] } else { ifs[..char_len(ifs, 0, utf8)].to_vec() },
+    }
+    let size: u64 = 0
+    for w in items { size += w.len() + by.len() }
+    let out = Vec.with_capacity<u8>(size)
+    for i in 0..items.len() {
+        if i > 0 { out.push_bytes(by) }
+        out.push_bytes(items[i])
+    }
+    out
+}
+
+/// The next word from `at`: where it starts and ends.
+priv fn find_word(s: [u8], at: u64, sep: Option<Vec<u8>>, env: pattern.Env, utf8: bool) -> Option<(u64, u64)> {
+    if at >= s.len() { return .None }
+    let i = at
+    if sep is .Some(by) {
+        while true {
+            match find_sep(s, i, by, utf8) {
+                .None => return .Some((i, s.len())),
+                .Some(end) => {
+                    if end > i { return .Some((i, end)) }
+                    i = end + by.len()
+                },
+            }
+        }
+    }
+    while i < s.len() && sep_len(s, i, env, false) > 0 { i += sep_len(s, i, env, false) }
+    let end = i
+    while end < s.len() && sep_len(s, end, env, false) == 0 { end += char_len(s, end, utf8) }
+    .Some((i, end))
+}
+
+/// For `${(w)#x}` and `${(W)#x}`; `every` counts empty words too.
+priv fn count_words(text: [u8], sep: Option<Vec<u8>>, every: bool, env: pattern.Env, utf8: bool) -> u64 {
+    let n: u64 = 0
+    if sep is .Some(by) {
+        n = 1
+        let i: u64 = 0
+        while find_sep(text, i, by, utf8) is .Some(at) {
+            if (at > i || every) && (by.len() > 0 || at < text.len()) { n += 1 }
+            i = at + by.len()
+        }
+        return n
+    }
+    let i = if every { 0 } else { skip_space(text, 0, env) }
+    if sep_len(text, i, env, false) > 0 { n += 1 }
+    while i < text.len() {
+        let len = sep_len(text, i, env, false)
+        if len > 0 {
+            i += len
+            if !every { i = skip_space(text, i, env) }
+        }
+        while i < text.len() && sep_len(text, i, env, false) == 0 { i += char_len(text, i, utf8) }
+        if !every { i = skip_space(text, i, env) }
+        n += 1
+    }
+    n
+}

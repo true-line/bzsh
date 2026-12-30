@@ -1,0 +1,155 @@
+// The parts of the `zle` builtin that define and list widgets. Ported from zsh 5.9
+// `Src/Zle/zle_thingy.c`. See LICENSE-zsh.
+namespace zle
+
+/// The options that `zle` takes, as zsh's table of builtins gives them.
+pub const ZLE_OPTIONS: str = "aAcCDfFgGIKlLmMNrRTUw"
+
+/// `(option, fewest arguments, most arguments)`. 0 calls a widget.
+priv const OPERATIONS: [(u8, u64, u64); 14] = [
+    ('l', 0, 1 << 62), ('D', 1, 1 << 62), ('A', 2, 2), ('N', 1, 2), ('C', 3, 3), ('R', 0, 1 << 62), ('M', 1, 1), ('U', 1, 1),
+    ('K', 1, 1), ('I', 0, 0), ('f', 1, 1 << 62), ('F', 0, 2), ('T', 0, 2), (0, 0, 1 << 62),
+]
+
+/// Which operation the options of `zle` ask for: its letter, or 0 to call a widget. Otherwise the
+/// error message.
+pub fn zle_operation(flags: format.Flags, count: u64) -> Result<u8, Vec<u8>> {
+    let i: u64 = 0
+    while OPERATIONS[i].0 != 0 && !flags.has(OPERATIONS[i].0) { i += 1 }
+    let (op, fewest, most) = OPERATIONS[i]
+    if op != 0 {
+        for j in i + 1..13 {
+            if flags.has(OPERATIONS[j].0) { return .Err(b"incompatible operation selection options".to_vec()) }
+        }
+    }
+    if count < fewest { return .Err(std.bytes.of_str("not enough arguments for -${letter(op)}")) }
+    if count > most { return .Err(std.bytes.of_str("too many arguments for -${letter(op)}")) }
+    .Ok(op)
+}
+
+/// Runs `zle -l`, `-D`, `-A`, `-N` or `-C`, with arguments that `zle_operation` has counted.
+pub fn Editor.define_widgets(mut e: Editor, op: u8, flags: format.Flags, args: [Vec<u8>]) -> Listing {
+    let l: Listing = .{}
+    match op {
+        'l' => list_widgets(e, mut l, flags, args),
+        'D' => {
+            for a in args {
+                let found = existing(e, a)
+                if found is .Some(t) {
+                    if !e.widgets.remove(t) { l.fail("widget name `${shown(e, a)}' is protected") }
+                } else { l.fail("no such widget `${shown(e, a)}'") }
+            }
+        },
+        'A' => {
+            let .Some(t) = existing(e, args[0]) else { return failed("no such widget `${shown(e, args[0])}'") }
+            let .Some(w) = e.widgets.widget(t) else { return l }
+            let same = w.to_owned()
+            put_widget(mut e, mut l, args[1], move same)
+        },
+        'N' => put_widget(mut e, mut l, args[0], .Function(args[args.len() - 1].clone())),
+        _ => {
+            let base_name: Vec<u8> = []
+            if !at_dot(args[1]) { base_name.push('.') }
+            base_name.push_bytes(args[1])
+            let like: Option<Command> = .None
+            if e.widgets.find(base_name) is .Some(t) && e.widgets.widget(t) is .Some(w) && w is .Command(c) && c.flags() & COMPLETES != 0 {
+                like = .Some(c)
+            }
+            let .Some(c) = like else { return failed("invalid widget `${shown(e, args[1])}'") }
+            put_widget(mut e, mut l, args[0], .Completion { like: c, name: args[1].clone(), function: args[2].clone() })
+        },
+    }
+    l
+}
+
+priv fn at_dot(s: [u8]) -> bool { s.len() > 0 && s[0] == '.' }
+
+/// A name that has a widget.
+priv fn existing(e: Editor, name: [u8]) -> Option<Thingy> {
+    let .Some(t) = e.widgets.find(name) else { return .None }
+    if e.widgets.widget(t) is .Some(_) { .Some(t) } else { .None }
+}
+
+priv fn put_widget(mut e: Editor, mut l: Listing, name: [u8], move w: Widget) {
+    let t = e.widgets.intern(name)
+    if !e.widgets.define(t, move w) { l.fail("widget name `${shown(e, name)}' is protected") }
+}
+
+priv fn list_widgets(e: Editor, mut l: Listing, flags: format.Flags, args: [Vec<u8>]) {
+    let commands = flags.has('L')
+    let all = flags.has('a')
+    if args.len() == 0 {
+        for n in e.widgets.names() {
+            if all { l.out.push_bytes(base.tok.unmetafy(n)); l.out.push('\n') } else { list_widget(e, mut l.out, n, commands) }
+        }
+        return
+    }
+    for a in args {
+        let known = false
+        if existing(e, a) is .Some(t) && e.widgets.widget(t) is .Some(w) { known = all || !(w is .Command(_)) }
+        if !known { l.status = 1; return }
+        if commands { list_widget(e, mut l.out, a, true) }
+    }
+}
+
+/// Every name in the table of widgets.
+pub fn Editor.widget_names(e: Editor) -> Vec<Vec<u8>> { [n.clone() for n in e.widgets.names()] }
+
+/// What `$widgets` says about a name. (C: `widgetstr`)
+pub fn Editor.widget_kind(e: Editor, name: [u8]) -> Option<Vec<u8>> {
+    let .Some(t) = existing(e, name) else { return .None }
+    let .Some(w) = e.widgets.widget(t) else { return .None }
+    let out: Vec<u8> = []
+    match w {
+        .Command(_) => { out.push_str("builtin") },
+        .Function(f) => { out.push_str("user:"); out.push_bytes(f) },
+        .Completion { name: like, function, .. } => {
+            out.push_str("completion:")
+            out.push_bytes(like)
+            out.push(':')
+            out.push_bytes(function)
+        },
+    }
+    .Some(out)
+}
+
+/// Every name of a keymap.
+pub fn Editor.keymap_names(e: Editor) -> Vec<Vec<u8>> { e.keymaps.all_names() }
+
+/// One line of the listing. The editor's own commands aren't in it. (C: `scanlistwidgets`)
+priv fn list_widget(e: Editor, mut out: Vec<u8>, name: [u8], commands: bool) {
+    let .Some(t) = e.widgets.find(name) else { return }
+    let .Some(w) = e.widgets.widget(t) else { return }
+    match w {
+        .Command(_) => return,
+        .Function(f) => {
+            if commands {
+                out.push_str("zle -N ")
+                if name.len() > 0 && name[0] == '-' { out.push_str("-- ") }
+                push_quoted(e, mut out, name)
+                if f.view_of() != name { out.push(' '); push_quoted(e, mut out, f) }
+            } else {
+                push_shown(e, mut out, name)
+                if f.view_of() != name { out.push_str(" ("); push_shown(e, mut out, f); out.push(')') }
+            }
+        },
+        .Completion { name: like, function, .. } => {
+            if commands {
+                out.push_str("zle -C ")
+                if name.len() > 0 && name[0] == '-' { out.push_str("-- ") }
+                push_quoted(e, mut out, name)
+                out.push(' ')
+                push_quoted(e, mut out, like)
+                out.push(' ')
+                push_quoted(e, mut out, function)
+            } else {
+                push_shown(e, mut out, name)
+                out.push_str(" -C ")
+                push_shown(e, mut out, like)
+                out.push(' ')
+                push_shown(e, mut out, function)
+            }
+        },
+    }
+    out.push('\n')
+}

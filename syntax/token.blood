@@ -1,0 +1,260 @@
+// Ported from `enum lextok` and `tokstrings` in zsh 5.9 and `reswds` in `Src/hashtable.c`.
+// See LICENSE-zsh.
+namespace syntax
+
+/// What the lexer hands to the parser. `Great` to `HereString` are the redirections.
+@derive(Copy, Eq, Show)
+pub enum Tok {
+    /// The end of the arguments of `test`.
+    Null,
+    /// A newline or `;`, once the lexer has dealt with what sets them apart.
+    Sep,
+    Newline,
+    Semi,
+    DoubleSemi,
+    Amp,
+    InPar,
+    OutPar,
+    OrOr,
+    AndAnd,
+    Great,
+    GreatBar,
+    DoubleGreat,
+    DoubleGreatBar,
+    Less,
+    LessGreat,
+    HereDoc,
+    HereDocDash,
+    LessAmp,
+    GreatAmp,
+    AmpGreat,
+    AmpGreatBar,
+    AmpDoubleGreat,
+    AmpDoubleGreatBar,
+    HereString,
+    Bar,
+    BarAmp,
+    InOutPar,
+    /// `((`; the word is the expression.
+    DoubleInPar,
+    DoubleOutPar,
+    AmpBar,
+    SemiAmp,
+    SemiBar,
+    DoubleOutBrack,
+    Word,
+    /// `name=word`
+    Assign,
+    /// `name=(`; the word is the name.
+    AssignArray,
+    End,
+    Bad,
+    Bang,
+    DoubleInBrack,
+    InBrace,
+    OutBrace,
+    Case,
+    Coproc,
+    Do,
+    Done,
+    Elif,
+    Else,
+    EndLoop,
+    Esac,
+    Fi,
+    For,
+    Foreach,
+    Function,
+    If,
+    Nocorrect,
+    Repeat,
+    Select,
+    Then,
+    Time,
+    Until,
+    While,
+    Typeset,
+}
+
+/// How a token without a word is written in messages; empty for the others.
+pub fn Tok.text(t: Tok) -> str {
+    match t {
+        .Sep | .Semi => ";",
+        .Newline => "\\n",
+        .DoubleSemi => ";;",
+        .Amp => "&",
+        .InPar => "(",
+        .OutPar => ")",
+        .OrOr => "||",
+        .AndAnd => "&&",
+        .Great => ">",
+        .GreatBar => ">|",
+        .DoubleGreat => ">>",
+        .DoubleGreatBar => ">>|",
+        .Less => "<",
+        .LessGreat => "<>",
+        .HereDoc => "<<",
+        .HereDocDash => "<<-",
+        .LessAmp => "<&",
+        .GreatAmp => ">&",
+        .AmpGreat => "&>",
+        .AmpGreatBar => "&>|",
+        .AmpDoubleGreat => ">>&",
+        .AmpDoubleGreatBar => ">>&|",
+        .HereString => "<<<",
+        .Bar => "|",
+        .BarAmp => "|&",
+        .InOutPar => "()",
+        .DoubleInPar => "((",
+        .DoubleOutPar => "))",
+        .AmpBar => "&|",
+        .SemiAmp => ";&",
+        .SemiBar => ";|",
+        _ => "",
+    }
+}
+
+pub fn Tok.is_redirect(t: Tok) -> bool {
+    match t {
+        .Great | .GreatBar | .DoubleGreat | .DoubleGreatBar | .Less | .LessGreat | .HereDoc | .HereDocDash
+        | .LessAmp | .GreatAmp | .AmpGreat | .AmpGreatBar | .AmpDoubleGreat | .AmpDoubleGreatBar
+        | .HereString => true,
+        _ => false,
+    }
+}
+
+/// Every reserved word, in the order `disable -r` lists them.
+pub const RESERVED: [(str, Tok); 32] = [
+    ("!", .Bang),
+    ("[[", .DoubleInBrack),
+    ("{", .InBrace),
+    ("}", .OutBrace),
+    ("case", .Case),
+    ("coproc", .Coproc),
+    ("declare", .Typeset),
+    ("do", .Do),
+    ("done", .Done),
+    ("elif", .Elif),
+    ("else", .Else),
+    ("end", .EndLoop),
+    ("esac", .Esac),
+    ("export", .Typeset),
+    ("fi", .Fi),
+    ("float", .Typeset),
+    ("for", .For),
+    ("foreach", .Foreach),
+    ("function", .Function),
+    ("if", .If),
+    ("integer", .Typeset),
+    ("local", .Typeset),
+    ("nocorrect", .Nocorrect),
+    // Only while zsh/param/private is loaded.
+    ("private", .Typeset),
+    ("readonly", .Typeset),
+    ("repeat", .Repeat),
+    ("select", .Select),
+    ("then", .Then),
+    ("time", .Time),
+    ("typeset", .Typeset),
+    ("until", .Until),
+    ("while", .While),
+]
+
+/// Where the words of `RESERVED` with a given first letter start, from `a`; the last entry is the end.
+priv const FIRST: [u8; 27] = [
+    4, 4, 4, 6, 9, 14, 19, 19, 19, 21, 21, 21, 22, 22, 23, 23, 24, 24, 26, 27, 30, 31, 31, 32, 32, 32, 32,
+]
+
+/// The token for a reserved word.
+pub fn reserved(word: [u8]) -> Option<Tok> {
+    if word.len() == 0 || word.len() > 9 { return .None }
+    let c = word[0]
+    let from: u64 = 0
+    let to: u64 = 4
+    if c >= 'a' && c <= 'z' {
+        let i = (c - 'a').to_u64()
+        from = FIRST[i].to_u64()
+        to = FIRST[i + 1].to_u64()
+    } else if c != '!' && c != '[' && c != '{' && c != '}' {
+        return .None
+    }
+    for i in from..to {
+        let b: [u8] = RESERVED[i].0
+        if b == word { return .Some(RESERVED[i].1) }
+    }
+    .None
+}
+
+/// A construct that is still open, outermost first: what `%_` shows in a prompt.
+@derive(Copy, Eq, Show)
+pub enum Open {
+    For,
+    While,
+    Repeat,
+    Select,
+    Until,
+    If,
+    Then,
+    Else,
+    Elif,
+    Math,
+    Cond,
+    Or,
+    And,
+    Pipe,
+    ErrPipe,
+    Foreach,
+    Case,
+    Function,
+    Subshell,
+    Braces,
+    Array,
+    Quote,
+    DoubleQuote,
+    Backquote,
+    CommandSubst,
+    MathSubst,
+    ElifThen,
+    HereDoc,
+    HereDocDash,
+    Brace,
+    BraceParam,
+    Always,
+}
+
+pub fn Open.name(o: Open) -> str {
+    match o {
+        .For => "for",
+        .While => "while",
+        .Repeat => "repeat",
+        .Select => "select",
+        .Until => "until",
+        .If => "if",
+        .Then => "then",
+        .Else => "else",
+        .Elif => "elif",
+        .Math => "math",
+        .Cond => "cond",
+        .Or => "cmdor",
+        .And => "cmdand",
+        .Pipe => "pipe",
+        .ErrPipe => "errpipe",
+        .Foreach => "foreach",
+        .Case => "case",
+        .Function => "function",
+        .Subshell => "subsh",
+        .Braces => "cursh",
+        .Array => "array",
+        .Quote => "quote",
+        .DoubleQuote => "dquote",
+        .Backquote => "bquote",
+        .CommandSubst => "cmdsubst",
+        .MathSubst => "mathsubst",
+        .ElifThen => "elif-then",
+        .HereDoc => "heredoc",
+        .HereDocDash => "heredocd",
+        .Brace => "brace",
+        .BraceParam => "braceparam",
+        .Always => "always",
+    }
+}

@@ -1,0 +1,474 @@
+// Prints a list in color, and stops at each page. Ported from `compprintlist`, `clprintm` and what they
+// call in zsh 5.9 `Src/Zle/complist.c`. See LICENSE-zsh.
+namespace listing
+
+/// What `zsh/complist` adds to a list.
+pub struct Extras {
+    pub colors: Colors
+    pub env: pattern.Env
+    /// `$LISTPROMPT`, if it is set.
+    pub prompt: Option<Vec<u8>> = .None
+}
+
+/// Where one line ends and the next begins.
+priv struct Stop {
+    /// Its place in the text.
+    at: u64
+    line: u64
+    /// The number of the last match.
+    last: u64
+    /// Nothing before the first line was left out.
+    from_top: bool
+    /// What ends the color that is in use.
+    off: Vec<u8>
+}
+
+/// The part of the list that a menu shows, and the match that is selected.
+@derive(Copy)
+priv struct View { first: u64, end: u64, group: u64, at: u64 }
+
+/// Where a match is on the screen. `end` is the column after it.
+@derive(Copy)
+pub struct Spot {
+    pub line: u64
+    pub from: u64
+    pub end: u64
+    pub group: u64
+    pub at: u64
+    /// The column of the list, and its width.
+    pub column: u64
+}
+
+priv struct Painter {
+    colors: view Colors
+    env: view pattern.Env
+    page: Page
+    style: Style
+    view_of: Option<View>
+    out: Vec<u8> = []
+    stops: Vec<Stop> = []
+    spots: Vec<Spot> = []
+    line: u64 = 0
+    last: u64 = 0
+    /// The first line with something in it.
+    first: Option<u64> = .None
+    /// The color in use. `last_cap`
+    code: Vec<u8> = []
+    in_match: bool = false
+}
+
+/// A colored list, page by page.
+pub struct Paged {
+    text: Vec<u8>
+    stops: Vec<Stop>
+    done: u64 = 0
+    next_stop: u64 = 0
+    asked: bool = false
+    ended: bool = false
+    prompt: Vec<u8>
+    count: u64
+    pub lines: u64
+    /// The number of the last match.
+    last: u64
+}
+
+pub enum Piece {
+    /// Print both, read a key, and print what `clear_question` gives. Then ask for one more line or
+    /// `rows - 1` more, or print what `Paged.stop` gives.
+    More { text: Vec<u8>, prompt: Vec<u8> },
+    /// This was the rest. If `below`, the list fills the screen, so the prompt has to be drawn again
+    /// below it, where the cursor is now. Otherwise it is as for `Shown.List`.
+    Last { text: Vec<u8>, below: bool },
+}
+
+priv fn Painter.shows(p: Painter, line: u64) -> bool { if p.view_of is .Some(v) { line >= v.first && line < v.end } else { true } }
+
+/// `zlrputs` in C.
+priv fn Painter.use_code(mut p: Painter, code: [u8]) {
+    if p.code.len() > 0 && p.code == code { return }
+    p.out.push_bytes(plain_code(p.colors, .Start))
+    p.out.push_bytes(code)
+    p.out.push_bytes(plain_code(p.colors, .End))
+    p.code = code.to_vec()
+}
+
+priv fn Painter.use_role(mut p: Painter, r: Role, group: Option<[u8]>) {
+    let code = color_code(p.colors, r, group, p.env)
+    p.use_code(code)
+}
+
+/// `zcoff` in C.
+priv fn Painter.stop_color(mut p: Painter) {
+    let off = p.off_text()
+    p.out.push_bytes(off)
+    if has_role(p.colors, .Off) { p.code.clear() } else { p.code = color_code(p.colors, .Usual, .None, p.env) }
+}
+
+priv fn Painter.off_text(p: Painter) -> Vec<u8> {
+    if has_role(p.colors, .Off) { return plain_code(p.colors, .Off) }
+    let usual = color_code(p.colors, .Usual, .None, p.env)
+    if p.code.len() > 0 && p.code == usual { return [] }
+    let out = plain_code(p.colors, .Start)
+    out.push_bytes(usual)
+    out.push_bytes(plain_code(p.colors, .End))
+    out
+}
+
+priv fn Painter.clear_line(mut p: Painter) {
+    if p.view_of is .None || !p.style.caps.has(.ClearEol) { return }
+    if p.code.len() > 0 { p.stop_color() }
+    p.style.caps.put(mut p.out, .ClearEol)
+}
+
+priv fn Painter.note_stop(mut p: Painter, line: u64) {
+    let off: Vec<u8> = if p.in_match { p.off_text() } else { [] }
+    p.stops.push(Stop { at: p.out.len(), line, last: p.last, from_top: p.first == .Some(0), off: move off })
+}
+
+/// `compprintnl` in C.
+priv fn Painter.new_line(mut p: Painter) {
+    let in_view = if p.view_of is .Some(v) { p.line >= v.first && p.line + 1 < v.end } else { true }
+    if in_view {
+        p.clear_line()
+        p.out.push('\n')
+        p.note_stop(p.line)
+    }
+    p.line += 1
+}
+
+/// Colors that change inside a text. `patcols` and so on in C.
+priv struct Strokes { parts: Vec<(i64, i64, Vec<u8>)>, next: u64 = 0, open: Vec<Vec<u8>>, ends: Vec<i64> = [] }
+
+priv fn Painter.begin_strokes(mut p: Painter, move b: Brush) -> Strokes {
+    p.use_code(b.code)
+    Strokes { open: [b.code.clone()], parts: move b.parts }
+}
+
+/// `doiscol` in C. `at` counts characters.
+priv fn Painter.stroke(mut p: Painter, mut s: Strokes, at: i64) {
+    while s.ends.len() > 0 && at > s.ends[0] {
+        s.ends = s.ends[1..].to_vec()
+        if s.open.len() > 1 {
+            s.open.truncate(s.open.len() - 1)
+            p.use_role(.Usual, .None)
+            let code = s.open[s.open.len() - 1].clone()
+            p.use_code(code)
+        }
+    }
+    while s.next < s.parts.len() {
+        let (from, end, code) = s.parts[s.next].clone()
+        let empty = end < from || from == -1
+        if !empty && at != from { break }
+        if !empty {
+            let i: u64 = 0
+            while i < s.ends.len() && s.ends[i] <= end { i += 1 }
+            insert_at(mut s.ends, i, end)
+            p.use_role(.Usual, .None)
+            p.use_code(code)
+            s.open.push(move code)
+        }
+        s.next += 1
+    }
+}
+
+priv fn insert_at(mut v: Vec<i64>, at: u64, x: i64) {
+    v.push(x)
+    let i = v.len() - 1
+    while i > at { v[i] = v[i - 1]; i -= 1 }
+    v[at] = x
+}
+
+/// Whether nothing more fits: only the last column of the last line is left.
+priv fn Painter.is_full(p: Painter, line: u64, column: u64) -> bool {
+    if p.view_of is .Some(v) { line + 1 == v.end && column + 1 == p.page.columns } else { false }
+}
+
+/// A match in the columns, with control characters visible. `clnicezputs` in C. Unlike there, the parts
+/// that a pattern colors are counted in characters, as the pattern does, and not in bytes.
+priv fn Painter.nice(mut p: Painter, text: [u8], move strokes: Option<Strokes>) {
+    let s = base.tok.unmetafy(base.tok.untokenize(text))
+    let line = p.line
+    let column: u64 = 0
+    let n: i64 = 0
+    let i: u64 = 0
+    let columns = std.num.max(p.page.columns, 1)
+    let has_strokes = strokes is .Some(_)
+    let st = move strokes ?? Strokes { parts: [], open: [] }
+    while i < s.len() {
+        let from = i
+        let c = next_char(s, mut i, p.page.utf8)
+        if has_strokes { p.stroke(mut st, n) }
+        n += 1
+        let shown: Vec<u8> = []
+        format.push_nice(mut shown, s[from..i], .{ utf8: p.page.utf8, eight_bit: false })
+        let whole = c is .Some(_) && shown == s[from..i]
+        let j: u64 = 0
+        while j < shown.len() {
+            if p.is_full(line, column) { return }
+            let k = if whole { shown.len() } else { j + 1 }
+            p.out.push_bytes(shown[j..k])
+            column += if whole { prompt.char_width(c ?? 0) ?? 1 } else { 1 }
+            j = k
+            if column > columns {
+                line += 1
+                p.note_stop(line)
+                column -= columns
+                if has_strokes { p.out.push_bytes(b" \x08") }
+            }
+        }
+    }
+}
+
+/// A match with a line of its own that a pattern colors in parts. `clprintfmt` in C. zsh forgets to count
+/// its lines, which makes `$LISTPROMPT` wrong after it.
+priv fn Painter.own_line(mut p: Painter, text: [u8], move st: Strokes) {
+    let s = base.tok.unmetafy(text)
+    let columns = std.num.max(p.page.columns, 1)
+    let line = p.line
+    let column: u64 = 0
+    let n: i64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let from = i
+        let _ = next_char(s, mut i, p.page.utf8)
+        p.stroke(mut st, n)
+        n += 1
+        column += 1
+        if s[from] == '\n' { p.clear_line(); column = 0 }
+        if p.is_full(line, column % columns) { return }
+        p.out.push_bytes(s[from..i])
+        if column % columns == 0 { line += 1; p.note_stop(line) }
+    }
+    p.clear_line()
+}
+
+/// An explanation, or a match with a line of its own. `compprintfmt` in C. Gives the lines after the first.
+priv fn Painter.format(mut p: Painter, text: [u8], n: Option<i64>) -> u64 {
+    if !p.shows(p.line) { return format_lines(text, n, p.page) }
+    let room: Option<u64> = if p.view_of is .Some(v) { .Some(v.end - p.line) } else { .None }
+    let line = p.line
+    let look = Look {}
+    let parts: Vec<Part> = []
+    let lines = walk_format(text, n, p.page, Walk { room, list: true }) { part => parts.push(part.clone()) }
+    for part in parts {
+        match part {
+            .Wrap => { line += 1; p.out.push_bytes(b" \x08"); p.note_stop(line) },
+            .EndLine(_) => p.clear_line(),
+            other => print_part(mut look, mut p.out, other, p.style),
+        }
+    }
+    lines
+}
+
+/// Empty space where a row has no match.
+priv fn Painter.gap(mut p: Painter, group: [u8], width: u64) {
+    if !p.shows(p.line) { return }
+    p.use_role(.Space, .Some(group))
+    for _ in 2..std.num.max(width, 2) { p.out.push(' ') }
+    p.stop_color()
+}
+
+/// The start of a color for a match, and what changes inside it. `special` is for the selected match and
+/// the like.
+priv fn Painter.color(mut p: Painter, special: Option<Role>, group: [u8], text: [u8], modes: Modes) -> Option<Strokes> {
+    if special is .Some(r) { p.use_role(r, .Some(group)); return .None }
+    let b = if modes.own != 0 { color_file(p.colors, group, text, modes, p.env) } else {
+        color_text(p.colors, group, text, p.env) ?? Brush { code: color_code(p.colors, .Usual, .Some(group), p.env) }
+    }
+    if b.parts.len() > 0 { return .Some(p.begin_strokes(move b)) }
+    p.use_code(b.code)
+    .None
+}
+
+priv fn Painter.special(p: Painter, m: complete.Match, group: u64, at: u64, own_line: bool) -> Option<Role> {
+    if p.view_of is .Some(v) { if v.group == group && v.at == at { return .Some(.Selected) } }
+    if m.traits.unlisted && (!own_line || has_role(p.colors, .Hidden)) { return .Some(.Hidden) }
+    if p.view_of is .Some(_) && (m.traits.repeated || m.traits.repeats) && (!own_line || has_role(p.colors, .Repeated)) { return .Some(.Repeated) }
+    .None
+}
+
+/// Prints the list. With `part`, only those lines, for a menu.
+priv fn paint(l: Layout, list: complete.Matches, only: u8, x: Extras, page: Page, style: Style, part: Option<View>) -> Painter {
+    let p = Painter { colors: x.colors, env: x.env, page, style, view_of: part }
+    let columns = std.num.max(page.columns, 1)
+    if part is .None { style.caps.put(mut p.out, .ClearEod) }
+    let used = false
+    for i in 0..list.groups.len() {
+        let g: view complete.Group = list.groups[i]
+        let s: view Shape = l.shapes[i]
+        p.code.clear()
+        for e in g.explanations {
+            if !is_shown(e, only) { continue }
+            if used { p.new_line() }
+            if part is .None && p.first is .None { p.first = .Some(p.line) }
+            p.line += p.format(e.text, .Some(number_in(e)))
+            used = true
+        }
+        if only != 0 { continue }
+        for at in s.own {
+            if used { p.new_line() }
+            if p.first is .None { p.first = .Some(p.line) }
+            let m: view complete.Match = g.matches[at]
+            p.last = m.number
+            p.spots.push(Spot { line: p.line, from: 0, end: columns, group: i, at, column: 0 })
+            let text = text_of(list, m, page)
+            if p.shows(p.line) {
+                let special = p.special(m, i, at, true)
+                p.in_match = true
+                if p.color(special, g.name, text, .{}) is .Some(st) { p.own_line(text, move st) } else { let _ = p.format(text, .None) }
+                p.in_match = false
+                p.stop_color()
+            }
+            p.line += format_lines(text, .None, page)
+            used = true
+        }
+        if s.cells.len() == 0 { continue }
+        if used { p.new_line() }
+        used = true
+        let (left, right): (u64, u64) = if s.across { (s.columns, 1) } else { (1, s.lines) }
+        let todo = s.cells.len()
+        for line in 0..s.lines {
+            if todo == 0 { break }
+            if line > 0 { p.new_line() }
+            let from: u64 = 0
+            for column in 0..s.columns {
+                let n = line * left + column * right
+                let width = s.widths[column]
+                if todo == 0 || n >= s.cells.len() { p.gap(g.name, width); continue }
+                todo -= 1
+                let c = s.cells[n]
+                p.spots.push(Spot { line: p.line, from, end: from + (if width > 0 { width } else { columns }), group: i, at: c.at, column })
+                p.cell(list, i, s, c, width, column + 1 == s.columns)
+                if p.first is .None { p.first = .Some(p.line) }
+                from += width
+            }
+        }
+    }
+    p
+}
+
+/// `clprintm` in C, for a match in the columns.
+priv fn Painter.cell(mut p: Painter, list: complete.Matches, group: u64, s: Shape, c: Cell, width: u64, is_last: bool) {
+    let g: view complete.Group = list.groups[group]
+    let m: view complete.Match = g.matches[c.at]
+    p.last = m.number
+    let text = text_of(list, m, p.page)
+    let n = nice_width(text, p.page.utf8)
+    if p.shows(p.line) {
+        let special = p.special(m, group, c.at, false)
+        let strokes = p.color(special, g.name, if c.modes.own != 0 { m.text.clone() } else { text.clone() }, c.modes)
+        p.in_match = true
+        p.nice(text, move strokes)
+        p.in_match = false
+        let selected = special == .Some(.Selected)
+        let mark = mark_of(if p.colors.follows { c.modes.target } else { c.modes.own })
+        let done = n
+        if s.marks && mark != 0 {
+            if !selected { p.stop_color(); p.use_role(.Mark, .Some(g.name)) }
+            p.out.push(mark)
+            done += 1
+        }
+        if width > done + 2 {
+            if !selected { p.stop_color(); p.use_role(.Space, .Some(g.name)) }
+            for _ in done + 2..width { p.out.push(' ') }
+        }
+        p.stop_color()
+        if !is_last {
+            p.use_role(.Space, .Some(g.name))
+            p.out.push_bytes("  ")
+            p.stop_color()
+        }
+    }
+    if n > 0 { p.line += (n - 1) / std.num.max(p.page.columns, 1) }
+}
+
+// ---- pages ----
+
+priv const PROMPT: str = "%SAt %p: Hit TAB for more, or the character to insert%s"
+
+priv fn make_pages(move p: Painter, l: Layout, prompt: [u8]) -> Paged {
+    Paged {
+        text: move p.out, stops: move p.stops, prompt: if prompt.len() == 0 { std.bytes.of_str(PROMPT) } else { prompt.to_vec() },
+        count: l.count, lines: l.lines, last: p.last,
+    }
+}
+
+/// Up to `lines` more lines; begin with `rows - 1`. `above` is how many lines the text being edited takes.
+pub fn Paged.next(mut p: Paged, lines: u64, above: u64, page: Page, style: Style) -> Piece {
+    let from = p.done
+    let left = std.num.max(lines, 1)
+    while p.next_stop < p.stops.len() {
+        let s: view Stop = p.stops[p.next_stop]
+        p.next_stop += 1
+        left -= 1
+        if left > 0 { continue }
+        p.done = s.at
+        let status = Status { match_number: s.last, count: p.count, line: s.line, lines: p.lines, top: !p.asked && s.from_top }
+        p.asked = true
+        return .More { text: p.text[from..s.at].to_vec(), prompt: status_text(p.prompt, status, 0, page, style) }
+    }
+    let text = p.text[from..].to_vec()
+    p.done = p.text.len()
+    let below = p.lines + above > page.rows
+    if below && !p.ended { text.push('\n') }
+    if below && above > 1 && !p.ended {
+        p.ended = true
+        let status = Status { match_number: p.last, count: p.count, line: p.lines - 1, lines: p.lines, top: false }
+        return .More { text: move text, prompt: status_text(p.prompt, status, 0, page, style) }
+    }
+    .Last { text: move text, below }
+}
+
+/// What to print when the user stops, after `clear_question`.
+pub fn Paged.stop(p: Paged) -> Vec<u8> {
+    if p.next_stop == 0 || p.ended { return [] }
+    p.stops[p.next_stop - 1].off.clone()
+}
+
+/// Removes the question.
+pub fn clear_question(columns: u64) -> Vec<u8> {
+    let out = b"\r".to_vec()
+    for _ in 1..columns { out.push(' ') }
+    out.push('\r')
+    out
+}
+
+/// What `%m`, `%l` and `%p` stand for in `$LISTPROMPT` and `$MENUPROMPT`.
+@derive(Copy)
+priv struct Status { match_number: u64, count: u64, line: u64, lines: u64, top: bool }
+
+priv fn status_part(s: Status, letter: u8) -> Option<Vec<u8>> {
+    let (a, b) = if letter == 'm' || letter == 'M' { (s.match_number, s.count) } else { (s.line + 1, s.lines) }
+    let out: Vec<u8> = []
+    match letter {
+        'm' | 'M' | 'l' | 'L' => {
+            out.push_u64(a)
+            out.push('/')
+            out.push_u64(b)
+            if letter < 'a' { for _ in out.len()..std.num.max(9, out.len()) { out.push(' ') } }
+        },
+        'p' | 'P' => {
+            if s.line + 1 == s.lines { out.push_bytes("Bottom") } else if s.top { out.push_bytes(if letter == 'p' { "Top" } else { "Top   " }) } else {
+                let n = (s.line + 1) * 100 / std.num.max(s.lines, 1)
+                if letter == 'P' && n < 10 { out.push(' ') }
+                out.push_u64(n)
+                out.push_bytes(if letter == 'p' { "%" } else { "%   " })
+            }
+        },
+        _ => return .None,
+    }
+    .Some(move out)
+}
+
+/// `skip` is how much shorter than the line it is.
+priv fn status_text(prompt: [u8], s: Status, skip: u64, page: Page, style: Style) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let look = Look {}
+    let _ = walk_format(prompt, .Some(0), page, Walk { status: .Some(s), skip }) { part =>
+        match part {
+            .EndLine(_) => {},
+            other => print_part(mut look, mut out, other, style),
+        }
+    }
+    out
+}

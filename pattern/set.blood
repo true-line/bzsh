@@ -1,0 +1,131 @@
+// Bracket expressions. Ported from zsh 5.9 `Src/pattern.c`. See LICENSE-zsh and the notice in
+// compile.blood.
+namespace pattern
+
+@derive(Copy, Eq, Show)
+pub enum Item {
+    Char { code: u32 },
+    Range { from: u32, to: u32 },
+    Class { name: Named },
+}
+
+/// The inside of `[...]`, in the order it was written, without a leading `^` or `!`. Completion
+/// uses the order: `{a-z}={A-Z}` pairs characters by index.
+pub struct Set {
+    pub items: Vec<Item>
+    /// The answer for each ASCII character, apart from the classes that vary.
+    priv ascii: [u64; 2]
+    priv varies: bool
+}
+
+pub fn Set.new() -> Set { Set { items: [], ascii: [0; 2], varies: false } }
+
+pub fn Set.add(mut s: Set, item: Item) {
+    match item {
+        .Char { code } => s.mark(code, code),
+        .Range { from, to } => s.mark(from, to),
+        .Class { name } => for i in 0..128u32 { if class_has_ascii(name, i.to_u8()) { s.mark(i, i) } },
+    }
+    if item is .Class(name) && class_varies(name) { s.varies = true }
+    s.items.push(item)
+}
+
+/// Sets the bits of the ASCII characters `from` to `to`.
+@inline
+priv fn Set.mark(mut s: Set, from: u32, to: u32) {
+    for w in 0..2u32 {
+        let low = std.num.max(from, w * 64)
+        let high = std.num.min(to, w * 64 + 63)
+        if low <= high { s.ascii[w.to_u64()] = s.ascii[w.to_u64()] | ((std.u64.MAX >> (63 - (high - low)).to_u64()) << (low % 64).to_u64()) }
+    }
+}
+
+/// `form` tells a stray byte from a character for `[:INVALID:]` and `[:INCOMPLETE:]`.
+@inline
+priv fn set_has(s: Set, c: u32, form: Form, env: Env) -> bool {
+    if c < 128 && !s.varies { return (s.ascii[(c / 64).to_u64()] >> (c % 64).to_u64()) & 1 == 1 }
+    s.find(c, form, env) is .Some(_)
+}
+
+priv fn Item.has(item: Item, c: u32, form: Form, env: Env) -> bool {
+    match item {
+        .Char { code } => code == c,
+        .Range { from, to } => from <= c && c <= to,
+        .Class { name } => if name == .Incomplete { form == .Incomplete }
+            else if name == .Invalid { form == .Invalid }
+            else if c >= 128 { class_has_wide(name, c, env) }
+            else if class_varies(name) { class_has_varying(name, c.to_u8(), env) }
+            else { class_has_ascii(name, c.to_u8()) },
+    }
+}
+
+/// How many places an item takes up when completion counts them.
+priv fn Item.places(item: Item) -> u64 {
+    if item is .Range { from, to } && to > from { (to - from).to_u64() + 1 } else { 1 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Found {
+    /// Counts every character of a range, and one for a class.
+    pub index: u64
+    pub class: Option<Named>
+}
+
+priv fn Set.find(s: Set, c: u32, form: Form, env: Env) -> Option<Found> {
+    let index: u64 = 0
+    for item in s.items {
+        if item.has(c, form, env) {
+            return .Some(match item {
+                .Char { .. } => Found { index, class: .None },
+                .Range { from, .. } => Found { index: index + (c - from).to_u64(), class: .None },
+                .Class { name } => Found { index, class: .Some(name) },
+            })
+        }
+        index += item.places()
+    }
+    .None
+}
+
+/// `mb_patmatchrange` in C.
+pub fn Set.index_of(s: Set, c: u32, env: Env) -> Option<Found> { s.find(c, .Valid, env) }
+
+/// What sits at an index `index_of` gave: a character or a class. `mb_patmatchindex` in C.
+pub fn Set.at(s: Set, index: u64) -> Option<Item> {
+    let left = index
+    for item in s.items {
+        let n = item.places()
+        if left < n {
+            return .Some(if item is .Range { from, .. } { .Char { code: from + left.to_u32() } } else { item })
+        }
+        left -= n
+    }
+    .None
+}
+
+/// Back to text, as real bytes. `pattern_range_to_string` in C.
+pub fn Set.show(s: Set) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for item in s.items {
+        match item {
+            .Char { code } => push_code(mut out, code),
+            .Range { from, to } => {
+                push_code(mut out, from)
+                out.push('-')
+                push_code(mut out, to)
+            }
+            .Class { name } => out.push_bytes("[:${name.name()}:]"),
+        }
+    }
+    out
+}
+
+priv fn push_code(mut out: Vec<u8>, c: u32) {
+    if c >= 128 && std.text.Char.check(c) is .Some(w) {
+        let s = ""
+        std.text.push_char(mut s, w)
+        out.push_bytes(s)
+    } else {
+        // A stray byte, or a byte when multibyte is off.
+        out.push(c.to_u8())
+    }
+}

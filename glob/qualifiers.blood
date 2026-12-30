@@ -1,0 +1,550 @@
+// The part in parentheses at the end of a word: `(.om[1,3]:t)`. Ported from zsh 5.9 `Src/glob.c`.
+// See LICENSE-zsh.
+namespace glob
+
+/// A condition on a file.
+priv enum Check {
+    Is { kind: bzsys.Kind },
+    /// Block or character.
+    IsDevice,
+    /// A plain file someone can execute.
+    IsProgram,
+    /// Any of these permission bits.
+    AnyPerm { bits: i64 },
+    /// All of the bits in `on` and none of those in `off`.
+    Perms { on: i64, off: i64 },
+    OnDevice { dev: i64 },
+    Owner { uid: i64 },
+    OwnerGroup { gid: i64 },
+    /// A directory with something in it.
+    NotEmpty,
+    Links { range: Range },
+    /// In units of `unit` bytes, rounded up.
+    Size { unit: i64, range: Range },
+    /// Age in whole units of `unit` seconds.
+    Age { time: Time, unit: i64, range: Range },
+    Code { code: Vec<u8> },
+}
+
+@derive(Copy, Eq)
+priv enum Time { Access, Change, Inode }
+
+@derive(Copy)
+priv struct Range { order: std.Ordering, n: i64 }
+
+priv fn in_range(n: i64, r: Range) -> bool { n.cmp(r.n) == r.order }
+
+priv struct Test {
+    check: Check
+    negate: bool
+    /// Look at what a link points to.
+    follow: bool
+}
+
+@derive(Copy, Eq)
+priv enum By { Name, Depth, Size, Links, Time { time: Time }, Code, Nothing }
+
+priv struct Sort {
+    by: By
+    follow: bool
+    down: bool
+    code: Vec<u8> = []
+}
+
+priv const MAX_SORTS: u64 = 12
+
+priv struct Qualifiers {
+    /// Alternatives, each a list of tests that must all pass. Empty when there are no tests.
+    tests: Vec<Vec<Test>> = []
+    /// Modifiers such as `:t:r`.
+    mods: Vec<u8> = []
+    null_glob: bool
+    mark_dirs: bool
+    /// Mark every type of file, as `ls -F` does.
+    mark_types: bool = false
+    /// Whether marks go by what a link points to.
+    mark_follow: bool = false
+    hide_dots: bool
+    numeric: bool
+    /// Stop after this many matches; 0 for no limit.
+    limit: u64 = 0
+    /// Never empty once read.
+    sorts: Vec<Sort> = []
+    before: Vec<Vec<u8>> = []
+    after: Vec<Vec<u8>> = []
+    /// The subscript.
+    first: i64 = 0
+    last: i64 = -1
+}
+
+/// Where the qualifiers of a word begin.
+@derive(Copy, Eq, Show)
+pub struct Found {
+    /// The opening parenthesis.
+    pub open: u64
+    /// Written as `(#q...)`.
+    pub explicit: bool
+}
+
+/// Whether a word ends in qualifiers. `bare` allows them without `#q`. (C: `checkglobqual`)
+pub fn find_qualifiers(word: [u8], set: Setup, bare: bool) -> Option<Found> {
+    let n = word.len()
+    if n < 2 || word[n - 1] != base.tok.OUTPAR { return .None }
+    let disabled = set.disabled.names(true)
+    let extended = set.options.is_on(.ExtendedGlob)
+    let bar = !disabled.contains("|")
+    let tilde = extended && !disabled.contains("~")
+    let depth: i64 = 0
+    let plain = bare
+    let i = n - 2
+    while word[i] != base.tok.INPAR || depth != 0 {
+        // Alternatives and exclusions are part of the pattern.
+        match word[i] {
+            base.tok.OUTPAR => {
+                depth += 1
+                if bar { plain = false }
+            }
+            base.tok.BAR => if bar { plain = false }
+            base.tok.TILDE => if tilde { plain = false }
+            base.tok.INPAR => depth -= 1
+            _ => {}
+        }
+        if i == 0 { break }
+        i -= 1
+    }
+    if word[i] != base.tok.INPAR { return .None }
+    if extended && !disabled.contains("#") && word[i + 1] == base.tok.POUND {
+        return if peek(word, i + 2) == 'q' { .Some(Found { open: i, explicit: true }) } else { .None }
+    }
+    if plain { .Some(Found { open: i, explicit: false }) } else { .None }
+}
+
+/// Reads all the qualifiers at the end of `word`, and returns them with the length of what is left.
+priv fn read_qualifiers<S: std.Storable + ?Discard>(
+    mut sh: S,
+    word: [u8],
+    set: Setup,
+    ask: (mut S, Ask) -> Answer fails E,
+) -> (Qualifiers, u64) needs { bzsys.Dirs } fails { Error, E } {
+    let o = set.options
+    let q = Qualifiers {
+        null_glob: o.is_on(.NullGlob),
+        mark_dirs: o.is_on(.MarkDirs),
+        hide_dots: !o.is_on(.GlobDots),
+        numeric: o.is_on(.NumericGlobSort),
+    }
+    let len = word.len()
+    // Only the last set may leave out the `#q`.
+    let bare = o.is_on(.BareGlobQual)
+    while find_qualifiers(word[..len], set, bare) is .Some(f) {
+        let text = word[f.open + (if f.explicit { 3 } else { 1 })..len - 1].to_vec()
+        for c in mut text { if c == base.tok.DASH { c = '-' } }
+        read_set<S>(mut sh, text, set, mut q, ask)?
+        len = f.open
+        bare = false
+    }
+    if q.sorts.len() == 0 {
+        let by: By = if q.limit > 0 { .Nothing } else { .Name }
+        q.sorts.push(Sort { by, follow: false, down: false })
+    }
+    (move q, len)
+}
+
+/// Reads one set, the text between the parentheses, into `q`.
+priv fn read_set<S: std.Storable + ?Discard>(
+    mut sh: S,
+    s: [u8],
+    set: Setup,
+    mut q: Qualifiers,
+    ask: (mut S, Ask) -> Answer fails E,
+) needs { bzsys.Dirs } fails { Error, E } {
+    let negate = false
+    let follow = false
+    let groups: Vec<Vec<Test>> = []
+    let group: Vec<Test> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        i += 1
+        let check: Option<Check> = .None
+        match c {
+            ',' => {
+                negate = false
+                follow = false
+                if group.len() > 0 { groups.push(std.mem.take(mut group)) }
+            }
+            ':' => {
+                // Sets are read from the right, and the modifiers apply from the left.
+                let mods = base.tok.untokenize(s[i - 1..])
+                mods.push_bytes(q.mods)
+                q.mods = move mods
+                break
+            }
+            '^' | base.tok.HAT => negate = !negate
+            '-' => follow = !follow
+            '@' => check = .Some(.Is { kind: .Link })
+            '=' | base.tok.EQUALS => check = .Some(.Is { kind: .Socket })
+            'p' => check = .Some(.Is { kind: .Fifo })
+            '/' => check = .Some(.Is { kind: .Dir })
+            '.' => check = .Some(.Is { kind: .Regular })
+            '%' => {
+                let next = peek(s, i)
+                if next == 'b' || next == 'c' { i += 1 }
+                check = .Some(if next == 'b' { .Is { kind: .Block } } else if next == 'c' { .Is { kind: .Char } } else { .IsDevice })
+            }
+            base.tok.STAR => check = .Some(.IsProgram)
+            'r' => check = .Some(.AnyPerm { bits: 0o400 })
+            'w' => check = .Some(.AnyPerm { bits: 0o200 })
+            'x' => check = .Some(.AnyPerm { bits: 0o100 })
+            'A' => check = .Some(.AnyPerm { bits: 0o040 })
+            'I' => check = .Some(.AnyPerm { bits: 0o020 })
+            'E' => check = .Some(.AnyPerm { bits: 0o010 })
+            'R' => check = .Some(.AnyPerm { bits: 0o004 })
+            'W' => check = .Some(.AnyPerm { bits: 0o002 })
+            'X' => check = .Some(.AnyPerm { bits: 0o001 })
+            's' => check = .Some(.AnyPerm { bits: 0o4000 })
+            'S' => check = .Some(.AnyPerm { bits: 0o2000 })
+            't' => check = .Some(.AnyPerm { bits: 0o1000 })
+            'd' => check = .Some(.OnDevice { dev: read_number(s, mut i)? })
+            'l' => check = .Some(.Links { range: read_range(s, mut i)? })
+            'U' => check = .Some(.Owner { uid: bzsys.own_user() })
+            'G' => check = .Some(.OwnerGroup { gid: bzsys.own_group() })
+            'u' => check = .Some(.Owner { uid: read_owner(s, mut i, set, false)? })
+            'g' => check = .Some(.OwnerGroup { gid: read_owner(s, mut i, set, true)? })
+            'f' => {
+                let (on, off) = read_perms(s, mut i)?
+                check = .Some(.Perms { on, off })
+            }
+            'F' => check = .Some(.NotEmpty)
+            'M' => {
+                q.mark_dirs = !negate
+                if !negate { q.mark_follow = follow }
+            }
+            'T' => {
+                q.mark_types = !negate
+                if !negate { q.mark_follow = follow }
+            }
+            'N' => q.null_glob = !negate
+            'D' => q.hide_dots = negate
+            'n' => q.numeric = !negate
+            'Y' => {
+                q.limit = 0
+                if !negate {
+                    let begin = i
+                    let n = read_number(s, mut i)?
+                    if n < 0 || n > std.i32.MAX.to_i64() { fail error("value too big: Y", s[begin..]) }
+                    q.limit = n.to_u64()
+                }
+            }
+            'a' => check = .Some(read_age(s, mut i, .Access)?)
+            'm' => check = .Some(read_age(s, mut i, .Change)?)
+            'c' => check = .Some(read_age(s, mut i, .Inode)?)
+            'L' => {
+                let unit: i64 = match peek(s, i) {
+                    'p' | 'P' => 512,
+                    'k' | 'K' => 1 << 10,
+                    'm' | 'M' => 1 << 20,
+                    'g' | 'G' => 1 << 30,
+                    't' | 'T' => 1 << 40,
+                    _ => 1,
+                }
+                if unit > 1 { i += 1 }
+                check = .Some(.Size { unit, range: read_range(s, mut i)? })
+            }
+            'o' | 'O' => {
+                let sort = read_sort(s, mut i, set, q.sorts, follow)?
+                sort.down = negate != (c == 'O')
+                q.sorts.push(move sort)
+            }
+            'e' | '+' => check = .Some(.Code { code: read_code(s, mut i, set)? })
+            'P' => {
+                let word = read_code(s, mut i, set)?
+                if negate { q.after.push(move word) } else { q.before.push(move word) }
+            }
+            '[' | base.tok.INBRACK => {
+                let .Subscript { first, last, used } = ask(mut sh, .Subscript { text: s[i - 1..] })? else {
+                    fail error("invalid subscript", b"")
+                }
+                if used == 0 || used > s.len() - (i - 1) { fail error("invalid subscript", b"") }
+                q.first = first
+                q.last = last
+                i += used - 1
+            }
+            _ => fail error("unknown file attribute: ", s[i - 1..i - 1 + char_len(s, i - 1, is_utf8(set))])
+        }
+        if move check is .Some(check) { group.push(Test { check: move check, negate, follow }) }
+    }
+    if groups.len() == 0 && group.len() == 0 { return }
+    // After a comma at the end this is empty and lets every file through.
+    groups.push(move group)
+    if q.tests.len() == 0 {
+        q.tests = move groups
+        return
+    }
+    // Every alternative of this set goes with every one of the sets to its right.
+    let both: Vec<Vec<Test>> = []
+    for a in groups {
+        for b in q.tests {
+            let all = a.clone()
+            for t in b { all.push(t.clone()) }
+            both.push(move all)
+        }
+    }
+    q.tests = move both
+}
+
+/// (C: `qgetnum`)
+@overflow(wrap)
+priv fn read_number(s: [u8], mut i: u64) -> i64 fails { Error } {
+    if !std.text.is_ascii_digit(peek(s, i)) { fail error("number expected", b"") }
+    let n: i64 = 0
+    while std.text.is_ascii_digit(peek(s, i)) {
+        n = n * 10 + (s[i] - '0').to_i64()
+        i += 1
+    }
+    n
+}
+
+priv fn read_range(s: [u8], mut i: u64) -> Range fails { Error } {
+    let order: std.Ordering = match peek(s, i) {
+        '+' => .Greater,
+        '-' => .Less,
+        _ => .Equal,
+    }
+    if order != .Equal { i += 1 }
+    Range { order, n: read_number(s, mut i)? }
+}
+
+priv fn read_age(s: [u8], mut i: u64, time: Time) -> Check fails { Error } {
+    let unit: i64 = match peek(s, i) {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86_400,
+        'w' => 604_800,
+        'M' => 2_592_000,
+        _ => 0,
+    }
+    if unit > 0 { i += 1 } else { unit = 86_400 }
+    .Age { time, unit, range: read_range(s, mut i)? }
+}
+
+/// A user or group: a number, or a name between delimiters.
+priv fn read_owner(s: [u8], mut i: u64, set: Setup, group: bool) -> i64 needs { bzsys.Dirs } fails { Error } {
+    if std.text.is_ascii_digit(peek(s, i)) { return read_number(s, mut i)? }
+    let .Some(d) = delimited(s, i, is_utf8(set)) else {
+        fail error(if group { "missing delimiter for 'g' glob qualifier" } else { "missing delimiter for 'u' glob qualifier" }, b"")
+    }
+    i = d.next
+    let name = s[d.from..d.to]
+    let c_name = base.tok.unmetafy(base.tok.untokenize(name))
+    c_name.push(0)
+    if group {
+        let .Some(id) = bzsys.group_id(c_name) else { fail error("unknown group", b"") }
+        return id
+    }
+    let .Some(id) = bzsys.user_id(c_name) else {
+        let e = error("unknown username '", name)
+        e.message.push('\'')
+        fail e
+    }
+    id
+}
+
+/// Permissions as for `chmod`: `644`, `=644`, `+x`-like octal such as `+111`, or a list in
+/// delimiters such as `{u+x,o-w}`. Returns the bits that must be on and off. (C: `qgetmodespec`)
+priv fn read_perms(s: [u8], mut i: u64) -> (i64, i64) fails { Error } {
+    let end: u8 = 0
+    let c = peek(s, i)
+    if !(is_mode_digit(c) || c == '=' || c == base.tok.EQUALS || c == '+' || c == '-') {
+        end = closer(c)
+        i += 1
+    }
+    let on: i64 = 0
+    let off: i64 = 0
+    while true {
+        let who: i64 = 0
+        while end != 0 {
+            match peek(s, i) {
+                'u' => who |= 0o4700
+                'g' => who |= 0o2070
+                'o' => who |= 0o1007
+                'a' => who |= 0o7777
+                _ => break
+            }
+            i += 1
+        }
+        let how: u8 = match peek(s, i) {
+            '+' => '+',
+            '-' => '-',
+            _ => '=',
+        }
+        let c = peek(s, i)
+        if c == '+' || c == '-' || c == '=' || c == base.tok.EQUALS { i += 1 }
+        let bits: i64 = 0
+        // The bits that `?` leaves open, and those above the digits given.
+        let open: i64 = 0o7777
+        if who != 0 {
+            while peek(s, i) != ',' && peek(s, i) != end {
+                match peek(s, i) {
+                    'x' => bits |= 0o111
+                    'w' => bits |= 0o222
+                    'r' => bits |= 0o444
+                    's' => bits |= 0o6000
+                    't' => bits |= 0o1000
+                    d if d >= '0' && d <= '7' => bits |= (d - '0').to_i64() * 0o111
+                    _ => fail error("invalid mode specification", b"")
+                }
+                i += 1
+            }
+            if how != '-' { on |= bits & who }
+            if how == '=' { bits = ~bits }
+            if how != '+' { off |= bits & who }
+        } else {
+            if !is_mode_digit(peek(s, i)) { fail error("invalid mode specification", b"") }
+            while is_mode_digit(peek(s, i)) {
+                let digit = s[i] >= '0' && s[i] <= '7'
+                bits = ((bits << 3) | (if digit { (s[i] - '0').to_i64() } else { 0 })) & 0o7777
+                open = ((open << 3) | (if digit { 0 } else { 7 })) & 0o7777
+                i += 1
+            }
+            if end != 0 && peek(s, i) != end && peek(s, i) != ',' { fail error("invalid mode specification", b"") }
+            if how == '=' {
+                on = (on & ~open) | bits
+                off = (off & ~open) | (~bits & ~open)
+            } else if how == '+' {
+                on |= bits
+            } else {
+                off |= bits
+            }
+        }
+        if end == 0 { break }
+        // C stays on the delimiter after an octal number, and then trips over it.
+        i += 1
+        if s[i - 1] == end { break }
+    }
+    (on & 0o7777, off & 0o7777)
+}
+
+priv fn is_mode_digit(c: u8) -> bool { (c >= '0' && c <= '7') || c == '?' || c == base.tok.QUEST }
+
+priv fn read_sort(s: [u8], mut i: u64, set: Setup, sorts: [Sort], follow: bool) -> Sort fails { Error } {
+    if sorts.len() == MAX_SORTS { fail error("too many glob sort specifiers", b"") }
+    let c = peek(s, i)
+    i += 1
+    let by: By = match c {
+        'n' => .Name,
+        'L' => .Size,
+        'l' => .Links,
+        'a' => .Time { time: .Access },
+        'm' => .Time { time: .Change },
+        'c' => .Time { time: .Inode },
+        'd' => .Depth,
+        'N' => .Nothing,
+        'e' | '+' => .Code,
+        _ => fail error("unknown sort specifier", b""),
+    }
+    let sort = Sort { by, follow: follow && (by is .Size | .Links | .Time { .. }), down: false }
+    if by == .Code {
+        sort.code = read_code(s, mut i, set)?
+        return sort
+    }
+    for old in sorts {
+        if old.by == by && old.follow == sort.follow { fail error("doubled sort specifier", b"") }
+    }
+    sort
+}
+
+/// The code after `e`, or the function name after `+`; also the word after `P`. (C:
+/// `glob_exec_string`)
+priv fn read_code(s: [u8], mut i: u64, set: Setup) -> Vec<u8> fails { Error } {
+    let from = i
+    let to = i
+    if s[i - 1] == '+' {
+        to = identifier_end(s, i, set)
+        if to == from { fail error("missing identifier after `+'", b"") }
+        i = to
+    } else {
+        let .Some(d) = delimited(s, i, is_utf8(set)) else { fail error("missing end of string", b"") }
+        from = d.from
+        to = d.to
+        i = d.next
+    }
+    base.tok.untokenize(s[from..to])
+}
+
+@derive(Copy)
+priv struct Delimited { from: u64, to: u64, next: u64 }
+
+/// Text between two of any character, or between brackets. (C: `get_strarg`)
+priv fn delimited(s: [u8], at: u64, utf8: bool) -> Option<Delimited> {
+    if at >= s.len() { return .None }
+    let n = char_len(s, at, utf8)
+    let from = at + n
+    let i = from
+    while i < s.len() {
+        let len = char_len(s, i, utf8)
+        let ends = if n == 1 { s[i] == closer(s[at]) } else { s[at..from] == s[i..i + len] }
+        if ends { return .Some(Delimited { from, to: i, next: i + len }) }
+        i += len
+    }
+    .None
+}
+
+priv fn closer(c: u8) -> u8 {
+    match c {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        base.tok.INPAR => base.tok.OUTPAR,
+        base.tok.INBRACK => base.tok.OUTBRACK,
+        base.tok.INBRACE => base.tok.OUTBRACE,
+        base.tok.INANG => base.tok.OUTANG,
+        _ => c,
+    }
+}
+
+priv fn is_utf8(set: Setup) -> bool { set.utf8 && set.options.is_on(.Multibyte) }
+
+/// How many bytes the character at `at` takes up in metafied text.
+priv fn char_len(s: [u8], at: u64, utf8: bool) -> u64 { read_char(s, at, utf8).1 }
+
+/// The character at `at`, or `.None` if the bytes aren't valid, and how many bytes it takes up.
+priv fn read_char(s: [u8], at: u64, utf8: bool) -> (Option<u32>, u64) {
+    let one: u64 = if s[at] == base.tok.META && at + 1 < s.len() { 2 } else { 1 }
+    let lead = if one == 2 { s[at + 1] ^ 32 } else { s[at] }
+    if lead < 128 { return (.Some(lead.to_u32()), one) }
+    let more: u64 = if lead >= 0xf0 { 3 } else if lead >= 0xe0 { 2 } else { 1 }
+    if !utf8 || lead < 0xc2 || lead > 0xf4 || base.tok.is_token(s[at]) { return (.None, one) }
+    let c = (lead & (0x3f >> more.to_u8())).to_u32()
+    let i = at + one
+    for _ in 0..more {
+        if i >= s.len() || base.tok.is_token(s[i]) { return (.None, one) }
+        let meta = s[i] == base.tok.META && i + 1 < s.len()
+        let b = if meta { s[i + 1] ^ 32 } else { s[i] }
+        if b & 0xc0 != 0x80 { return (.None, one) }
+        c = (c << 6) | (b & 0x3f).to_u32()
+        i += if meta { 2 } else { 1 }
+    }
+    (.Some(c), i - at)
+}
+
+/// (C: `itype_end` with `IIDENT`)
+priv fn identifier_end(s: [u8], at: u64, set: Setup) -> u64 {
+    let wide = pattern.Set.new()
+    wide.add(.Class { name: .Alnum })
+    let i = at
+    while i < s.len() && !base.tok.is_token(s[i]) {
+        let (c, len) = read_char(s, i, is_utf8(set))
+        let .Some(c) = c else { break }
+        let ok = if c < 128 {
+            set.env.classes.is(c.to_u8(), .Ident)
+        } else {
+            !set.options.is_on(.PosixIdentifiers) && (wide.index_of(c, set.env) is .Some(_))
+        }
+        if !ok { break }
+        i += len
+    }
+    i
+}

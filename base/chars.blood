@@ -77,15 +77,21 @@ pub fn push_meta(mut out: Vec<u8>, c: u8) {
 
 /// Real bytes to the shell's own form.
 pub fn metafy(raw: [u8]) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(raw.len())
-    for c in raw { push_meta(mut out, c) }
+    // Text is nearly always ASCII, which can be skipped many bytes at a time.
+    let plain = std.bytes.find_byte(raw, 0, std.bytes.find_non_ascii(raw, 0, raw.len()), 0)
+    if plain == raw.len() { return raw.to_vec() }
+    let out = Vec.with_capacity<u8>(raw.len() + 8)
+    out.push_bytes(raw[..plain])
+    for c in raw[plain..] { push_meta(mut out, c) }
     out
 }
 
 /// The shell's own form back to real bytes. Tokens pass through unchanged.
 pub fn unmetafy(s: [u8]) -> Vec<u8> {
+    let i = std.bytes.find_byte(s, 0, s.len(), META)
+    if i == s.len() { return s.to_vec() }
     let out = Vec.with_capacity<u8>(s.len())
-    let i: u64 = 0
+    out.push_bytes(s[..i])
     while i < s.len() {
         if s[i] == META && i + 1 < s.len() {
             i = i + 1
@@ -107,8 +113,11 @@ pub fn typed(c: u8) -> u8 {
 /// Turns every token back into the character it was typed as, for messages and `text`. Quote marks
 /// and backslashes come back too; use `remove_nulls` first to drop them.
 pub fn untokenize(s: [u8]) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(s.len())
     let i: u64 = 0
+    while i < s.len() && !(s[i] >= META && s[i] <= NULARG) { i += 1 }
+    if i == s.len() { return s.to_vec() }
+    let out = Vec.with_capacity<u8>(s.len())
+    out.push_bytes(s[..i])
     while i < s.len() {
         let c = s[i]
         if c == META && i + 1 < s.len() {
@@ -142,8 +151,11 @@ pub fn remove_nulls(mut s: Vec<u8>) {
 pub fn has_token(s: [u8]) -> bool {
     let i: u64 = 0
     while i < s.len() {
-        if s[i] == META { i = i + 2; continue }
-        if is_token(s[i]) { return true }
+        let c = s[i]
+        // Text is nearly all ASCII, which is below every token.
+        if c < META { i = i + 1; continue }
+        if c == META { i = i + 2; continue }
+        if is_token(c) { return true }
         i = i + 1
     }
     false

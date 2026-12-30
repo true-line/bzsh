@@ -1,0 +1,347 @@
+// Match specifications: the `-M` option of `compadd`, such as `m:{a-z}={A-Z} r:|.=*`.
+// Ported from zsh 5.9 `Src/Zle/complete.c` (`parse_cmatcher`) and `Src/Zle/compmatch.c`
+// (`pattern_match`). See LICENSE-zsh.
+namespace complete
+
+/// What completion needs to know about the shell. Build it again when an option or the locale changes.
+@derive(Copy)
+pub struct Env {
+    pub text: view text.Env
+    /// The same without the character for history expansion. `makebangspecial(0)`
+    pub no_history: view text.Env
+    pub pattern: view pattern.Env
+    pub options: view base.Options
+    pub rules: view pattern.Rules
+    /// Set here, not by the caller: the word is in a brace that isn't closed, so commas are quoted.
+    /// `makecommaspecial`
+    pub commas: bool = false
+}
+
+/// One element of a specification, for one character. `struct cpattern` in C.
+priv enum Element {
+    /// `?`
+    Any,
+    Char { code: u32 },
+    /// `[...]`
+    Class { set: pattern.Set, negated: bool },
+    /// `{...}`, whose characters stand for those at the same places in the other pattern.
+    Pair { set: pattern.Set },
+}
+
+@derive(Copy, Eq)
+priv enum Side { None, Left, Right }
+
+/// `*` and `**` as the word pattern.
+@derive(Copy, Eq)
+priv enum Star { No, One, Two }
+
+/// `struct cmatcher` in C.
+priv struct Matcher {
+    /// Which side the anchor is on.
+    side: Side
+    /// `L`, `R`, `M`, `B` and `E`: insert what is on the line, not the candidate's text. `CMF_LINE`
+    keep_line: bool
+    /// `b`, `B`, `e` and `E`. `CMF_INTER`
+    edge: bool
+    line: Vec<Element>
+    word: Vec<Element>
+    star: Star
+    left: Vec<Element>
+    right: Vec<Element>
+}
+
+/// Without anchors or anything else that restricts it.
+priv fn is_free(m: Matcher) -> bool { m.side == .None && !m.keep_line && !m.edge }
+
+/// A specification that makes no sense. `compadd` prints each message after its name.
+@derive(Eq, Show)
+pub struct BadMatcher { pub messages: Vec<Vec<u8>> }
+
+priv fn bad(message: [u8]) -> BadMatcher { BadMatcher { messages: [message.to_vec()] } }
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// The byte at `i`, or 0 past the end, as C sees it.
+@inline
+priv fn byte_at(s: [u8], i: u64) -> u8 { if i < s.len() { s[i] } else { 0 } }
+
+priv fn parse_matchers(s: [u8], e: Env) -> Vec<Matcher> fails { BadMatcher } {
+    let out: Vec<Matcher> = []
+    let i: u64 = 0
+    while true {
+        while is_blank(byte_at(s, i)) { i += 1 }
+        if i >= s.len() { return out }
+        let kind = s[i]
+        let side: Side = match kind {
+            'b' | 'l' | 'B' | 'L' => .Left,
+            'e' | 'r' | 'E' | 'R' => .Right,
+            'm' | 'M' | 'x' => .None,
+            _ => {
+                let text = b"unknown match specification character `".to_vec()
+                text.push(kind)
+                text.push('\'')
+                fail bad(text)
+            },
+        }
+        let edge = kind == 'b' || kind == 'B' || kind == 'e' || kind == 'E'
+        let keep_line = kind >= 'A' && kind <= 'Z'
+        if byte_at(s, i + 1) != ':' { fail bad(b"missing `:'") }
+        if kind == 'x' {
+            if i + 2 < s.len() && !is_blank(s[i + 2]) { fail bad(b"unexpected pattern following x: specification") }
+            return out
+        }
+        i += 2
+        if i >= s.len() { fail bad(b"missing patterns") }
+        let left: Vec<Element> = []
+        let right: Vec<Element> = []
+        let line: Vec<Element> = []
+        let anchored = side != .None && !edge
+        if anchored && side == .Left {
+            left = parse_elements(s, mut i, '|', e)?
+            let both = i < s.len() && byte_at(s, i + 1) == '|'
+            if both { i += 1 }
+            if i + 1 >= s.len() { fail bad(if both { b"missing right anchor".to_vec() } else { b"missing line pattern".to_vec() }) }
+            i += 1
+            let next = parse_elements(s, mut i, '=', e)?
+            if both { right = move next } else { line = move next }
+        } else {
+            line = parse_elements(s, mut i, if anchored { '|' } else { '=' }, e)?
+        }
+        if anchored && side == .Right {
+            if i + 1 >= s.len() { fail bad(b"missing right anchor") }
+            i += 1
+            if s[i] == '|' {
+                left = std.mem.take(mut line)
+                i += 1
+            }
+            right = parse_elements(s, mut i, '=', e)?
+        }
+        if i >= s.len() { fail bad(b"missing word pattern") }
+        i += 1
+        let word: Vec<Element> = []
+        let star: Star = .No
+        if byte_at(s, i) == '*' {
+            if side == .None { fail bad(b"need anchor for `*'") }
+            i += 1
+            star = .One
+            if byte_at(s, i) == '*' {
+                i += 1
+                star = .Two
+            }
+        } else {
+            let empty = b"need non-empty word or line pattern"
+            word = parse_elements(s, mut i, 0, e) catch {
+                BadMatcher { messages } => {
+                    let all = messages.clone()
+                    if line.len() == 0 { all.push(empty.to_vec()) }
+                    fail BadMatcher { messages: move all }
+                },
+            }
+            if word.len() == 0 && line.len() == 0 { fail bad(empty) }
+        }
+        out.push(Matcher { side, keep_line, edge, line: move line, word: move word, star, left: move left, right: move right })
+    }
+    out
+}
+
+/// `parse_pattern` in C. Reads up to `end`, or to a blank if that is 0.
+priv fn parse_elements(s: [u8], mut i: u64, end: u8, e: Env) -> Vec<Element> fails { BadMatcher } {
+    let out: Vec<Element> = []
+    while i < s.len() && (if end == 0 { !is_blank(s[i]) } else { s[i] != end }) {
+        let c = s[i]
+        if c == '[' || c == '{' {
+            out.push(parse_class(s, mut i, e)?)
+        } else if c == '?' {
+            i += 1
+            out.push(.Any)
+        } else if c == '*' || c == '(' || c == ')' || c == '=' {
+            let text = b"invalid pattern character `".to_vec()
+            text.push(c)
+            text.push('\'')
+            fail bad(text)
+        } else {
+            if c == '\\' && i + 1 < s.len() { i += 1 }
+            let one = text.read_char(s, i, e.text, e.options)
+            i += one.len
+            out.push(.Char { code: one.code })
+        }
+    }
+    out
+}
+
+/// Reads `[...]` or `{...}`. Unlike zsh, it takes a range between two characters that aren't ASCII.
+priv fn parse_class(s: [u8], mut i: u64, e: Env) -> Element fails { BadMatcher } {
+    let pair = s[i] == '{'
+    let end: u8 = if pair { '}' } else { ']' }
+    i += 1
+    let negated = !pair && (byte_at(s, i) == '!' || byte_at(s, i) == '^') && byte_at(s, i + 1) != ']'
+    if negated { i += 1 }
+    let set = pattern.Set.new()
+    let first = true
+    while first || byte_at(s, i) != end {
+        if i >= s.len() { fail bad(b"unterminated character class") }
+        first = false
+        if s[i] == '[' && byte_at(s, i + 1) == ':' {
+            let colon = std.bytes.find_byte(s, i + 2, s.len(), ':')
+            if byte_at(s, colon + 1) == ']' {
+                if pattern.Named.from_name(s[i + 2..colon]) is .Some(name) { set.add(.Class { name }) }
+                i = colon + 2
+                continue
+            }
+        }
+        let from = text.read_char(s, i, e.text, e.options)
+        i += from.len
+        if byte_at(s, i) == '-' && i + 1 < s.len() && s[i + 1] != end {
+            let to = text.read_char(s, i + 1, e.text, e.options)
+            i += 1 + to.len
+            set.add(.Range { from: from.code, to: to.code })
+        } else {
+            set.add(.Char { code: from.code })
+        }
+    }
+    i += 1
+    if pair { .Pair { set: move set } } else { .Class { set: move set, negated } }
+}
+
+priv fn same_elements(a: [Element], b: [Element]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let same = match a[i] {
+            .Any => b[i] is .Any,
+            .Char { code } => if b[i] is .Char { code: other } { code == other } else { false },
+            .Class { set, negated } => if b[i] is .Class { set: other, negated: no } {
+                negated == no && set.items == other.items
+            } else { false },
+            .Pair { set } => if b[i] is .Pair { set: other } { set.items == other.items } else { false },
+        }
+        if !same { return false }
+    }
+    true
+}
+
+/// `cmatchers_same` in C.
+priv fn same_matcher(a: Matcher, b: Matcher) -> bool {
+    a.side == b.side && a.keep_line == b.keep_line && a.edge == b.edge && a.star == b.star
+        && same_elements(a.line, b.line) && same_elements(a.word, b.word)
+        && same_elements(a.left, b.left) && same_elements(a.right, b.right)
+}
+
+/// A match of one character: where it is in a `{...}`, and the class that it is in there.
+/// Everything else is at 0, as if it were the first in one.
+@derive(Copy)
+priv struct Place { index: u64, class: Option<pattern.Named> }
+
+/// `pattern_match1` in C.
+priv fn place_of(el: Element, code: u32, e: Env) -> Option<Place> {
+    let plain = Place { index: 0, class: .None }
+    let yes = match el {
+        .Any => true,
+        .Char { code: want } => want == code,
+        .Class { set, negated } => (set.index_of(code, e.pattern) is .Some(_)) != negated,
+        .Pair { set } => {
+            let .Some(found) = set.index_of(code, e.pattern) else { return .None }
+            return .Some(Place { index: found.index, class: found.class })
+        },
+    }
+    if yes { .Some(plain) } else { .None }
+}
+
+priv fn is_cased(c: Option<pattern.Named>) -> bool { c is .Some(n) && (n == .Lower || n == .Upper) }
+
+/// Whether a character on the line and one in the word go together.
+priv fn places_agree(line: Element, a: u32, word: Element, b: u32, e: Env) -> bool {
+    let .Some(there) = place_of(word, b, e) else { return false }
+    if line is .Any && word is .Any { return true }
+    let .Some(here) = place_of(line, a, e) else { return false }
+    if here.index != there.index { return false }
+    if here.class == there.class { return true }
+    is_cased(here.class) && is_cased(there.class) && text.lower(a) == text.lower(b)
+}
+
+/// Whether the text at `at` fits the elements, or as many of them as there are characters before
+/// `end`. `pattern_match` in C, with one pattern.
+priv fn fits(p: [Element], s: [u8], at: u64, end: u64, e: Env) -> bool {
+    let i = at
+    for el in p {
+        if i >= end { break }
+        let c = text.read_char(s, i, e.text, e.options)
+        if place_of(el, c.code, e) is .None { return false }
+        i += c.len
+    }
+    true
+}
+
+/// The same for the line and the word at once.
+priv fn both_fit(m: Matcher, s: [u8], line: u64, line_end: u64, word: u64, word_end: u64, e: Env) -> bool {
+    let i = line
+    let j = word
+    let n: u64 = 0
+    while n < m.line.len() && n < m.word.len() && i < line_end && j < word_end {
+        let a = text.read_char(s, i, e.text, e.options)
+        let b = text.read_char(s, j, e.text, e.options)
+        if !places_agree(m.line[n], a.code, m.word[n], b.code, e) { return false }
+        i += a.len
+        j += b.len
+        n += 1
+    }
+    fits(m.line.view_of()[n..], s, i, line_end, e) && fits(m.word.view_of()[n..], s, j, word_end, e)
+}
+
+/// The character that goes with `code` at `there` in the other `{...}`. `pattern_match_equivalence`
+/// in C.
+priv fn partner(line: pattern.Set, there: Place, code: u32) -> Option<u32> {
+    match line.at(there.index) {
+        .None | .Some(.Range { .. }) => .None,
+        .Some(.Char { code: found }) => .Some(found),
+        .Some(.Class { name }) => {
+            let .Some(other) = there.class else { return .None }
+            if other == .Upper && name == .Lower { return .Some(text.lower(code)) }
+            if other == .Lower && name == .Upper { return .Some(text.upper(code)) }
+            if other == name { .Some(code) } else { .None }
+        },
+    }
+}
+
+/// `n` characters on from `at`, if there are as many before `end`.
+priv fn forward(s: [u8], at: u64, n: u64, end: u64, e: Env) -> Option<u64> {
+    let i = at
+    for _ in 0..n {
+        if i >= end { return .None }
+        i += if s[i] < 128 { 1 } else { text.read_char(s, i, e.text, e.options).len }
+    }
+    if i > end { .None } else { .Some(i) }
+}
+
+/// `n` characters back from `at`, if there are as many after `start`.
+priv fn back(s: [u8], at: u64, n: u64, start: u64, e: Env) -> Option<u64> {
+    let i = at
+    for _ in 0..n {
+        if i <= start { return .None }
+        i = char_before(s, i, start, e)
+    }
+    .Some(i)
+}
+
+priv fn char_before(s: [u8], at: u64, start: u64, e: Env) -> u64 {
+    let meta = at >= start + 2 && s[at - 2] == base.tok.META
+    if s[at - 1] < 128 && !meta { return at - 1 }
+    for n in 2..9u64 {
+        if at < start + n { break }
+        if s[at - n] >= 0xc2 && text.read_char(s, at - n, e.text, e.options).len == n { return at - n }
+    }
+    if meta { at - 2 } else { at - 1 }
+}
+
+priv fn compiled(s: [u8], e: Env) -> Option<pattern.Prog> {
+    try { .Some(pattern.compile(s, e.rules, pattern.Mode {})?) } catch { pattern.BadPattern { .. } => .None }
+}
+
+/// `strstr` in C.
+priv fn has_text(s: [u8], what: [u8]) -> bool {
+    let i: u64 = 0
+    while i + what.len() <= s.len() {
+        if s[i..i + what.len()] == what { return true }
+        i += 1
+    }
+    false
+}

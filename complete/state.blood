@@ -1,0 +1,494 @@
+// What a completion works with. Ported from zsh 5.9 `Src/Zle/complete.c`, `Src/Zle/compcore.c` and
+// `Src/Zle/comp.h`. See LICENSE-zsh.
+namespace complete
+
+/// `QT_*` in C.
+@derive(Copy, Eq, Show)
+pub enum Quoting { Backslash, Single, Double, Dollars }
+
+priv fn mark_of(q: Quoting) -> str {
+    match q { .Backslash => "\\", .Single => "'", .Double => "\"", .Dollars => "$$'" }
+}
+
+priv fn quote_name(q: Quoting) -> str {
+    match q { .Backslash => "", .Single => "single", .Double => "double", .Dollars => "dollars" }
+}
+
+/// What the cursor is in. `inwhat` in C.
+@derive(Copy, Eq, Show)
+pub enum Context { Nothing, Command, Math, Condition, Assignment, Parameters }
+
+/// The word at the cursor, as `find_word` gives it. Places are bytes in the metafied line.
+pub struct Word {
+    /// The word with tokens, without the braces in `before` and `after`.
+    pub text: Vec<u8>
+    /// The cursor in `text`. `offs`
+    pub at: u64
+    /// Where the word is on the line. `wb` and `we`
+    pub from: u64
+    pub to: u64
+    /// `instring`
+    pub quote: Option<Quoting> = .None
+    pub backtick: bool = false
+    /// `brbeg`, in order.
+    pub before: Vec<Brace> = []
+    /// `brend`, the last one first.
+    pub after: Vec<Brace> = []
+    /// The word is inside a brace that isn't closed, or has one.
+    pub in_braces: bool = false
+    /// What the line has up to the last brace before the cursor, and from the first one after it.
+    pub pre: Option<Vec<u8>> = .None
+    pub post: Option<Vec<u8>> = .None
+    /// The quotes around the word. `qipre` and `qisuf`
+    pub open_quote: Vec<u8> = []
+    pub close_quote: Vec<u8> = []
+    /// The quote to add at the end. `autoq`
+    pub auto_quote: Option<Vec<u8>> = .None
+    pub place: Context = .Nothing
+    /// `lincmd`
+    pub is_command: bool = false
+    /// The operator, if this is where a redirection goes. `linredir` and `rdstr`
+    pub redirect: Option<Vec<u8>> = .None
+    /// `rdstrs`
+    pub redirections: Vec<Vec<u8>> = []
+    /// `cmdstr`
+    pub command: Option<Vec<u8>> = .None
+    /// The parameter that is assigned to, or that has the subscript. `varname`
+    pub name: Option<Vec<u8>> = .None
+    /// `insubscr`
+    pub in_subscript: bool = false
+    /// `linarr`
+    pub in_array: bool = false
+    /// The words of the command, with tokens, and which one this is. `clwords` and `clwpos`
+    pub words: Vec<Vec<u8>> = []
+    pub word_at: u64 = 0
+    /// `$compstate[vared]`
+    pub vared: Option<Vec<u8>> = .None
+}
+
+/// The parameters of a completion function. The shell gives them to it as `$words` and so on.
+pub struct Vars {
+    pub words: Vec<Vec<u8>> = []
+    pub redirections: Vec<Vec<u8>> = []
+    pub current: i64 = 0
+    pub prefix: Vec<u8> = []
+    pub suffix: Vec<u8> = []
+    pub iprefix: Vec<u8> = []
+    pub isuffix: Vec<u8> = []
+    /// Read-only for the function, as is the next one.
+    pub qiprefix: Vec<u8> = []
+    pub qisuffix: Vec<u8> = []
+    priv quote: Vec<u8> = []
+    priv quoting: Vec<u8> = []
+    /// The innermost first. `compqstack`
+    priv stack: Vec<Quoting> = [.Backslash]
+    priv auto_quote: Option<Vec<u8>> = .None
+    /// Those that the function has unset, by `Var`. Their values are empty.
+    pub is_unset: [bool; 9] = [false; 9]
+}
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Var { Words, Redirections, Current, Prefix, Suffix, Iprefix, Isuffix, Qiprefix, Qisuffix }
+
+/// The keys of `$compstate`.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Key {
+    Nmatches, Context, Parameter, Redirect, Quote, Quoting, Restore, List, Insert, Exact, ExactString,
+    PatternMatch, PatternInsert, Unambiguous, UnambiguousCursor, UnambiguousPositions, InsertPositions,
+    ListMax, LastPrompt, ToEnd, OldList, OldInsert, Vared, ListLines, AllQuotes, Ignored,
+}
+
+/// How many there are.
+pub const KEY_COUNT: u64 = 26
+
+priv const KEYS: [str; 26] = [
+    "nmatches", "context", "parameter", "redirect", "quote", "quoting", "restore", "list", "insert", "exact",
+    "exact_string", "pattern_match", "pattern_insert", "unambiguous", "unambiguous_cursor",
+    "unambiguous_positions", "insert_positions", "list_max", "last_prompt", "to_end", "old_list", "old_insert",
+    "vared", "list_lines", "all_quotes", "ignored",
+]
+
+pub fn Key.name(key: Key) -> str { KEYS[std.arena.Ordinal.index(key)] }
+
+pub fn Key.from_name(name: [u8]) -> Option<Key> {
+    for i in 0..KEYS.len() {
+        if std.bytes.of_str(KEYS[i]) == name { return .Some(std.arena.Ordinal.of<Key>(i)) }
+    }
+    .None
+}
+
+pub fn Key.is_readonly(key: Key) -> bool {
+    key is .Nmatches | .Quote | .Quoting | .Unambiguous | .UnambiguousCursor | .UnambiguousPositions
+        | .InsertPositions | .ListLines | .AllQuotes | .Ignored
+}
+
+pub fn Key.is_number(key: Key) -> bool {
+    key is .Nmatches | .UnambiguousCursor | .ListMax | .ListLines | .Ignored
+}
+
+/// `CMF_*` in C.
+@derive(Copy)
+pub struct Traits {
+    /// `-f`
+    pub file: bool = false
+    /// `-q`, `-r` or `-R`: the suffix can go again.
+    pub remove: bool = false
+    /// `-e`, and whether the parameter is in `${...}`, perhaps inside another.
+    pub parameter: bool = false
+    pub braces: bool = false
+    pub nested: bool = false
+    /// `-n`
+    pub unlisted: bool = false
+    /// `-l`
+    pub own_line: bool = false
+    pub no_space: bool = false
+    pub packed: bool = false
+    pub rows: bool = false
+    /// It would look the same as one before it, or it is the first of several that do.
+    pub repeated: bool = false
+    pub repeats: bool = false
+    /// `-C`: it stands for all of the others.
+    pub all: bool = false
+    /// `-E`: it can't be chosen.
+    pub dummy: bool = false
+    priv gone: bool = false
+}
+
+/// What the matches of one `compadd` share.
+pub struct Common {
+    /// The ignored prefix and suffix, with quotes.
+    pub iprefix: Vec<u8> = []
+    pub isuffix: Vec<u8> = []
+    /// How much of those two are quotes. `qipl` and `qisl`
+    pub open_len: u64 = 0
+    pub close_len: u64 = 0
+    /// `-p`, `-s` and `-W`
+    pub path: Vec<u8> = []
+    pub path_end: Vec<u8> = []
+    pub real_path: Vec<u8> = []
+    /// `-P` and `-S`
+    pub prefix: Option<Vec<u8>> = .None
+    pub suffix: Option<Vec<u8>> = .None
+    /// `-r` and `-R`
+    pub remove_on: Option<Vec<u8>> = .None
+    pub remove_with: Option<Vec<u8>> = .None
+    pub auto_quote: Option<Vec<u8>> = .None
+}
+
+/// `struct cmatch` in C. For a file, zsh also looks up its type here, for listing. That is left to
+/// the code that lists it: the file is `Common.real_path` (or `./`) and then `plain`.
+pub struct Match {
+    /// What to insert, with quotes.
+    pub text: Vec<u8>
+    /// The same without.
+    pub plain: Vec<u8>
+    /// `-d`
+    pub shown: Option<Vec<u8>> = .None
+    pub traits: Traits
+    /// Its place in `Matches.common`.
+    pub common: u64
+    /// Where the braces go.
+    priv before: Vec<i64> = []
+    priv after: Vec<i64> = []
+    /// Its number in the group, and in the list. The first is 1.
+    pub in_group: u64 = 0
+    pub number: u64 = 0
+}
+
+/// `struct cexpl` in C.
+@derive(Eq, Show)
+pub struct Explanation {
+    pub text: Vec<u8>
+    /// Show it even without matches.
+    pub always: bool = false
+    pub count: i64 = 0
+}
+
+/// `CGF_*` in C: how a group is sorted, and which repeated matches it keeps.
+@derive(Copy, Eq)
+pub struct Order {
+    pub unsorted: bool = false
+    pub by_match: bool = false
+    pub numeric: bool = false
+    pub reverse: bool = false
+    /// `-1` and `-2`
+    pub drop_next: bool = false
+    pub keep_all: bool = false
+}
+
+/// `struct cmgroup` in C.
+pub struct Group {
+    pub name: Vec<u8>
+    pub order: Order
+    pub matches: Vec<Match> = []
+    pub explanations: Vec<Explanation> = []
+    /// How many are listed, and how many of those on a line of their own.
+    pub listed: u64 = 0
+    pub lines: u64 = 0
+    priv is_new: bool = false
+    /// The matches to keep, sorted.
+    priv picked: Option<Vec<u64>> = .None
+}
+
+/// A list of matches. Groups are in the order in which they were made.
+pub struct Matches {
+    pub groups: Vec<Group> = []
+    pub common: Vec<Common> = []
+    /// `nmatches`, `smatches` and `nmessages`
+    pub count: u64 = 0
+    pub listed: u64 = 0
+    pub messages: u64 = 0
+    /// Whether at least two of them differ. `diffmatches`
+    pub differ: bool = false
+}
+
+/// What the matches have in common so far. `struct aminfo` in C.
+priv struct Shared {
+    line: u64 = 0
+    count: u64 = 0
+    exact: Exact = .No
+    exact_match: Option<Match> = .None
+}
+
+@derive(Copy, Eq)
+priv enum Exact { No, One, Several }
+
+/// The line, metafied. The cursor is a byte in it.
+@derive(Eq, Show)
+pub struct Line {
+    pub text: Vec<u8>
+    pub cursor: u64
+}
+
+/// The match that menu completion has put on the line. `struct menuinfo` in C.
+priv struct Menu {
+    /// The group and the match in it.
+    now: Option<(u64, u64)> = .None
+    /// Where it starts, the length of what was inserted, and of the suffix.
+    from: u64 = 0
+    len: u64 = 0
+    suffix_len: u64 = 0
+    end: u64 = 0
+    /// The cursor was at the end. `we`
+    at_end: bool = false
+    /// The text around the braces that a match must have.
+    pre: Option<Vec<u8>> = .None
+    post: Option<Vec<u8>> = .None
+}
+
+/// Which matches to insert. `useline` in C.
+@derive(Copy, Eq)
+priv enum Insert { Nothing, Tab, Common, All }
+
+/// `usemenu` in C.
+@derive(Copy, Eq, Show)
+pub enum UseMenu {
+    No,
+    /// `menu_complete`, or `menu` in `$compstate[insert]`.
+    Yes,
+    /// `auto_menu`
+    Auto,
+    /// A number in `$compstate[insert]`: insert that one, but don't start menu completion.
+    One,
+}
+
+/// `uselist` in C.
+@derive(Copy, Eq)
+priv enum UseList { No, Yes, Auto, Ambiguous }
+
+/// `movetoend` in C.
+@derive(Copy, Eq)
+priv enum ToEnd { Never, Single, Match, Always }
+
+/// The completion system. It stays from one completion to the next.
+pub struct Completion {
+    /// The parameters of the function that is running.
+    pub vars: Vars = Vars {}
+    /// The last list that was completed, for showing it. `lastmatches`
+    pub list: Matches = Matches {}
+    /// What the editor sets before `begin`: the kind of menu completion, whether to complete
+    /// patterns, whether the key would insert a tab otherwise, the numeric argument, and whether a
+    /// list is on the screen.
+    pub use_menu: UseMenu = .No
+    pub use_glob: bool = false
+    /// The word is in a brace that isn't closed.
+    priv in_braces: bool = false
+    pub would_insert_tab: bool = false
+    pub count: i64 = 1
+    pub list_on_screen: bool = false
+    /// `bash_auto_list` asked only for a list. `bashlistfirst`
+    pub list_first: bool = false
+    /// What the editor does afterwards: show `list`, or clear one that is there.
+    pub show_list: bool = false
+    pub clear_list: bool = false
+    /// Which explanations to show without matches: 1 for those of matches, 2 for messages.
+    pub only_explain: u8 = 0
+    /// Go back to the prompt after the list. `dolastprompt`
+    pub last_prompt: bool = true
+    /// Whether `list` can be used. `validlist`
+    pub has_list: bool = false
+    /// Menu completion is going on. `menucmp`
+    pub in_menu: bool = false
+    /// The last completion was ambiguous. 2 is for `bash_auto_list`. `lastambig`
+    pub ambiguous: u8 = 0
+    /// What the user said when asked whether to show the list. The code that shows it sets this. `minfo.asked`
+    pub wanted: Option<bool> = .None
+    /// Matches that were accepted in this menu completion. `menuacc`
+    priv accepted: u64 = 0
+    priv menu: Menu = Menu {}
+    priv work: Work
+    priv matchers: Vec<Matcher> = []
+    /// Specifications that were read already, and their places in `matchers`.
+    priv specs: Map<Vec<u8>, Vec<u64>>
+    priv texts: Vec<Vec<u8>>
+    priv is_set: [bool; 26] = [false; 26]
+    /// `$compstate[pattern_match]` was assigned to.
+    priv pattern_set: bool = false
+    /// The list being made.
+    priv new: Matches = Matches {}
+    priv group: u64 = 0
+    /// The current explanation, and its place in the group if it is in there.
+    priv explain: Option<Explanation> = .None
+    priv explain_at: Option<u64> = .None
+    /// What the groups were last sorted for, and whether anything came after that.
+    priv changed: bool = false
+    priv sorted: bool = false
+    /// Counts every match that was added. `mnum`
+    priv added: u64 = 0
+    priv shared: Shared = Shared {}
+    /// Matches that `-F` left out. `compignored`
+    priv ignored_count: i64 = 0
+    priv shortest: u64 = 0
+    priv matched: bool = false
+    priv unmatched: bool = false
+    priv has_all: bool = false
+    priv pattern_used: bool = false
+    /// Some candidate was used without quoting it first. `hasunqu`
+    priv unquoted: bool = false
+    /// The kind of `$...` that the cursor is in: 1 for `$x`, 2 for `${x}`. `ispar`
+    priv in_parameter: u8 = 0
+    priv nested: bool = false
+    /// Double quotes in `${"x"}` before and after the name. `parq` and `eparq`
+    priv quotes_before: u64 = 0
+    priv quotes_after: u64 = 0
+    /// What is before the name. `parpre`
+    priv parameter_start: Option<Vec<u8>> = .None
+    /// The word, now without what is around the parameter.
+    priv from: u64 = 0
+    priv to: u64 = 0
+    priv pre: Option<Vec<u8>> = .None
+    priv post: Option<Vec<u8>> = .None
+    /// The length that the prefix and suffix had, and whether that has changed.
+    priv prefix_len: u64 = 0
+    priv suffix_len: u64 = 0
+    priv resized: bool = false
+    priv original: Line = Line { text: [], cursor: 0 }
+    priv insert: Insert = .Nothing
+    priv use_list: UseList = .No
+    priv force_list: bool = false
+    priv start_auto: bool = false
+    priv to_end: ToEnd = .Never
+    priv use_exact: bool = false
+    priv keep_list: bool = false
+    priv keep_insert: bool = false
+    priv chosen: i64 = 0
+    priv add_space: bool = false
+    /// `fromcomp`: the last completion put the word there, or moved the cursor into it.
+    priv from_last: bool = false
+    priv moved_in: bool = false
+    /// Where the last insertion ended. `lastend`
+    priv last_end: u64 = 0
+    /// Where the last brace went before and after the cursor. `brpcs` and `brscs`
+    priv brace_before: u64 = 0
+    priv brace_after: Option<u64> = .None
+    /// What `$compstate[unambiguous]` and so on had for `added` matches.
+    priv common_at: Option<u64> = .None
+    priv common_text: Vec<u8> = []
+    priv common_cursor: u64 = 0
+    priv common_places: Vec<u8> = []
+    priv insert_places: Vec<u8> = []
+    /// For the builtins in `help.blood`.
+    priv help: Helpers = Helpers {}
+}
+
+pub fn Completion.new() -> Completion {
+    Completion { work: new_work(), specs: Map.new(), texts: Vec.filled(26, []) }
+}
+
+/// The places of the matches in `matches` that stay, in order.
+pub fn Group.places(g: Group) -> Vec<u64> { g.picked.clone() ?? [i for i in 0..g.matches.len()] }
+
+/// The list that is being made, for `$compstate[list_lines]`.
+pub fn Completion.new_list(mut c: Completion, e: Env) -> view Matches from c {
+    count_matches(mut c, e)
+    c.new
+}
+
+/// Whether menu completion can still choose a match, after others were accepted in a brace.
+pub fn Completion.is_choice(c: Completion, list: Matches, m: Match) -> bool {
+    c.accepted == 0 || fits_braces(c.work, m, list.common[m.common], true, c.menu.pre, c.menu.post)
+}
+
+/// Whether to ask before a long list. In menu completion, once is enough.
+pub fn Completion.may_ask(c: Completion) -> bool { c.menu.now is .None || c.wanted is .None }
+
+/// What completion needs from the shell and the editor. The answer is `None` unless the comment names
+/// another one. Text is metafied. `None` is always allowed.
+pub enum Ask {
+    /// `Words`: the values of an array or hash, or the one value of a scalar. With `only`, just an array.
+    Array { name: Vec<u8>, only: bool },
+    /// `Words`: what `-a` takes from this, which can have a subscript, or with `keys` the keys of a hash.
+    Values { name: Vec<u8>, keys: bool },
+    /// Sets an array.
+    SetArray { name: Vec<u8>, values: Vec<Vec<u8>> },
+    /// `Text`: this text, which has tokens, expanded as in an assignment.
+    Expand { text: Vec<u8> },
+    /// `Text`: this text without tokens expanded, as if it were on the command line.
+    ExpandPlain { text: Vec<u8> },
+    /// `Text`: this text without its quotes. `None` if they don't match.
+    Unquote { text: Vec<u8> },
+    /// `Yes` if it is a directory, `No` if it is something else, and `None` if there is nothing. A
+    /// backslash may quote the next character, if there is nothing without that.
+    IsDir { path: Vec<u8> },
+    /// `File`: a file. A path without one is the directory that the shell is in.
+    File { path: Vec<u8>, follow: bool },
+    /// `Yes` if it is an array or hash, or a number.
+    IsNotScalar { name: Vec<u8> },
+    /// The suffix that is there stays. `fixsuffix`
+    KeepSuffix,
+    /// The last `len` characters can go again: when `func` says so, or before one of `chars`, or by
+    /// the usual rules. `makesuffixstr`
+    MakeSuffix { func: Option<Vec<u8>>, chars: Option<Vec<u8>>, len: u64 },
+    /// `makeparamsuffix`
+    MakeParameterSuffix { braces: bool, len: u64 },
+    /// One of `chars` also removes `len` characters, or as many as the suffix has now. `addsuffix`
+    AddSuffix { chars: Vec<u8>, len: Option<u64> },
+    /// `Line`: this one after `iremovesuffix(c, 1)`.
+    RemoveSuffix { before: u8, line: Line },
+    /// `Yes` if there is a command with this name and no other that begins with it, `No` if there are
+    /// others, and `None` if it isn't one.
+    IsOnlyCommand { name: Vec<u8> },
+    /// The same for a parameter that is set.
+    IsOnlyParameter { name: Vec<u8> },
+}
+
+pub enum Answer {
+    None,
+    Yes,
+    No,
+    Text(Vec<u8>),
+    Words(Vec<Vec<u8>>),
+    Line(Line),
+    File(File),
+}
+
+/// Which file it is, and whether it is a directory.
+@derive(Copy, Eq, Show)
+pub struct File { pub device: u64, pub inode: u64, pub is_dir: bool }
+
+/// How `compadd` or `compset` went. The shell prints each message after the name of the builtin.
+@derive(Eq, Show)
+pub struct Ran {
+    pub status: i32
+    pub messages: Vec<Vec<u8>> = []
+}

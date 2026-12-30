@@ -1,0 +1,34 @@
+// Every expected value here is what zsh 5.9 prints for the script.
+namespace shell
+
+test "zle defines and lists widgets" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("zle -N b bf; zle -N -- -x; zle -C cw complete-word 'g h'; zle -A b a; zle -l; zle -lL; zle -la undo; print $$?; zle -l undo")? ==
+            "-x\na (bf)\nb (bf)\ncw -C complete-word g h\nzle -N -- -x\nzle -N a bf\nzle -N b bf\nzle -C cw complete-word 'g h'\n0\n=1"
+        assert output("zle -N .undo; zle -D no; zle -C x undo f; zle -l -N x; zle -C x")? ==
+            "zsh:zle:1: widget name `.undo' is protected\nzsh:zle:1: no such widget `no'\nzsh:zle:1: invalid widget `undo'\nzsh:zle:1: incompatible operation selection options\nzsh:zle:1: not enough arguments for -C\n=1"
+        assert output("zle; print $$?; zle undo; zle -M hi")? ==
+            "1\nzsh:zle:1: widgets can only be called when ZLE is active\nzsh:zle:1: can only be called from widget function\n=1"
+    }
+}
+
+test "$$widgets and $$keymaps show the editor's tables" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("f() :; zle -N foo f; zle -N bar; zle -C comp complete-word g; print -r -- $$widgets[foo] $$widgets[bar] $$widgets[comp] $$widgets[self-insert] $$+widgets[nope]; print -r -- $${(o)keymaps}; print -r -- $${(o)$${(M)widgets:#user:*}}; widgets[x]=1")? ==
+            "user:f user:bar completion:complete-word:g builtin 0\n.safe command emacs isearch main vicmd viins viopp visual\nuser:bar user:f\nzsh:1: read-only variable: widgets\n=1"
+    }
+}
+
+test "a positional parameter can name a descriptor to close" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("f() { exec {1}<&-; print $$?; exec {2}<&-; print $$? }; exec {fd}>/dev/null; f $$fd")? ==
+            "0\nf: parameter 2 does not contain a file descriptor\n1\n=0"
+    }
+}
+
+test "readonly -p leaves out what a module made read-only" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("zmodload zsh/parameter; readonly foo=bar; readonly -p; typeset -p builtins aliases")? ==
+            "typeset -r foo=bar\ntypeset -A aliases\n=0"
+    }
+}

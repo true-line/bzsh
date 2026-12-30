@@ -1,0 +1,170 @@
+// Ported from zsh 5.9 `Src/utils.c` (`mb_metacharlenconv`, `mb_metastrlenend`, `set_widearray`).
+// See LICENSE-zsh.
+namespace text
+
+/// What these helpers need to know about the shell besides its options. Build it again when `$IFS`
+/// or the locale changes.
+pub struct Env {
+    pub classes: base.tok.Classes
+    /// `$IFS`, metafied, or its default while it is unset.
+    pub ifs: Vec<u8>
+    /// The characters of `$IFS` from 128 up.
+    priv wide_ifs: Vec<u32>
+    /// The first of `$histchars`.
+    pub bang: u8
+    /// Off in a locale such as `C`, where only ASCII is text. This is the locale alone: the
+    /// `multibyte` option is read from the options, and `visible` and `quote_value` ignore it.
+    pub utf8: bool
+}
+
+/// `ifs` is metafied. `classes` must be made from the same `$IFS`.
+pub fn Env.new(move classes: base.tok.Classes, ifs: [u8], bang: u8, utf8: bool) -> Env {
+    let wide: Vec<u32> = []
+    let i: u64 = 0
+    while i < ifs.len() {
+        let c = char_at(ifs, i, if utf8 { .Utf8 } else { .Ascii })
+        if is_stray(c.code) {
+            // As in zsh, one bad byte turns all of them off.
+            wide.clear()
+            break
+        }
+        if c.code >= 128 { wide.push(c.code) }
+        i += c.len
+    }
+    Env { classes, ifs: ifs.to_vec(), wide_ifs: wide, bang, utf8 }
+}
+
+/// How bytes from 128 up are read.
+@derive(Copy, Eq)
+priv enum Mode {
+    Utf8,
+    /// `multibyte` is off: each byte is a character.
+    Bytes,
+    /// The locale has no such characters.
+    Ascii,
+}
+
+priv fn mode_of(e: Env, o: base.Options) -> Mode { mode_for(e.utf8, o) }
+
+priv fn mode_for(utf8: bool, o: base.Options) -> Mode {
+    if !o.is_on(.Multibyte) { .Bytes } else if utf8 { .Utf8 } else { .Ascii }
+}
+
+/// `len` counts metafied bytes.
+@derive(Copy)
+pub struct Char {
+    /// From `0xdc00` to `0xdcff` for a byte that is not part of a character.
+    pub code: u32
+    pub len: u64
+    /// The text ends inside this character. `code` and `len` are for its first byte.
+    pub cut: bool
+}
+
+/// The character at `at` in a metafied string. `at` must be inside it.
+pub fn read_char(s: [u8], at: u64, e: Env, o: base.Options) -> Char { char_at(s, at, mode_of(e, o)) }
+
+/// A byte that is not part of a character, or a token, is read as this plus the byte. No real
+/// character has such a number.
+priv const STRAY: u32 = 0xdc00
+
+@inline
+priv fn is_stray(code: u32) -> bool { code >= STRAY && code < STRAY + 256 }
+
+/// The character at `at`, which must be inside `s`.
+@inline
+priv fn char_at(s: [u8], at: u64, m: Mode) -> Char {
+    if s[at] < 128 { return Char { code: s[at].to_u32(), len: 1, cut: false } }
+    wide_at(s, at, m)
+}
+
+priv fn wide_at(s: [u8], at: u64, m: Mode) -> Char {
+    let i = at
+    if base.tok.is_token(s[at]) { return Char { code: STRAY + s[at].to_u32(), len: 1, cut: false } }
+    let b = next_real(s, mut i)
+    let one = Char { code: if b < 128 { b.to_u32() } else { STRAY + b.to_u32() }, len: i - at, cut: false }
+    if m != .Utf8 || b < 0xc2 || b > 0xf4 { return one }
+    let need: u32 = if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+    let code = b.to_u32() & (0x7fu32 >> need)
+    for n in 1..need {
+        if i >= s.len() { return Char { cut: true, ..one } }
+        if base.tok.is_token(s[i]) { return one }
+        let c = next_real(s, mut i)
+        if c & 0xc0 != 0x80 { return one }
+        // Overlong forms, surrogates and anything past U+10FFFF.
+        if n == 1 && ((b == 0xe0 && c < 0xa0) || (b == 0xed && c >= 0xa0) || (b == 0xf0 && c < 0x90) || (b == 0xf4 && c >= 0x90)) {
+            return one
+        }
+        code = (code << 6) | (c & 0x3f).to_u32()
+    }
+    Char { code, len: i - at, cut: false }
+}
+
+/// The real byte at `at`. Moves past it.
+@inline
+priv fn next_real(s: [u8], mut at: u64) -> u8 {
+    let c = s[at]
+    at += 1
+    if c != base.tok.META || at >= s.len() { return c }
+    at += 1
+    s[at - 1] ^ 32
+}
+
+/// What counts as one when text is measured.
+@derive(Copy, Eq, Show)
+pub enum Unit {
+    Char,
+    /// A column of the screen: the `(m)` flag.
+    Column,
+    /// A character that takes up any room: the `(mm)` flag.
+    Shown,
+}
+
+priv fn width_of(code: u32, unit: Unit) -> u64 {
+    if unit is .Char { return 1 }
+    if is_stray(code) { return 0 }
+    let w = char_width(code) ?? 0
+    if unit is .Shown && w > 1 { 1 } else { w }
+}
+
+/// `${#name}`, and the length that padding uses.
+pub fn length(s: [u8], unit: Unit, e: Env, o: base.Options) -> u64 {
+    let m = mode_of(e, o)
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = char_at(s, i, m)
+        // What is left of a character that was cut off counts as one.
+        if c.cut { return n + 1 }
+        n += if c.code < 128 || is_stray(c.code) { 1 } else { width_of(c.code, unit) }
+        i += c.len
+    }
+    n
+}
+
+priv fn is_printable(code: u32) -> bool { code != 0 && !is_stray(code) && char_width(code) is .Some(_) }
+
+priv fn is_alnum(code: u32) -> bool {
+    if code < 128 { return std.text.is_ascii_alnum(code.to_u8()) }
+    if std.text.Char.check(code) is .Some(c) { std.text.is_alphanumeric(c) } else { false }
+}
+
+pub fn lower(code: u32) -> u32 {
+    if code < 128 { return std.text.ascii_lower(code.to_u8()).to_u32() }
+    if std.text.Char.check(code) is .Some(c) { std.text.lower_char(c) } else { code }
+}
+
+pub fn upper(code: u32) -> u32 {
+    if code < 128 { return std.text.ascii_upper(code.to_u8()).to_u32() }
+    if std.text.Char.check(code) is .Some(c) { std.text.upper_char(c) } else { code }
+}
+
+/// Appends a character as metafied UTF-8.
+priv fn push_char(mut out: Vec<u8>, code: u32) {
+    if code < 128 {
+        base.tok.push_meta(mut out, code.to_u8())
+        return
+    }
+    let raw = Vec.with_capacity<u8>(4)
+    let _ = raw.push_scalar(code)
+    for b in raw { base.tok.push_meta(mut out, b) }
+}

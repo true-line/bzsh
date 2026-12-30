@@ -1,0 +1,233 @@
+// Ported from zsh 5.9 `Src/Modules/stat.c`. See LICENSE-zsh.
+namespace shell
+
+priv const STAT_NAMES: [str; 14] = [
+    "device", "inode", "mode", "nlink", "uid", "gid", "rdev", "size", "atime", "mtime", "ctime", "blksize", "blocks", "link",
+]
+priv const STAT_LINK: u64 = 13
+
+/// How `zstat` shows what it finds.
+priv struct StatLook {
+    name: bool = false,
+    file: bool = false,
+    text: bool = false,
+    raw: bool = false,
+    octal: bool = false,
+    gmt: bool = false,
+    /// One element, or an array: names need no padding.
+    tight: bool = false,
+    time: Vec<u8> = [],
+}
+
+priv fn mode_text(mode: u64) -> Vec<u8> {
+    let kind: u8 = match mode & 0o170000 {
+        0o060000 => 'b', 0o020000 => 'c', 0o040000 => 'd', 0o010000 => 'p', 0o120000 => 'l', 0o100000 => '-', 0o140000 => 's', _ => '?',
+    }
+    let out: Vec<u8> = [kind]
+    for i in 0..9u64 { out.push(if mode & (1 << (8 - i)) != 0 { b"rwxrwxrwx"[i] } else { '-' }) }
+    if mode & 0o4000 != 0 { out[3] = if mode & 0o100 != 0 { 's' } else { 'S' } }
+    if mode & 0o2000 != 0 { out[6] = if mode & 0o010 != 0 { 's' } else { 'S' } }
+    if mode & 0o1000 != 0 { out[9] = if mode & 0o001 != 0 { 't' } else { 'T' } }
+    out
+}
+
+/// A number, its meaning, or both.
+priv fn both(raw: Vec<u8>, text: Vec<u8>, look: StatLook) -> Vec<u8> {
+    if !look.text { return raw.clone() }
+    if !look.raw { return text.clone() }
+    about("", raw, " (", text, ")")
+}
+
+/// Element `which` as real bytes. `path` is missing for a descriptor. (C: `statprint`)
+priv fn stat_text(s: bzsys.FullStatus, path: Option<Vec<u8>>, which: u64, look: StatLook) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let value: Vec<u8> = match which {
+        0 => stat_number(s, .Dev),
+        1 => stat_number(s, .Ino),
+        2 => {
+            let mode = s.get(.Mode)
+            let raw = if look.octal { joined("0", int_text(mode.to_i64(), -8, .{})) } else { stat_number(s, .Mode) }
+            both(raw, mode_text(mode), look)
+        },
+        3 => stat_number(s, .Links),
+        4 | 5 => {
+            let id = s.get(if which == 4 { .Uid } else { .Gid })
+            let raw = std.bytes.of_str("$id")
+            let name: Vec<u8> = if look.text { bzsys.id_name(id.to_u32(), which == 5) ?? raw.clone() } else { [] }
+            both(raw, name, look)
+        },
+        6 => stat_number(s, .Rdev),
+        7 => int_text(s.get(.Size).to_i64(), 0, .{}),
+        8 => stat_time(s.get(.Atime), s.get(.AtimeNs), look),
+        9 => stat_time(s.get(.Mtime), s.get(.MtimeNs), look),
+        10 => stat_time(s.get(.Ctime), s.get(.CtimeNs), look),
+        11 => stat_number(s, .BlockSize),
+        12 => stat_number(s, .Blocks),
+        _ => {
+            let to: Vec<u8> = []
+            if path is .Some(p) && s.get(.Mode) & 0o170000 == 0o120000 { to = bzsys.read_link(p) catch { std.os.Errno { .. } => [] } }
+            to
+        },
+    }
+    if !look.name { return value }
+    let out = std.bytes.of_str(STAT_NAMES[which])
+    out.push(' ')
+    while !look.tight && out.len() < 8 { out.push(' ') }
+    if !look.tight && STAT_NAMES[which].len() >= 8 { let _ = out.pop() ?? 0 }
+    out.push_bytes(value)
+    out
+}
+
+priv fn stat_number(s: bzsys.FullStatus, f: bzsys.StatField) -> Vec<u8> {
+    let n = s.get(f)
+    std.bytes.of_str("$n")
+}
+
+priv fn stat_time(seconds: u64, nanos: u64, look: StatLook) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let at = seconds.to_i64()
+    let text: Vec<u8> = if look.text { base.tok.unmetafy(time_as(at, nanos.to_u32(), look.gmt, look.time) ?? []) } else { [] }
+    both(std.bytes.of_str("$at"), text, look)
+}
+
+priv fn run_stat(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    let look = StatLook { time: b"%a %b %e %k:%M:%S %Z %Y".to_vec() }
+    let on = format.Flags.new()
+    let array: Option<Vec<u8>> = .None
+    let hash: Option<Vec<u8>> = .None
+    let fd: i32 = 0
+    let only: Option<u64> = .None
+    let i: u64 = 0
+    while i < args.len() && (at_or_0(args[i], 0) == '+' || at_or_0(args[i], 0) == '-') {
+        let word = args[i][1..].to_vec()
+        if word.len() == 0 || word[0] == '-' || word[0] == '+' { i += 1; break }
+        if args[i][0] == '+' {
+            if only is .Some(_) { break }
+            let hits: u64 = 0
+            for k in 0..STAT_NAMES.len() {
+                let known = std.bytes.of_str(STAT_NAMES[k])
+                if known.len() >= word.len() && known[..word.len()] == word { hits += 1; only = .Some(k) }
+            }
+            if hits != 1 { sh.warn_from(name, joined(word, if hits > 1 { ": ambiguous stat element" } else { ": no such stat element" })); return }
+            if only is .Some(k) && k == STAT_LINK { on.set('L') }
+            i += 1
+            continue
+        }
+        for k in 0..word.len() {
+            let c = word[k]
+            if std.bytes.find_byte(b"glLnNorstT", 0, 10, c) < 10 { on.set(c); continue }
+            let missing = match c {
+                'A' | 'H' => "missing parameter name",
+                'f' => "missing file descriptor",
+                'F' => "missing time format",
+                _ => { sh.warn_from(name, joined("bad option: -", [c])); return },
+            }
+            let value = word[k + 1..].to_vec()
+            if value.len() == 0 {
+                i += 1
+                if i >= args.len() { sh.warn_from(name, missing); return }
+                value = args[i].clone()
+            }
+            match c {
+                'A' => { array = .Some(move value) },
+                'H' => { hash = .Some(move value) },
+                'f' => {
+                    on.set('f')
+                    let .Some(n) = plain_int(value) else { sh.warn_from(name, "bad file descriptor"); return }
+                    fd = n.to_i32()
+                },
+                _ => { look.time = move value; on.set('s') },
+            }
+            break
+        }
+        i += 1
+    }
+    let files = args[i..].to_vec()
+    if array is .Some(_) && hash is .Some(_) { sh.warn_from(name, "both array and hash requested"); return }
+    if on.has('l') {
+        let names = [std.bytes.of_str(n) for n in STAT_NAMES]
+        if array is .Some(var) { sh.store(var, .Items { items: move names }, false); sh.status = if sh.failed { 1 } else { 0 }; return }
+        say(mut sh, name, 1, joined(join_tied(names, 32), "\n"))
+        return
+    }
+    let by_fd = on.has('f')
+    if files.len() == 0 && !by_fd { sh.warn_from(name, "no files given"); return }
+    if files.len() > 0 && by_fd { sh.warn_from(name, "no files allowed with -f"); return }
+    if on.has('g') { look.gmt = true; on.set('s') }
+    look.text = on.has('s') || on.has('r')
+    look.raw = on.has('r') || !on.has('s')
+    look.file = on.has('n')
+    look.octal = on.has('o')
+    look.name = on.has('t')
+    look.tight = only is .Some(_) || array is .Some(_)
+    let stores = array is .Some(_) || hash is .Some(_)
+    if !stores {
+        if files.len() > 1 { look.file = true }
+        if only is .None { look.name = true }
+    }
+    if on.has('N') || by_fd { look.file = false }
+    if on.has('T') || on.has('H') { look.name = false }
+    if hash is .Some(_) {
+        if files.len() > 1 { sh.warn_from(name, "only one file allowed with -H"); return }
+        look.name = false
+    }
+
+    if look.text { sync_time(mut sh, false) }
+    let out: Vec<u8> = []
+    let list: Vec<Vec<u8>> = []
+    let bad = false
+    let which: Vec<u64> = match only { .Some(k) => [k], .None => [k for k in 0..STAT_NAMES.len()] }
+    let count = if by_fd { 1 } else { files.len() }
+    for f in 0..count {
+        let path: Option<Vec<u8>> = if by_fd { .None } else { .Some(base.tok.unmetafy(files[f])) }
+        let problem: i32 = 0
+        let got: Option<bzsys.FullStatus> = try { .Some(match path { .Some(p) => bzsys.stat_full(p, !on.has('L'))?, .None => bzsys.stat_fd(fd)? }) } catch {
+            std.os.Errno { code } => { problem = code; .None },
+        }
+        let .Some(s) = move got else {
+            let shown = if by_fd { std.bytes.of_str("$fd") } else { files[f].clone() }
+            sh.warn_from(name, about("", shown, ": ", error_text(problem), ""))
+            bad = true
+            if by_fd || array is .Some(_) { break }
+            continue
+        }
+        if look.file {
+            if hash is .Some(_) { list.push(b"name".to_vec()) }
+            if stores { list.push(files[f].clone()) } else {
+                out.push_bytes(path ?? [])
+                out.push_bytes(if only is .Some(_) { " " } else { ":\n" })
+            }
+        }
+        for k in which {
+            let text = stat_text(s, path, k, look)
+            if stores {
+                if hash is .Some(_) { list.push(std.bytes.of_str(STAT_NAMES[k])) }
+                list.push(base.tok.metafy(text))
+            } else { out.push_bytes(text); out.push('\n') }
+        }
+        if !stores && f + 1 < count && only is .None { out.push('\n') }
+    }
+    sh.status = 0
+    if stores && !bad {
+        if array is .Some(var) { sh.store(var, .Items { items: move list }, false) } else if hash is .Some(var) { sh.store_hash(var, move list) }
+    } else if out.len() > 0 { say(mut sh, name, 1, out) }
+    if bad || sh.failed { sh.status = 1 }
+}
+
+/// Keys and values into an associative array, which is made if need be. (C: `sethparam`)
+fn Shell.store_hash(mut sh: Shell, name: [u8], move pairs: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !is_target(sh, name) { sh.fail_with(joined("not an identifier: ", name)); return }
+    if std.bytes.find_byte(name, 0, name.len(), '[') < name.len() { sh.fail_with("nested associative arrays not yet supported"); return }
+    let is_new = true
+    let special = false
+    if sh.params.get(name) is .Some(p) { is_new = !(p.data is .Hash { .. }); special = p.attrs.special }
+    if is_new && special { sh.fail_with(joined(name, ": can't change type of a special parameter")); return }
+    if is_new {
+        let problem = try {
+            sh.params.unset(name)?
+            sh.params.declare(name, .Hash { map: std.OrderedMap.new() }, Attrs {}, true)?
+            Option<Vec<u8>>.None
+        } catch { Refused { message } => .Some(message.clone()) }
+        if problem is .Some(m) { sh.fail_with(m); return }
+    }
+    sh.store(name, .Items { items: move pairs }, false)
+}

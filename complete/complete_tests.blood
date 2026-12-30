@@ -1,0 +1,409 @@
+namespace complete
+
+// Expected values come from Apple's zsh 5.9. `tests/compare_completion.py` compares many more.
+
+/// A line that keys are typed on, with the completion function to run and its arrays.
+priv struct Typing {
+    c: Completion
+    line: Line
+    function: Vec<Vec<Vec<u8>>>
+    shell: Shell
+}
+
+/// What the rest of the shell has.
+priv struct Shell {
+    arrays: Map<Vec<u8>, Vec<Vec<u8>>>
+    messages: Vec<Vec<u8>> = []
+    status: i32 = 0
+    /// The suffix that can go, and before what.
+    len: u64 = 0
+    chars: Vec<u8> = []
+}
+
+/// What an `Env` refers to.
+priv struct Settings { text: text.Env, pattern: pattern.Env, options: base.Options, rules: pattern.Rules }
+
+/// `at` is where the cursor is, or the end of the line.
+priv fn typing(line: str, at: Option<u64>, calls: [str]) -> Typing {
+    let text = std.bytes.of_str(line)
+    Typing {
+        c: Completion.new(), line: Line { cursor: at ?? text.len(), text: move text }, function: [words(x) for x in calls],
+        shell: Shell { arrays: Map.new() },
+    }
+}
+
+/// Splits at spaces. `''` is an empty word.
+priv fn words(s: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for w in s.split(" ") { if w == "''" { out.push([]) } else if w.len() > 0 { out.push(std.bytes.of_str(w)) } }
+    out
+}
+
+priv fn settings() -> Settings {
+    let o = base.Options.new(.Zsh)
+    for x in [base.Opt.AutoList, .AutoMenu, .CompleteInWord] { o.set(x, true) }
+    let ifs = std.bytes.of_str(base.tok.DEFAULT_IFS)
+    let chars = std.bytes.of_str(base.tok.DEFAULT_WORDCHARS)
+    let classes = base.tok.Classes.new(ifs, chars, .None)
+    Settings {
+        text: text.Env.new(classes, base.tok.metafy(ifs), '!', true), pattern: pattern.Env.new(ifs, chars, o),
+        rules: pattern.Rules.new(o, pattern.Disabled.new(), true), options: move o,
+    }
+}
+
+priv fn Settings.env(s: Settings) -> Env from s {
+    Env { text: s.text, no_history: s.text, pattern: s.pattern, options: s.options, rules: s.rules }
+}
+
+priv fn Shell.reply(mut w: Shell, ask: Ask) -> Answer {
+    match ask {
+        .Array { name, .. } => if w.arrays.lookup(name) is .Some(a) { .Words(a.clone()) } else { .None },
+        .Values { name, .. } => if w.arrays.lookup(name) is .Some(a) { .Words(a.clone()) } else { .None },
+        .SetArray { name, values } => { w.arrays.insert(name.clone(), values.clone()); .None },
+        .IsDir { path } => if path == b"./dir" { .Yes } else if path == b"./file" { .No } else { .None },
+        .Unquote { text } => .Text(text.clone()),
+        .KeepSuffix => { w.len = 0; w.chars.clear(); .None },
+        .MakeSuffix { chars: c, len: n, .. } => {
+            w.len = n
+            w.chars = c.clone() ?? b" \t\n;&|".to_vec()
+            .None
+        },
+        .AddSuffix { chars: c, .. } => { w.chars.push_bytes(c); .None },
+        .RemoveSuffix { before, line } => {
+            let l = line.clone()
+            if w.chars.contains(before) {
+                let tail = l.text[l.cursor..].to_vec()
+                l.cursor -= w.len
+                l.text.truncate(l.cursor)
+                l.text.push_bytes(tail)
+            }
+            w.len = 0
+            .Line(move l)
+        },
+        _ => .None,
+    }
+}
+
+/// Sets up the function for the word at the cursor.
+priv fn Typing.enter(mut t: Typing, e: Env) {
+    let old = t.line.clone()
+    if find_word(old, b"", false, syntax.NoNames {}, e) is .Some(f) {
+        t.line = f.line.clone()
+        t.c.begin(f.word, .Complete, f.line, old, 100, e)
+    }
+}
+
+priv fn call(mut c: Completion, mut w: Shell, argv: [Vec<u8>], e: Env) {
+    let ran = if argv[0] == b"compadd" {
+        c.add(argv[1..], e) { a => w.reply(a) }
+    } else if argv[0] == b"compset" {
+        c.change(argv[1..], e) { a => w.reply(a) }
+    } else {
+        if Key.from_name(argv[0]) is .Some(k) { c.set(k, argv[1].clone()) }
+        Ran { status: 0 }
+    }
+    w.status = ran.status
+    for m in ran.messages { w.messages.push(m.clone()) }
+}
+
+/// Calls something by hand after `enter`.
+priv fn Typing.run(mut t: Typing, s: str, e: Env) { call(mut t.c, mut t.shell, words(s), e) }
+
+/// `w` is `complete-word`, `m` `menu-complete`, `r` `reverse-menu-complete` and `a`
+/// `accept-and-menu-complete`. Gives the line after each, with `^` for the cursor.
+priv fn Typing.press(mut t: Typing, keys: str) -> str {
+    let set = settings()
+    let e = set.env()
+    let out: Vec<u8> = []
+    for key in std.bytes.of_str(keys) {
+        if out.len() > 0 { out.push_str(", ") }
+        t.press_one(key, e)
+        out.push_bytes(t.line.text.view_of()[..t.line.cursor])
+        out.push('^')
+        out.push_bytes(t.line.text.view_of()[t.line.cursor..])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn Typing.press_one(mut t: Typing, key: u8, e: Env) {
+    if key == 'a' { accept_line(mut t.c, mut t.line, mut t.shell) }
+    t.c.use_menu = if key == 'w' { .No } else { .Yes }
+    t.c.count = if key == 'r' { -1 } else { 1 }
+    if resume(mut t.c, mut t.line, mut t.shell, e) { return }
+    t.enter(e)
+    let calls = t.function.clone()
+    for c in calls { call(mut t.c, mut t.shell, c, e) }
+    finish_line(mut t.c, mut t.line, mut t.shell, e)
+}
+
+priv fn accept_line(mut c: Completion, mut l: Line, mut w: Shell) { c.accept(mut l) { a => w.reply(a) } }
+
+priv fn resume(mut c: Completion, mut l: Line, mut w: Shell, e: Env) -> bool { c.resume(.Complete, mut l, e) { a => w.reply(a) } }
+
+priv fn finish_line(mut c: Completion, mut l: Line, mut w: Shell, e: Env) { let _ = c.finish(mut l, false, e) { a => w.reply(a) } }
+
+priv fn completed(line: str, at: Option<u64>, calls: [str]) -> str {
+    let t = typing(line, at, calls)
+    t.press("w")
+}
+
+priv fn Typing.key(mut t: Typing, k: Key, e: Env) -> str {
+    match t.c.get(k, e) {
+        .Unset => "unset",
+        .Text(s) => std.text.from_utf8_lossy(s),
+        .Number(n) => "$n",
+    }
+}
+
+priv const WORDS: [str; 2] = ["compadd - alpha album alone", "compadd -S / -q -J b - almond"]
+
+test "completing one match, several and none" {
+    assert completed("ls alp", .None, WORDS) == "ls alpha ^"
+    assert completed("ls alm", .None, WORDS) == "ls almond/^"
+    assert completed("ls al", .None, WORDS) == "ls al^"
+    assert completed("ls q", .None, WORDS) == "ls q^"
+    assert completed("ls a", .None, WORDS) == "ls al^"
+}
+
+test "menu completion goes round the groups, both ways" {
+    let t = typing("ls al", .None, WORDS)
+    assert t.press("wwwwwww") == "ls al^, ls album^, ls alone^, ls alpha^, ls almond/^, ls album^, ls alone^"
+    t = typing("ls al", .None, WORDS)
+    assert t.press("wwwrr") == "ls al^, ls album^, ls alone^, ls album^, ls almond/^"
+    t = typing("ls al", .None, WORDS)
+    assert t.press("rrr") == "ls almond/^, ls alpha^, ls alone^"
+    t = typing("ls al x", .Some(5), WORDS)
+    assert t.press("mmrm") == "ls album^ x, ls alone^ x, ls album^ x, ls alone^ x"
+}
+
+test "accepting a match and going on" {
+    let t = typing("ls al", .None, WORDS)
+    assert t.press("maam") == "ls album^, ls album alone^, ls album alone alpha^, ls album alone almond/^"
+    t = typing("ls al", .None, WORDS)
+    assert t.press("wwwwaa") == "ls al^, ls album^, ls alone^, ls alpha^, ls alpha almond/^, ls alpha almond album^"
+}
+
+test "what compstate insert does" {
+    for (insert, keys, want) in [
+        ("menu:3", "www", "ls alpha^, ls almond/^, ls album^"), ("2", "w", "ls alone^"), ("-1", "w", "ls al^"),
+        ("9", "w", "ls album^"), ("automenu", "www", "ls album^, ls alone^, ls alpha^"),
+        ("all", "w", "ls album alone alpha almond/^"), ("''", "w", "ls al^"),
+    ] {
+        let t = typing("ls al", .None, [WORDS[0], WORDS[1], "insert $insert"])
+        assert t.press(keys) == want
+    }
+}
+
+/// The message and the status of one call.
+priv fn said(line: str) -> str {
+    let t = typing("ls star", .None, [])
+    let set = settings()
+    let e = set.env()
+    t.enter(e)
+    t.run(line, e)
+    let said = if t.shell.messages.len() > 0 { std.text.from_utf8_lossy(t.shell.messages[0]) } else { "" }
+    "$said ${t.shell.status}"
+}
+
+test "messages for wrong arguments" {
+    assert said("compadd -Z") == "bad option: -Z 1"
+    assert said("compadd -J") == "group name expected after -J 1"
+    assert said("compadd -2J") == "group name expected after -J 1"
+    assert said("compadd -M") == "matching specification expected after -M 1"
+    assert said("compadd -X") == "string expected after -X 1"
+    assert said("compadd -E") == "number expected after -E 1"
+    assert said("compadd -M x:a=b") == "unexpected pattern following x: specification 1"
+    assert said("compadd -M m:a") == "missing word pattern 1"
+    assert said("compadd -M m:[a=b") == "unterminated character class 1"
+    assert said("compadd -M r:a=b") == "invalid pattern character `=' 1"
+    assert said("compadd -M m:a=*") == "need anchor for `*' 1"
+    assert said("compadd -M a") == "unknown match specification character `a' 1"
+    assert said("compset") == "not enough arguments 1"
+    assert said("compset -p") == "missing string for option -p 1"
+    assert said("compset -x") == "bad option -x 1"
+    assert said("compset p") == "missing option 1"
+    assert said("compset -n 1 2 3") == "too many arguments 1"
+    assert said("compset -p 9") == " 1"
+}
+
+test "compset moves the edges of the word" {
+    let t = typing("ls --opt=val,x", .Some(12), [])
+    let set = settings()
+    let e = set.env()
+    t.enter(e)
+    t.run("compset -P *=", e)
+    assert t.shell.status == 0 && t.c.vars.iprefix == b"--opt=" && t.c.vars.prefix == b"val"
+    t.run("compset -S ,*", e)
+    assert t.shell.status == 0 && t.c.vars.suffix == b"" && t.c.vars.isuffix == b",x"
+    t.run("compset -P z", e)
+    assert t.shell.status == 1
+    t.run("compset -p 1", e)
+    assert t.c.vars.iprefix == b"--opt=v" && t.c.vars.prefix == b"al"
+}
+
+test "matching specifications" {
+    let fold = "compadd -M m:{a-z}={A-Z}"
+    assert completed("ls re", .None, ["$fold - README"]) == "ls README ^"
+    assert completed("ls c.u", .None, ["compadd -M r:|.=* - comp.unix comp.sources"]) == "ls comp.unix ^"
+    assert completed("ls nof", .None, ["compadd -M B:[nN][oO]= - foo"]) == "ls nofoo ^"
+    assert completed("ls ffa", .Some(5), ["$fold - FFba fFAa"]) != "ls ffa^"
+    assert completed("ls x", .None, ["$fold - README"]) == "ls x^"
+}
+
+test "a cursor inside the word keeps what was typed after it" {
+    // zsh loses `a` or `f` here, because it reads past the ends of its strings.
+    let t = typing("ls a", .Some(3), ["compadd -M M:a= - fb fbf ffbb"])
+    let _ = t.press("w")
+    assert t.line.text == b"ls fa"
+    t = typing("ls aaf", .Some(4), ["compadd -M M:a= - bf"])
+    let _ = t.press("w")
+    assert t.line.text == b"ls abaf "
+}
+
+test "arrays from compadd and values in compstate" {
+    let t = typing("ls f", .None, [])
+    let set = settings()
+    let e = set.env()
+    t.shell.arrays.insert(b"d".to_vec(), words("one two three"))
+    t.enter(e)
+    t.run("compadd -O hit -D d - foo bar fob", e)
+    assert t.shell.arrays.lookup(b"hit") == .Some(words("foo fob"))
+    assert t.shell.arrays.lookup(b"d") == .Some(words("one three"))
+    assert t.key(.Nmatches, e) == "0"
+    t.run("compadd - foo bar fob", e)
+    assert t.key(.Nmatches, e) == "2"
+    assert t.key(.Unambiguous, e) == "fo"
+    assert t.key(.UnambiguousCursor, e) == "3"
+}
+
+test "a function that changes the special parameters leaves them as they were" {
+    let t = typing("ls star", .None, [])
+    let set = settings()
+    let e = set.env()
+    t.enter(e)
+    let saved = t.c.enter()
+    t.run("compset -p 2", e)
+    assert t.c.vars.prefix == b"ar"
+    t.c.leave(move saved)
+    assert t.c.vars.prefix == b"star" && t.c.vars.iprefix == b""
+}
+
+test "files get a slash or a space" {
+    assert completed("ls d", .None, ["compadd -f - dir"]) == "ls dir/^"
+    assert completed("ls f", .None, ["compadd -f - file"]) == "ls file ^"
+    assert completed("ls n", .None, ["compadd -f - none"]) == "ls none^"
+}
+
+/// The word at the `|`: what is before and after the cursor, the words, and where it is.
+priv fn found(line: str) -> str {
+    let l = std.bytes.of_str(line)
+    let at = std.bytes.find_byte(l, 0, l.len(), '|')
+    let all = l[..at].to_vec()
+    all.push_bytes(l[at + 1..])
+    let set = settings()
+    let .Some(f) = find_word(Line { text: move all, cursor: at }, b"", false, syntax.NoNames {}, set.env()) else { return "nothing" }
+    let w: view Word = f.word
+    let out: Vec<u8> = b"[".to_vec()
+    out.push_bytes(base.tok.untokenize(w.text[..w.at]))
+    out.push('|')
+    out.push_bytes(base.tok.untokenize(w.text[w.at..]))
+    out.push(']')
+    for x in w.words {
+        out.push(' ')
+        out.push_bytes(base.tok.untokenize(x))
+    }
+    out.push_str(match w.place {
+        .Nothing => "", .Command => " command", .Math => " math", .Condition => " condition", .Assignment => " value",
+        .Parameters => " name",
+    })
+    if w.in_subscript { out.push_str(" subscript") }
+    if w.redirect is .Some(r) {
+        out.push(' ')
+        out.push_bytes(r)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+test "finding the word at the cursor" {
+    assert found("ls fo|o") == "[fo|o] ls foo"
+    assert found("ls |") == "[|] ls "
+    assert found("a; l|") == "[l|] l command"
+    assert found("ls $$(cat fo| >x") == "[fo|] cat fo"
+    assert found("ls >a| b") == "[a|] ls a b >"
+    assert found("ls 2>fo|") == "[fo|] ls fo 2>"
+    assert found("[[ a = b|") == "[b|] [[ a = b condition"
+    assert found("for x in a b|") == "[b|] for x in a b"
+    assert found("typeset a=foo|") == "[foo|] typeset a=foo value"
+    assert found("a=fo|o") == "[fo|o] a=foo value"
+    assert found("a=(x yy|") == "[yy|] x yy value"
+    assert found("ls a[fo|") == "[fo|] ls a[fo math subscript"
+    assert found("ls $$((a+b|") == "[a+b|] ls $$((a+b math"
+    assert found("repeat 3 ls|") == "[ls|] ls command"
+}
+
+priv fn find(line: str, e: Env) -> Option<Found> {
+    find_word(Line { text: std.bytes.of_str(line), cursor: line.len() }, b"", false, syntax.NoNames {}, e)
+}
+
+test "quotes and braces around the word" {
+    let set = settings()
+    let e = set.env()
+    let .Some(f) = find("ls 'a b", e) else { fail std.NotFound {} }
+    assert f.word.quote == .Some(.Single) && f.word.text == b"a b" && f.word.open_quote == b"'"
+    assert f.line.text == b"ls a b"
+    let .Some(g) = find("ls x{a,b", e) else { fail std.NotFound {} }
+    assert g.word.text == b"xb" && g.word.before.len() == 1 && g.word.before[0].at == 1
+    assert g.word.before[0].text == b"{a,"
+    // A backslash and newline aren't part of the word. zsh is wrong about the cursor here.
+    let .Some(h) = find("ls a\\\nbc", e) else { fail std.NotFound {} }
+    assert h.word.text == b"abc" && h.word.at == 3 && h.line.cursor == 6
+}
+
+test "commas in a brace are quoted" {
+    assert completed("ls {x,f", .None, ["compadd - foo,bar"]) == "ls {x,foo\\,bar,^"
+    assert completed("ls f", .None, ["compadd - foo,bar"]) == "ls foo,bar ^"
+}
+
+/// The parameters after `compset -q`.
+priv fn split(line: str) -> str {
+    let t = typing(line, .None, [])
+    let set = settings()
+    let e = set.env()
+    t.enter(e)
+    t.run("compset -q", e)
+    let v: view Vars = t.c.vars
+    let out: Vec<u8> = []
+    for x in v.words {
+        out.push_bytes(x)
+        out.push('|')
+    }
+    out.push_str("${v.current}|")
+    out.push_bytes(v.prefix)
+    out.push('|')
+    out.push_bytes(v.qiprefix)
+    out.push('|')
+    out.push_bytes(v.qisuffix)
+    std.text.from_utf8_lossy(out)
+}
+
+test "compset -q splits the word" {
+    assert split("ssh h 'ls -l fo") == "ls|-l|fo|3|fo|'ls -l |"
+    assert split("ssh h 'ls \"a b") == "ls|\"a b|2|a b|'ls \"|"
+    assert split("ssh h ls\\ fo") == "ls|fo|2|fo|ls\\ |"
+}
+
+priv fn expands(line: str) -> bool {
+    let set = settings()
+    let e = set.env()
+    let .Some(f) = find(line, e) else { return false }
+    Completion.new().should_expand(f, e) { a => match a {
+        .IsOnlyParameter { name } => if name == b"HOME" { .Yes } else if name == b"PATH" { .No } else { .None },
+        .IsOnlyCommand { name } => if name == b"ls" { .Yes } else { .None },
+        _ => .None,
+    } }
+}
+
+test "expanding or completing" {
+    for s in ["ls *.c", "ls $$HOME", "ls $${x}", "ls $$(a)", "ls =ls"] { assert expands(s) }
+    for s in ["ls foo", "ls $$PATH", "ls $$HOM", "ls =l", "ls $$HOME/x"] { assert !expands(s) }
+}

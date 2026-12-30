@@ -1,0 +1,282 @@
+// Ported from the color and highlighting half of zsh 5.9 `Src/prompt.c`. See LICENSE-zsh.
+namespace prompt
+
+@derive(Copy, Eq, Show)
+pub enum Color {
+    /// 0 to 7 are the ANSI colors, and up to 255 the usual larger palette.
+    Index(u32),
+    Rgb { red: u8, green: u8, blue: u8 },
+}
+
+/// The attributes in force. `.None` is the terminal's own color.
+@derive(Copy, Eq, Show)
+pub struct Look {
+    pub bold: bool = false,
+    pub standout: bool = false,
+    pub underline: bool = false,
+    pub fg: Option<Color> = .None,
+    pub bg: Option<Color> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Paint {
+    /// Not mentioned.
+    Keep,
+    Default,
+    To(Color),
+}
+
+/// What a prompt did to the attributes by its end. The line editor starts from this.
+@derive(Copy, Eq, Show)
+pub struct Change {
+    pub bold: Option<bool> = .None,
+    pub standout: Option<bool> = .None,
+    pub underline: Option<bool> = .None,
+    pub fg: Paint = .Keep,
+    pub bg: Paint = .Keep,
+}
+
+/// The codes around a color number, which `$zle_highlight` can replace. Metafied.
+@derive(Eq)
+pub struct ColorCodes { pub start: Vec<u8>, pub end: Vec<u8>, pub default: Vec<u8> }
+
+pub fn ColorCodes.foreground() -> ColorCodes { ColorCodes { start: b"\x1b[3", end: b"m", default: b"9" } }
+pub fn ColorCodes.background() -> ColorCodes { ColorCodes { start: b"\x1b[4", end: b"m", default: b"9" } }
+
+/// What the terminal can do. An empty string means that it can't. Leave them all empty if `$TERM`
+/// is unknown or can't move the cursor up, because zsh then uses none of them. No padding.
+pub struct Terminal {
+    pub columns: u64,
+    /// Whether the locale's character set is UTF-8.
+    pub utf8: bool,
+    /// How many colors `Ask.SetColor` can set, if the terminal says.
+    pub colors: Option<u32>,
+    /// Whether the terminal has a string for `Ask.SetColor`.
+    pub sets_fg: bool,
+    pub sets_bg: bool,
+    /// Set to replace colors given as red, green and blue by the nearest one the terminal has.
+    pub near: Option<Nearest>,
+    pub fg: ColorCodes,
+    pub bg: ColorCodes,
+    pub bold: Vec<u8>,
+    pub standout: Vec<u8>,
+    pub standout_end: Vec<u8>,
+    pub underline: Vec<u8>,
+    pub underline_end: Vec<u8>,
+    /// Turns every attribute off.
+    pub plain: Vec<u8>,
+    pub clear_to_end: Vec<u8>,
+    /// Columns that switching standout or underline takes up, on very old terminals.
+    pub standout_glitch: u64,
+    pub underline_glitch: u64,
+}
+
+/// A terminal that nothing is known about.
+pub fn Terminal.dumb(columns: u64, utf8: bool) -> Terminal {
+    Terminal {
+        columns, utf8, colors: .None, sets_fg: false, sets_bg: false, near: .None,
+        fg: ColorCodes.foreground(), bg: ColorCodes.background(),
+        bold: [], standout: [], standout_end: [], underline: [], underline_end: [], plain: [], clear_to_end: [],
+        standout_glitch: 0, underline_glitch: 0,
+    }
+}
+
+/// The color to use for `p`, or `.Keep` if the terminal doesn't have it.
+priv fn resolve(t: Terminal, p: Paint, foreground: bool) -> Paint {
+    let color = p
+    if t.near is .Some(near) {
+        if p is .To(.Rgb { red, green, blue }) {
+            let .Some(n) = near.find(red, green, blue) else { return .Keep }
+            color = .To(.Index(n))
+        }
+    }
+    if color is .To(.Index(n)) && !t.has_color(n, foreground) { return .Keep }
+    color
+}
+
+/// Whether the terminal takes this color. One that says nothing about colors gets the benefit of the doubt.
+pub fn Terminal.has_color(t: Terminal, index: u32, foreground: bool) -> bool {
+    let sets = if foreground { t.sets_fg } else { t.sets_bg }
+    !sets || index < 8 || index < (t.colors ?? 0)
+}
+
+priv const NAMES: [str; 9] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white", "default"]
+
+/// Reads a color at `at`: a name or the start of one, a number up to 255, `#rgb` or `#rrggbb`.
+/// Moves past it. `.Keep` means that it's not a color.
+pub fn read_color(s: [u8], mut at: u64) -> Paint {
+    let c = byte_at(s, at)
+    if c == '#' && hex_digit(byte_at(s, at + 1)) is .Some(_) { return read_rgb(s, mut at) }
+    let start = at
+    while is_alpha(byte_at(s, at)) { at = at + 1 }
+    if at > start {
+        for i in 0..NAMES.len() {
+            if std.bytes.starts_with(std.bytes.of_str(NAMES[i]), s[start..at]) {
+                return if i == 8 { .Default } else { .To(.Index(i.to_u32())) }
+            }
+        }
+        return .Keep
+    }
+    while is_blank(byte_at(s, at)) { at = at + 1 }
+    let negative = byte_at(s, at) == '-' || byte_at(s, at) == base.tok.DASH
+    if negative || byte_at(s, at) == '+' { at = at + 1 }
+    let n = read_number(s, mut at)
+    if n > 255 || (negative && n > 0) { return .Keep }
+    .To(.Index(n.to_u32()))
+}
+
+priv fn read_rgb(s: [u8], mut at: u64) -> Paint {
+    let start = at + 1
+    let i = start
+    let n: u32 = 0
+    while hex_digit(byte_at(s, i)) is .Some(digit) {
+        if i - start < 6 { n = n * 16 + digit }
+        i = i + 1
+    }
+    let len = i - start
+    if len == 3 {
+        at = i
+        return .To(.Rgb { red: ((n >> 8) * 17).to_u8(), green: ((n >> 4 & 15) * 17).to_u8(), blue: ((n & 15) * 17).to_u8() })
+    }
+    if len != 6 { return .Keep }
+    at = i
+    .To(.Rgb { red: (n >> 16).to_u8(), green: (n >> 8 & 255).to_u8(), blue: (n & 255).to_u8() })
+}
+
+/// Reads a highlight such as `fg=red,bold` at `at`, as in `$zle_highlight`. Stops at the first thing
+/// it doesn't know. A color out of range is skipped.
+pub fn read_highlight(s: [u8], mut at: u64, term: Terminal) -> (Look, Change) {
+    let look = Look {}
+    let change = Change {}
+    let found = true
+    while found && at < s.len() {
+        found = false
+        let rest = s[at..]
+        if std.bytes.starts_with(rest, b"fg=") || std.bytes.starts_with(rest, b"bg=") {
+            let foreground = rest[0] == 'f'
+            at = at + 3
+            let paint = resolve(term, read_color(s, mut at), foreground)
+            if byte_at(s, at) == ',' {
+                at = at + 1
+            } else if at < s.len() && s[at] != ' ' {
+                break
+            }
+            found = true
+            if paint == .Keep { continue }
+            let color: Option<Color> = if paint is .To(c) { .Some(c) } else { .None }
+            if foreground { look.fg = color; change.fg = paint } else { look.bg = color; change.bg = paint }
+            continue
+        }
+        for i in 0..4u64 {
+            let name: [u8] = match i { 0 => b"none", 1 => b"bold", 2 => b"standout", _ => b"underline" }
+            if !std.bytes.starts_with(s[at..], name) { continue }
+            let end = at + name.len()
+            if byte_at(s, end) == ',' { end = end + 1 } else if end < s.len() && s[end] != ' ' { break }
+            match i {
+                0 => { look = Look {}; change = Change {} }
+                1 => { look.bold = true; change.bold = .Some(true) }
+                2 => { look.standout = true; change.standout = .Some(true) }
+                _ => { look.underline = true; change.underline = .Some(true) }
+            }
+            at = end
+            found = true
+        }
+    }
+    (look, change)
+}
+
+/// Writes attributes the way `read_highlight` reads them.
+pub fn Look.describe(l: Look) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if l.fg is .Some(c) { describe_color(mut out, "fg=", c) }
+    if l.bg is .Some(c) { describe_color(mut out, "bg=", c) }
+    for (on, name) in [(l.bold, "bold"), (l.standout, "standout"), (l.underline, "underline")] {
+        if on {
+            if !out.is_empty() { out.push(',') }
+            out.push_str(name)
+        }
+    }
+    if out.is_empty() { out.push_str("none") }
+    out
+}
+
+priv fn describe_color(mut out: Vec<u8>, key: str, c: Color) {
+    if !out.is_empty() { out.push(',') }
+    out.push_str(key)
+    match c {
+        .Index(n) => { if n < 8 { out.push_str(NAMES[n.to_u64()]) } else { out.push_u64(n.to_u64()) } }
+        .Rgb { red, green, blue } => {
+            out.push('#')
+            for part in [red, green, blue] { out.push_hex(part.to_u64(), 2, .Lower) }
+        }
+    }
+}
+
+/// Whether colors use the terminal's own sequences. `$zle_highlight` overrules those.
+priv fn uses_own(t: Terminal, foreground: bool) -> bool {
+    if foreground { t.sets_fg && t.fg == ColorCodes.foreground() } else { t.sets_bg && t.bg == ColorCodes.background() }
+}
+
+/// The bytes that set a color, or the default color, exactly as prompts do it. Real bytes, not
+/// metafied. `own` gives the terminal's own sequence for a color number and whether it is for the
+/// text, or nothing if it has none; it is only asked if `Terminal` says that there is one.
+pub fn Terminal.color(t: Terminal, color: Option<Color>, foreground: bool, own: |u32, bool| -> Vec<u8>) -> Vec<u8> {
+    if color is .Some(.Index(n)) {
+        if uses_own(t, foreground) && n < (t.colors ?? std.u32.MAX) {
+            let s = own(n, foreground)
+            if s.len() > 0 { return s }
+        }
+        if n > 255 { return [] }
+    }
+    base.tok.unmetafy(color_text(t, color, foreground))
+}
+
+/// The standard sequence for a color, for when the terminal has none of its own. Metafied.
+priv fn color_text(t: Terminal, color: Option<Color>, foreground: bool) -> Vec<u8> {
+    let standard = if foreground { ColorCodes.foreground() } else { ColorCodes.background() }
+    let codes: view ColorCodes = if foreground { t.fg } else { t.bg }
+    if color is .Some(.Rgb { red, green, blue }) {
+        let out = standard.start.clone()
+        out.push_str("8;2;${red};${green};${blue}")
+        push_all(mut out, standard.end)
+        return out
+    }
+    let out = codes.start.clone()
+    if color is .Some(.Index(n)) {
+        // zsh 5.9 leaves out the `8;5;`, against its own comment, so the terminal sees nonsense.
+        if n > 7 && codes == standard { out.push_str("8;5;") }
+        out.push_u64(n.to_u64())
+    } else {
+        push_all(mut out, codes.default)
+    }
+    push_all(mut out, codes.end)
+    out
+}
+
+priv fn push_all(mut out: Vec<u8>, s: [u8]) { for c in s { out.push(c) } }
+
+/// 0 past the end, as in C.
+@inline
+priv fn byte_at(s: [u8], i: u64) -> u8 { if i < s.len() { s[i] } else { 0 } }
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+@inline
+priv fn is_alpha(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' }
+@inline
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn hex_digit(c: u8) -> Option<u32> {
+    if is_digit(c) { return .Some((c - '0').to_u32()) }
+    if (c | 32) >= 'a' && (c | 32) <= 'f' { .Some(((c | 32) - 'a').to_u32() + 10) } else { .None }
+}
+
+/// Reads decimal digits. A number too big for a C `int` becomes the biggest one.
+priv fn read_number(s: [u8], mut at: u64) -> i64 {
+    let n: i64 = 0
+    while is_digit(byte_at(s, at)) {
+        n = std.num.min(n * 10 + (s[at] - '0').to_i64(), std.i32.MAX.to_i64())
+        at = at + 1
+    }
+    n
+}

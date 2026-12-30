@@ -1,0 +1,770 @@
+// Ported from `fetchvalue`, `getindex`, `getarg`, `getstrvalue` and `getarrvalue` in zsh 5.9
+// `Src/params.c`. See LICENSE-zsh.
+namespace shell
+
+/// What of an associative array is wanted: `${(k)..}`, `${(v)..}` or neither, which means values.
+@derive(Copy)
+priv struct Want { keys: bool = false, values: bool = false, assigning: bool = false }
+
+/// A parameter with a subscript worked out, ready to be read.
+priv struct Lookup {
+    name: Vec<u8>,
+    /// The value itself, when it is not simply that of the parameter `name`.
+    own: Option<Data>,
+    /// The positional parameters.
+    args: bool,
+    attrs: Attrs,
+    level: u32,
+    tied: bool,
+    /// There is no such parameter or element.
+    unset: bool,
+    /// Reads as a list, not as one string.
+    list: bool,
+    /// `[@]`, or the parameter `@`.
+    at: bool,
+    want: Want,
+    /// Only the name of the element is wanted.
+    index_only: bool,
+    /// From 0, `end` excluded, negative from the end; 0 and -1 mean everything.
+    start: i64,
+    end: i64,
+    /// The result is `start` itself.
+    inverse: bool,
+    /// Before the first element.
+    empty: bool,
+    /// `-v` says no to this search in an associative array: nothing matched or, as in zsh, `(I)` or
+    /// `(R)` found only one element.
+    missed: bool,
+    /// One element of an associative array, whose key is `name`.
+    element: bool,
+    /// It is substituted, so width and case count.
+    dressed: bool,
+}
+
+priv fn whole(name: [u8]) -> Lookup {
+    Lookup {
+        name: name.to_vec(), own: .None, args: false, attrs: Attrs {}, level: 0, tied: false, unset: false, list: false,
+        at: false, want: Want {}, index_only: false, start: 0, end: -1, inverse: false, empty: false, missed: false, element: false, dressed: false,
+    }
+}
+
+/// A value without a parameter, such as the result of a nested expansion.
+priv fn loose(move data: Data) -> Lookup {
+    let v = whole([])
+    v.list = data is .Array { .. }
+    v.own = .Some(move data)
+    v
+}
+
+/// Where a name ends. (`itype_end` with `IIDENT`)
+priv fn name_end(s: [u8], at: u64, wide: bool) -> u64 {
+    let i = at
+    while i < s.len() {
+        if is_name(s[i]) { i += 1; continue }
+        if !wide || !starts_wide(s, i) { break }
+        i = syntax.letter_end(s, i)
+    }
+    i
+}
+
+/// Whether names may have letters beyond ASCII.
+fn Shell.wide_names(sh: Shell) -> bool { sh.utf8() && !sh.options.is_on(.PosixIdentifiers) }
+
+/// Whether there is a letter or digit beyond ASCII at `at`.
+priv fn starts_wide(s: [u8], at: u64) -> bool {
+    at < s.len() && s[at] >= 128 && !base.tok.is_token(s[at]) && syntax.letter_end(s, at) > at
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// `$-`
+priv fn option_letters(o: base.Options) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for k in 48..=122u64 {
+        let c = k.to_u8()
+        if base.Setting.from_letter(c, o.is_on(.ShOptionLetters)) is .Some(s) {
+            if o.is_on(s.opt) == s.on { out.push(c) }
+        }
+    }
+    out
+}
+
+/// Reads a parameter's name at `at`, and its subscripts if `brackets` is positive. If it is negative
+/// a positional parameter has one digit. `.None` if there is no name or no such parameter; `at`
+/// tells which.
+priv fn fetch(mut sh: Shell, s: [u8], mut at: u64, brackets: i32, want: Want, quoted: bool) -> Option<Lookup>
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if at >= s.len() { return .None }
+    let c = s[at]
+    let from = at
+    let i = at
+    if is_digit(c) {
+        let n: i64 = 0
+        while i < s.len() && is_digit(s[i]) && (brackets >= 0 || i == from) {
+            n = std.num.min(n * 10 + (s[i] - '0').to_i64(), 1 << 40)
+            i += 1
+        }
+        if n > 0 {
+            at = i
+            let v = whole(s[from..i])
+            v.args = true
+            v.start = n - 1
+            v.end = n
+            return .Some(v)
+        }
+    } else {
+        i = name_end(s, i, sh.wide_names())
+        if i == from {
+            let t = base.tok.typed(c)
+            if t != '?' && t != '#' && t != '$' && t != '*' && t != '-' && t != '!' && t != '@' { return .None }
+            i += 1
+        }
+    }
+    let name = if is_digit(c) { b"0".to_vec() } else { base.tok.untokenize(s[from..i]) }
+    at = i
+    let v = whole(name)
+    let is_list = false
+    if sh.modules.stubs.len() > 0 && sh.params.find(name) is .None { let _ = sh.load_param(name) }
+    if name == b"*" || name == b"@" || name == b"argv" {
+        v.args = true
+        v.at = name == b"@"
+        is_list = true
+    } else if sh.params.find(name) is .Some(p) {
+        if !p.is_set && !p.attrs.declared { return .None }
+        v.unset = !p.is_set
+        v.attrs = p.attrs
+        v.level = p.level
+        v.tied = p.tied is .Some(_)
+        is_list = p.data is .Array { .. } | .Hash { .. }
+        // With a subscript only one key may be wanted; `get_index` sees to that.
+        if p.attrs.live && !(p.data is .Hash { .. } && brackets > 0 && at < s.len() && is_open(s[at])) { sh.freshen(name) }
+    } else if sh.computed(name) is .Some(d) {
+        is_list = d is .Array { .. } | .Hash { .. }
+        v.own = .Some(move d)
+        v.attrs = computed_attrs(name)
+        v.tied = computed_peer(name) is .Some(_)
+    } else { return .None }
+    if is_list {
+        v.list = true
+        v.want = want
+    }
+    if brackets > 0 && at < s.len() && is_open(s[at]) {
+        if !get_index(mut sh, s, mut at, mut v, quoted) { return .Some(v) }
+    } else if !want.assigning && is_list && (is_name(name[0]) || name[0] >= 128) && sh.options.is_on(.KshArrays) {
+        v.end = 1
+        v.list = false
+    }
+    .Some(v)
+}
+
+@inline
+priv fn is_open(c: u8) -> bool { c == '[' || c == base.tok.INBRACK }
+
+/// Whether `v` is an associative array that is still whole.
+priv fn is_hash(sh: Shell, v: Lookup) -> bool {
+    if v.own is .Some(d) { return d is .Hash { .. } }
+    if v.args { return false }
+    match sh.params.find(v.name) { .Some(p) => p.data is .Hash { .. }, .None => false }
+}
+
+priv fn is_array(sh: Shell, v: Lookup) -> bool {
+    if v.args { return true }
+    if v.own is .Some(d) { return d is .Array { .. } }
+    match sh.params.find(v.name) { .Some(p) => p.data is .Array { .. }, .None => false }
+}
+
+/// Works out the subscript whose `[` is at `at`, and moves past it. False after an error.
+priv fn get_index(mut sh: Shell, s: [u8], mut at: u64, mut v: Lookup, quoted: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let inside = s[at + 1..]
+    if v.own is .None && !v.attrs.live && is_hash(sh, v) && plain_key(sh, inside) is .Some((key, used)) {
+        at = at + 1 + used + 1
+        take_key(mut sh, mut v, key.clone(), v.want.keys && !v.want.values)
+        return true
+    }
+    let plain: u64 = 0
+    while plain < inside.len() && is_name(inside[plain]) { plain += 1 }
+    let sub = syntax.Subscript { text: [], used: plain }
+    if plain > 0 && plain < inside.len() && (inside[plain] == ']' || inside[plain] == base.tok.OUTBRACK) { sub.text = inside[..plain].to_vec() } else {
+        let .Some(got) = syntax.subscript(inside, quoted, ']', sh.names, sh.options) else {
+            sh.fail_with("invalid subscript")
+            return false
+        }
+        sub = move got
+    }
+    at = at + 1 + sub.used + 1
+    let w: Vec<u8> = []
+    let i: u64 = 0
+    while i < sub.text.len() {
+        let c = sub.text[i]
+        if base.tok.is_null(c) && i + 1 < sub.text.len() {
+            w.push(c)
+            i += 1
+            c = sub.text[i]
+        }
+        w.push(if base.tok.is_token(c) && !base.tok.is_null(c) { base.tok.typed(c) } else { c })
+        i += 1
+    }
+    if w == b"*" || w == b"@" {
+        if v.list && w[0] == '@' { v.at = true }
+        if v.attrs.live { sh.freshen(v.name) }
+        v.start = 0
+        v.end = -1
+        return true
+    }
+    let pos: u64 = 0
+    let one = get_arg(mut sh, w, mut pos, mut v, false)
+    if sh.failed { return false }
+    if one.done { return true }
+    if one.inverse { return inverse_index(mut sh, w, pos, one, mut v) }
+    let start = one.at
+    let end = if one.end != 0 { one.end } else { start }
+    let is_range = false
+    if pos < w.len() && w[pos] == ',' {
+        is_range = true
+        pos += 1
+        let two = get_arg(mut sh, w, mut pos, mut v, true)
+        if sh.failed { return false }
+        if two.done { return true }
+        end = two.at
+    }
+    if start != end { is_range = true }
+    if start > 0 { start -= one.before } else if start == 0 && end == 0 {
+        if sh.options.is_on(.KshZeroSubscript) { end = one.after } else {
+            v.empty = true
+            start = -1
+            is_range = true
+        }
+    }
+    if v.list && !is_range { v.list = false }
+    v.start = start
+    v.end = end
+    true
+}
+
+/// `(i)` and `(I)`: the result is a position, counted in characters.
+priv fn inverse_index(mut sh: Shell, w: [u8], pos: u64, one: Arg, mut v: Lookup) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let start = one.at
+    if !v.list && start > 0 {
+        let text = str_value(sh, v)
+        let utf8 = sh.utf8()
+        let target = start - one.before
+        let n: i64 = 0
+        let p: i64 = 0
+        while p < text.len().to_i64() {
+            p += char_len(text, p.to_u64(), utf8).to_i64()
+            if p < target { n += 1 } else {
+                if p == target { n += 1 } else { p = target }
+                break
+            }
+        }
+        start = n + (target - p) + 1
+    } else if start < 0 && !v.list { start += str_value(sh, v).len().to_i64() }
+    if start > 0 && (sh.options.is_on(.KshArrays) || is_hash(sh, v)) { start -= 1 } else if start < 0 && v.list { start += arr_value(sh, v).len().to_i64() + 1 }
+    v.inverse = true
+    v.list = false
+    v.start = start
+    v.end = start + 1
+    if pos < w.len() { sh.fail_with("invalid subscript"); return false }
+    true
+}
+
+/// One side of a subscript.
+@derive(Copy)
+priv struct Arg {
+    at: i64,
+    /// Where a word ends, when the subscript named a word and has no second part.
+    end: i64 = 0,
+    /// The size of the character before and after the position.
+    before: i64 = 1,
+    after: i64 = 1,
+    inverse: bool = false,
+    /// `v` is set already.
+    done: bool = false,
+}
+
+/// The delimited argument of a flag, such as `:x:` in `(s:x:)`: where its text is and what follows.
+/// (`get_strarg`)
+priv fn delimited(s: [u8], at: u64, utf8: bool) -> Option<(u64, u64, u64)> {
+    if at >= s.len() { return .None }
+    let len = char_len(s, at, utf8)
+    let from = at + len
+    let close: Option<u8> = match s[at] {
+        '(' => .Some(')'),
+        '[' => .Some(']'),
+        '{' => .Some('}'),
+        '<' => .Some('>'),
+        base.tok.INPAR => .Some(base.tok.OUTPAR),
+        base.tok.INANG => .Some(base.tok.OUTANG),
+        base.tok.INBRACE => .Some(base.tok.OUTBRACE),
+        base.tok.INBRACK => .Some(base.tok.OUTBRACK),
+        _ => .None,
+    }
+    let i = from
+    while i < s.len() {
+        let n = char_len(s, i, utf8)
+        if close is .Some(c) { if s[i] == c { return .Some((from, i, i + 1)) } } else if n == len && s[i..i + n] == s[at..at + len] {
+            return .Some((from, i, i + n))
+        }
+        i += n
+    }
+    .None
+}
+
+priv fn as_number(s: [u8]) -> Vec<u8> {
+    let w = s.to_vec()
+    base.tok.remove_nulls(mut w)
+    base.tok.untokenize(w)
+}
+
+/// The key at the start of `inside`, which begins behind the `[`, and where the `]` is. `.None` unless
+/// it is made of letters, digits and simple parameters such as `$x`.
+priv fn plain_key(sh: Shell, inside: [u8]) -> Option<(Vec<u8>, u64)> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < inside.len() {
+        let c = inside[i]
+        if is_name(c) { out.push(c); i += 1; continue }
+        if c == ']' || c == base.tok.OUTBRACK { return if i > 0 && sh.options.is_on(.Exec) { .Some((move out, i)) } else { .None } }
+        if c != '$' && c != base.tok.STRING && c != base.tok.QSTRING { return .None }
+        let .Some((text, end)) = plain_param(sh, inside, i) else { return .None }
+        out.push_bytes(text)
+        i = end
+    }
+    .None
+}
+
+/// Makes `v`, an associative array, its element `key`.
+priv fn take_key(mut sh: Shell, mut v: Lookup, move key: Vec<u8>, index_only: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let found: Option<Vec<u8>> = .None
+    if v.attrs.live { found = live_key(mut sh, v.name, key) } else if v.own is .Some(d) { if d is .Hash { map } { found = map.get_cloned(key) } } else if sh.params.find(v.name) is .Some(p) {
+        if p.data is .Hash { map } { found = map.get_cloned(key) }
+    }
+    v.unset = found is .None
+    v.own = .Some(.Scalar { text: move found ?? [] })
+    v.name = move key
+    v.element = true
+    v.args = false
+    v.list = false
+    v.index_only = index_only
+    v.start = 0
+    v.end = -1
+}
+
+/// Port of `getarg`. `second` is the part after a comma.
+priv fn get_arg(mut sh: Shell, w: [u8], mut pos: u64, mut v: Lookup, second: bool) -> Arg needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let utf8 = sh.utf8()
+    let hash = is_hash(sh, v)
+    let by_word = false
+    let reverse = false
+    let index = false
+    let down = false
+    let as_pattern = false
+    let literal = false
+    let escapes = false
+    let has_from = false
+    let from: i64 = 0
+    let num: i64 = 1
+    let sep: Option<Vec<u8>> = .None
+    if pos < w.len() && w[pos] == '(' {
+        let i = pos + 1
+        let good = true
+        while good && i < w.len() && w[i] != ')' {
+            match w[i] {
+                'r' => { reverse = true; as_pattern = false; down = false; index = false },
+                'R' => { reverse = true; down = true; as_pattern = false; index = false },
+                'k' => { as_pattern = hash; reverse = true; down = false; index = false },
+                'K' => { as_pattern = hash; reverse = true; down = true; index = false },
+                'i' => { reverse = true; index = true; down = false; as_pattern = false },
+                'I' => { reverse = true; index = true; down = true; as_pattern = false },
+                'w' => { by_word = true },
+                'f' => { by_word = true; sep = .Some(['\n']) },
+                'e' => { literal = true },
+                'p' => { escapes = true },
+                'n' | 'b' | 's' => {
+                    match delimited(w, i + 1, utf8) {
+                        .None => { good = false },
+                        .Some((a, b, next)) => {
+                            if w[i] == 's' {
+                                if escapes { sh.unported("the (p) subscript flag") }
+                                sep = .Some(w[a..b].to_vec())
+                            } else {
+                                let n = sh.arith_int(as_number(w[a..b])) ?? 0
+                                if w[i] == 'n' { num = if n == 0 { 1 } else { n } } else {
+                                    has_from = true
+                                    from = if n > 0 { n - 1 } else { n }
+                                }
+                            }
+                            i = next - 1
+                        },
+                    }
+                },
+                _ => { good = false },
+            }
+            i += 1
+        }
+        if good && i < w.len() { pos = i + 1 } else {
+            num = 1
+            by_word = false
+            reverse = false
+            index = false
+            down = false
+            as_pattern = false
+            sep = .None
+        }
+    }
+    if num < 0 { down = !down; num = -num }
+    let inverse = index
+    if v.want.keys { inverse = index || !v.want.values } else if v.want.values { inverse = false } else if v.list && index {
+        v.want.keys = true
+    }
+
+    // Find the end of this part.
+    let depth: i64 = 0
+    let parens: i64 = 0
+    let special = false
+    let t = pos
+    let part: Vec<u8> = []
+    while t < w.len() {
+        let c = w[t]
+        if !hash && c == ',' && depth == 0 && parens == 0 { break }
+        if base.tok.is_null(c) && t + 1 < w.len() {
+            let next = w[t + 1]
+            if next == '[' || next == ']' || next == '(' || next == ')' || next == '{' || next == '}' {
+                part.push(if hash && depth != 0 { base.tok.typed(c) } else { c })
+                part.push(next)
+                special = true
+                t += 2
+                continue
+            }
+            part.push(if next != '"' { base.tok.typed(c) } else { c })
+            t += 1
+            continue
+        }
+        if c == '[' { depth += 1 } else if c == ']' { depth -= 1 } else if c == '(' { parens += 1 } else if c == ')' { parens -= 1 }
+        for d in b"#$^*()=|{}[]`<>?~;&\n\t \\'\"!" { if c == d { special = true } }
+        part.push(c)
+        t += 1
+    }
+    pos = t
+    if !sh.options.is_on(.Exec) { return Arg { at: 0, inverse } }
+    if hash && (as_pattern || !reverse) { drop_nulls(mut part) }
+    if special {
+        part = syntax.mark_quoted(part, sh.names, sh.options, sh.line.to_u64()) catch {
+            syntax.SyntaxError { messages } => { sh.bad_syntax(messages); return Arg { at: 0, inverse } },
+        }
+        let .Some(done) = sh.expand_single(part) else { return Arg { at: 0, inverse } }
+        part = move done
+    } else if reverse { drop_nulls(mut part) }
+    if reverse && v.attrs.live && hash { sh.freshen(v.name) }
+    if reverse { return search(mut sh, move part, mut v, Search {
+        second, by_word, index, down, as_pattern, literal, has_from, from, num, sep, hash, inverse, more: pos < w.len(),
+    }) }
+
+    if hash {
+        take_key(mut sh, mut v, base.tok.untokenize(part), inverse)
+        return Arg { at: 0, done: true }
+    }
+    let r = sh.arith_int(as_number(part)) ?? 0
+    if sh.failed { return Arg { at: 0 } }
+    if sh.options.is_on(.KshArrays) && r >= 0 { r = std.i64.saturating_add(r, 1) }
+    if v.list { return Arg { at: r, inverse } }
+    let text = str_value(sh, v)
+    if by_word { return nth_word(sh, text, r, sep, second, pos < w.len(), inverse) }
+    let a = Arg { at: r, inverse }
+    if r > 0 {
+        let p: u64 = 0
+        let left = r
+        let last: i64 = 1
+        while left > 0 && p < text.len() {
+            last = char_len(text, p, utf8).to_i64()
+            p += last.to_u64()
+            left -= 1
+        }
+        a.at = p.to_i64() + left
+        if left == 0 { a.before = last }
+        if p < text.len() { a.after = char_len(text, p, utf8).to_i64() }
+    } else if r == 0 {
+        a.before = 0
+        if text.len() > 0 { a.after = char_len(text, 0, utf8).to_i64() }
+    } else {
+        let left = char_count(text, utf8).to_i64() + r
+        if left < 0 { a.at = r - text.len().to_i64() } else {
+            let p: u64 = 0
+            while left > 0 && p < text.len() {
+                a.before = char_len(text, p, utf8).to_i64()
+                p += a.before.to_u64()
+                left -= 1
+            }
+            a.at = p.to_i64() - text.len().to_i64()
+            if p < text.len() { a.after = char_len(text, p, utf8).to_i64() }
+        }
+    }
+    a
+}
+
+/// `x[(w)n]`
+priv fn nth_word(sh: Shell, text: [u8], n: i64, sep: Option<Vec<u8>>, second: bool, more: bool, inverse: bool) -> Arg {
+    let utf8 = sh.utf8()
+    let total = count_words(text, sep, false, sh.env, utf8).to_i64()
+    let r = if n < 0 { n + total + 1 } else { n }
+    r = std.num.min(std.num.max(r, 1), total)
+    let i: u64 = 0
+    while find_word(text, i, sep, sh.env, utf8) is .Some((a, b)) {
+        r -= 1
+        if r <= 0 {
+            let out = Arg { at: if second { b.to_i64() } else { a.to_i64() + 1 }, inverse }
+            if !second && !more { out.end = b.to_i64() }
+            return out
+        }
+        i = b
+        if sep is .Some(by) { i = std.num.min(b + by.len(), text.len()) }
+    }
+    Arg { at: 0, inverse }
+}
+
+/// `remnulargs`: unlike `base.tok.remove_nulls`, this leaves `NULARG` for a word that was only quotes.
+priv fn drop_nulls(mut s: Vec<u8>) {
+    let first: u64 = 0
+    while first < s.len() && (!base.tok.is_null(s[first]) || s[first] == base.tok.BNULL_KEEP) { first += 1 }
+    if first == s.len() { return }
+    let to = first
+    for i in first + 1..s.len() {
+        let c = s[i]
+        if c == base.tok.BNULL_KEEP { c = '\\' } else if base.tok.is_null(c) { continue }
+        s[to] = c
+        to += 1
+    }
+    s.truncate(to)
+    if to == 0 { s.push(base.tok.NULARG) }
+}
+
+priv struct Search {
+    second: bool,
+    by_word: bool,
+    index: bool,
+    down: bool,
+    /// `(k)`: the keys are the patterns.
+    as_pattern: bool,
+    literal: bool,
+    has_from: bool,
+    from: i64,
+    num: i64,
+    sep: Option<Vec<u8>>,
+    hash: bool,
+    inverse: bool,
+    more: bool,
+}
+
+/// `[(r)pattern]` and its relatives.
+priv fn search(mut sh: Shell, move part: Vec<u8>, mut v: Lookup, o: Search) -> Arg needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let utf8 = sh.utf8()
+    let chars = !v.list && !o.by_word
+    if chars && !o.literal {
+        let n = part.len()
+        if o.second { if n == 0 || part[0] != '*' { part = joined(b"*", part) } } else if n == 0 || part[n - 1] != '*'
+            || (n > 1 && part[n - 2] == '\\') { part.push('*') }
+    }
+    let prog: Option<pattern.Prog> = .None
+    if !o.as_pattern {
+        if o.literal {
+            part = base.tok.untokenize(part)
+            if chars { if o.second { part = joined([base.tok.STAR], part) } else { part.push(base.tok.STAR) } }
+        } else { sh.make_pattern(mut part) }
+        drop_nulls(mut part)
+        prog = quiet_compile(mut sh, part)
+    }
+    let miss = Arg { at: if o.down { 0 } else { 1 }, inverse: o.inverse }
+    if v.list && o.hash {
+        let items = search_hash(mut sh, part, prog, v, o)
+        v.missed = items.len() < if o.down && !o.as_pattern { 2 } else { 1 }
+        if items.len() == 0 && !o.down { v.own = .Some(.Scalar { text: [] }); v.list = false; v.args = false; return Arg { at: 0, done: true } }
+        v.own = .Some(.Array { items: move items })
+        v.args = false
+        v.start = 0
+        v.end = -1
+        return Arg { at: 0, done: true }
+    }
+    let .Some(prog) = move prog else {
+        // A bad pattern matches nothing, and says nothing.
+        if o.by_word && !v.list { return Arg { at: 0, inverse: o.inverse } }
+        let n = if v.list { arr_value(sh, v).len() } else { str_value(sh, v).len() }
+        return Arg { at: if o.down { 0 } else { n.to_i64() + 1 }, inverse: o.inverse }
+    }
+    let left = o.num
+    if v.list || o.by_word {
+        let text: Vec<u8> = if v.list { [] } else { str_value(sh, v) }
+        let items = if v.list { arr_value(sh, v) } else { split_text(text, o.sep, true, sh.text_env(), sh.options) }
+        let len = items.len().to_i64()
+        if len == 0 && v.list { return miss }
+        let i = if o.from < 0 { o.from + len } else { o.from }
+        if o.down { if i < 0 { return Arg { at: 0, inverse: o.inverse } } } else if i >= len { return Arg { at: len + 1, inverse: o.inverse } }
+        if o.down && !o.has_from { i = len - 1 }
+        let found: i64 = -1
+        while i >= 0 && i < len && found < 0 {
+            if sh.matches(prog, items[i.to_u64()]) {
+                left -= 1
+                if left == 0 { found = i }
+            }
+            i += if o.down { -1 } else { 1 }
+        }
+        if v.list { return Arg { at: if found >= 0 { found + 1 } else if o.down { 0 } else { len + 1 }, inverse: o.inverse } }
+        if found < 0 { return Arg { at: 0, inverse: o.inverse } }
+        return nth_word(sh, text, found + 1, o.sep, o.second, o.more, o.inverse)
+    }
+
+    // Among characters: every position where the rest, or for a second part the start, matches.
+    let text = str_value(sh, v)
+    if text.len() == 0 { return Arg { at: 0, inverse: o.inverse } }
+    let marks: Vec<u64> = [0]
+    while marks[marks.len() - 1] < text.len() {
+        let p = marks[marks.len() - 1]
+        marks.push(p + char_len(text, p, utf8))
+    }
+    let len = marks.len().to_i64() - 1
+    let i = if o.from < 0 { o.from + len } else { o.from }
+    let none = Arg { at: if o.down { 0 } else { text.len().to_i64() + 1 }, inverse: o.inverse }
+    if i < 0 || i >= len { return none }
+    if o.down && !o.has_from { i = len }
+    while i >= 0 && i <= len {
+        let p = marks[i.to_u64()]
+        if sh.matches(prog, if o.second { text[..p] } else { text[p..] }) {
+            left -= 1
+            if left == 0 {
+                let a = Arg { at: p.to_i64(), inverse: o.inverse }
+                if !o.second {
+                    if p < text.len() { a.before = char_len(text, p, utf8).to_i64() } else { a.before = 0 }
+                    a.at = p.to_i64() + a.before
+                    let q = a.at.to_u64()
+                    a.after = if q < text.len() { char_len(text, q, utf8).to_i64() } else { 0 }
+                }
+                return a
+            }
+        }
+        i += if o.down { -1 } else { 1 }
+    }
+    none
+}
+
+/// The keys or values of an associative array that match. (`scanparamvals`)
+priv fn search_hash(mut sh: Shell, text: [u8], prog: Option<pattern.Prog>, v: Lookup, o: Search) -> Vec<Vec<u8>>
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let pairs = hash_pairs(sh, v)
+    let out: Vec<Vec<u8>> = []
+    let keys = v.want.keys
+    let values = v.want.values || !keys
+    for (key, value) in move pairs {
+        let hit = if o.as_pattern {
+            let p = key.clone()
+            sh.make_pattern(mut p)
+            match quiet_compile(mut sh, p) { .Some(q) => sh.matches(q, text), .None => false }
+        } else if prog is .Some(q) { sh.matches(q, if o.index { key } else { value }) } else { false }
+        if hit {
+            if keys { out.push(move key) }
+            if values { out.push(move value) }
+            if !o.down { break }
+        }
+    }
+    out
+}
+
+priv fn hash_pairs(sh: Shell, v: Lookup) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    if v.own is .Some(d) {
+        if d is .Hash { map } { map.for_each { k, x => out.push((k.clone(), x.clone())) } }
+    } else if sh.params.find(v.name) is .Some(p) {
+        if p.data is .Hash { map } { map.for_each { k, x => out.push((k.clone(), x.clone())) } }
+    }
+    out
+}
+
+// ---- reading ----
+
+/// The elements `v` covers.
+priv fn arr_value(sh: Shell, v: Lookup) -> Vec<Vec<u8>> {
+    if v.unset { return [] }
+    if v.inverse { return [int_text(v.start, 0, .{})] }
+    if v.args { return slice_of(sh.args, v.start, v.end) }
+    if v.own is .Some(d) { return data_items(d, v) }
+    match sh.params.find(v.name) { .Some(p) => data_items(p.data, v), .None => [] }
+}
+
+priv fn data_items(d: Data, v: Lookup) -> Vec<Vec<u8>> {
+    match d {
+        .Array { items } => slice_of(items, v.start, v.end),
+        .Hash { map } => {
+            let out: Vec<Vec<u8>> = []
+            let keys = v.want.keys
+            let values = v.want.values || !keys
+            map.for_each { k, x => {
+                if keys { out.push(k.clone()) }
+                if values { out.push(x.clone()) }
+            } }
+            out
+        },
+        _ => [data_text(d, v.attrs.base, .{})],
+    }
+}
+
+priv fn slice_of(items: [Vec<u8>], first: i64, last: i64) -> Vec<Vec<u8>> {
+    if first == 0 && last == -1 { return items.to_vec() }
+    let n = items.len().to_i64()
+    let start = if first < 0 { first + n } else { first }
+    let end = if last < 0 { last + n + 1 } else { last }
+    if end <= start { return [] }
+    // Still before the first element: one empty word, as zsh gives.
+    if start < 0 { return [[]] }
+    // Past the end there is an empty word for every element after the first that is asked for.
+    if start >= n { return [Vec.new<u8>() for _ in 0..std.num.min(end - start - 1, 1)] }
+    items[start.to_u64()..std.num.min(end, n).to_u64()].to_vec()
+}
+
+priv fn data_text(d: Data, radix: i32, style: IntStyle) -> Vec<u8> {
+    match d {
+        .Scalar { text } => text.clone(),
+        .Int { value } => int_text(value, radix, style),
+        .Float { value, exp } => {
+            let digits = std.num.max(radix, 0).to_u32()
+            math.float_text(value, if exp { .Exponent { digits } } else { .Fixed { digits } })
+        },
+        .Array { .. } | .Hash { .. } => [],
+    }
+}
+
+/// What `v` covers as one string.
+priv fn str_value(sh: Shell, v: Lookup) -> Vec<u8> {
+    if v.unset { return [] }
+    if v.inverse { return int_text(v.start, 0, .{}) }
+    if v.list { return join(arr_value(sh, v), .None, sh.join_ifs(), sh.utf8()) }
+    if v.args { return item_at(sh.args, v.start) }
+    let text: Vec<u8> = []
+    if v.own is .Some(d) {
+        if d is .Array { items } { return item_at(items, v.start) }
+        text = data_text(d, v.attrs.base, sh.int_style(0))
+    } else if sh.params.find(v.name) is .Some(p) {
+        if p.data is .Array { items } { return item_at(items, v.start) }
+        if p.data is .Hash { map } {
+            // With `ksharrays` and no subscript: element `0` in ksh, the first one in zsh.
+            if sh.options.emulation == .Ksh { return map.get_cloned(b"0") ?? [] }
+            return item_at(data_items(p.data, whole([])), v.start)
+        }
+        text = data_text(p.data, v.attrs.base, sh.int_style(0))
+        if v.dressed && (v.attrs.pad != .None || v.attrs.case != .Asis) {
+            text = dress(sh, v.attrs, p.data is .Int { .. } | .Float { .. }, p.data is .Int { .. }, text)
+        }
+    }
+    if v.start == 0 && v.end == -1 { return text }
+    let n = text.len().to_i64()
+    let start = if v.start < 0 { std.num.max(v.start + n, 0) } else { v.start }
+    let end = v.end
+    if end < 0 {
+        end += n
+        if end >= 0 && end < n { end += char_len(text, end.to_u64(), sh.utf8()).to_i64() }
+    }
+    if start > n || end <= start { return [] }
+    text[start.to_u64()..std.num.min(end, n).to_u64()].to_vec()
+}
+
+priv fn item_at(items: [Vec<u8>], at: i64) -> Vec<u8> {
+    let i = if at < 0 { at + items.len().to_i64() } else { at }
+    if i < 0 || i >= items.len().to_i64() { [] } else { items[i.to_u64()].clone() }
+}

@@ -1,0 +1,107 @@
+// Pipelines that run in the background. Ported from `execpline`, `execcmd_fork` and `entersubsh` in zsh
+// 5.9 `Src/exec.c`. See LICENSE-zsh.
+namespace shell
+
+/// How a pipeline goes into the background.
+priv struct Behind {
+    /// `&|`: not a job of this shell.
+    disown: bool,
+    input: Option<i32> = .None,
+    output: Option<i32> = .None,
+    /// Descriptors that its processes must not keep.
+    spare: Vec<i32> = [],
+}
+
+/// Starts each command of the pipeline in a process of its own, all in one job.
+priv fn run_behind(mut sh: Shell, p: base.ast.Pipeline, how: Behind) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    // `time` counts for the job.
+    if p.commands.len() == 1 && p.commands[0].kind is .Time { what: .Some(inner) } {
+        start_behind(mut sh, inner.view(), how, true)
+    } else { start_behind(mut sh, p, how, false) }
+}
+
+priv fn start_behind(mut sh: Shell, p: base.ast.Pipeline, how: Behind, timed: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let outer = sh.jobs.this
+    let outer_text = std.mem.take(mut sh.front_text)
+    let monitor = sh.options.is_on(.Monitor)
+    let .Some(job) = sh.jobs.begin() else { sh.fail_with(jobs.TABLE_FULL); sh.front_text = move outer_text; return }
+    sh.jobs.with_job(job) { mut j => j.timed = timed }
+    let n = p.commands.len()
+    let input = how.input
+    for i in 0..n {
+        try {
+            let next: Option<bzsys.Pipe> = if i + 1 < n { .Some(bzsys.pipe()?) } else { .None }
+            let output: Option<i32> = if next is .Some(x) { .Some(x.w) } else { how.output }
+            let leader = if sh.jobs.get(job) is .Some(j) { j.leader } else { 0 }
+            let group: bzsys.Group = if !monitor { .Same } else if leader == 0 { .New } else { .Join { pgid: leader } }
+            sh.note_text(p.commands[i], true)
+            let began = bzsys.clock_us()
+            match sh.fork_into(group, .None, false)? {
+                .Child => {
+                    if next is .Some(x) { close_quietly(x.r) }
+                    for fd in how.spare { close_quietly(fd) }
+                    if !monitor { leave_keyboard(mut sh) }
+                    let c = p.commands[i]
+                    sh.behind = c.kind is .Subshell { .. }
+                    run_command(mut sh, c, Ends { input, output }, true)
+                    sh.leave_child(holds_lists(c) || c.kind is .Subshell { .. })
+                },
+                .Parent { pid } => {
+                    sh.last_background = pid
+                    sh.jobs.add(job, pid, std.mem.take(mut sh.front_text) ?? [], began, .None)
+                },
+            }
+            if next is .Some(x) { bzsys.close(x.w)? }
+            if i > 0 && input is .Some(fd) { bzsys.close(fd)? }
+            input = if next is .Some(x) { .Some(x.r) } else { .None }
+        } catch { std.os.Errno { code } => {
+            if i > 0 && input is .Some(fd) { close_quietly(fd) }
+            sh.fork_failed(code)
+            break
+        } }
+    }
+    // From now on a subshell shows its own jobs.
+    sh.jobs.forget_saved()
+    let out = jobs.Outcome {}
+    if how.disown { let _ = sh.jobs.delete(job, true, sh.options, mut out) } else { sh.jobs.send_back(sh.options, mut out) }
+    if !sh.failed { sh.status = 0 }
+    let fd = report_fd(sh)
+    // In a widget, zsh doesn't move away from the text for this.
+    let editing = std.mem.replace(mut sh.editing, false)
+    sh.apply_jobs(move out, [], fd)
+    sh.editing = editing
+    sh.jobs.this = outer
+    sh.front_text = move outer_text
+}
+
+/// Without job control, a background process ignores the keyboard's signals and does not read from it.
+priv fn leave_keyboard(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    for name in ["INT", "QUIT"] {
+        if trap_place(std.bytes.of_str(name)) is .Some(at) { let _ = set_trap(mut sh, at, Trap { kind: .Ignored, ..Trap.none() }) }
+    }
+    if !bzsys.is_tty(0) { return }
+    try {
+        let null = bzsys.open(b"/dev/null\0", .ReadWrite)?
+        if null != 0 { bzsys.dup2(null, 0)?; bzsys.close(null)? }
+    } catch { std.os.Errno { code } => {
+        sh.warn(joined("can't open /dev/null: ", error_text(code)))
+        bzsys.exit_now(1)
+    } }
+}
+
+/// `coproc`: runs a pipeline in the background with pipes to and from it.
+priv fn run_coproc(mut sh: Shell, p: base.ast.Pipeline) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.coproc is .Some(old) { close_quietly(old.r); close_quietly(old.w); sh.coproc = .None }
+    try {
+        let from = bzsys.pipe()?
+        let to = bzsys.pipe() catch { std.os.Errno { code } => {
+            close_quietly(from.r)
+            close_quietly(from.w)
+            fail std.os.Errno { code }
+        } }
+        run_behind(mut sh, p, Behind { disown: false, input: .Some(to.r), output: .Some(from.w), spare: [from.r, to.w] })
+        close_quietly(to.r)
+        close_quietly(from.w)
+        sh.coproc = .Some(Coproc { r: from.r, w: to.w })
+    } catch { std.os.Errno { code } => { sh.fork_failed(code) } }
+}

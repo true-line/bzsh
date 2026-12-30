@@ -1,0 +1,194 @@
+// Ported from the undo system in zsh 5.9 `Src/Zle/zle_utils.c`. See LICENSE-zsh.
+namespace zle
+
+/// One change of the text: at `at`, `gone` became `added`.
+priv struct Change {
+    /// Undone and redone together with the one after it, or before it.
+    with_next: bool = false,
+    with_prev: bool = false,
+    event: i64,
+    at: i64,
+    gone: Vec<u32>,
+    added: Vec<u32>,
+    from: i64,
+    to: i64,
+    number: i64,
+}
+
+pub struct Undo {
+    priv changes: Vec<Change> = [],
+    /// How many of `changes` are in the text; the rest are undone.
+    priv at: u64 = 0,
+    /// Made by the command that is still running.
+    priv pending: Vec<Change> = [],
+    priv number: i64 = 0,
+    /// `$UNDO_LIMIT_NO`: don't undo this change or one before it.
+    pub limit: i64 = 0,
+    /// The text after the last change.
+    priv line: Vec<u32> = [],
+    priv cursor: i64 = 0,
+}
+
+/// Forgets every change, for a new line.
+priv fn start_undo(mut e: Editor) { e.undo = Undo { line: e.line.clone(), cursor: e.cursor } }
+
+/// `mkundoent`: notes what changed since the last time.
+priv fn note_change(mut e: Editor) {
+    if e.undo.line == e.line {
+        e.undo.cursor = e.cursor
+        return
+    }
+    let (same, tail) = common(e.line, e.undo.line)
+    let old: [u32] = e.undo.line
+    let new: [u32] = e.line
+    e.undo.number += 1
+    let c = Change {
+        event: e.event, at: same.to_i64(), from: e.undo.cursor, to: e.cursor, number: e.undo.number,
+        gone: old[same..old.len() - tail].to_vec(),
+        added: new[same..new.len() - tail].to_vec(),
+    }
+    let n = e.undo.pending.len()
+    if n > 0 {
+        c.with_prev = true
+        e.undo.pending[n - 1].with_next = true
+    }
+    e.undo.pending.push(move c)
+}
+
+priv fn note_line(mut e: Editor) {
+    e.undo.line = e.line.clone()
+    e.undo.cursor = e.cursor
+}
+
+/// `handleundo`: makes what a command changed one step to undo. Call it after each command.
+pub fn Editor.end_change(mut e: Editor) {
+    note_change(mut e)
+    if e.undo.pending.is_empty() { return }
+    note_line(mut e)
+    e.undo.changes.truncate(e.undo.at)
+    e.undo.changes.append_move(std.mem.take(mut e.undo.pending))
+    e.undo.at = e.undo.changes.len()
+}
+
+/// `$UNDO_CHANGE_NO`
+pub fn Editor.change_number(mut e: Editor) -> i64 {
+    note_change(mut e)
+    note_line(mut e)
+    e.undo.number
+}
+
+/// Shows another event of the history. False if it is gone.
+pub fn Editor.show_event(mut e: Editor, number: i64, ask: (mut Editor, Ask) -> Answer) -> bool {
+    // First, because it may be this event that is shown again.
+    let _ = ask(mut e, .Edited { event: e.event, text: encode(e.line) })
+    let .Text(text) = ask(mut e, .Event { number }) else { return false }
+    note_change(mut e)
+    e.event = number
+    e.replace(text, .End)
+    call_hook(mut e, b"zle-history-line-set", .None, ask)
+    note_line(mut e)
+    e.clear_list = true
+    true
+}
+
+/// The text of an event may not be what it was when a change was made, so no place is sure to be in it.
+priv fn within(e: Editor, at: i64) -> i64 { std.num.clamp(at, 0, len(e)) }
+
+priv fn swap_text(mut e: Editor, at: i64, gone: i64, added: [u32]) {
+    e.cursor = within(e, at)
+    if gone > 0 { delete_right(mut e, gone) }
+    if added.len() > 0 { insert(mut e, added) }
+}
+
+/// Undoes one change. False if it only went to the event that the change was made in.
+priv fn take_back(mut e: Editor, i: u64, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let c = e.undo.changes[i].clone()
+    if c.event != e.event {
+        if !e.show_event(c.event, ask) { return true }
+        e.cursor = within(e, c.to)
+        return false
+    }
+    swap_text(mut e, c.at, c.added.len().to_i64(), c.gone)
+    e.cursor = within(e, c.from)
+    true
+}
+
+priv fn make_again(mut e: Editor, i: u64, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let c = e.undo.changes[i].clone()
+    if c.event != e.event {
+        if !e.show_event(c.event, ask) { return true }
+        e.cursor = within(e, c.from)
+        return false
+    }
+    swap_text(mut e, c.at, c.gone.len().to_i64(), c.added)
+    e.cursor = within(e, c.to)
+    true
+}
+
+/// `back_to` is the number of the last change to leave, if a function gave one.
+priv fn undo(mut e: Editor, back_to: Option<i64>, ask: (mut Editor, Ask) -> Answer) -> bool {
+    let goal = back_to ?? -1
+    e.end_change()
+    loop {
+        if e.undo.at == 0 { return false }
+        let i = e.undo.at - 1
+        let number = e.undo.changes[i].number
+        if number <= goal { break }
+        if number <= e.undo.limit && back_to is .None { return false }
+        if take_back(mut e, i, ask) {
+            e.undo.at = i
+        } else if goal >= 0 {
+            let _ = take_back(mut e, i, ask)
+            e.undo.at = i
+        }
+        if goal < 0 && !(e.undo.at < e.undo.changes.len() && e.undo.changes[e.undo.at].with_prev) { break }
+    }
+    note_line(mut e)
+    true
+}
+
+priv fn redo(mut e: Editor, ask: (mut Editor, Ask) -> Answer) -> bool {
+    e.end_change()
+    loop {
+        let i = e.undo.at
+        if i == e.undo.changes.len() { return false }
+        if !make_again(mut e, i, ask) { break }
+        e.undo.at = i + 1
+        if !e.undo.changes[i].with_next { break }
+    }
+    note_line(mut e)
+    true
+}
+
+/// Undoes the last change, or everything that was undone.
+priv fn vi_undo_change(mut e: Editor, back_to: Option<i64>, ask: (mut Editor, Ask) -> Answer) -> bool {
+    e.end_change()
+    if e.undo.at == e.undo.changes.len() { return undo(mut e, back_to, ask) }
+    while e.undo.at < e.undo.changes.len() {
+        let i = e.undo.at
+        let _ = make_again(mut e, i, ask)
+        e.undo.at = i + 1
+    }
+    note_line(mut e)
+    true
+}
+
+priv fn split_undo(mut e: Editor) -> bool {
+    if e.vi.undo_from >= 0 {
+        merge_undo(mut e)
+        e.vi.undo_from = e.undo.number
+    }
+    e.end_change()
+    true
+}
+
+/// Joins what was typed since vi insert mode began into one step.
+priv fn merge_undo(mut e: Editor) {
+    let i = e.undo.at
+    while i >= 2 && e.undo.changes[i - 1].number > e.vi.undo_from + 1 {
+        e.undo.changes[i - 1].with_prev = true
+        e.undo.changes[i - 2].with_next = true
+        i -= 1
+    }
+    e.vi.undo_from = -1
+}

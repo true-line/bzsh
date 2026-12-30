@@ -1,0 +1,120 @@
+// What happens before each prompt: `precmd`, `periodic`, news about mail and timed commands. Ported from
+// `preprompt` and `checkmailpath` in zsh 5.9 `Src/utils.c`. See LICENSE-zsh.
+// As in Apple's zsh, a directory in Maildir format is a directory like any other.
+namespace shell
+
+/// Runs the hooks before a prompt. An error in one skips the rest.
+fn Shell.run_prompt_hooks(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let _ = run_hook(mut sh, "precmd", [])
+    if sh.failed || sh.exiting { return }
+    let period = seconds_in(mut sh, "PERIOD")
+    if period != 0 && bzsys.now() > sh.modules.last_periodic.saturating_add(period) && has_hook(sh, "periodic") {
+        let _ = run_hook(mut sh, "periodic", [])
+        sh.modules.last_periodic = bzsys.now()
+    }
+    if sh.failed || sh.exiting { return }
+    let wait = seconds_in(mut sh, "MAILCHECK")
+    let now = bzsys.now()
+    if wait != 0 && now - sh.modules.last_mail > wait {
+        let paths = array_of(sh, "mailpath") ?? []
+        if paths.len() == 0 || paths[0].len() == 0 { paths = [text_of(sh, "MAIL")]; if paths[0].len() == 0 { paths = [] } }
+        check_mail(mut sh, paths)
+        sh.modules.last_mail = now
+    }
+    sh.run_events()
+}
+
+/// The value of a parameter that may be an expression; 0 without one. (C: `getiparam`)
+priv fn seconds_in(mut sh: Shell, name: str) -> i64 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.number_of(name) is .Some(n) { return n }
+    let text = text_of(sh, name)
+    if text.len() == 0 { return 0 }
+    match sh.arith(text) { .Some(n) => n.to_int(), .None => 0 }
+}
+
+/// Whether `run_hook` would run anything.
+priv fn has_hook(sh: Shell, name: str) -> bool {
+    if sh.find_function(name) is .Some(_) { return true }
+    for f in array_of(sh, "${name}_functions") ?? [] { if sh.find_function(f) is .Some(_) { return true } }
+    false
+}
+
+/// What counts about a mail file.
+@derive(Copy)
+priv struct Mail { size: u64, read: u64, changed: u64, is_dir: bool }
+
+priv fn mail_at(path: [u8]) -> Mail needs { bzsys.Files } fails { std.os.Errno } {
+    let s = bzsys.stat_full(path, true)?
+    Mail { size: s.get(.Size), read: s.get(.Atime), changed: s.get(.Mtime), is_dir: s.get(.Mode) & 0o170000 == 0o040000 }
+}
+
+/// Every name in a directory. Empty if it can't be read.
+priv fn mail_names(path: [u8]) -> Vec<Vec<u8>> needs { bzsys.Dirs } {
+    let real = path.to_vec()
+    real.push(0)
+    let out: Vec<Vec<u8>> = []
+    let d = bzsys.Dir.open(bzsys.At.here(), real) catch { std.os.Errno { .. } => return out }
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    loop {
+        let used = d.read(mut buf) catch { std.os.Errno { .. } => 0 }
+        if used == 0 { break }
+        let all = bzsys.Entries.new()
+        while all.next(buf, used) is .Some(entry) { out.push(buf[entry.from..entry.to].to_vec()) }
+    }
+    d.close()
+    out
+}
+
+/// Tells about new mail in files that are listed as in `$mailpath`: `file` or `file?message`.
+/// (C: `checkmailpath`)
+priv fn check_mail(mut sh: Shell, paths: [Vec<u8>]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    for item in paths {
+        let cut = std.bytes.find_byte(item, 0, item.len(), '?')
+        let file = item[..cut].to_vec()
+        if cut == 0 { sh.fail_with(joined("empty MAILPATH component: ", item)); continue }
+        let real = base.tok.unmetafy(file)
+        let m = mail_at(real) catch { std.os.Errno { code } => {
+            if code != std.os.ENOENT { sh.fail_with(about("", error_text(code), ": ", file, "")) }
+            continue
+        } }
+        if m.is_dir {
+            let inside: Vec<Vec<u8>> = []
+            for name in mail_names(real) {
+                let one = joined(file, "/")
+                one.push_bytes(base.tok.metafy(name))
+                one.push_bytes(item[cut..])
+                // C has room for no more.
+                if one.len() <= 8192 { inside.push(move one) }
+            }
+            check_mail(mut sh, inside)
+            continue
+        }
+        let last = std.num.max(sh.modules.last_mail, 0).to_u64()
+        if m.size == 0 { continue }
+        if m.read <= m.changed && m.changed >= last {
+            if cut == item.len() { tell_mail(mut sh, b"You have new mail.") } else {
+                let word = std.mem.replace(mut sh.last_word, file.clone())
+                let status = sh.status
+                let text: Vec<u8> = []
+                if marked_again(mut sh, item[cut + 1..].to_vec(), true, true) is .Some(marked) {
+                    if sh.expand_text(marked) is .Some(t) { text = move t }
+                }
+                tell_mail(mut sh, base.tok.unmetafy(text))
+                sh.last_word = move word
+                sh.status = status
+            }
+        }
+        if sh.options.is_on(.MailWarning) && m.read > m.changed && m.read > last {
+            let text = b"The mail in ".to_vec()
+            text.push_bytes(real)
+            text.push_bytes(" has been read.")
+            tell_mail(mut sh, text)
+        }
+    }
+}
+
+priv fn tell_mail(mut sh: Shell, text: [u8]) needs { bzsys.Posix } {
+    let line = text.to_vec()
+    line.push('\n')
+    let _ = try { bzsys.write_all(sh.jobs.tty ?? 2, line)?; true } catch { std.os.Errno { .. } => false }
+}

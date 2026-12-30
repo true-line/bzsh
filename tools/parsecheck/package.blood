@@ -1,0 +1,7 @@
+/// Runs the parser over real scripts: prints them back, or checks that they survive a round trip.
+Package {
+    name: "parsecheck"
+    version: "0.1.0"
+    entry: "parsecheck.main"
+    deps: [Dep { name: "base" }, Dep { name: "syntax" }]
+}

@@ -1,0 +1,237 @@
+// Ported from zsh 5.9 `Src/math.c`. See LICENSE-zsh.
+namespace math
+
+@derive(Copy, Show)
+pub enum Number { Int { value: i64 }, Float { value: f64 } }
+
+/// Toward zero. Out of range gives the nearest end, and NaN gives 0, as zsh does on Apple silicon.
+pub fn Number.to_int(n: Number) -> i64 {
+    match n {
+        .Int(i) => i,
+        .Float(f) => f.to_i64(),
+    }
+}
+
+pub fn Number.to_float(n: Number) -> f64 {
+    match n {
+        .Int(i) => i.to_f64(),
+        .Float(f) => f,
+    }
+}
+
+pub fn Number.is_zero(n: Number) -> bool {
+    match n {
+        .Int(i) => i == 0,
+        .Float(f) => f == 0.0,
+    }
+}
+
+/// Bad arithmetic. `message` is what zsh prints after the script name and line. It is metafied and
+/// may hold control characters.
+pub struct Error { pub message: Vec<u8> }
+
+/// What evaluations share. The shell keeps one, starting from `State.new()`.
+@derive(Copy)
+pub struct State {
+    /// Base for the result, from `[#16]`; negative for `[##16]`, which leaves out the prefix.
+    /// 0 if the expression didn't say.
+    pub radix: i32,
+    /// Digits between underscores in the result, from `[#_3]`, or 0.
+    pub group: i32,
+    /// The base of the last constant that named one, or -1.
+    pub base: i32,
+    /// The last result, which is also what a function made with `functions -M` returns.
+    pub last: Number,
+    /// Evaluations in progress: a subscript or a function can start another.
+    priv level: u32,
+    /// Recursion in the parser, over all of those.
+    priv depth: u32,
+}
+
+pub fn State.new() -> State {
+    State { radix: 0, group: 0, base: -1, last: .Int(0), level: 0, depth: 0 }
+}
+
+/// What a parameter turned out to be when it was assigned to.
+@derive(Copy, Eq, Show)
+pub enum Kind { Integer, Float, Other }
+
+@derive(Copy)
+pub struct Function {
+    pub min: u32,
+    /// `.None` for no limit.
+    pub max: Option<u32>,
+    /// Gets its argument as text, with `CallText`.
+    pub text: bool,
+}
+
+/// What an expression reads from the shell without side effects.
+pub trait Shell {
+    fn options(sh: Self) -> view base.Options;
+    fn state(sh: Self) -> State;
+    fn set_state(mut sh: Self, s: State);
+    /// `$$`, `$?` and `$#`.
+    fn pid(sh: Self) -> i64;
+    fn status(sh: Self) -> i64;
+    fn arg_count(sh: Self) -> i64;
+    /// The value of the parameter `name` if it is set and holds a number as it is. `.None` sends the
+    /// evaluation to `Ask.Read`, so this only saves time.
+    fn number(sh: Self, name: [u8]) -> Option<Number> { .None }
+    /// Gives the parameter `name` a new value if that takes nothing but storing it, because it is an
+    /// integer already. False sends the evaluation to `Ask.Assign`, so this too only saves time.
+    fn set_integer(mut sh: Self, name: [u8], n: i64) -> bool { false }
+}
+
+/// What an expression asks of the shell, about the name or message that comes with it. `P` is a
+/// parameter whose subscript has been worked out, so that `a[++i] += 1` steps `i` once.
+///
+/// Names are metafied and may carry a subscript. The shell may evaluate again before it answers.
+pub enum Ask<P> {
+    /// The value of a parameter: `Found` or `Missing`.
+    Read,
+    /// Assign to a parameter from `Found`: `Done`, or `Missing` if it has gone away since.
+    Write { place: P, value: Number },
+    /// Assign by name, creating the parameter if need be, with a type that suits `value`:
+    /// `Assigned`.
+    Assign { value: Number },
+    /// The value as a string, for `#name`: `Text` or `Missing`.
+    Text,
+    /// What a function takes: `Takes` or `Missing`.
+    Function,
+    /// `Value`
+    Call { args: Vec<Number> },
+    /// For a function that takes text: `Value`
+    CallText { arg: Vec<u8> },
+    /// Print a warning: `Done`
+    Warn,
+}
+
+pub enum Answer<P> {
+    Missing,
+    Done,
+    Found { place: P, value: Number },
+    Assigned { kind: Kind },
+    Text { text: Vec<u8> },
+    Takes { function: Function },
+    Value { value: Number },
+}
+
+/// Evaluates all of `text`; blank is 0. Tokens in it should have been turned back into characters,
+/// except for quotes and dashes, which may stay. (C: `matheval`)
+///
+/// `ask` gets the shell back while it runs and may have effects and failures of its own.
+pub fn eval<P: std.Storable, S: Shell + std.Storable + ?Discard>(
+    mut sh: S,
+    text: [u8],
+    ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
+) -> Number fails { Error, E } {
+    let st = sh.state()
+    if st.level == 0 {
+        st.radix = 0
+        st.group = 0
+        sh.set_state(st)
+    }
+    let s = skip_nularg(text)
+    if s.len() == 0 { return .Int(0) }
+    if st.level < MAX_LEVEL && short_number(s) is .Some(n) && !sh.options().is_on(.ForceFloat) {
+        // What `run` would leave behind.
+        if st.level == 0 { st.base = -1 }
+        st.last = .Int(n)
+        sh.set_state(st)
+        return .Int(n)
+    }
+    let r = run(mut sh, s, .Whole, ask)?
+    if r.end < s.len() { fail illegal(s, r.end) }
+    r.value
+}
+
+/// Evaluates up to a comma or whatever can't be part of an expression, such as `]`, for subscripts.
+/// Returns the value and where it stopped. (C: `mathevalarg`)
+pub fn eval_arg<P: std.Storable, S: Shell + std.Storable + ?Discard>(
+    mut sh: S,
+    text: [u8],
+    ask: (mut S, move Ask<P>, [u8]) -> Answer<P> fails E,
+) -> (i64, u64) fails { Error, E } {
+    let s = skip_nularg(text)
+    if s.len() == 0 { fail Error { message: b"bad math expression: empty string" } }
+    let r = run(mut sh, s, .Argument, ask)?
+    let end = if r.comma { r.end - 1 } else { r.end }
+    (r.value.to_int(), end + (text.len() - s.len()))
+}
+
+/// The value of text that is nothing but a few decimal digits, as the values of parameters often are.
+/// A leading 0 could mean octal.
+priv fn short_number(s: [u8]) -> Option<i64> {
+    if s.len() > 18 || (s[0] == '0' && s.len() > 1) { return .None }
+    let n: i64 = 0
+    for c in s {
+        if !is_digit(c) { return .None }
+        n = n * 10 + (c - '0').to_i64()
+    }
+    .Some(n)
+}
+
+priv fn skip_nularg(s: [u8]) -> [u8] from { s } {
+    if s.len() > 0 && s[0] == base.tok.NULARG { s[1..] } else { s }
+}
+
+priv fn illegal(s: [u8], at: u64) -> Error {
+    let m: Vec<u8> = b"bad math expression: illegal character: "
+    // C prints one byte, which garbles anything beyond ASCII.
+    let len: u64 = if s[at] == base.tok.META { 2 } else { 1 }
+    if decode(s, at) is .Some((_, n)) { len = n }
+    m.push_bytes(s[at..std.num.min(at + len, s.len())])
+    Error { message: move m }
+}
+
+/// `text`, then a stretch of the expression.
+priv fn error_with(text: [u8], s: [u8]) -> Error {
+    let m = text.to_vec()
+    m.push_bytes(s)
+    Error { message: move m }
+}
+
+/// The multibyte character at `at` and its stored length; `.None` for anything but UTF-8.
+/// A token is never part of one.
+priv fn decode(s: [u8], at: u64) -> Option<(u32, u64)> {
+    if at >= s.len() { return .None }
+    if s[at] < 0x80 { return .Some((s[at].to_u32(), 1)) }
+    let code: u32 = 0
+    let more: u64 = 0
+    let least: u32 = 0
+    let i = at
+    loop {
+        if i >= s.len() { return .None }
+        let c = s[i]
+        if c == base.tok.META && i + 1 < s.len() {
+            i += 1
+            c = s[i] ^ 32
+        } else if base.tok.is_meta(c) {
+            return .None
+        }
+        i += 1
+        if more > 0 {
+            if c & 0xc0 != 0x80 { return .None }
+            code = (code << 6) | (c & 0x3f).to_u32()
+            more -= 1
+        } else if c & 0xe0 == 0xc0 {
+            code = (c & 0x1f).to_u32()
+            more = 1
+            least = 0x80
+        } else if c & 0xf0 == 0xe0 {
+            code = (c & 0x0f).to_u32()
+            more = 2
+            least = 0x800
+        } else if c & 0xf8 == 0xf0 {
+            code = (c & 0x07).to_u32()
+            more = 3
+            least = 0x10000
+        } else {
+            return .None
+        }
+        if more == 0 {
+            if code < least || code > 0x10ffff || (code >= 0xd800 && code < 0xe000) { return .None }
+            return .Some((code, i - at))
+        }
+    }
+}

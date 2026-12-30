@@ -1,0 +1,120 @@
+// Lists below the line that is being typed. Ported from `asklist` and `printlist` in zsh 5.9
+// `Src/Zle/compresult.c`, `listlist` in `Src/Zle/zle_tricky.c` and `getzlequery` in
+// `Src/Zle/zle_utils.c`. See LICENSE-zsh.
+namespace shell
+
+/// Shows the matches that completion found, below the text. The caller draws the line again.
+priv fn show_matches_below(mut sh: Shell, mut d: Desk, mut e: zle.Editor) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let (columns, rows) = (d.size.cols.to_u64(), d.size.rows.to_u64())
+    let shown = sh.show_matches(columns, rows, .None)
+    if shown is .Nothing {
+        d.screen.list = .None
+        d.screen.list_place = .None
+        return
+    }
+    let keep = sh.screen.caps.usable && sh.assist.system is .Some(c) && c.last_prompt
+    go_below(mut sh, mut d, mut e, keep)
+    if shown is .Ask { question, lines } {
+        let yes = ask_below(mut sh, mut d, mut e, question, lines, keep)
+        shown = sh.show_matches(columns, rows, .Some(yes))
+        if !yes { return }
+    }
+    match shown {
+        .List { text, lines } => { end_list(sh, mut d, text, lines, keep) },
+        // The answer was no before.
+        _ => { send_up(sh, d, [], d.screen.lines) },
+    }
+}
+
+/// Shows names in columns below the text. The caller draws the line again.
+priv fn show_names_below(mut sh: Shell, mut d: Desk, mut e: zle.Editor, move names: Vec<Vec<u8>>, count: i64) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let numeric: text.Numeric = if sh.options.is_on(.NumericGlobSort) { .Unsigned } else { .No }
+    text.sort(mut names, .{ ignore_backslashes: true, numeric }, sh.text_env(), sh.options, std.bytes.cmp)
+    let l = listing.NamesLayout.new(names, d.size.cols.to_u64(), sh.utf8(), sh.options)
+    let keep = sh.screen.caps.usable && (count == 1) == sh.options.is_on(.AlwaysLastPrompt)
+    go_below(mut sh, mut d, mut e, keep)
+    let (n, most) = (names.len().to_i64(), sh.number_of("LISTMAX") ?? 0)
+    if (most != 0 && n > most) || (most == 0 && l.lines > d.size.rows.to_u64()) {
+        let question = b"zsh: do you wish to see all ".to_vec()
+        if n > 0 {
+            question.push_u64(names.len())
+            question.push_bytes(" possibilities (")
+            question.push_u64(l.lines)
+            question.push_bytes(" lines)? ")
+        } else {
+            question.push_u64(l.lines)
+            question.push_bytes(" lines? ")
+        }
+        let columns = d.size.cols.to_u64()
+        let lines = (question.len() + columns - 1) / columns
+        if !ask_below(mut sh, mut d, mut e, question, lines, keep) { return }
+    }
+    let out = l.draw(names, sh.utf8())
+    end_list(sh, mut d, out, l.lines, keep)
+}
+
+/// Leaves the cursor below the text, with nothing else there. With `keep` the text is to stay where it is.
+priv fn go_below(mut sh: Shell, mut d: Desk, mut e: zle.Editor, keep: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    d.screen.list_done()
+    let _ = paint_line(mut sh, mut d, mut e, true)
+    d.screen.list = .None
+    d.screen.list_place = .None
+    d.screen.list_lines = 0
+    d.screen.keep_below = keep
+}
+
+/// Prints a list and goes back up to the text if there is room for both.
+priv fn end_list(sh: Shell, mut d: Desk, list: [u8], lines: u64, keep: bool) needs { bzsys.Posix } {
+    let up = lines + d.screen.lines - 1
+    if keep && up < d.size.rows.to_u64() {
+        send_up(sh, d, list, up)
+        d.screen.list = .New
+        d.screen.list_place = .Below
+        d.screen.list_lines = lines
+    } else {
+        send(d, joined(list, "\n"))
+        d.screen.list_place = .Above
+        d.screen.keep_below = false
+    }
+}
+
+priv fn send_up(sh: Shell, d: Desk, before: [u8], lines: u64) needs { bzsys.Posix } {
+    let out = before.to_vec()
+    if lines > 0 { let _ = sh.screen.caps.put_many(mut out, .Up, .MultUp, lines) }
+    send(d, out)
+}
+
+/// Asks before a long list, and takes the question away again. After a no, the cursor is where the text
+/// can be drawn.
+priv fn ask_below(mut sh: Shell, mut d: Desk, mut e: zle.Editor, question: [u8], lines: u64, keep: bool) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    send(d, question)
+    let yes = wants_all(mut sh, mut d, mut e)
+    if !keep { send(d, b"\n"); return yes }
+    let out = b"\r".to_vec()
+    if lines > 1 { let _ = sh.screen.caps.put_many(mut out, .Up, .MultUp, lines - 1) }
+    sh.screen.caps.put(mut out, .ClearEod)
+    send_up(sh, d, out, if yes { 0 } else { d.screen.lines })
+    yes
+}
+
+/// Reads the answer and shows it. What was typed before the question came up means no.
+priv fn wants_all(mut sh: Shell, mut d: Desk, mut e: zle.Editor) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if bzsys.ready(d.tty, 0) { send(d, b"n"); return false }
+    // An interrupt only ends the question.
+    let status = sh.status
+    let key = next_key(mut sh, mut d, mut e, false)
+    if d.gone || sh.exiting { return false }
+    sh.status = status
+    let .Byte(c) = key else { send(d, b"n"); return false }
+    if c >= 0x80 {
+        let rest: Vec<u8> = []
+        let _ = try { let _ = d.keys.finish(c, 400, mut rest)?; true } catch { std.os.Errno { .. } => false }
+        let whole: Vec<u8> = [c]
+        whole.push_bytes(rest)
+        send(d, whole)
+        return false
+    }
+    if c == '\t' { c = 'y' } else if c < 32 || c == 127 { c = 'n' } else if c >= 'A' && c <= 'Z' { c += 32 }
+    send(d, [c])
+    c == 'y'
+}

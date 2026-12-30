@@ -1,0 +1,345 @@
+// The options of `compadd`, and `compset`. Ported from zsh 5.9 `Src/Zle/complete.c` (`bin_compadd`,
+// `bin_compset`, `do_comp_vars`) and `Src/Zle/compcore.c` (`set_comp_sep`). See LICENSE-zsh.
+namespace complete
+
+priv fn refused(message: [u8]) -> Ran { Ran { status: 1, messages: [message.to_vec()] } }
+
+priv fn about_option(before: [u8], c: u8) -> Ran {
+    let m = before.to_vec()
+    m.push(c)
+    refused(m)
+}
+
+/// Reads the argument of `-o`. `None` if it isn't one, which leaves it to be the next option.
+/// `parse_ordering` in C.
+priv fn read_order(s: [u8], old: Order) -> Option<Order> {
+    let o = old
+    let from: u64 = 0
+    loop {
+        let to = std.bytes.find_byte(s, from, s.len(), ',')
+        let w = s[from..to]
+        if w.len() >= 2 && starts(b"nosort", w) { o.unsorted = true }
+            else if w.len() >= 3 && starts(b"match", w) { o.by_match = true }
+            else if w.len() >= 3 && starts(b"numeric", w) { o.numeric = true }
+            else if w.len() >= 3 && starts(b"reverse", w) { o.reverse = true }
+            else { return .None }
+        if to >= s.len() { return .Some(o) }
+        from = to + 1
+    }
+}
+
+/// Options that take an argument.
+priv fn argument_of(c: u8) -> Option<[u8]> {
+    match c {
+        'F' | 'P' | 'S' | 'i' | 'I' | 'p' | 's' | 'W' | 'X' | 'x' | 'r' => .Some(b"string expected after -"),
+        'J' | 'V' => .Some(b"group name expected after -"),
+        'M' => .Some(b"matching specification expected after -"),
+        'R' => .Some(b"function name expected after -"),
+        'A' | 'O' | 'D' | 'd' => .Some(b"parameter name expected after -"),
+        _ => .None,
+    }
+}
+
+priv fn set_first(mut to: Option<Vec<u8>>, s: [u8]) { if to is .None { to = .Some(s.to_vec()) } }
+
+/// Runs `compadd`. The arguments are metafied and come without the name.
+pub fn Completion.add(mut c: Completion, argv: [Vec<u8>], given: Env, ask: Ask -> Answer) -> Ran {
+    let e = given
+    e.commas = c.in_braces
+    let d = Add {}
+    let specs: Vec<u8> = []
+    // `-o` keeps its first argument, even a wrong one, and reads that each time. A wrong one means
+    // `match`. In zsh it also turns off `-Q`, `-a` and matching, which looks like a mistake.
+    let order: Option<Vec<u8>> = .None
+    let at: u64 = 0
+    let done = false
+    while !done && at < argv.len() && byte_at(argv[at], 0) == '-' {
+        let word: [u8] = argv[at]
+        if word.len() == 1 {
+            at += 1
+            break
+        }
+        let i: u64 = 1
+        while i < word.len() {
+            let o = word[i]
+            i += 1
+            if o == '-' {
+                done = true
+                break
+            }
+            match o {
+                'q' | 'r' | 'R' => { d.traits.remove = true },
+                'Q' => { d.quoted = true },
+                'C' => { d.all = true },
+                'f' => { d.traits.file = true },
+                'e' => { d.traits.parameter = true },
+                'a' => { d.arrays = true },
+                'k' => { d.arrays = true; d.keys = true },
+                'n' => { d.traits.unlisted = true },
+                'U' => { d.matching = false },
+                'l' => { d.traits.own_line = true },
+                'V' => { if d.group is .None { d.order.unsorted = true } },
+                '1' => { if !d.order.keep_all { d.order.drop_next = true } },
+                '2' => { if !d.order.drop_next { d.order.keep_all = true } },
+                _ => {},
+            }
+            let rest = word[i..]
+            if o == 'E' {
+                if rest.len() > 0 {
+                    d.dummies = to_number(rest)
+                } else if at + 1 < argv.len() {
+                    at += 1
+                    d.dummies = to_number(argv[at])
+                } else {
+                    return about_option(b"number expected after -", o)
+                }
+                if d.dummies < 0 {
+                    let m = b"invalid number: ".to_vec()
+                    m.push_bytes(number_text(d.dummies))
+                    return refused(m)
+                }
+                break
+            }
+            if o == 'o' {
+                let first = order is .None
+                let separate = rest.len() == 0
+                if separate && at + 1 >= argv.len() { continue }
+                if first { order = .Some(if separate { argv[at + 1].clone() } else { rest.to_vec() }) }
+                let read = read_order(order.clone() ?? [], d.order)
+                if first {
+                    if read is .Some(n) { d.order = n } else { d.order.by_match = true }
+                }
+                if read is .Some(_) {
+                    if separate { at += 1 }
+                    break
+                }
+                continue
+            }
+            let .Some(expected) = argument_of(o) else {
+                if has_text(b"qQCfeaknUl12", [o]) { continue }
+                return about_option(b"bad option: -", o)
+            }
+            if rest.len() == 0 {
+                if at + 1 >= argv.len() { return about_option(expected, o) }
+                at += 1
+                rest = argv[at]
+            }
+            match o {
+                'F' => set_first(mut d.ignore, rest),
+                'P' => set_first(mut d.prefix, rest),
+                'S' => set_first(mut d.suffix, rest),
+                'J' | 'V' => set_first(mut d.group, rest),
+                'i' => set_first(mut d.iprefix, rest),
+                'I' => set_first(mut d.isuffix, rest),
+                'p' => set_first(mut d.path, rest),
+                's' => set_first(mut d.path_end, rest),
+                'W' => set_first(mut d.real_path, rest),
+                'X' => set_first(mut d.explain, rest),
+                'x' => set_first(mut d.message, rest),
+                'r' => set_first(mut d.remove_on, rest),
+                'R' => set_first(mut d.remove_with, rest),
+                'A' => set_first(mut d.matched, rest),
+                'O' => set_first(mut d.originals, rest),
+                'D' => d.parallel.push(rest.to_vec()),
+                'd' => set_first(mut d.shown, rest),
+                _ => {
+                    if specs.len() > 0 { specs.push(' ') }
+                    specs.push_bytes(rest)
+                },
+            }
+            break
+        }
+        at += 1
+    }
+    if specs.len() > 0 {
+        try { d.matchers = matchers_for(mut c, specs, e)? } catch {
+            BadMatcher { messages } => { return Ran { status: 1, messages: messages.clone() } },
+        }
+    }
+    let o = d.order
+    if at >= argv.len() && d.group is .None && d.message is .None && !d.all && !o.unsorted && !o.drop_next && !o.keep_all {
+        return Ran { status: 1 }
+    }
+    Ran { status: add_all(mut c, move d, argv[std.num.min(at, argv.len())..].to_vec(), e, ask) }
+}
+
+/// Reads a specification, or finds it if it was read before in this completion.
+priv fn matchers_for(mut c: Completion, specs: [u8], e: Env) -> Vec<u64> fails { BadMatcher } {
+    if c.specs.lookup(specs.to_vec()) is .Some(ids) { return ids.clone() }
+    let ids: Vec<u64> = []
+    for m in parse_matchers(specs, e)? {
+        ids.push(c.matchers.len())
+        c.matchers.push(m.clone())
+    }
+    c.specs.insert(specs.to_vec(), ids.clone())
+    ids
+}
+
+// ---- compset ----
+
+/// The tests that `compset` and the conditions have in common.
+@derive(Copy, Eq, Show)
+pub enum Test { Range, Between, PrefixLength, Prefix, SuffixLength, Suffix }
+
+/// Runs `compset`.
+pub fn Completion.change(mut c: Completion, argv: [Vec<u8>], given: Env, ask: Ask -> Answer) -> Ran {
+    let e = given
+    e.commas = c.in_braces
+    if argv.len() == 0 { return refused(b"not enough arguments") }
+    if byte_at(argv[0], 0) != '-' { return refused(b"missing option") }
+    let o = byte_at(argv[0], 1)
+    let kind: Test = match o {
+        'n' => .Range,
+        'N' => .Between,
+        'p' => .PrefixLength,
+        'P' => .Prefix,
+        's' => .SuffixLength,
+        'S' => .Suffix,
+        'q' => { return Ran { status: if split_word(mut c, e) { 0 } else { 1 } } },
+        _ => { return if o == 0 { refused(b"bad option -") } else { about_option(b"bad option -", o) } },
+    }
+    let args: Vec<Vec<u8>> = []
+    if argv[0].len() > 2 { args.push(argv[0][2..].to_vec()) }
+    for i in 1..argv.len() { args.push(argv[i].clone()) }
+    if args.len() == 0 { return about_option(b"missing string for option -", o) }
+    if args.len() > (if kind is .PrefixLength | .SuffixLength { 1u64 } else { 2u64 }) { return refused(b"too many arguments") }
+    let two = args.len() > 1
+    let a = args[0].clone()
+    let b: Option<Vec<u8>> = if two { .Some(args[1].clone()) } else { .None }
+    let n: i64 = 0
+    let m: i64 = 0
+    match kind {
+        .Range => {
+            n = to_number(a)
+            m = if b is .Some(s) { to_number(s) } else { -1 }
+        },
+        .PrefixLength | .SuffixLength => { n = to_number(a) },
+        .Prefix | .Suffix => {
+            n = if two { to_number(a) } else { -1 }
+            if two { a = args[1].clone() }
+        },
+        .Between => {},
+    }
+    Ran { status: if c.test(kind, n, marked(a), m, if b is .Some(t) { .Some(marked(t)) } else { .None }, true, e, ask) { 0 } else { 1 } }
+}
+
+/// Makes plain text a pattern.
+priv fn marked(s: [u8]) -> Vec<u8> {
+    let w = s.to_vec()
+    pattern.tokenize(mut w, pattern.Tokenize {})
+    base.tok.remove_nulls(mut w)
+    w
+}
+
+/// `do_comp_vars` in C. `a` and `b` are patterns with their tokens, `n` and `m` the numbers.
+/// The conditions use this without `change`: `-prefix` and `-suffix` with 1 or -1 as the number if
+/// there is none, `-after` and `-between`.
+pub fn Completion.test(
+    mut c: Completion, kind: Test, n: i64, a: [u8], m: i64, b: Option<Vec<u8>>, change: bool, e: Env, ask: Ask -> Answer,
+) -> bool {
+    let len = c.vars.words.len().to_i64()
+    let now = c.vars.current - 1
+    match kind {
+        .Range => {
+            let from = if n < 0 { n + len } else { n - 1 }
+            let to = if m < 0 { m + len } else { m - 1 }
+            if now < from || now > to { return false }
+            if change { keep_range(mut c.vars, from, to) }
+            true
+        },
+        .Between => {
+            if now < 0 || now >= len { return false }
+            let from: i64 = -1
+            let to = len - 1
+            let i = now - 1
+            if compiled(a, e) is .Some(p) {
+                while i >= 0 && !p.matches(c.vars.words[i.to_u64()], e.pattern) { i -= 1 }
+                if i >= 0 { from = i + 1 }
+            }
+            if from < 0 { return false }
+            if b is .Some(s) {
+                i += 1
+                if compiled(s, e) is .Some(p) {
+                    while i < len && !p.matches(c.vars.words[i.to_u64()], e.pattern) { i += 1 }
+                    if i < len {
+                        to = i - 1
+                        if i < c.vars.current { return false }
+                    }
+                }
+            }
+            if to < from { return false }
+            if change { keep_range(mut c.vars, from, to) }
+            true
+        },
+        .PrefixLength => {
+            if n < 0 { return false }
+            if n == 0 || !change { return true }
+            let .Some(to) = forward(c.vars.prefix, 0, n.to_u64(), c.vars.prefix.len(), e) else { return false }
+            ignore_prefix(mut c.vars, to)
+            true
+        },
+        .SuffixLength => {
+            if n < 0 { return false }
+            if n == 0 || !change { return true }
+            let .Some(from) = back(c.vars.suffix, c.vars.suffix.len(), n.to_u64(), 0, e) else { return false }
+            let size = c.vars.suffix.len() - from
+            ignore_suffix(mut c.vars, size)
+            true
+        },
+        .Prefix | .Suffix => {
+            if n == 0 { return false }
+            let .Some(p) = compiled(a, e) else { return false }
+            let prefix = kind == .Prefix
+            let s = if prefix { c.vars.prefix.clone() } else { c.vars.suffix.clone() }
+            if s.len() == 0 { return (n == 1 || n == -1) && p.matches(s, e.pattern) }
+            // The shortest part that matches is the first, or with a number below 0 the longest.
+            let left = if n < 0 { -n } else { n }
+            let up = (n > 0) == prefix
+            let i: u64 = if up { 0 } else { s.len() }
+            if n > 0 { i = if up { step_up(s, i) } else { step_down(s, i) } }
+            loop {
+                let part = if prefix { s[..i] } else { s[i..] }
+                if p.matches(part, e.pattern) {
+                    left -= 1
+                    if left == 0 { break }
+                }
+                if up {
+                    if i >= s.len() { return false }
+                    i = step_up(s, i)
+                } else {
+                    if i == 0 { return false }
+                    i = step_down(s, i)
+                }
+            }
+            if change { if prefix { ignore_prefix(mut c.vars, i) } else { ignore_suffix(mut c.vars, s.len() - i) } }
+            true
+        },
+    }
+}
+
+/// These go byte by byte, as in C, but don't split a metafied one.
+priv fn step_up(s: [u8], i: u64) -> u64 { std.num.min(i + (if s[i] == base.tok.META { 2 } else { 1 }), s.len()) }
+priv fn step_down(s: [u8], i: u64) -> u64 { if i > 1 && s[i - 2] == base.tok.META { i - 2 } else { i - 1 } }
+
+priv fn ignore_prefix(mut v: Vars, n: u64) {
+    let to = std.num.min(n, v.prefix.len())
+    v.iprefix.push_bytes(v.prefix[..to].to_vec())
+    v.prefix = v.prefix[to..].to_vec()
+}
+
+priv fn ignore_suffix(mut v: Vars, n: u64) {
+    let from = v.suffix.len() - std.num.min(n, v.suffix.len())
+    let s = v.suffix[from..].to_vec()
+    s.push_bytes(v.isuffix)
+    v.isuffix = move s
+    v.suffix.truncate(from)
+}
+
+/// `restrict_range` in C.
+priv fn keep_range(mut v: Vars, from: i64, to: i64) {
+    let last = v.words.len().to_i64() - 1
+    if last <= 0 || from < 0 || to < 0 || (from == 0 && to >= last) { return }
+    let end = std.num.min(to, last) + 1
+    v.words = if from < end { v.words[from.to_u64()..end.to_u64()].to_vec() } else { [] }
+    v.current -= from
+}

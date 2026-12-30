@@ -1,0 +1,245 @@
+// Connects expansion to `text`: the flags that reshape a value, and `modify` from zsh 5.9
+// `Src/subst.c`. See LICENSE-zsh.
+namespace shell
+
+fn Shell.text_env(sh: Shell) -> text.Env {
+    text.Env.new(sh.env.classes.clone(), if sh.params.get(b"IFS") is .None { base.tok.metafy(base.tok.DEFAULT_IFS) } else { sh.ifs() }, '!', sh.utf8_locale)
+}
+
+/// Reshapes the text, or each item of a list.
+priv fn reshape(mut w: Work, f: |[u8]| -> Vec<u8>) {
+    if w.list != 0 { for k in 0..w.items.len() { w.items[k] = f(w.items[k]) } } else { w.text = f(w.text) }
+}
+
+priv fn apply_case(sh: Shell, f: Flags, mut w: Work) {
+    let to: text.Case = if f.capital { .Capital } else if f.case == .Lower { .Lower } else { .Upper }
+    reshape(mut w, { s => text.change_case(s, to, sh.utf8_locale, sh.options) })
+}
+
+priv fn apply_quotes(sh: Shell, f: Flags, mut w: Work) {
+    let e = sh.text_env()
+    if f.quote == .Shortest { reshape(mut w, { s => text.quote_value(s, e, sh.options) }); return }
+    let how: text.Quote = match f.quote {
+        .Single => .Single,
+        .Double => .Double,
+        .Dollars => .Dollars,
+        .Minimal => .Minimal,
+        .Pattern => .Pattern,
+        _ => .BackslashShown,
+    }
+    reshape(mut w, { s => text.quote_whole(s, how, e, sh.options) })
+}
+
+priv fn apply_visible(sh: Shell, mut w: Work) {
+    let e = sh.text_env()
+    reshape(mut w, { s => text.visible(s, e, sh.options) })
+}
+
+/// `(g)`. False after an error.
+priv fn apply_escapes(mut sh: Shell, how: format.Escapes, mut w: Work) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let bad = false
+    let utf8 = sh.utf8_locale
+    reshape(mut w, { s => {
+        let u = format.unescape(s, how, utf8)
+        if u.out_of_range { bad = true }
+        base.tok.metafy(u.text)
+    } })
+    if bad { sh.fail_with(format.OUT_OF_RANGE) }
+    !bad
+}
+
+priv fn sort_items(sh: Shell, f: Flags, mut items: Vec<Vec<u8>>) {
+    let numeric: text.Numeric = if f.signed { .Signed } else if f.numeric { .Unsigned } else { .No }
+    let how = text.Order { backwards: f.backwards, ignore_case: f.ignore_case, numeric }
+    text.sort(mut items, how, sh.text_env(), sh.options, std.bytes.cmp)
+}
+
+/// What `typeset -L`, `-R`, `-Z`, `-l` and `-u` do to a value that is substituted.
+priv fn dress(sh: Shell, a: Attrs, is_number: bool, is_int: bool, s: [u8]) -> Vec<u8> {
+    let out = s.to_vec()
+    let utf8 = sh.utf8()
+    if a.pad != .None {
+        let n = char_count(s, utf8)
+        let width = if a.width > 0 { a.width.to_u64() } else { n }
+        if a.pad is .Left | .LeftNoZero {
+            let from: u64 = 0
+            while from < s.len() && (if a.pad == .LeftNoZero { s[from] == '0' } else { s[from] == ' ' || s[from] == '\t' }) { from += 1 }
+            let to = from
+            let count: u64 = 0
+            while count < width && to < s.len() { to += char_len(s, to, utf8); count += 1 }
+            out = s[from..to].to_vec()
+            while count < width { out.push(' '); count += 1 }
+        } else if n < width {
+            let start: u64 = 0
+            let zero = a.pad == .RightZero
+            if zero {
+                while start < s.len() && (s[start] == ' ' || s[start] == '\t') { start += 1 }
+                if is_number && at_or_0(s, start) == '-' { start += 1 }
+                if is_int {
+                    let hash = std.bytes.find_byte(s, start, s.len(), '#')
+                    if at_or_0(s, start) == '0' && at_or_0(s, start + 1) == 'x' { start += 2 } else if hash < s.len() { start = hash + 1 }
+                }
+                if start == s.len() || (!is_number && !is_digit(s[start])) { zero = false }
+            }
+            out = s[..start].to_vec()
+            for _ in n..width { out.push(if zero { '0' } else { ' ' }) }
+            out.push_bytes(s[start..])
+        } else {
+            let from: u64 = 0
+            for _ in width..n { from += char_len(s, from, utf8) }
+            out = s[from..].to_vec()
+        }
+    }
+    if a.case == .Asis { return out }
+    text.change_case(out, if a.case == .Lower { .Lower } else { .Upper }, sh.utf8_locale, sh.options)
+}
+
+/// Where the text after a delimiter at `at` ends: its start, its end and what follows. A missing last
+/// delimiter is all right if `open_end`.
+priv fn modifier_text(s: [u8], at: u64, delim: [u8], utf8: bool, open_end: bool) -> Option<(u64, u64)> {
+    let i = at
+    while i < s.len() {
+        if (s[i] == base.tok.BNULL || s[i] == '\\') && i + 1 < s.len() { i += 2; continue }
+        let n = char_len(s, i, utf8)
+        if s[i..i + n] == delim { return .Some((i, i + n)) }
+        i += n
+    }
+    if open_end { .Some((i, i)) } else { .None }
+}
+
+/// Takes quoting marks out of one side of `:s`. `keep`, for the right side, leaves a
+/// backslash before `&` and `\`, and expansions as they are: they run later.
+priv fn plain_side(s: [u8], keep: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let c = s[i]
+        let mark = c == base.tok.BNULL || c == base.tok.SNULL || c == base.tok.DNULL || (c == '\\' && i + 1 < s.len())
+        if !mark { out.push(c); continue }
+        if keep && c != base.tok.SNULL && c != base.tok.DNULL && (at_or_0(s, i + 1) == '&' || at_or_0(s, i + 1) == '\\') { out.push('\\') }
+    }
+    if keep { out } else { base.tok.untokenize(out) }
+}
+
+/// Applies `:h`, `:s/a/b/` and the like from `s[at]`, a colon, to the value. Stops at the first thing
+/// that is no modifier. False after an error. (C: `modify`)
+priv fn modify(mut sh: Shell, s: [u8], mut at: u64, braces: bool, mut w: Work) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let utf8 = sh.utf8()
+    while at < s.len() && s[at] == ':' {
+        let start = at
+        let i = at + 1
+        let all = false
+        let by_word = false
+        let sep: Option<Vec<u8>> = .None
+        let times: i64 = 1
+        let count: u64 = 0
+        let c: u8 = 0
+        while c == 0 {
+            let x = at_or_0(s, i)
+            i += 1
+            match x {
+                'a' | 'A' | 'c' | 'r' | 'e' | 'l' | 'u' | 'q' | 'Q' | 'P' => { c = x },
+                'h' | 't' => {
+                    c = x
+                    while braces && is_digit(at_or_0(s, i)) { count = std.num.min(count * 10 + (s[i] - '0').to_u64(), 1 << 40); i += 1 }
+                },
+                's' => {
+                    c = x
+                    if i >= s.len() { sh.fail_with("bad substitution"); return false }
+                    let n = char_len(s, i, utf8)
+                    let delim = s[i..i + n].to_vec()
+                    let a = i + n
+                    let .Some((b, next)) = modifier_text(s, a, delim, utf8, false) else { sh.fail_with("bad substitution"); return false }
+                    let .Some((d, after)) = modifier_text(s, next, delim, utf8, true) else { return false }
+                    if b > a { sh.last_from = .Some(plain_side(s[a..b], false)) }
+                    if sh.last_from is .None { sh.fail_with("no previous substitution"); return false }
+                    sh.last_to = plain_side(s[next..d], true)
+                    i = after
+                },
+                '&' => { c = 's' },
+                'g' => { all = true },
+                'w' => { by_word = true },
+                'W' => {
+                    by_word = true
+                    let .Some((a, b, next)) = delimited(s, i, utf8) else { at = start; return true }
+                    sep = .Some(s[a..b].to_vec())
+                    i = next
+                },
+                'f' => { times = -1 },
+                'F' => {
+                    let .Some((n, next)) = int_arg(mut sh, s, i) else { at = start; return !sh.failed }
+                    times = n
+                    i = next
+                },
+                _ => { at = start; return true },
+            }
+        }
+        at = i
+        let old = Work { text: std.mem.take(mut w.text), items: std.mem.take(mut w.items), list: w.list }
+        if old.list != 0 {
+            for x in old.items {
+                let .Some(y) = modify_one(mut sh, x, c, count, all, by_word, sep, times) else { return false }
+                w.items.push(move y)
+            }
+        } else {
+            let .Some(y) = modify_one(mut sh, old.text, c, count, all, by_word, sep, times) else { return false }
+            w.text = move y
+        }
+    }
+    true
+}
+
+priv fn modify_one(mut sh: Shell, s: [u8], c: u8, count: u64, all: bool, by_word: bool, sep: Option<Vec<u8>>, times: i64) -> Option<Vec<u8>>
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let value = s.to_vec()
+    let left = times
+    while left != 0 {
+        let next: Vec<u8> = []
+        if by_word {
+            let e = sh.text_env()
+            let at: u64 = 0
+            let done: u64 = 0
+            while true {
+                let found = if sep is .Some(by) { text.next_word_on(value, mut at, by, e, sh.options) } else { text.next_word(value, mut at, e, sh.options) }
+                let .Some(span) = found else { break }
+                next.push_bytes(value[done..span.from])
+                next.push_bytes(modify_text(mut sh, value[span.from..span.to], c, count, all, true)?)
+                done = span.to
+                if done >= value.len() { break }
+            }
+            next.push_bytes(value[done..])
+        } else { next = modify_text(mut sh, value, c, count, all, false)? }
+        // `:f` goes on until nothing changes.
+        if times < 0 && next == value { break }
+        value = move next
+        if times > 0 { left -= 1 }
+    }
+    .Some(value)
+}
+
+priv fn modify_text(mut sh: Shell, s: [u8], c: u8, count: u64, all: bool, in_word: bool) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    match c {
+        'a' => .Some(absolute(sh, s)),
+        'A' => .Some(absolute_real(sh, s)),
+        'P' => .Some(real(sh, s)),
+        'c' => .Some(command_path(sh, s)),
+        'h' => .Some(text.head(s, count).to_vec()),
+        't' => .Some(text.tail(s, count).to_vec()),
+        'r' => .Some(text.root(s).to_vec()),
+        'e' => .Some(text.extension(s).to_vec()),
+        'l' => .Some(text.change_case(s, .Lower, sh.utf8_locale, sh.options)),
+        'u' => .Some(text.change_case(s, .Upper, sh.utf8_locale, sh.options)),
+        'q' => .Some(text.quote(s, if in_word { .BackslashShown } else { .Backslash }, sh.text_env(), sh.options)),
+        'Q' => {
+            let v = s.to_vec()
+            let _ = unquote(mut sh, mut v, false)
+            .Some(v)
+        },
+        _ => {
+            let from = sh.last_from.clone() ?? []
+            let to = sh.last_to.clone()
+            if !sh.options.is_on(.HistSubstPattern) { return .Some(text.replace(s, from, to, all) ?? s.to_vec()) }
+            let new = replace_matches(mut sh, s, from, to, all)
+            if sh.failed { .None } else { .Some(new ?? s.to_vec()) }
+        },
+    }
+}

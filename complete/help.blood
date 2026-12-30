@@ -1,0 +1,207 @@
+// The builtins that zsh's own completion functions are made of: `comparguments`, `compdescribe`,
+// `compfiles`, `compgroups`, `comptags`, `comptry` and `compvalues`. The other files have what each
+// does. Ported from zsh 5.9 `Src/Zle/computil.c`. See LICENSE-zsh.
+namespace complete
+
+/// Which builtin.
+@derive(Copy, Eq, Show)
+pub enum Helper { Arguments, Describe, Files, Groups, Tags, Try, Values }
+
+/// A parameter that a builtin sets.
+@derive(Eq, Show)
+pub enum New {
+    Text(Vec<u8>),
+    Number(i64),
+    Words(Vec<Vec<u8>>),
+    /// A hash: keys and values in turn.
+    Pairs(Vec<Vec<u8>>),
+}
+
+/// How it went. The shell prints the messages after the name of the builtin, and sets the parameters in
+/// this order.
+@derive(Eq, Show)
+pub struct Helped {
+    pub status: i32
+    pub messages: Vec<Vec<u8>> = []
+    pub sets: Vec<(Vec<u8>, New)> = []
+}
+
+/// What the builtins remember from one call to the next.
+priv struct Helpers {
+    describing: Option<Describing> = .None,
+    arguments: Arguments = Arguments {},
+    values: ValueState = ValueState {},
+    /// By the level of the function that registered them.
+    tags: Vec<Option<Tags>> = [],
+    /// The level of the last `comptags -i`.
+    level: u64 = 0,
+}
+
+/// Runs one of the builtins. `level` is how deep function calls are, and `columns` the width of the
+/// screen.
+pub fn Completion.help(mut c: Completion, which: Helper, argv: [Vec<u8>], level: u64, columns: u64, given: Env, ask: Ask -> Answer) -> Helped {
+    let e = given
+    e.commas = c.in_braces
+    let h = std.mem.replace(mut c.help, Helpers {})
+    let out = match which {
+        .Arguments => run_arguments(mut h.arguments, mut c.vars, argv, e),
+        .Describe => run_describe(mut h.describing, argv, columns, e, ask),
+        .Files => run_files(mut c, argv, e, ask),
+        .Groups => {
+            for name in argv { offer_groups(mut c, name) }
+            Helped { status: 0 }
+        },
+        .Tags => run_tags(mut h, argv, level),
+        .Try => run_try(mut h, argv, e),
+        .Values => run_values(mut h.values, mut c.vars, argv, e, ask),
+    }
+    c.help = move h
+    out
+}
+
+/// `compquote`: quotes for the innermost quotes around the word. With `prefix`, a `=` at the start stays.
+/// `None` if there is nothing to do.
+pub fn Completion.quoted(c: Completion, s: [u8], prefix: bool, e: Env) -> Vec<u8> {
+    let how: text.Quote = match c.vars.stack[0] { .Backslash => .Backslash, .Single => .Single, .Double => .Double, .Dollars => .Dollars }
+    if !prefix || byte_at(s, 0) != '=' { return text.quote(s, how, e.text, e.options) }
+    let own = s.to_vec()
+    own[0] = 'x'
+    let out = text.quote(own, how, e.text, e.options)
+    out[0] = '='
+    out
+}
+
+/// Makes the groups with this name in the order in which `_tags` wants them listed.
+priv fn offer_groups(mut c: Completion, name: [u8]) {
+    let orders: [Order; 6] = [
+        Order { unsorted: true, keep_all: true }, Order { drop_next: true }, Order { unsorted: true, keep_all: true },
+        Order { drop_next: true }, Order { unsorted: true }, Order {},
+    ]
+    c.explain_at = .None
+    for o in orders { begin_group(mut c, name, o) }
+}
+
+// ---- what they share ----
+
+priv fn move_last<T>(mut v: Vec<T>, at: u64) {
+    let one = v.remove(at) catch { std.NotFound { .. } => return }
+    v.push(move one)
+}
+
+priv fn drop_first<T>(mut v: Vec<T>) { let _ = v.remove(0) catch { std.NotFound { .. } => return } }
+
+priv fn take_first(mut v: Vec<u64>) -> Option<u64> { if v.len() > 0 { try { .Some(v.remove(0)?) } catch { std.NotFound { .. } => .None } } else { .None } }
+
+priv fn failed_with(message: [u8], what: [u8]) -> Helped {
+    let m = message.to_vec()
+    m.push_bytes(what)
+    Helped { status: 1, messages: [move m] }
+}
+
+priv fn failed_quietly() -> Helped { Helped { status: 1 } }
+
+priv fn gave(move sets: Vec<(Vec<u8>, New)>) -> Helped { Helped { status: 0, sets: move sets } }
+
+priv fn gave_text(name: [u8], move s: Vec<u8>) -> Helped { gave([(name.to_vec(), .Text(move s))]) }
+
+/// `None` if the number of arguments after the option is right.
+priv fn check_count(argv: [Vec<u8>], least: u64, most: Option<u64>) -> Option<Helped> {
+    let n = argv.len() - 1
+    if n < least { return .Some(failed_with(b"not enough arguments", b"")) }
+    if most is .Some(m) && n > m { return .Some(failed_with(b"too many arguments", b"")) }
+    .None
+}
+
+priv fn find_from(s: [u8], at: u64, c: u8) -> Option<u64> {
+    let i = std.bytes.find_byte(s, std.num.min(at, s.len()), s.len(), c)
+    if i < s.len() { .Some(i) } else { .None }
+}
+
+priv fn joined_bytes(parts: [[u8]]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+/// `rembslash` in C.
+priv fn without_slashes(s: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '\\' {
+            i += 1
+            if i >= s.len() { break }
+        }
+        out.push(s[i])
+        i += 1
+    }
+    out
+}
+
+/// `rembslashcolon` in C.
+priv fn plain_colons(s: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    for i in 0..s.len() { if s[i] != '\\' || byte_at(s, i + 1) != ':' { out.push(s[i]) } }
+    out
+}
+
+/// `bslashcolon` in C.
+priv fn quoted_colons(s: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len() + 4)
+    for c in s {
+        if c == ':' { out.push('\\') }
+        out.push(c)
+    }
+    out
+}
+
+/// Moves past text up to one of `ends` that has no backslash.
+priv fn skip_to(s: [u8], mut i: u64, end: u8) {
+    while i < s.len() && s[i] != end {
+        if s[i] == '\\' && i + 1 < s.len() { i += 1 }
+        i += 1
+    }
+}
+
+priv fn is_any_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' }
+
+/// Reads `(a b c)` at the start. `None` if it doesn't end.
+priv fn read_excluded(s: [u8], mut i: u64) -> Option<Vec<Vec<u8>>> {
+    let out: Vec<Vec<u8>> = []
+    while i < s.len() && s[i] != ')' {
+        i += 1
+        while is_any_blank(byte_at(s, i)) { i += 1 }
+        if byte_at(s, i) == ')' { break }
+        let from = i
+        i += 1
+        while i < s.len() && s[i] != ')' && !is_any_blank(s[i]) { i += 1 }
+        if i >= s.len() { break }
+        out.push(s[from..i].to_vec())
+    }
+    if byte_at(s, i) != ')' { return .None }
+    i += 1
+    .Some(move out)
+}
+
+/// How wide text is on the screen, with control characters as `^X`. `ZMB_nicewidth` in C.
+priv fn columns_of(s: [u8], e: Env) -> i64 { text.length(text.visible(s, e.text, e.options), .Column, e.text, e.options).to_i64() }
+
+/// Adds as many characters of `s` as fit, and gives back the columns that are left.
+priv fn push_fitting(mut out: Vec<u8>, s: [u8], room: i64, e: Env) -> i64 {
+    let w = columns_of(s, e)
+    if w <= room {
+        out.push_bytes(s)
+        return room - w
+    }
+    let left = room
+    let i: u64 = 0
+    while left > 0 && i < s.len() {
+        let to = std.num.min(i + text.read_char(s, i, e.text, e.options).len, s.len())
+        let wide = columns_of(s[i..to], e)
+        if wide > left { break }
+        out.push_bytes(s[i..to])
+        left -= wide
+        i = to
+    }
+    left
+}

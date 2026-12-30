@@ -1,0 +1,113 @@
+// Ported from `dopadding` in zsh 5.9 `Src/subst.c`. See LICENSE-zsh.
+namespace text
+
+/// One side of `(l:width:fill:once:)` or `(r:width:fill:once:)`.
+pub struct Side {
+    pub width: u64 = 0
+    /// Goes right next to the text, one time. If empty, `first_ifs` is used.
+    pub once: Option<Vec<u8>> = .None
+    /// Fills the rest. If empty, `first_ifs` is used.
+    pub fill: Vec<u8> = []
+}
+
+/// Pads or cuts `s` to `left.width + right.width`. With both, its middle sits where they meet.
+pub fn pad(s: [u8], left: Side, right: Side, unit: Unit, e: Env, o: base.Options) -> Vec<u8> {
+    let p = Pad { mode: mode_of(e, o), unit, out: [] }
+    let size = length(s, unit, e, o)
+    if left.width + right.width == size { return s.to_vec() }
+    let both = left.width > 0 && right.width > 0
+    // With both sides, each is given its half of the text.
+    let half = if both { size / 2 } else if left.width > 0 { size } else { 0 }
+    let at: u64 = 0
+    if left.width > 0 {
+        if left.width <= half {
+            at = p.skip(s, 0, half - left.width)
+            at = p.take(s, at, left.width)
+        } else {
+            p.fill_left(left, left.width - half, both, e, o)
+            if !both { p.out.push_bytes(s); return move p.out }
+            at = p.take(s, 0, half)
+        }
+    }
+    if right.width > 0 {
+        let rest = size - half
+        if right.width <= rest {
+            let _ = p.take(s, at, right.width)
+        } else {
+            p.out.push_bytes(s[at..])
+            p.fill_right(right, right.width - rest, e, o)
+        }
+    }
+    move p.out
+}
+
+priv struct Pad { mode: Mode, unit: Unit, out: Vec<u8> }
+
+/// Where the text goes on after `width` of it.
+priv fn Pad.skip(p: Pad, s: [u8], from: u64, width: u64) -> u64 {
+    let at = from
+    let done: u64 = 0
+    while done < width && at < s.len() {
+        let c = char_at(s, at, p.mode)
+        at += c.len
+        done += width_of(c.code, p.unit)
+    }
+    at
+}
+
+/// Copies `width` of the text, and says where it goes on.
+priv fn Pad.take(mut p: Pad, s: [u8], from: u64, width: u64) -> u64 {
+    let to = p.skip(s, from, width)
+    p.out.push_bytes(s[from..to])
+    to
+}
+
+priv fn Pad.fill_left(mut p: Pad, side: Side, width: u64, both: bool, e: Env, o: base.Options) {
+    let once = side.once_text(e, o)
+    let fill = side.fill_text(e, o)
+    let once_len = length(once, p.unit, e, o)
+    let fill_len = length(fill, p.unit, e, o)
+    if width <= once_len {
+        p.out.push_bytes(once[p.skip(once, 0, once_len - width)..])
+        return
+    }
+    let rest = width - once_len
+    if fill_len > 0 {
+        let part = rest % fill_len
+        if part > 0 {
+            let at = p.skip(fill, 0, fill_len - part)
+            // zsh does this differently in the two cases. It shows only if `fill` holds
+            // characters without a width.
+            if both { p.out.push_bytes(fill[at..]) } else { let _ = p.take(fill, at, part) }
+        }
+        for _ in 0..rest / fill_len { let _ = p.take(fill, 0, fill_len) }
+    }
+    p.out.push_bytes(once)
+}
+
+priv fn Pad.fill_right(mut p: Pad, side: Side, width: u64, e: Env, o: base.Options) {
+    let once = side.once_text(e, o)
+    let fill = side.fill_text(e, o)
+    let once_len = length(once, p.unit, e, o)
+    let fill_len = length(fill, p.unit, e, o)
+    if width <= once_len {
+        let _ = p.take(once, 0, width)
+        return
+    }
+    p.out.push_bytes(once)
+    if fill_len == 0 { return }
+    let rest = width - once_len
+    for _ in 0..rest / fill_len { p.out.push_bytes(fill) }
+    let _ = p.take(fill, 0, rest % fill_len)
+}
+
+priv fn Side.once_text(side: Side, e: Env, o: base.Options) -> Vec<u8> {
+    match side.once {
+        .None => [],
+        .Some(t) => if t.len() == 0 { first_ifs(e, o).to_vec() } else { t.clone() },
+    }
+}
+
+priv fn Side.fill_text(side: Side, e: Env, o: base.Options) -> Vec<u8> {
+    if side.fill.len() == 0 { first_ifs(e, o).to_vec() } else { side.fill.clone() }
+}

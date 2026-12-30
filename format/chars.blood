@@ -1,0 +1,117 @@
+// Ported from zsh 5.9 `Src/utils.c` (`nicechar`, `quotestring`, `addunprintable`). See LICENSE-zsh.
+namespace format
+
+/// A character of real (not metafied) text. `code` is `.None` for a byte that is not valid UTF-8.
+@derive(Copy)
+priv struct Char { len: u64, code: Option<std.text.Char> }
+
+priv fn char_at(s: [u8], i: u64, utf8: bool) -> Char {
+    if s[i] >= 128 && !utf8 { return Char { len: 1, code: .None } }
+    try {
+        let d = std.bytes.decode_utf8_at(s, i)?
+        Char { len: d.len, code: .Some(d.c) }
+    } catch { std.Malformed { .. } => Char { len: 1, code: .None } }
+}
+
+/// Close to `iswprint`: it doesn't know which code points are still unassigned.
+priv fn is_printable(c: u32) -> bool {
+    if c < 0x7f { return c >= 32 }
+    c >= 0xa0 && c != 0x2028 && c != 0x2029 && c & 0xfffe != 0xfffe && !(c >= 0xfdd0 && c <= 0xfdef)
+}
+
+/// Which bytes `push_nice` may leave as they are.
+@derive(Copy)
+pub struct Visible {
+    /// Whole characters, in a UTF-8 locale.
+    pub utf8: bool,
+    /// `printeightbit`
+    pub eight_bit: bool,
+}
+
+/// Appends `s` as it looks in an error message, with control characters made visible.
+pub fn push_nice(mut out: Vec<u8>, s: [u8], plain: Visible) {
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = char_at(s, i, plain.utf8)
+        let shown = if ch.code is .Some(c) { is_printable(c) } else { false }
+        if shown || (plain.eight_bit && s[i] >= 128) {
+            out.push_bytes(s[i..i + ch.len])
+        } else if ch.code is .Some(c) && c >= 0x10000 {
+            out.push_bytes("\\U")
+            out.push_hex(c.to_u64(), 8, .Lower)
+        } else if ch.code is .Some(c) && c >= 0x100 {
+            out.push_bytes("\\u")
+            out.push_hex(c.to_u64(), 4, .Lower)
+        } else {
+            let b = if ch.code is .Some(c) { c.to_u8() } else { s[i] }
+            if b >= 128 { out.push_bytes("\\M-") }
+            b = b & 0x7f
+            if b == 0x7f { out.push_bytes("^?") }
+            else if b == '\n' { out.push_bytes("\\n") }
+            else if b == '\t' { out.push_bytes("\\t") }
+            else if b < 32 { out.push('^'); out.push(b + 64) }
+            else { out.push(b) }
+        }
+        i += ch.len
+    }
+}
+
+/// What `%q` and `${(q)...}` do: backslashes, and `$'...'` for what can't be printed. An empty string
+/// becomes `''`. Takes and returns real bytes. Assumes that no tokens are left.
+pub fn quote(s: [u8], options: base.Options, classes: base.tok.Classes, utf8: bool) -> Vec<u8> {
+    if s.len() == 0 { return b"''".to_vec() }
+    let out = Vec.with_capacity<u8>(s.len() + 8)
+    let wide = utf8 && options.is_on(.Multibyte)
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == '\n' {
+            out.push_bytes("$$'\\n'")
+            i += 1
+            continue
+        }
+        let special = classes.is(c, .Special)
+        // These two only matter where they could start an expansion.
+        if special && (c == '=' || c == '~') && i > 0 {
+            let after_equals = options.is_on(.MagicEqualSubst) && (s[i - 1] == '=' || s[i - 1] == ':')
+            special = after_equals || (c == '~' && options.is_on(.ExtendedGlob))
+        }
+        let ch = char_at(s, i, wide)
+        let shown = if ch.code is .Some(code) { is_printable(code) } else { false }
+        let end = i + ch.len
+        if shown {
+            if special { out.push('\\') }
+            out.push_bytes(s[i..end])
+        } else {
+            out.push_bytes("$$'")
+            for at in i..end { push_unprintable(mut out, s, at) }
+            out.push('\'')
+        }
+        i = end
+    }
+    out
+}
+
+priv fn push_unprintable(mut out: Vec<u8>, s: [u8], at: u64) {
+    let c = s[at]
+    out.push('\\')
+    match c {
+        0 => {
+            out.push('0')
+            // So that a digit after it is not taken as part of the code.
+            if at + 1 < s.len() && s[at + 1] >= '0' && s[at + 1] <= '7' { out.push_bytes("00") }
+        },
+        7 => out.push('a'),
+        8 => out.push('b'),
+        9 => out.push('t'),
+        10 => out.push('n'),
+        11 => out.push('v'),
+        12 => out.push('f'),
+        13 => out.push('r'),
+        _ => {
+            out.push('0' + (c >> 6))
+            out.push('0' + (c >> 3 & 7))
+            out.push('0' + (c & 7))
+        },
+    }
+}

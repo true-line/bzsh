@@ -1,0 +1,50 @@
+// Every expected value here is what zsh 5.9 prints for the script.
+namespace shell
+
+test "SECONDS counts, changes type and can be local" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("SECONDS=100; print $$SECONDS; (( SECONDS += 3 )); print $$SECONDS; typeset -F 2 SECONDS; print $${SECONDS%.*} $${(t)SECONDS}; typeset -i SECONDS; f() { local SECONDS; print $$SECONDS; SECONDS=50 }; f; print $$SECONDS $${(t)SECONDS}")? ==
+            "100\n103\n103 float-special\n2#0\n2#1100111 integer-special\n=0"
+    }
+}
+
+test "read-only and private parameters" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("RANDOM=42; a=$$RANDOM; RANDOM=42; print $$(( a == RANDOM )) $$(( UID == EUID )); PPID=3; print no")? == "1 1\nzsh:1: read-only variable: PPID\n=1"
+        assert output("f() { local status=3; print no }; f")? == "f: read-only variable: status\n=1"
+        assert output("f() { print $$ZSH_EVAL_CONTEXT $$(print $$zsh_eval_context[-1]) }; f; eval 'print $$ZSH_EVAL_CONTEXT'; print $${(t)zsh_eval_context}")? ==
+            "toplevel:shfunc cmdsubst\ntoplevel:eval\narray-readonly-tied-special\n=0"
+        // A number from the environment is never evaluated.
+        assert plain_number(b"12x") == 12
+        assert plain_number(b"-3") == -3
+        assert plain_number(b"a[1]") == 0
+    }
+}
+
+test "numbers at the edge of what fits" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("[ -9223372036854775808 -lt 0 ]; print $$?; s=/a/b/c; print $${s:t99999999999999999999} $${s:h99999999999999999999}")? == "0\n/a/b/c /a/b/c\n=0"
+        assert output("setopt ksharrays; a=(1 2 3); print \"$${a[1,9223372036854775807]}\" \"$${a[9223372036854775807]}\"; SECONDS=-9223372036854775807; typeset -F SECONDS=1e300; print $$(( SECONDS != 0 ))")? == "2 3 \n1\n=0"
+    }
+}
+
+test "restricted mode can't be left" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("setopt restricted; PATH=/x; print no")? == "zsh:1: PATH: restricted\n=1"
+        assert output("setopt restricted; f() { emulate -L zsh; setopt norestricted }; f; [[ -o restricted ]] && print still")? ==
+            "f:setopt: can't change option: norestricted\nstill\n=0"
+    }
+}
+
+test "rights that were given up don't come back" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("setopt privileged; f() { setopt localoptions noprivileged }; f; [[ -o privileged ]]; print $$?")? == "1\n=0"
+    }
+}
+
+test "math functions written in the shell" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output("functions -M sq 1 1; sq() { (( $$1 * $$1 )) }; false; print $$(( sq(3) + sq(1.5) )) $$?; functions -Ms len 1 1 sf; sf() { print $$0; (( $$#1 )) }; print $$(( len( a, b) )); functions -M nope; print $$(( nope() ))")? ==
+            "11.25 1\nlen\n5\nzsh:1: no such function: nope\n=1"
+    }
+}

@@ -1,0 +1,97 @@
+// File name generation for the shell: what `zglob`, `globlist`, `qualsheval` and `cond_subst` in zsh
+// 5.9 `Src/glob.c`, `Src/subst.c` and `Src/cond.c` need from it. See LICENSE-zsh.
+namespace shell
+
+/// Something failed and its message is out.
+@derive(Copy, Show)
+priv struct GlobStopped {}
+
+priv fn glob_setup(mut sh: Shell) -> glob.Setup {
+    sh.refresh_env()
+    glob.Setup { options: sh.options.clone(), disabled: sh.off_patterns, env: sh.env.clone(), utf8: sh.utf8_locale }
+}
+
+/// The files a word stands for, or the word itself without its tokens. `.None` after an error.
+priv fn glob_word(mut sh: Shell, word: [u8], mut tally: glob.Tally) -> Option<Vec<Vec<u8>>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let set = glob_setup(mut sh)
+    try { .Some(glob.expand<Shell>(mut sh, word, set, mut tally, { mut sh, a => answer_glob(mut sh, a)? })?) } catch {
+        glob.Error { message } => { sh.fail_with(message); .None },
+        GlobStopped { .. } => .None,
+    }
+}
+
+priv fn answer_glob(mut sh: Shell, ask: glob.Ask) -> glob.Answer needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { GlobStopped } {
+    match ask {
+        .Continue => {
+            if sh.failed || sh.exiting { fail GlobStopped {} }
+            .Done
+        },
+        .Test { code, name } => {
+            let _ = try { sh.params.unset(b"reply")?; true } catch { Refused { .. } => false }
+            let status = sh.status
+            let .Some(result) = run_glob_code(mut sh, code, name) else { return .Refused }
+            sh.status = status
+            let names: Option<Vec<Vec<u8>>> = match sh.params.get(b"reply") {
+                .Some(p) => match p.data {
+                    .Array { items } => .Some(items.clone()),
+                    .Hash { map } => .Some([v.clone() for v in map.values()]),
+                    _ => .Some([p.text()]),
+                },
+                .None => .Some([reply_or(sh, name)]),
+            }
+            .Tested { ok: result == 0, names: move names }
+        },
+        .SortKey { code, name } => {
+            let status = sh.status
+            let done = run_glob_code(mut sh, code, name)
+            sh.status = status
+            if done is .Some(_) { .Text { text: reply_or(sh, name) } } else { .Refused }
+        },
+        .Modify { mods, name } => {
+            let at: u64 = 0
+            let w = Work { text: name.to_vec(), items: [], list: 0 }
+            if !modify(mut sh, mods, mut at, true, mut w) { fail GlobStopped {} }
+            .Text { text: std.mem.take(mut w.text) }
+        },
+        .Subscript { text } => {
+            let at: u64 = 0
+            let v = loose(.Array { items: [] })
+            if !get_index(mut sh, text, mut at, mut v, false) || at == 0 {
+                fail GlobStopped {}
+            }
+            // `v` counts from 0.
+            .Subscript { first: if v.start < 0 { v.start } else { v.start + 1 }, last: v.end, used: at }
+        },
+        .Warn { code, name } => { sh.warn_errno(code, name); .Done },
+        .WarnText { text } => { sh.warn(text); .Done },
+    }
+}
+
+priv fn reply_or(sh: Shell, name: [u8]) -> Vec<u8> {
+    match sh.params.get(b"REPLY") { .Some(p) => p.text(), .None => name.to_vec() }
+}
+
+/// Runs code with `$REPLY` set to `name`. The status, or `.None` if it failed with an error.
+priv fn run_glob_code(mut sh: Shell, code: [u8], name: [u8]) -> Option<i32> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let p = sh.parse_code(code, std.num.max(sh.line, 1).to_u64()) catch {
+        syntax.SyntaxError { messages } => { sh.bad_syntax(messages); sh.failed = false; return .None },
+    }
+    sh.assign(b"REPLY", name.to_vec())
+    sh.enter_context("globqual")
+    sh.run(p, false)
+    sh.leave_context()
+    let failed = sh.failed
+    sh.failed = false
+    if failed { .None } else { .Some(sh.status) }
+}
+
+/// One operand of a condition. In `[[ ]]` it can be a list of files, if it ends in `(#q...)`.
+priv fn cond_text(mut sh: Shell, word: [u8], from: Option<Vec<u8>>) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    // Qualifiers end in a parenthesis, and setting up a search for them is slow.
+    let may_qualify = word.len() > 0 && word[word.len() - 1] == base.tok.OUTPAR
+    if from is .None && may_qualify && glob.find_qualifiers(word, glob_setup(mut sh), false) is .Some(_) {
+        let files = expand_words(mut sh, [word.to_vec()], false)?
+        return .Some(join(files, .Some(b" ".to_vec()), b" ", sh.utf8()))
+    }
+    sh.expand_text(word)
+}
