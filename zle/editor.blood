@@ -119,6 +119,9 @@ pub struct Editor {
     pub done: bool = false,
     /// The line is given up. `send-break` sets it, and so must the caller if a function fails.
     pub broken: bool = false,
+    /// A key that a command waited for didn't come, because of Ctrl-C or the end of the input. The line
+    /// is given up after the command, unless that takes this back. (C: `ERRFLAG_INT`)
+    pub interrupted: bool = false,
     /// How many `recursive-edit`s are running.
     pub depth: i64 = 0,
     /// The completion list should go away.

@@ -28,7 +28,17 @@ brew tap true-line/bzsh https://github.com/true-line/bzsh
 brew install --HEAD true-line/bzsh/bzsh
 ```
 
-This builds from source. CI also keeps the program of each run as `bzsh-macos-arm64`.
+This builds from source. `brew upgrade --fetch-HEAD bzsh` updates it; open sessions go on working.
+CI also keeps the program of each run as `bzsh-macos-arm64`.
+
+To make it your login shell, use the path that upgrades keep, not one with `Cellar` in it:
+
+```sh
+echo /opt/homebrew/bin/bzsh | sudo tee -a /etc/shells
+chsh -s /opt/homebrew/bin/bzsh
+```
+
+Before you uninstall it, switch back with `chsh -s /bin/zsh`.
 
 ## Build and test
 
@@ -41,6 +51,7 @@ blood build bzdemo.main -o ./bzdemo
 python3 tests/demo_jobs.py ./bzdemo   # Python 3.11 or later
 blood build jobcheck.main -o ./jobcheck
 python3 tests/compare_jobs.py ./jobcheck /bin/zsh
+python3 tests/login_shell.py ./bzsh /bin/zsh          # each way to start a shell
 python3 tests/compare_interactive.py ./bzsh /bin/zsh   # needs `pyte`
 python3 tests/compare_sessions.py ./bzsh /bin/zsh      # history files
 ```

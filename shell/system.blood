@@ -150,6 +150,7 @@ priv fn run_sysopen(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Ve
     } }
     sh.status = 0
     if explicit is .None {
+        if !keep { sh.given_fds.push(moved) }
         sh.assign_int(var, moved.to_i64())
         if sh.failed { close_quietly(moved); sh.status = 1 }
     }

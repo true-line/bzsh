@@ -51,6 +51,10 @@ priv fn close_quietly(fd: i32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let _ = try { bzsys.close(fd)?; true } catch { std.os.Errno { .. } => false }
 }
 
+/// Whether the shell itself needs this descriptor. A plugin may still have the number of one that it
+/// closed, and closing it again would take the terminal away. (C: `FDT_INTERNAL`)
+priv fn is_own_fd(sh: Shell, fd: i32) -> bool needs { bzsys.Posix } { bzsys.is_private(fd) && !sh.given_fds.contains(fd) }
+
 priv fn save_fd(mut io: Io, fd: i32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     for s in io.saved { if s.fd == fd { return } }
     let copy: Option<i32> = try { .Some(bzsys.dup_high(fd)?) } catch { std.os.Errno { .. } => .None }
@@ -233,6 +237,7 @@ priv fn redirect_to(mut sh: Shell, r: base.ast.Redirect, given: base.ast.Op, wor
         }
         if from is .Some(fd) {
             return try {
+                if word != b"p" && is_own_fd(sh, fd) { fail std.os.Errno { code: std.os.EBADF } }
                 start_copier(mut io, fd)?
                 let copy = bzsys.dup_high(fd)?
                 add_fd(mut sh, mut io, copy, r.fd, op == .MergeOut)?
@@ -292,6 +297,10 @@ priv fn redirect_into(mut sh: Shell, r: base.ast.Redirect, var: [u8]) -> bool ne
             if readonly { sh.warn(joined("can't close file descriptor from readonly parameter ", var)); return false }
             let .Some(fd) = held else {
                 sh.warn(joined("parameter ", joined(var, " does not contain a file descriptor")))
+                return false
+            }
+            if is_own_fd(sh, fd) {
+                sh.warn(std.bytes.of_str("file descriptor $fd used by shell, not closed"))
                 return false
             }
             sh.given_fds = [x for x in sh.given_fds if x != fd]
@@ -406,7 +415,14 @@ priv fn substitute_process(mut sh: Shell, s: [u8], at: u64) -> Option<(Vec<u8>, 
     }
     let .Some((p, end)) = process_text(mut sh, s, at) else { return .None }
     try {
-        if s[at] == base.tok.EQUALS { return .Some((output_file(mut sh, p)?, end)) }
+        if s[at] == base.tok.EQUALS {
+            let file = output_file(mut sh, p) catch { std.os.Errno { code } => {
+                sh.fail_with(joined("process substitution failed: ", error_text(code)))
+                sh.status = 1
+                return .None
+            } }
+            return .Some((move file, end))
+        }
         let reads = s[at] == base.tok.INANG
         let (pid, fd) = start_process(mut sh, p, reads)?
         bzsys.share(fd)?

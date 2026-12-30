@@ -3,12 +3,13 @@
 namespace shell
 
 /// The modules there are, with their features in zsh's order. `zsh/main` has none that can change.
-priv const MODULES: [(str, str); 35] = [
+priv const MODULES: [(str, str); 36] = [
     ("zsh/main", ""),
     ("zsh/attr", "b:zdelattr b:zgetattr b:zlistattr b:zsetattr"),
     // For a kind of capabilities that macOS never had. There zsh has them only in name, too.
     ("zsh/cap", "b:cap b:getcap b:setcap"),
     ("zsh/clone", "b:clone"),
+    ("zsh/compctl", "b:compcall b:compctl"),
     ("zsh/curses", "b:zcurses p:ZCURSES_COLORS p:ZCURSES_COLOR_PAIRS p:zcurses_attrs p:zcurses_colors p:zcurses_keycodes p:zcurses_windows"),
     ("zsh/complete", "b:compadd b:compset c:after c:between c:prefix c:suffix"),
     ("zsh/complist", ""),
@@ -43,7 +44,7 @@ priv const MODULES: [(str, str); 35] = [
 ]
 
 /// Modules whose features load them on first use.
-priv const LOADS_ITSELF: [str; 12] = ["zsh/complete", "zsh/computil", "zsh/param/private", "zsh/parameter", "zsh/rlimits", "zsh/sched", "zsh/termcap", "zsh/terminfo", "zsh/watch", "zsh/zle", "zsh/zleparameter", "zsh/zutil"]
+priv const LOADS_ITSELF: [str; 13] = ["zsh/compctl", "zsh/complete", "zsh/computil", "zsh/param/private", "zsh/parameter", "zsh/rlimits", "zsh/sched", "zsh/termcap", "zsh/terminfo", "zsh/watch", "zsh/zle", "zsh/zleparameter", "zsh/zutil"]
 
 priv const PARAMETER_FEATURES: str = "p:aliases p:builtins p:commands p:dirstack p:dis_aliases p:dis_builtins p:dis_functions p:dis_functions_source p:dis_galiases p:dis_patchars p:dis_reswords p:dis_saliases p:funcfiletrace p:funcsourcetrace p:funcstack p:functions p:functions_source p:functrace p:galiases p:history p:historywords p:jobdirs p:jobstates p:jobtexts p:modules p:nameddirs p:options p:parameters p:patchars p:reswords p:saliases p:userdirs p:usergroups"
 
@@ -75,6 +76,8 @@ pub struct Modules {
     priv hashed_path: Vec<u8>,
     /// The commands that were given a path with `hash name=path`.
     priv hashed: Set<Vec<u8>>,
+    /// How many directories of `$PATH` belong in the table of commands as a whole.
+    priv hashed_dirs: u64 = 0,
     /// The seed of `rand48()`.
     priv seed: Vec<i64>,
     /// The rules of each style, the most specific first and older before newer.
