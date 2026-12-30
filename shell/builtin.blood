@@ -12,6 +12,7 @@ priv enum Builtin {
     Zpty, Zsocket, Ztcp,
     NotHere, Zprof, Zdelattr, Zgetattr, Zlistattr, Zsetattr,
     Vared,
+    Compctl, Compcall,
 }
 
 /// How a builtin takes its options.
@@ -37,7 +38,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 142] = [
+priv const TABLE: [(str, Builtin, Style); 144] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -122,6 +123,8 @@ priv const TABLE: [(str, Builtin, Style); 142] = [
     ("compdescribe", .Computil, Style { least: 3, in_module: true }),
     ("compfiles", .Computil, Style { least: 1, in_module: true }),
     ("compgroups", .Computil, Style { least: 1, in_module: true }),
+    ("compctl", .Compctl, Style { own: true, in_module: true }),
+    ("compcall", .Compcall, Style { letters: "TD", most: 0, in_module: true }),
     ("compquote", .Computil, Style { letters: "p", least: 1, in_module: true }),
     ("comptags", .Computil, Style { least: 1, in_module: true }),
     ("comptry", .Computil, Style { least: 0, in_module: true }),
@@ -382,6 +385,8 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Zgetattr => { run_attr(mut sh, name, .Get, flags, args) },
         .Zlistattr => { run_attr(mut sh, name, .List, flags, args) },
         .Zsetattr => { run_attr(mut sh, name, .Set, flags, args) },
+        .Compctl => { run_compctl(mut sh, name, args) },
+        .Compcall => { run_compcall(mut sh, name, flags) },
         .Zprof => { run_zprof(mut sh, name, flags) },
         .Zsocket => { run_zsocket(mut sh, name, flags, args) },
         .Ztcp => { run_ztcp(mut sh, name, flags, args) },
