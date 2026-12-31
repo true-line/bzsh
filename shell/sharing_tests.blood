@@ -23,6 +23,16 @@ test "copyonwrite: which cp makes only new files" {
             "cp /dev/null $d/new", "cp $d/a", "cp", "cp $d/a $d/b $d/new"] {
             assert "$bad ${is_new_copy(words_of(bad))}" == "$bad false"
         }
+        // A folder with one file whose mode a copy would not have, three levels down or behind a link.
+        for name in ["deep", "deep/er", "linked"] { bzsys.make_dir(std.bytes.of_str("$d/$name"), 0o755)? }
+        bzsys.transfer(.Symlink, b"../deep", std.bytes.of_str("$d/linked/to"))?
+        let odd = std.bytes.of_str("$d/deep/er/x")
+        bzsys.write_regular(odd, b"text")?
+        for (mode, same) in [(0o644i64, true), (0o664, false), (0o4755, false), (0o755, true)] {
+            bzsys.chmod_at(bzsys.At.here(), odd, mode, true)?
+            assert is_new_copy(words_of("cp -R $d/deep $d/new")) == same && is_new_copy(words_of("cp -r $d/linked $d/new")) == same
+            assert is_new_copy(words_of("cp -Rp $d/deep $d/new")) && is_new_copy(words_of("cp -R $d/linked $d/new"))
+        }
         let _ = bzsys.umask(was)
         assert with_clone_flag(b"cp\0a\0b\0") == b"cp\0-c\0a\0b\0".to_vec()
     }

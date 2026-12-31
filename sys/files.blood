@@ -140,6 +140,7 @@ pub extern service Files {
     priv fn curses_place(window: i64, mut out: [i64]) -> i32 = "bzsys_curses_place";
     priv fn curses_look(window: i64, mut out: [u8], mut facts: [i64]) -> i64 = "bzsys_curses_look";
     // See fileops.blood.
+    priv fn special_flags(@ptr path: [u8], follow: i32) -> i64 fails { std.os.Errno } = "bzsys_special_flags";
     priv fn share_file(@ptr old: [u8], @ptr to: [u8], mode: u32, at: i64, at_ns: i64) -> i32 fails { std.os.Errno } = "bzsys_share_file";
     priv fn unlinkat(at: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat";
     priv fn fchmodat(at: i32, @ptr path: [u8], mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat";

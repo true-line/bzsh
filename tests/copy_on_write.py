@@ -7,6 +7,7 @@ and that what `cp` and `git worktree add` leave behind is otherwise the same as 
 import fcntl
 import os
 import pathlib
+import stat
 import struct
 import subprocess
 import sys
@@ -60,6 +61,26 @@ def copies(shell, d):
     (d / "to_old").symlink_to("old")
     out = run(shell, "cp a to_old", d)
     check("cp writes through a link", out == "=0" and (d / "to_old").is_symlink() and (d / "other_name").read_bytes() == (d / "a").read_bytes(), out)
+    # Modes and flags are those of a plain copy, also inside a folder.
+    for name, mode, flags in [("usual", 0o644, 0), ("group", 0o664, 0), ("setuid", 0o4755, 0), ("locked", 0o644, stat.UF_IMMUTABLE), ("hidden", 0o644, stat.UF_HIDDEN)]:
+        box = d / f"box_{name}"
+        (box / "in").mkdir(parents=True)
+        file = box / "in/f"
+        file.write_bytes(os.urandom(9000))
+        file.chmod(mode)
+        os.chflags(file, flags)
+        for how, source in [("", f"box_{name}/in/f"), ("-R", f"box_{name}")]:
+            looks = []
+            for option in ("", "setopt copy_on_write; "):
+                to = d / f"to_{name}{how}{bool(option)}"
+                out = run(shell, f"umask 022; cp {how} {source} {to}", d, option)
+                copy = to / "in/f" if how else to
+                st = copy.stat()
+                looks.append((out, oct(st.st_mode), st.st_flags, copy.read_bytes() == file.read_bytes()))
+            check(f"cp {how} of a {name} file looks like a plain copy", looks[0] == looks[1], str(looks))
+            check(f"cp {how} of a {name} file shares only if it can", (place(copy) == place(file)) == (name == "usual"))
+            os.chflags(copy, 0)
+        os.chflags(file, 0)
     run(shell, "cp a plain", d, "")
     check("without the option nothing is shared", place(d / "a") != place(d / "plain"))
 

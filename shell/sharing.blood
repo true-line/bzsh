@@ -25,25 +25,28 @@ priv fn is_free(path: [u8]) -> bool needs { bzsys.Dirs } {
 
 /// Whether `cp -c` does what these words ask for. It replaces a file that is there already, where `cp` writes
 /// into it, so other names of that file and links to it would lose it. So every copy must be new.
-priv fn may_clone(argv: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Dirs } {
+priv fn may_clone(argv: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !std.os.macos() || file_part(argv[0]) != b"cp" { return false }
     is_new_copy(argv)
 }
 
 /// The part of `may_clone` that is the same on every system.
-priv fn is_new_copy(argv: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Dirs } {
+priv fn is_new_copy(argv: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let at: u64 = 1
     let deep = false
+    let follows = false
     let keeps_mode = false
     while at < argv.len() && argv[at].len() > 1 && argv[at][0] == '-' {
         at += 1
         if argv[at - 1] == b"--" { break }
         for c in argv[at - 1][1..] {
             match c {
-                'R' | 'r' => { deep = true },
+                'R' => { deep = true },
+                'r' => { deep = true; follows = true },
                 'a' => { deep = true; keeps_mode = true },
+                'L' => { follows = true },
                 'p' => { keeps_mode = true },
-                'H' | 'L' | 'P' | 'f' | 'i' | 'n' | 'v' | 'x' => {},
+                'H' | 'P' | 'f' | 'i' | 'n' | 'v' | 'x' => {},
                 // Links, or a say in how the bytes are copied.
                 _ => { return false },
             }
@@ -58,12 +61,15 @@ priv fn is_new_copy(argv: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Dirs 
     }
     let mask = bzsys.umask(0o77)
     let _ = bzsys.umask(mask)
+    // `cp` takes these away from a new file; a clone has them.
+    let lost = if keeps_mode { 0 } else { mask.to_i64() | 0o7000 }
+    let until = posix.clock_us() + MOST_LOOKING
     for word in from {
         let source = base.tok.unmetafy(word)
         let .Ok(s) = path_status(source, true) else { return false }
         match s.kind() {
-            .Regular => { if !keeps_mode && s.perms() & (mask.to_i64() | 0o7000) != 0 { return false } },
-            .Dir => { if !deep { return false } },
+            .Regular => { if !clones_like_copy(source, s, true, lost) { return false } },
+            .Dir => { if !deep || !all_clone_like_copies(source, follows, lost, until) { return false } },
             _ => { return false },
         }
         if into {
@@ -72,6 +78,46 @@ priv fn is_new_copy(argv: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Dirs 
             if name.len() == 0 || name == b"." || name == b".." { return false }
             if !is_free(slashed(to, name)) { return false }
         }
+    }
+    true
+}
+
+/// How long to look through folders before `cp` runs as typed, in microseconds.
+priv const MOST_LOOKING: i64 = 3000000
+
+/// Whether a clone of this file gets the mode and flags of a copy. A copy is never locked or hidden.
+priv fn clones_like_copy(path: [u8], s: bzsys.Status, follow: bool, lost: i64) -> bool needs { bzsys.Files } {
+    s.perms() & lost == 0 && (try { !bzsys.has_special_flags(path, follow)? } catch { std.os.Errno { .. } => false })
+}
+
+/// The same for every file under a folder. False if something can't be read or it takes too long.
+priv fn all_clone_like_copies(top: [u8], follow: bool, lost: i64, until: i64) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let here = bzsys.At.here()
+    let folders: Vec<Vec<u8>> = [top.to_vec()]
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    while folders.try_pop() is .Some(folder) {
+        let good = try {
+            let d = bzsys.Dir.open(here, folder)?
+            defer d.close()
+            let good = true
+            while good {
+                let used = d.read(mut buf)?
+                if used == 0 { break }
+                if posix.clock_us() > until { good = false }
+                let all = bzsys.Entries.new()
+                while good && all.next(buf, used) is .Some(e) {
+                    let path = slashed(folder, buf[e.from..e.to])
+                    let s = bzsys.status(here, path, follow)?
+                    match s.kind() {
+                        .Dir => { folders.push(move path) },
+                        .Regular => { good = clones_like_copy(path, s, follow, lost) },
+                        _ => {},
+                    }
+                }
+            }
+            good
+        } catch { std.os.Errno { .. } => false }
+        if !good { return false }
     }
     true
 }

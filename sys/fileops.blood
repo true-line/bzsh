@@ -107,6 +107,11 @@ pub fn read_regular(path: [u8]) -> Vec<u8> needs { Files, Posix } fails { std.os
     out
 }
 
+/// Whether a file is locked, hidden or has another flag of macOS that a clone would take over.
+pub fn has_special_flags(path: [u8], follow: bool) -> bool needs { Files } fails { std.os.Errno } {
+    Files.special_flags(c_bytes(path)?, if follow { 1 } else { 0 })? != 0
+}
+
 /// Makes `to` a new file that shares the blocks of `old` until one of them changes, with this mode and time
 /// of last change. Fails with `ENOTSUP` where the system or the volume can't.
 pub fn share_file(old: [u8], to: [u8], like: Status) needs { Files } fails { std.os.Errno } {

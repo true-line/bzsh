@@ -72,14 +72,24 @@ int64_t bzsys_language_fact(int which, const char *names, char *out, size_t n) {
     return len;
 }
 
+/* The flags of a file that its clone would have too, except those that change nothing for its users. */
+int64_t bzsys_special_flags(const char *path, int follow) {
+#ifdef __APPLE__
+    struct stat st;
+    if (follow ? stat(path, &st) : lstat(path, &st)) return -1;
+    return st.st_flags & ~(uint32_t)(UF_COMPRESSED | UF_TRACKED);
+#else
+    (void)path, (void)follow;
+    return 0;
+#endif
+}
+
 /* Makes `to` a clone of the regular file `old`, with this mode and time of last change. */
 int bzsys_share_file(const char *old, const char *to, uint32_t mode, int64_t at, int64_t at_ns) {
 #ifdef __APPLE__
-    struct stat st;
-    if (lstat(old, &st)) return -1;
-    /* A clone would be locked or hidden like its source. */
-    if (st.st_flags & ~(uint32_t)(UF_COMPRESSED | UF_TRACKED)) {
-        errno = EPERM;
+    int64_t flags = bzsys_special_flags(old, 0);
+    if (flags) {
+        if (flags > 0) errno = EPERM;
         return -1;
     }
     if (clonefile(old, to, CLONE_NOFOLLOW | CLONE_NOOWNERCOPY)) return -1;

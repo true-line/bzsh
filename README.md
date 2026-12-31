@@ -63,7 +63,8 @@ setopt copy_on_write 2>/dev/null   # zsh doesn't know it, and says so without th
 ```
 
 - `cp` runs as `cp -c` when every copy is a new file. When it would write into a file that is there, it runs as
-  always, because `cp -c` replaces that file, and links to it would lose it. Clones keep the date of the original.
+  always, because `cp -c` replaces that file, and links to it would lose it. It does so
+  too for files that are locked or hidden, or whose mode the umask changes. Clones keep the date of the original.
 - `git worktree add` runs as always. Then each tracked file that is the same in another worktree of the
   repository becomes a clone of it. Dates, modes and `git status` stay as git left them. It reads the files
   once more for that. Ignored folders such as `node_modules` aren't copied, as without the option.
