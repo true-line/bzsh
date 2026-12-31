@@ -43,7 +43,8 @@ jobs:
       - name: Pack the program
         run: |
           mkdir "$RUNNER_TEMP/pack"
-          tar -czf "$RUNNER_TEMP/pack/bzsh-macos-arm64.tar.gz" -C "$PWD" LICENSE-zsh -C "$RUNNER_TEMP" bzsh
+          tar -czf "$RUNNER_TEMP/pack/bzsh-macos-arm64.tar.gz" -C "$PWD" \
+            LICENSE LICENSE-zsh LICENSE-zsh-notices posix/LICENSE -C "$RUNNER_TEMP" bzsh
       - uses: actions/upload-artifact@v4
         with:
           name: bzsh-macos-arm64

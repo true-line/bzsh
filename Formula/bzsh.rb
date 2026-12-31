@@ -28,9 +28,9 @@ class Bzsh < Formula
       ENV["BLOOD_CACHE_DIR"] = Pathname.pwd/"cache"
       cd(buildpath) { system blood, "build", "bzsh", "--release", "-o", buildpath/"bzsh-program" }
     end
-    bin.install "bzsh-program" => "bzsh"
     # HOMEBREW_BZSH_BRANCH can name a branch without the page.
     man1.install "docs/skills.1" if File.exist?("docs/skills.1")
+    bin.install "bzsh-program" => "bzsh"
     prefix.install "LICENSE-zsh"
   end
 
