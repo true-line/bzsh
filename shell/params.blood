@@ -647,9 +647,8 @@ pub fn Params.set_element(mut p: Params, name: [u8], at: Index, move text: Vec<u
         .At { n } => {
             if n == 0 { fail refuse("", name, ": assignment to invalid subscript range") }
             let r = if n < 0 { Range { start: n, end: n } } else { Range { start: n - 1, end: n } }
-            if !(q[i].data is .Array { .. }) {
-                fail refuse("not ported yet: assigning to a character of ", name, "")
-            }
+            // A part of a string or a number goes through `store_at`.
+            if !(q[i].data is .Array { .. }) { fail refuse("", name, ": attempt to assign array value to non-array") }
             let problem: Option<Refused> = .None
             q[i].data = match move std.mem.replace(mut q[i].data, .Int { value: 0 }) {
                 .Array { items } => {

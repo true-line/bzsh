@@ -62,12 +62,21 @@ test "numbers and tied parameters" {
     }
 }
 
+test "words of a subscript between escapes" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert script("y=$'a\\tb\\tc'; print $${y[(pws:\\t:)2]} $${y[(pws:\\x09:)-1]}; y[(pws:\\t:)2]=Z; print -r -- $${(q)y}", [])? == "b c\na$'\\t'Z$'\\t'c\n=0"
+    }
+}
+
 test "declared without a value" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         assert script("f() { local x; print $${+x} $${(t)x}; typeset -p x; x=1; typeset -p x; unset x; typeset -p x }; f", [.TypesetToUnset])? == "0 scalar-local\ntypeset x\ntypeset x=1\n=0"
         assert script("f() { local -A h; h=(a b); integer i; i+=4; typeset -p h i }; f", [.TypesetToUnset])? == "typeset -A h=( [a]=b )\ntypeset -i i=4\n=0"
         assert script("typeset -a z; print a \"$$z[@]\" b \"$$z\" c $${#z} $${z:-d}", [.TypesetToUnset])? == "a b  c 0 d\n=0"
         assert script("f() { local PATH; print $${+PATH} $$#path }; f", [.TypesetToUnset])? == "1 1\n=0"
+        assert script("f() { local x; unset x; print $${+x} $${(t)x}. }; f", [.TypesetToUnset])? == "0 .\n=0"
+        assert script("typeset x; (( x[2]=5 )); typeset y; (( y[1]++ )); integer i; (( i[1]=3 )); print $$x $$y $$i", [.TypesetToUnset])? == "5 1 3\n=0"
+        assert script("typeset x; print $$(( x[1] + 1 ))", [.TypesetToUnset])? == "1\n=0"
         assert script("readonly x; typeset -p x; x=1", [.TypesetToUnset])? == "typeset -r x\nzsh:1: read-only variable: x\n=1"
     }
 }
