@@ -73,8 +73,35 @@ test "a private file behind a link" {
             }
             assert read_regular(file)? == b"abc".to_vec() && (try file_info(new, false)).is_err()
             chown_at(At.here(), file, 12345, -1, false)?
-            posix.close(private_open(link, .Append)?)?
+            for how in [PrivateOpen.Append, .ReadOwn] {
+                assert code_of(try private_open(link, how)) == std.os.EPERM && code_of(try private_open(file, how)) == std.os.EPERM
+            }
+            posix.close(private_open(file, .Read)?)?
+            // Root may use what is in the owner's folder.
+            chown_at(At.here(), std.bytes.of_str(t.path()), 12345, -1, false)?
+            for how in [PrivateOpen.Append, .ReadOwn] { posix.close(private_open(link, how)?)?; posix.close(private_open(file, how)?)? }
+            chown_at(At.here(), std.bytes.of_str(t.path()), 0, -1, false)?
         }
+    }
+}
+
+test "a private file with two names, and with permissions" {
+    provide { std.sys.Host, Posix, Files, Dirs } {
+        let t = std.r#test.TempDir.with_prefix("bznames")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = at_dir(t.path(), "file")
+        let fd = private_open(file, .Append)?
+        chmod_at(At.here(), file, 0o666, true)?
+        make_private(fd)
+        assert fd_info(fd)?.mode & 0o777 == 0o600
+        posix.close(fd)?
+        transfer(.Link, file, at_dir(t.path(), "other"))?
+        posix.close(private_open(file, .Append)?)?
+        // Now others could have made the second name.
+        chmod_at(At.here(), std.bytes.of_str(t.path()), 0o1777, true)?
+        for how in [PrivateOpen.Append, .Truncate] { assert code_of(try private_open(file, how)) == std.os.EPERM }
+        transfer(.Symlink, b"file", at_dir(t.path(), "link"))?
+        posix.close(private_open(at_dir(t.path(), "link"), .Append)?)?
     }
 }
 
