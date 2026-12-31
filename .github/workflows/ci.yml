@@ -55,6 +55,7 @@ jobs:
       - run: blood build jobcheck.main -o "$RUNNER_TEMP/jobcheck"
       - run: python3 tests/compare_jobs.py "$RUNNER_TEMP/jobcheck" /bin/zsh
       - run: python3 tests/compare_modules.py "$RUNNER_TEMP/bzsh" /bin/zsh
+      - run: python3 tests/copy_on_write.py "$RUNNER_TEMP/bzsh"
       - run: python3 tests/compare_compiled.py "$RUNNER_TEMP/bzsh" /bin/zsh
       - run: python3 tests/bench.py /bin/zsh "$RUNNER_TEMP/bzsh"
       - name: Compare typed sessions with macOS's own zsh
@@ -66,6 +67,10 @@ jobs:
       - name: Compare what a full-screen program gets
         if: ${{ !cancelled() }}
         run: python3 tests/compare_programs.py "$RUNNER_TEMP/bzsh" /bin/zsh
+      - name: Start programs many times
+        if: ${{ !cancelled() }}
+        run: |
+          python3 tests/start_many.py "$RUNNER_TEMP/bzsh" 3000
       - name: Compare sessions with plugins
         if: ${{ !cancelled() }}
         run: |
@@ -80,6 +85,7 @@ jobs:
     timeout-minutes: 25
     env:
       HOMEBREW_BZSH_BRANCH: ${{ github.head_ref || 'main' }}
+      HOMEBREW_BZSH_DEV_BRANCH: ${{ github.head_ref || 'main' }}
       HOMEBREW_NO_AUTO_UPDATE: 1
     steps:
       - uses: actions/checkout@v5
@@ -99,6 +105,22 @@ jobs:
         run: |
           python3 tests/login_shell.py "$(brew --prefix)/opt/bzsh/bin/bzsh" /bin/zsh --during "brew reinstall true-line/bzsh/bzsh" --login
           python3 tests/login_shell.py "$(brew --prefix)/bin/bzsh" /bin/zsh --login
+      - name: Install bzsh-dev next to it, and remove it again
+        if: ${{ !cancelled() }}
+        run: |
+          prefix=$(brew --prefix)
+          state() { ls -l "$prefix/bin/bzsh" "$prefix/opt/bzsh"; find -L "$prefix/opt/bzsh" -type f -exec shasum {} +; }
+          before=$(state)
+          printf '%s\n' "$before"
+          brew install --HEAD true-line/bzsh/bzsh-dev
+          [ "$(state)" = "$before" ]
+          brew test --HEAD true-line/bzsh/bzsh-dev
+          [ "$(bzsh-dev -flc 'print $(emulate) $options[login]')" = "zsh on" ]
+          python3 tests/first_session.py "$prefix/bin/bzsh-dev"
+          brew reinstall true-line/bzsh/bzsh-dev
+          brew uninstall bzsh-dev
+          [ "$(state)" = "$before" ]
+          [ ! -e "$prefix/bin/bzsh-dev" ]
       - name: Log in while Homebrew upgrades a shell, and after an upgrade fails
         if: ${{ !cancelled() }}
         run: python3 tests/brew_upgrade.py "$(brew --prefix)/opt/bzsh/bin/bzsh"

@@ -390,8 +390,12 @@ priv fn get_arg(mut sh: Shell, w: [u8], mut pos: u64, mut v: Lookup, second: boo
                         .None => { good = false },
                         .Some((a, b, next)) => {
                             if w[i] == 's' {
-                                if escapes { sh.unported("the (p) subscript flag") }
-                                sep = .Some(w[a..b].to_vec())
+                                let mark = w[a..b].to_vec()
+                                if escapes {
+                                    mark.clear()
+                                    let _ = syntax.dollar_quoted(w[a..b], 0, false, mut mark)
+                                }
+                                sep = .Some(move mark)
                             } else {
                                 let n = sh.position(w[a..b])
                                 if w[i] == 'n' { num = if n == 0 { 1 } else { n } } else {

@@ -138,6 +138,7 @@ fn Shell.run_front(mut sh: Shell, n: u64, pid: i32, began: i64, place: Post) nee
         sh.note_hangup()
         if sh.hung_up { break }
         if !sh.reap_child(true) { break }
+        sh.jobs.wake_inner(n, sh.options)
         if sh.options.is_on(.TrapsAsync) { sh.poll_traps() }
     }
     sh.jobs.feeding = feeding
