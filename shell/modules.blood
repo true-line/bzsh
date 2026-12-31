@@ -3,7 +3,7 @@
 namespace shell
 
 /// The modules there are, with their features in zsh's order. `zsh/main` has none that can change.
-priv const MODULES: [(str, str); 36] = [
+priv const MODULES: [(str, str); 37] = [
     ("zsh/main", ""),
     ("zsh/attr", "b:zdelattr b:zgetattr b:zlistattr b:zsetattr"),
     // For a kind of capabilities that macOS never had. There zsh has them only in name, too.
@@ -23,6 +23,7 @@ priv const MODULES: [(str, str); 36] = [
     ("zsh/nearcolor", ""),
     ("zsh/net/socket", "b:zsocket"),
     ("zsh/net/tcp", "b:ztcp"),
+    ("zsh/newuser", ""),
     ("zsh/param/private", "b:private"),
     ("zsh/parameter", PARAMETER_FEATURES),
     ("zsh/pcre", "b:pcre_compile b:pcre_match b:pcre_study C:pcre-match"),
@@ -267,7 +268,7 @@ priv fn load(mut sh: Shell, name: [u8], wishes: Option<Vec<Wish>>, silent: bool)
     if r == 1 {
         clear_features(mut sh, real)
         if known { sh.modules.change(real) { m => { m.loaded = false } } } else { let _ = sh.modules.table.remove(real) }
-    } else if real == b"zsh/watch" { start_watching(mut sh) } else if real == b"zsh/param/private" { sh.names.has_private = true } else if real == b"zsh/zprof" { clear_profile(mut sh.modules.profile, true) } else if real == b"zsh/zftp" { start_zftp(mut sh) }
+    } else if real == b"zsh/watch" { start_watching(mut sh) } else if real == b"zsh/param/private" { sh.names.has_private = true } else if real == b"zsh/zprof" { clear_profile(mut sh.modules.profile, true) } else if real == b"zsh/zftp" { start_zftp(mut sh) } else if real == b"zsh/newuser" { greet_new_user(mut sh) }
     r
 }
 

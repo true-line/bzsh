@@ -3,7 +3,7 @@
 Blood Z-Shell: a zsh-compatible shell for macOS, written in [Blood](https://blood-lang.org/).
 
 `bzsh` runs scripts and interactive sessions, with zsh's line editor, completion, history, job control
-and startup files. Still missing: the modules `zsh/newuser` and `zsh/db/gdbm`.
+and startup files. Still missing: the module `zsh/db/gdbm`, which Apple's zsh doesn't have either.
 
 - `bzsh/`: the program. `shell/` is what it runs: parameters, expansion, execution and builtins.
 - `base/`: options, token bytes, character classes and the syntax tree, ported from zsh.

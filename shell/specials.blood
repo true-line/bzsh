@@ -162,7 +162,8 @@ priv fn start_specials(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Di
         sh.params.set_attrs("SHLVL", attrs)
     }
     let size = posix.tty_size(0) catch { std.os.Errno { .. } => return }
-    for (name, n) in [("COLUMNS", size.cols), ("LINES", size.rows)] {
+    // Some terminals don't know their size.
+    for (name, n) in [("COLUMNS", if size.cols > 0 { size.cols } else { 80 }), ("LINES", if size.rows > 0 { size.rows } else { 24 })] {
         if sh.params.get(name) is .Some(p) && p.data is .Int { value } && value == 0 { note(mut sh, name, n.to_i64()) }
     }
 }
