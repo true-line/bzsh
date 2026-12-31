@@ -131,6 +131,37 @@ def worktrees(shell, d):
     check("from a bare repository", out == "=0" and place(d / "b1/src/f1") == place(d / "b2/src/f1"), out)
 
 
+def folders(shell, d):
+    """`worktree_clones`, with and without the option."""
+    repo = d / "repo"
+    for name in ["node_modules/pkg", "app/node_modules/pkg", "target", "only_here/node_modules", "other"]:
+        (repo / name).mkdir(parents=True)
+        (repo / name / "file").write_bytes(os.urandom(9000))
+    (repo / "node_modules/.bin").mkdir()
+    (repo / "node_modules/.bin/tool").symlink_to("../pkg/file")
+    os.utime(repo / "target/file", (1e9, 1e9))
+    (repo / ".gitignore").write_text("node_modules/\ntarget/\nother/\n.trees/\n")
+    (repo / "app/main").write_text("main\n" * 2000)
+    subprocess.run(f"{GIT}init -q && {GIT}add . && {GIT}commit -qm one", shell=True, cwd=repo, check=True)
+    shared = lambda new, name: (new / name).exists() and place(new / name) == place(repo / name)
+
+    out = run(shell, "worktree_clones=(node_modules target/ nosuch); git worktree add -q ../w1", repo, "")
+    w = d / "w1"
+    check("folders come along without the option", out == "=0" and all(shared(w, f) for f in ["node_modules/pkg/file", "app/node_modules/pkg/file", "target/file"]), out)
+    check("links and dates in them stay", os.readlink(w / "node_modules/.bin/tool") == "../pkg/file" and (w / "target/file").stat().st_mtime == 1e9)
+    check("other ignored folders don't", not (w / "other").exists() and not (w / "only_here").exists())
+    check("tracked files are git's own then", not shared(w, "app/main"))
+    status = subprocess.run(["git", "status", "--porcelain"], cwd=w, capture_output=True, text=True).stdout
+    check("git status is clean with folders", status == "", status)
+    out = run(shell, "worktree_clones=(target node_modules .trees); git worktree add -q .trees/w2; print $?", repo)
+    w = repo / ".trees/w2"
+    check("a worktree inside the repository", out == "0\n=0" and shared(w, "target/file") and shared(w, "app/main") and not (w / ".trees").exists(), out)
+    out = run(shell, "worktree_clones=(target); git worktree add -q ../w3", d / "w1")
+    check("from another worktree", out == "=0" and shared(d / "w3", "target/file") and not (d / "w3/node_modules").exists(), out)
+    left = list((repo / ".git").rglob("bzsh-clone*"))
+    check("no part of a folder is left behind", not left, str(left))
+
+
 def speed(shell, d):
     repo = d / "big"
     repo.mkdir()
@@ -154,7 +185,7 @@ def main():
     if sys.platform != "darwin":
         sys.exit("this needs macOS")
     shell = os.path.abspath(sys.argv[1])
-    for test in (copies, worktrees, speed):
+    for test in (copies, worktrees, folders, speed):
         with tempfile.TemporaryDirectory() as t:
             test(shell, pathlib.Path(t).resolve())
     sys.exit(problems > 0)

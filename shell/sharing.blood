@@ -216,10 +216,11 @@ priv fn parts_of(text: [u8], end: u8) -> Vec<Vec<u8>> {
 
 priv fn begins(text: [u8], with: str) -> bool { text.len() >= with.len() && text[..with.len()] == std.bytes.of_str(with) }
 
-/// The worktree to share with, from `git worktree list --porcelain`: one at the same commit as `dir`, or
-/// else the first.
-priv fn other_worktree(list: [u8], dir: [u8]) -> Option<Vec<u8>> needs { bzsys.Dirs } {
-    let .Ok(own) = path_status(dir, true) else { return .None }
+/// The places of the other worktrees, from `git worktree list --porcelain`, those at the same commit as `dir`
+/// first, and then that of `dir` itself.
+priv fn other_worktrees(list: [u8], dir: [u8]) -> (Vec<Vec<u8>>, Vec<u8>) needs { bzsys.Dirs } {
+    let .Ok(own) = path_status(dir, true) else { return ([], []) }
+    let own_place: Vec<u8> = []
     let own_head: Vec<u8> = []
     let others: Vec<(Vec<u8>, Vec<u8>)> = []
     let path: Vec<u8> = []
@@ -227,22 +228,31 @@ priv fn other_worktree(list: [u8], dir: [u8]) -> Option<Vec<u8>> needs { bzsys.D
         if begins(line, "worktree ") { path = line[9..].to_vec() }
         // One without files has no such line.
         else if begins(line, "HEAD ") && path_status(path, true) is .Ok(s) {
-            if s.dev == own.dev && s.ino == own.ino { own_head = line[5..].to_vec() } else { others.push((path.clone(), line[5..].to_vec())) }
+            if s.dev == own.dev && s.ino == own.ino { own_head = line[5..].to_vec(); own_place = path.clone() } else { others.push((path.clone(), line[5..].to_vec())) }
         }
     }
-    if own_head.len() == 0 { return .None }
-    for (place, head) in others { if head == own_head { return .Some(place.clone()) } }
-    if others.len() > 0 { .Some(others[0].0.clone()) } else { .None }
+    if own_head.len() == 0 { return ([], []) }
+    let out: Vec<Vec<u8>> = []
+    for (place, head) in others { if head == own_head { out.push(place.clone()) } }
+    for (place, head) in others { if head != own_head { out.push(place.clone()) } }
+    (out, own_place)
 }
 
 priv fn share_worktree(mut sh: Shell, git: [u8], dir: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !std.os.macos() { return }
     let list = ask_git(mut sh, git, dir, move [b"worktree".to_vec(), b"list".to_vec(), b"--porcelain".to_vec()])
-    let .Some(source) = other_worktree(list, dir) else { return }
+    let (others, own) = other_worktrees(list, dir)
+    if others.len() == 0 { return }
     // A clone that Ctrl-C leaves behind is out of sight there, and goes with the worktree.
     let private = ask_git(mut sh, git, dir, move [b"rev-parse".to_vec(), b"--absolute-git-dir".to_vec()])
     if private.len() < 2 { return }
     let spare = slashed(private[..private.len() - 1], std.bytes.of_str("bzsh-clone.${posix.pid()}"))
+    if sh.options.is_on(.CopyOnWrite) { share_tracked(mut sh, git, dir, others[0], spare) }
+    let wanted = [base.tok.unmetafy(w) for w in list_value(sh, WANTED)]
+    if wanted.len() > 0 { bring_folders(mut sh, git, dir, others, own, wanted, spare) }
+}
+
+priv fn share_tracked(mut sh: Shell, git: [u8], dir: [u8], source: [u8], spare: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let files = ask_git(mut sh, git, dir, move [b"ls-files".to_vec(), b"-s".to_vec(), b"-z".to_vec()])
     let shared = false
     for entry in parts_of(files, 0) {
@@ -258,6 +268,58 @@ priv fn share_worktree(mut sh: Shell, git: [u8], dir: [u8]) needs { bzsys.Posix,
     }
     // Git takes the clones for changed files until it has looked at them once.
     if shared { let _ = ask_git(mut sh, git, dir, move [b"update-index".to_vec(), b"-q".to_vec(), b"--refresh".to_vec()]) }
+}
+
+/// The array that names folders for `bring_folders`.
+priv const WANTED: str = "worktree_clones"
+
+/// Whether something is to be shared with a new worktree.
+priv fn shares_worktrees(sh: Shell) -> bool { sh.options.is_on(.CopyOnWrite) || list_value(sh, WANTED).len() > 0 }
+
+/// Which of the ignored folders in `listed` are wanted: `name` anywhere, or `some/place` at the top. `listed` is
+/// from `git ls-files`, where a folder ends in a slash.
+priv fn wanted_folders(listed: [u8], wanted: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for entry in parts_of(listed, 0) {
+        if entry.len() < 2 || entry[entry.len() - 1] != '/' { continue }
+        let path = entry[..entry.len() - 1]
+        for w in wanted {
+            let name = if w.len() > 1 && w[w.len() - 1] == '/' { w[..w.len() - 1] } else { w[..] }
+            if path == name || file_part(path) == name { out.push(path.to_vec()); break }
+        }
+    }
+    out
+}
+
+/// Clones the wanted folders that git ignores into the new worktree, each from the first other worktree that has
+/// it. A folder comes whole or not at all, and never as a copy that takes space.
+priv fn bring_folders(mut sh: Shell, git: [u8], dir: [u8], others: Vec<Vec<u8>>, own: [u8], wanted: Vec<Vec<u8>>, spare: [u8])
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let .Ok(home) = path_status(dir, true) else { return }
+    // `cp -c` would copy on a volume without clones, so try one first.
+    let can = try {
+        let here = bzsys.At.here()
+        let link = slashed(dir, b".git")
+        bzsys.share_file(link, spare, bzsys.status(here, link, false)?)?
+        bzsys.remove_at(here, spare, false)?
+        true
+    } catch { std.os.Errno { .. } => false }
+    if !can { return }
+    for source in others {
+        let listed = ask_git(mut sh, git, source, move [b"ls-files".to_vec(), b"-o".to_vec(), b"-i".to_vec(), b"--exclude-standard".to_vec(), b"--directory".to_vec(), b"-z".to_vec()])
+        for name in wanted_folders(listed, wanted) {
+            let from = slashed(source, name)
+            let to = slashed(dir, name)
+            // The new worktree may be in there itself.
+            let holds_own = own.len() > from.len() && own[..from.len()] == from && own[from.len()] == '/'
+            let .Ok(s) = path_status(from, false) else { continue }
+            if holds_own || s.kind() != .Dir || s.dev != home.dev || !is_free(to) || !is_free(spare) { continue }
+            let _ = program_output(mut sh, [b"/bin/cp".to_vec(), b"-cRp".to_vec(), base.tok.metafy(from), base.tok.metafy(spare)])
+            let moved = sh.status == 0 && (try { bzsys.transfer(.Rename, spare, to)?; true } catch { std.os.Errno { .. } => false })
+            // Also when the folder it belongs in isn't part of this commit.
+            if !moved { let _ = program_output(mut sh, [b"/bin/rm".to_vec(), b"-rf".to_vec(), base.tok.metafy(spare)]) }
+        }
+    }
 }
 
 /// Puts a clone of `old` in the place of `new` if they hold the same bytes. `new` keeps its mode and times, and
