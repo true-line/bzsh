@@ -51,6 +51,15 @@ test "a server that can only connect back" {
     }
 }
 
+// zsh takes the first connection and never sees the other.
+test "two connections for one transfer" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        // `RETR one` connects once, `two` twice, and `late` again after the data.
+        let server = "zmodload zsh/net/tcp zsh/zftp; ZFTP_TMOUT=5; ZFTP_VERBOSE=; ZFTP_PREFS=S; ztcp -l 25396; l=$$REPLY; { ztcp -a $$l; c=$$REPLY; print -u $$c '220 hi'; while read -r -u $$c x; do x=$${x%$$'\\r'}; case $$x in (USER*) print -u $$c '331 pw';; (PASS*) print -u $$c '230 in';; (PORT*) a=($${(s:,:)x}); p=$$(( a[5] * 256 + a[6] )); print -u $$c '200 ok';; (RETR*) ztcp 127.0.0.1 $$p; d=$$REPLY; [[ $$x = *two ]] && ztcp 127.0.0.1 $$p; print -u $$c '150 go'; print -u $$d data; [[ $$x = *late ]] && ztcp 127.0.0.1 $$p; ztcp -c $$d; print -u $$c '226 done';; (*) print -u $$c '200 ok';; esac; done } 2>/dev/null & "
+        assert output("${server}zftp open 127.0.0.1:25396 me x; zftp get one; print $$?; zftp get two; print $$?; zftp get late &>/dev/null; print $$?; zftp close; true")? == "data\n0\nzsh:zftp get:1: more than one connection for the data\nzsh:zftp get:1: aborting data transfer...\n1\n1\n=0"
+    }
+}
+
 // zsh gives a server that never stops sending all the time it wants.
 test "a reply without an end or a pause" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {

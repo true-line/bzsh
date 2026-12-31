@@ -313,8 +313,9 @@ pub fn History.read_file(
             },
         }
     }
-    let opened = try bzsys.private_open(real_bytes(f.path, b""), .Read)
+    let opened = try bzsys.private_open(real_bytes(f.path, b""), if how.own_file { .ReadOwn } else { .Read })
     if opened is .Ok(fd) {
+        if how.own_file { bzsys.make_private(fd) }
         let got = try h.list.take_events(Source { fd }, how, opts, bzsys.now())
         close_quietly(fd)
         if got is .Ok(good) {
@@ -500,6 +501,7 @@ priv fn open_output(f: File, how: Writing, opts: base.Options) -> Output needs {
         let fd = bzsys.private_open(path, if how.append { .Append } else { .Truncate }) catch {
             std.os.Errno { code } => { fail trouble(plain, f.path, code) }
         }
+        if how.own_file { bzsys.make_private(fd) }
         return Output { fd, copy: false }
     }
     let copy = real_bytes(f.path, b".new")
@@ -516,6 +518,15 @@ priv fn open_output(f: File, how: Writing, opts: base.Options) -> Output needs {
             f.path,
             0,
         )
+    }
+    if old is .Ok(_) {
+        // The copy gets the owner and the permissions of the old file, so these must be good.
+        let was = bzsys.private_open(path, .ReadOwn) catch {
+            std.os.Errno { code } => { fail trouble(plain, f.path, code) }
+        }
+        if how.own_file { bzsys.make_private(was) }
+        old = try bzsys.fd_info(was)
+        close_quietly(was)
     }
     let fd = bzsys.private_open(copy, .Fresh) catch {
         std.os.Errno { code } => { fail trouble(failed, f.path, code) }

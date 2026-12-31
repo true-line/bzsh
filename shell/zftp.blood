@@ -17,6 +17,8 @@ priv struct FtpSession {
     login: Option<Vec<Vec<u8>>> = .None,
     control: Option<i32> = .None,
     data: Option<i32> = .None,
+    /// Where the server was to connect. It stays open for the transfer, to notice a second connection.
+    listener: Option<i32> = .None,
     has_size: Offers = .Unknown,
     has_mdtm: Offers = .Unknown,
     /// Of the bits below.
@@ -387,6 +389,24 @@ priv fn close_ftp_data(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Di
     let at = sh.modules.ftp.at
     if sh.modules.ftp.list[at].data is .Some(fd) { close_quietly(fd) }
     sh.modules.ftp.list[at].data = .None
+    if sh.modules.ftp.list[at].listener is .Some(fd) { close_quietly(fd) }
+    sh.modules.ftp.list[at].listener = .None
+}
+
+priv const TWO_CONNECTIONS: str = "more than one connection for the data"
+
+/// Whether the server's address connected more than once for one transfer. Then nobody can say which one
+/// is the server.
+priv fn is_doubtful(sh: Shell) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let ftp = sh.modules.ftp.list[sh.modules.ftp.at]
+    let .Some(fd) = ftp.listener else { return false }
+    let .Some(control) = ftp.control else { return false }
+    // Other addresses in front of it are turned away, as many as can wait.
+    for _ in 0..10 {
+        let more: Option<i32> = try { .Some(bzsys.ftp_accept(fd, control)?) } catch { std.os.Errno { .. } => .None }
+        if more is .Some(d) { close_quietly(d); return true }
+    }
+    false
 }
 
 /// The port in a reply to `EPSV`, such as `(|||6446|)`.
@@ -515,10 +535,10 @@ priv fn start_ftp(mut sh: Shell, name: [u8], rest: Option<Vec<u8>>, command: [u8
             problem = match wait_ftp(mut sh, fd, end, false) { .Ready => 0, .Late => std.os.ETIMEDOUT, .Stopped => std.os.EINTR }
             if problem == 0 { got = try { .Some(bzsys.ftp_accept(fd, control)?) } catch { std.os.Errno { code } => { problem = code; .None } } }
         }
-        close_ftp_data(mut sh)
-        if got is .None { sh.warn_from(name, joined("unable to accept data: ", error_text(problem))); return false }
+        if got is .None { close_ftp_data(mut sh); sh.warn_from(name, joined("unable to accept data: ", error_text(problem))); return false }
         let at = sh.modules.ftp.at
         sh.modules.ftp.list[at].data = got
+        sh.modules.ftp.list[at].listener = .Some(fd)
     }
     if sh.modules.ftp.data() is .Some(d) { bzsys.ftp_tune(d, true) }
     true
@@ -610,6 +630,7 @@ priv fn move_ftp(mut sh: Shell, name: [u8], gets: bool, shows: bool, start: i64)
     // The end of what came was a CR, which may belong to a line break.
     let half = false
     sh.modules.ftp.late = false
+    let doubtful = false
     // Only listings don't show how far they are.
     let is_list = gets && !shows && sh.says_to_terminal()
     let rest: Vec<u8> = []
@@ -630,13 +651,17 @@ priv fn move_ftp(mut sh: Shell, name: [u8], gets: bool, shows: bool, start: i64)
                 }
             }
             if part.len() == 0 { is_last = true }
+            if is_doubtful(sh) { doubtful = true; fail std.os.Errno { code: std.os.EPERM } }
             if ascii { part = if gets { from_ftp_lines(part, mut half, is_last) } else { to_ftp_lines(part) } }
             reads = false
             if gets { deliver_here(mut sh, if is_list { shown_ftp_list(part, mut rest, is_last) } else { part })? } else if part.len() > 0 { deliver_ftp(mut sh, fd, part, blocks)? }
             0
         } catch { std.os.Errno { code } => code }
         done += part.len().to_i64()
-        if problem != 0 {
+        if doubtful {
+            sh.warn_from(name, TWO_CONNECTIONS)
+            end = .Told
+        } else if problem != 0 {
             let ours = reads != gets
             let quiet = sh.modules.ftp.late || (sh.options.is_on(.Interactive) && (sh.failed || problem == std.os.EPIPE))
             end = if !ours { .Failed } else if quiet { .Quiet } else { .Told }
@@ -666,8 +691,13 @@ priv fn move_ftp(mut sh: Shell, name: [u8], gets: bool, shows: bool, start: i64)
         let _ = ftp_send(mut sh, "ABOR")
         end = .Failed
     }
-    close_ftp_data(mut sh)
+    let at = sh.modules.ftp.at
+    if sh.modules.ftp.list[at].data is .Some(fd) { close_quietly(fd) }
+    sh.modules.ftp.list[at].data = .None
     if ftp_reply(mut sh) > 2 { end = .Failed }
+    // The server may have been late.
+    if end == .Fine && is_doubtful(sh) { sh.warn_from(name, TWO_CONNECTIONS); end = .Failed }
+    close_ftp_data(mut sh)
     end == .Fine
 }
 
