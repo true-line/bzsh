@@ -323,11 +323,6 @@ fn Shell.warn_errno(mut sh: Shell, code: i32, about: [u8]) needs { bzsys.Posix, 
     sh.warn(m)
 }
 
-fn Shell.unported(mut sh: Shell, what: str) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    sh.fail_with(std.bytes.of_str("not ported yet: $what"))
-    sh.status = 1
-}
-
 // ---- lists ----
 
 @inline
