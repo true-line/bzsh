@@ -3,8 +3,7 @@
 Blood Z-Shell: a zsh-compatible shell for macOS, written in [Blood](https://blood-lang.org/).
 
 `bzsh` runs scripts and interactive sessions, with zsh's line editor, completion, history, job control
-and startup files. Still missing: the modules `zsh/newuser`
-and `zsh/db/gdbm`.
+and startup files. Still missing: the modules `zsh/newuser` and `zsh/db/gdbm`.
 
 - `bzsh/`: the program. `shell/` is what it runs: parameters, expansion, execution and builtins.
 - `base/`: options, token bytes, character classes and the syntax tree, ported from zsh.
@@ -53,24 +52,6 @@ both have one, put this in `~/.zshrc` before `compinit`:
 fpath=(/opt/homebrew/share/zsh/site-functions $fpath)
 ```
 
-### Copies that take no space
-
-`copyonwrite` is an option that zsh doesn't have, and it is off until you set it. Copies on an APFS volume then
-share their blocks with the original, and only what you change takes space. In `~/.zshrc`:
-
-```sh
-setopt copy_on_write 2>/dev/null   # zsh doesn't know it, and says so without the last part
-```
-
-- `cp` runs as `cp -c` when every copy is a new file. When it would write into a file that is there, it runs as
-  always, because `cp -c` replaces that file, and links to it would lose it. It does so
-  too for files that are locked or hidden, or whose mode the umask changes. Clones keep the date of the original.
-- `git worktree add` runs as always. Then each tracked file that is the same in another worktree of the
-  repository becomes a clone of it. Dates, modes and `git status` stay as git left them. It reads the files
-  once more for that, which took 4.5 seconds for 10,000 files on CI's Mac. Ignored folders such as `node_modules` aren't copied, as without the option.
-- It only works for what this shell starts itself, also in functions and `$(...)`. Scripts, editors and other
-  programs that run `cp` or `git` aren't affected, nor is another `cp` than `/bin/cp`, or a git alias.
-
 ## Build and test
 
 Needs the Blood version pinned in `workspace.blood`, and on macOS the Xcode Command Line Tools.
@@ -90,3 +71,22 @@ python3 tests/compare_programs.py ./bzsh /bin/zsh      # what a full-screen prog
 python3 tests/compare_sessions.py ./bzsh /bin/zsh      # history files
 python3 tests/copy_on_write.py ./bzsh                  # `copyonwrite`, on macOS
 ```
+
+## Copies that take no space
+
+`copyonwrite` is an option that zsh doesn't have, and it is off until you set it. Copies on an APFS volume then
+share their blocks with the original, and only what you change takes space. In `~/.zshrc`:
+
+```sh
+setopt copy_on_write 2>/dev/null   # zsh doesn't know it, and says so without the last part
+```
+
+- `cp` runs as `cp -c` when every copy is a new file. When it would write into a file that is there, it runs as
+  always, because `cp -c` replaces that file, and links to it would lose it. It does so too for files that are
+  locked or hidden, or whose mode the umask changes. Clones keep the date of the original.
+- `git worktree add` runs as always. Then each tracked file that is the same in another worktree of the
+  repository becomes a clone of it. Dates, modes and `git status` stay as git left them. It reads the files
+  once more for that, which took 4.5 seconds for 10,000 files on CI's Mac. Ignored folders such as
+  `node_modules` aren't copied, as without the option.
+- It only works for what this shell starts itself, also in functions and `$(...)`. Scripts, editors and other
+  programs that run `cp` or `git` aren't affected, nor is another `cp` than `/bin/cp`, or a git alias.
