@@ -132,7 +132,7 @@ int bzsys_ftp_serve(int control, int64_t *step, size_t steps) {
     step[0] = 3;
     if (bind(fd, (struct sockaddr *)&a, len) == 0) {
         step[0] = 4;
-        if (listen(fd, 1) == 0 && no_wait(fd, 1) == 0) return fd;
+        if (listen(fd, 8) == 0 && no_wait(fd, 1) == 0) return fd;
     }
     int saved = errno;
     close(fd);

@@ -1,0 +1,86 @@
+.\" The manual page of bzsh's builtin `skills`. Its short help is `SKILLS_HELP` in shell/skills.blood.
+.Dd December 31, 2026
+.Dt SKILLS 1
+.Os
+.Sh NAME
+.Nm skills
+.Nd list and read skills for coding agents (a builtin of bzsh)
+.Sh SYNOPSIS
+.Nm
+.Op Fl a | l
+.Nm
+.Op Fl a | l
+.Ar name | word ...
+.Nm
+.Fl i
+.Op Ar folder ...
+.Nm
+.Fl h
+.Sh DESCRIPTION
+.Nm
+is part of the shell bzsh and doesn't exist in other shells.
+A skill is a folder with a file
+.Pa SKILL.md
+that teaches a coding agent one subject.
+bzsh comes with skills about its own features.
+.Pp
+Without arguments,
+.Nm
+lists the skills of bzsh and only counts the others, so that an agent doesn't read more than it needs.
+With arguments it prints the skills with these names.
+If there are none, it lists the skills whose name or description contains every
+.Ar word ,
+in upper or lower case.
+.Pp
+The options are:
+.Bl -tag -width "-i"
+.It Fl a
+List all skills: those of bzsh, yours, those for everyone on this computer and those of the project.
+Each has its path and the start of its description.
+With words, list those that contain them, even if a skill has that name.
+.It Fl l
+The same, with full descriptions.
+.It Fl i
+Tell agents about bzsh: write one short skill to
+.Pa ~/.agents/skills/bzsh ,
+and to
+.Pa ~/.claude/skills/bzsh
+if there is a
+.Pa ~/.claude ,
+or to the given folders.
+A file that bzsh didn't write stays as it is.
+Run it again when
+.Nm
+says that the copy is from another version.
+.It Fl h
+Print a short help.
+.El
+.Sh FILES
+.Bl -tag -width "~/.agents/skills" -compact
+.It Pa ~/.*/skills , ~/.*/agent/skills , ~/.config/*/skills
+Your skills.
+.It Pa .*/skills , .*/agent/skills
+Skills of the project, in the current directory and those above it up to the top of the repository.
+.El
+.Sh EXIT STATUS
+0, or 1 if no skill was found or a file couldn't be written.
+.Sh EXAMPLES
+Read about differences from bash:
+.Pp
+.Dl skills bzsh-scripting
+.Pp
+Find skills about worktrees of git:
+.Pp
+.Dl skills git worktree
+.Sh SEE ALSO
+.Xr zshbuiltins 1
+.Sh CAVEATS
+Skills of a project are by its authors.
+.Nm
+runs nothing in them, but read them before you trust them.
+.Pp
+A program called
+.Nm
+is hidden by the builtin.
+.Ql command skills
+runs it.

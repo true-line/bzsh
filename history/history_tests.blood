@@ -362,3 +362,37 @@ test "a history file in parts" {
         posix.close(from)?
     }
 }
+
+test "whose history file it is" {
+    provide { std.sys.Host, bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let t = std.r#test.TempDir.with_prefix("bzwhose")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = std.bytes.of_str("${t.path()}/h")
+        let f = File { path: path.clone(), host: b"h".to_vec() }
+        for by_copy in [true, false] {
+            let o = interactive()
+            o.set(.HistSaveByCopy, by_copy)
+            std.sys.write_text("${t.path()}/h", "a\n")?
+            bzsys.chmod_at(bzsys.At.here(), path, 0o666, true)?
+            // Another file than `$HISTFILE` keeps its permissions.
+            let h = History.new(100, 100)
+            assert h.read_file(f, .{}, true, o).is_empty() && h.len() == 1
+            assert bzsys.file_info(path, true)?.mode & 0o777 == 0o666
+            assert h.read_file(f, .{ own_file: true }, true, o).is_empty()
+            assert bzsys.file_info(path, true)?.mode & 0o777 == 0o600
+            bzsys.chmod_at(bzsys.At.here(), path, 0o644, true)?
+            assert h.write_file(f, .{ own_file: true }, true, o) { x => never(x) }.is_empty()
+            assert bzsys.file_info(path, true)?.mode & 0o777 == 0o600
+            if bzsys.effective_user() == 0 {
+                bzsys.chown_at(bzsys.At.here(), path, 12345, -1, true)?
+                let size = bzsys.file_info(path, true)?.size
+                let other = History.new(100, 100)
+                assert other.read_file(f, .{ own_file: true }, true, o).len() == 1 && other.len() == 0
+                assert h.write_file(f, .{ own_file: true }, true, o) { x => never(x) }.len() == 1
+                assert bzsys.file_info(path, true)?.size == size
+                assert other.read_file(f, .{}, true, o).is_empty() && other.len() > 0
+                bzsys.chown_at(bzsys.At.here(), path, 0, -1, true)?
+            }
+        }
+    }
+}
