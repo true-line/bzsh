@@ -23,7 +23,10 @@ pub extern service Posix {
     priv fn setpgid(pid: i32, pgid: i32) -> i32 fails { std.os.Errno } = "setpgid";
     priv fn kill(pid: i32, signo: i32) -> i32 fails { std.os.Errno } = "kill";
     priv fn access(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "access";
-    priv fn regex(@ptr re: [u8], @ptr text: [u8], any_case: i32, mut out: [i64], mut msg: [u8]) -> i64 = "bzsys_regex";
+    priv fn regcomp(mut out: RawRegex, @ptr re: [u8], flags: i32) -> i32 = "regcomp";
+    priv fn regexec(re: RawRegex, @ptr text: [u8], pairs: u64, @ptr mut found: [i32], flags: i32) -> i32 = "regexec";
+    priv fn regerror(code: i32, re: RawRegex, mut out: [u8]) -> u64 = "regerror";
+    priv fn regfree(mut re: RawRegex) = "regfree";
     priv fn stat(@ptr path: [u8], mut out: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat";
     priv fn lstat(@ptr path: [u8], mut out: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat";
     priv fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir";

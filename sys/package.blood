@@ -63,6 +63,7 @@ Package {
             "getsockopt",
             "getuid",
             "gmtime_r",
+            "grantpt",
             "hypot",
             "ilogb",
             "ioctl",
@@ -73,7 +74,7 @@ Package {
             "kill",
             "ldexp",
             "lgamma",
-            "linkat", "renameat", "symlinkat",
+            "linkat",
             "listen",
             "localtime_r",
             "log",
@@ -89,11 +90,18 @@ Package {
             "open",
             "openat",
             "poll",
+            "posix_openpt",
             "pread",
+            "ptsname_r",
             "rand",
             "read",
             "readlink",
+            "regcomp",
+            "regerror",
+            "regexec",
+            "regfree",
             "rename",
+            "renameat",
             "rint",
             "scalbn",
             "select",
@@ -104,6 +112,7 @@ Package {
             "setlocale",
             "setpgid",
             "setpwent",
+            "setsid",
             "setsockopt",
             "setuid",
             "sigprocmask",
@@ -115,6 +124,7 @@ Package {
             "stat",
             "strftime",
             "symlink",
+            "symlinkat",
             "sync",
             "sysconf",
             "tan",
@@ -130,6 +140,7 @@ Package {
             "uname",
             "unlink",
             "unlinkat",
+            "unlockpt",
             "unsetenv",
             "wait4",
             "write",
@@ -138,12 +149,12 @@ Package {
             "yn",
         ]
         macos: Link {
-            c_sources: ["bzsys.c", "files.c", "dirs.c", "children.c", "modules.c", "fileops.c", "regex.c", "pcre.c", "pty.c", "net.c", "ftp.c", "curses.c", "attr.c", "numbers.c"]
+            c_sources: ["bzsys.c", "files.c", "dirs.c", "children.c", "modules.c", "fileops.c", "pcre.c", "net.c", "ftp.c", "curses.c", "attr.c", "numbers.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
             libs: ["iconv"]
         }
         linux: Link {
-            c_sources: ["bzsys.c", "files.c", "dirs.c", "children.c", "modules.c", "fileops.c", "regex.c", "pcre.c", "pty.c", "net.c", "ftp.c", "curses.c", "attr.c", "numbers.c"]
+            c_sources: ["bzsys.c", "files.c", "dirs.c", "children.c", "modules.c", "fileops.c", "pcre.c", "net.c", "ftp.c", "curses.c", "attr.c", "numbers.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
             libs: ["m"]
         }
