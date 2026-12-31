@@ -21,6 +21,51 @@ pub fn At.enter_real(at: At, path: [u8], strict: bool) -> At needs { Files } fai
     At { fd }
 }
 
+/// Opens a folder to start paths from, like `enter`, but fails with `EPERM` where a link on the way
+/// belongs to somebody else than this user or root. The caller must `leave` it.
+pub fn At.enter_own(at: At, path: [u8]) -> At needs { Files, Dirs } fails { std.os.Errno } {
+    let fd = real_dir(base_of(at), if path.len() > 0 && path[0] == '/' { b"/\0" } else { b".\0" })?
+    // The parts that are left, the next one last.
+    let left: Vec<Vec<u8>> = []
+    push_parts(mut left, path)
+    let links: u64 = 0
+    let problem = try {
+        while left.try_pop() is .Some(part) {
+            let st = status(At { fd }, part, false)?
+            let next: i32 = -1
+            if st.kind() == .Link {
+                links += 1
+                if links > 40 { fail std.os.Errno { code: std.os.ELOOP } }
+                let to: Vec<u8> = Vec.filled(4096, 0)
+                let n = Files.read_link_at(fd, c_bytes(part)?, mut to)?
+                to.truncate(n.to_u64())
+                // Both looks must find the same link, so what was read is what it says.
+                let now = status(At { fd }, part, false)?
+                let same = now.dev == st.dev && now.ino == st.ino && now.uid == st.uid && now.ctime == st.ctime && now.ctime_ns == st.ctime_ns
+                if !is_trusted(st.uid) || !same { fail std.os.Errno { code: std.os.EPERM } }
+                push_parts(mut left, to)
+                if to.len() == 0 || to[0] != '/' { continue }
+                next = real_dir(fd, b"/\0")?
+            } else { next = real_dir(fd, c_bytes(part)?)? }
+            drop_fd(fd)
+            fd = next
+        }
+        0
+    } catch { std.os.Errno { code } => code }
+    if problem != 0 { drop_fd(fd); fail std.os.Errno { code: problem } }
+    At { fd }
+}
+
+priv fn push_parts(mut out: Vec<Vec<u8>>, path: [u8]) {
+    let end = path.len()
+    while end > 0 {
+        let from = end
+        while from > 0 && path[from - 1] != '/' { from -= 1 }
+        if from < end { out.push(path[from..end].to_vec()) }
+        end = if from > 0 { from - 1 } else { 0 }
+    }
+}
+
 /// Opens a folder that isn't a symbolic link. `path` ends in NUL.
 priv fn real_dir(at: i32, path: [u8]) -> i32 needs { Files } fails { std.os.Errno } {
     Files.openat(at, path, walk_flags() | std.os.o_nofollow(), 0) catch {
@@ -87,8 +132,9 @@ priv fn open_regular(path: [u8], flags: i32) -> (i32, i64) needs { Files } fails
     (fd, s.size)
 }
 
-/// The largest file that `read_regular` takes. A size costs nothing to claim, but the text must fit in memory.
-priv const MOST_TEXT: i64 = 1 << 30
+/// The largest file that `read_regular` takes. A size costs nothing to claim, but the shell needs several
+/// times as much memory for the text.
+priv const MOST_TEXT: i64 = 1 << 27
 
 /// All of a regular file. Anything else fails, and so does one that is too large (`EFBIG`).
 pub fn read_regular(path: [u8]) -> Vec<u8> needs { Files, Posix } fails { std.os.Errno } {

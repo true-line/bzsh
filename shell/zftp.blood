@@ -221,13 +221,7 @@ priv fn shown_ftp_list(part: [u8], mut rest: Vec<u8>, is_last: bool) -> Vec<u8> 
         rest = text[whole..].to_vec()
         text.truncate(whole)
     }
-    let out: Vec<u8> = []
-    let from: u64 = 0
-    for i in 0..text.len() {
-        if text[i] == '\n' { out.push_bytes(shown_ftp(text[from..i])); from = i + 1 }
-    }
-    out.push_bytes(tame(text[from..]))
-    out
+    tame_lines(text)
 }
 
 /// How many bytes at the end begin a UTF-8 character that isn't complete.
@@ -1170,7 +1164,9 @@ priv fn start_zftp(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs }
     let _ = require(mut sh, "zsh/net/tcp", .None, true)
     if sh.params.get("ZFTP_VERBOSE") is .None { set_ftp(mut sh, "ZFTP_VERBOSE", .Scalar { text: b"450".to_vec() }, false) }
     if sh.params.get("ZFTP_TMOUT") is .None { set_ftp(mut sh, "ZFTP_TMOUT", .Int { value: 60 }, false) }
-    if sh.params.get("ZFTP_PREFS") is .None { set_ftp(mut sh, "ZFTP_PREFS", .Scalar { text: b"PS".to_vec() }, false) }
+    // zsh has `PS`, which falls back to connections from the server. Anybody else on its address could
+    // make those first.
+    if sh.params.get("ZFTP_PREFS") is .None { set_ftp(mut sh, "ZFTP_PREFS", .Scalar { text: b"P".to_vec() }, false) }
     enter_ftp(mut sh, "default")
 }
 

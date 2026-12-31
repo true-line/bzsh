@@ -74,6 +74,8 @@ pub struct History {
     /// A line is being typed; it has the number after the last event.
     priv typing: bool = false,
     priv lock: Lock = Lock {},
+    /// The last file couldn't be read to its end.
+    priv unread: bool = false,
     /// The last `l` and `r` of `:s/l/r/`.
     priv from: Option<Vec<u8>> = .None,
     priv to: Option<Vec<u8>> = .None,
