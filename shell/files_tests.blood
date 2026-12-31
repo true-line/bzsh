@@ -42,6 +42,36 @@ test "moves and modes through a link to a folder" {
     }
 }
 
+// zsh follows any link.
+test "whose links lead to a tree" {
+    provide { std.sys.Host, bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let t = std.r#test.TempDir.with_prefix("bzown")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let go = "zmodload zsh/files zsh/stat; cd ${t.path()} || exit; "
+        assert output("${go}mkdir -p a/b/c; ln -s a/b one; ln -s ../one/../../one a/two; ln -s ${t.path()}/a/two three; ln -s loop loop; chmod -R 711 three/c; zstat -s +mode a/b/c; chmod -R 700 three/; zstat -s +mode a/b/c; chmod -R 700 loop/x; chmod -R 700 a/b/c/../../b//")? ==
+            "drwx--x--x\ndrwx------\nzsh:chmod:1: loop/x: too many levels of symbolic links\n=0"
+        if bzsys.effective_user() == 0 {
+            assert output("${go}chown -h 12345 one; chmod -R 711 one/c; chmod -R 711 one/; chmod -R 711 three/c; print $$?; zstat -s +mode a/b/c; chmod 711 one/c; zstat -s +mode a/b/c")? ==
+                "zsh:chmod:1: one/c: operation not permitted\nzsh:chmod:1: one/: operation not permitted\nzsh:chmod:1: three/c: operation not permitted\n1\ndrwx------\ndrwx--x--x\n=0"
+        }
+    }
+}
+
+test "a file too large for $$mapfile" {
+    provide { std.sys.Host, bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let t = std.r#test.TempDir.with_prefix("bzmap")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let go = "zmodload zsh/mapfile zsh/stat zsh/system; cd ${t.path()} || exit; "
+        assert output("${go}print -n ab > f; mapfile[f]+=c; print $$mapfile[f] $$+mapfile[none]")? == "abc 0\n=0"
+        assert output("${go}sysopen -w -u 5 f; sysseek -u 5 200000000; print -n x >&5; mapfile[f]+=c; print no")? == "zsh:1: f: file too large\n=1"
+        assert output("${go}zstat +size f")? == "200000001\n=0"
+    }
+}
+
+test "control characters in what jobs run" {
+    assert tame_lines(b"a\x1b[2J\nb\x9b\n") == b"a^[[2J\nb?\n"
+}
+
 test "control characters in the name of a folder" {
     assert tame(b"a\x1b]0;b\x07\n\xc3\xa9\xc2\x85\x85\x7f") == b"a^[]0;b^G^J\xc3\xa9??^?"
 }

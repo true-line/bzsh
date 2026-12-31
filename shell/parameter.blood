@@ -302,7 +302,7 @@ priv fn live_key(mut sh: Shell, name: [u8], key: [u8]) -> Option<Vec<u8>> needs 
         "widgets" => { sh.need_editor(); if sh.editor is .Some(e) { e.widget_kind(key) } else { .None } },
         "nameddirs" => sh.named_dirs.get_cloned(key.to_vec()),
         "registers" => if sh.editor is .Some(e) { e.register(key) } else { .None },
-        "mapfile" => file_text(key),
+        "mapfile" => file_text(mut sh, key),
         "jobstates" | "jobtexts" | "jobdirs" => {
             // Keys that aren't numbers are names such as `%+` and `%sleep`.
             let n: i64 = plain_int(key) ?? (sh.jobs.find(key, sh.options) catch { jobs.NoJob { message } => { sh.warn(message); return .None } }).to_i64()

@@ -13,6 +13,7 @@ priv enum Builtin {
     NotHere, Zprof, Zdelattr, Zgetattr, Zlistattr, Zsetattr,
     Vared,
     Compctl, Compcall,
+    Skills,
 }
 
 /// How a builtin takes its options.
@@ -38,7 +39,7 @@ priv struct Style {
     in_module: bool = false,
 }
 
-priv const TABLE: [(str, Builtin, Style); 144] = [
+priv const TABLE: [(str, Builtin, Style); 145] = [
     (":", .True, Style {}),
     ("true", .True, Style {}),
     ("false", .False, Style {}),
@@ -183,6 +184,7 @@ priv const TABLE: [(str, Builtin, Style); 144] = [
     ("wait", .Wait, Style {}),
     ("kill", .Kill, Style { own: true }),
     ("suspend", .Suspend, Style { letters: "f", most: 0 }),
+    ("skills", .Skills, Style { letters: "il" }),
 ]
 
 /// The place of a name in `TABLE`, there or not; `Shell.find_builtin` tells that.
@@ -428,6 +430,7 @@ priv fn run_builtin(mut sh: Shell, which: u64, argv: Vec<Vec<u8>>) -> bool needs
         .Zle => { run_zle(mut sh, name, flags, args) },
         .Vared => { run_vared(mut sh, name, flags, args) },
         .Suspend => { run_suspend(mut sh, name, flags) },
+        .Skills => { run_skills(mut sh, name, flags, args) },
         .Exec => {
             if args.len() == 0 { sh.status = 0; return true }
             run_program(mut sh, [], args, true, How {}, 2)

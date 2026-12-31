@@ -123,6 +123,21 @@ priv fn enter_parent(path: [u8]) -> (bzsys.At, Vec<u8>) needs { bzsys.Posix, bzs
     (bzsys.At.here().enter(path[..from])?, path[from..].to_vec())
 }
 
+/// The same for a whole tree, and a link on the way must be this user's or root's. A `/` at the end is
+/// taken off, because it would follow a link that took the folder's place.
+priv fn enter_tree(path: [u8]) -> (bzsys.At, Vec<u8>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let end = path.len()
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    let last = last_part(path[..end])
+    let front = path[..end - last.len()]
+    if last.len() == 0 { return (bzsys.At.here(), path.to_vec()) }
+    let at = if front.len() == 0 { bzsys.At.here() } else { bzsys.At.here().enter_own(front)? }
+    if end == path.len() || !(look_at(at, last, false) is .Ok(st) && st.kind() == .Link) { return (at, last.to_vec()) }
+    // `link/` is the folder it leads to.
+    defer at.leave()
+    (at.enter_own(last)?, b".".to_vec())
+}
+
 // ---- ln and mv ----
 
 @derive(Copy)
@@ -216,8 +231,9 @@ priv fn run_tree(mut sh: Shell, name: [u8], paths: [Vec<u8>], how: TreeHow, work
         if sh.failed { break }
         let real = base.tok.unmetafy(path)
         if !how.safe {
-            let (at, last) = enter_parent(real) catch { std.os.Errno { code } => {
-                if !how.quiet { good = failed_on(mut sh, name, path, code) }
+            let (at, last) = (if how.deep { enter_tree(real)? } else { enter_parent(real)? }) catch { std.os.Errno { code } => {
+                // `-f` is quiet about what isn't there, but not about what stays.
+                if !how.quiet || code == std.os.EPERM { good = failed_on(mut sh, name, path, code) }
                 continue
             } }
             if !tree_part(mut sh, name, at, path, last, how, work, true) { good = false }
@@ -367,9 +383,13 @@ priv fn run_chown(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<
 
 // ---- mapfile and langinfo ----
 
-/// `$mapfile[path]`. As in zsh, an empty file counts as none.
-priv fn file_text(path: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let bytes = try { bzsys.read_regular(base.tok.unmetafy(path))? } catch { std.os.Errno { .. } => [] }
+/// `$mapfile[path]`. As in zsh, an empty file counts as none, and so does one that can't be read. One that
+/// is too large is an error, so that a change to it doesn't start from nothing.
+priv fn file_text(mut sh: Shell, path: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let bytes = try { bzsys.read_regular(base.tok.unmetafy(path))? } catch { std.os.Errno { code } => {
+        if code == std.os.EFBIG { sh.fail_with(joined(joined(path, ": "), error_text(code))) }
+        []
+    } }
     if bytes.len() == 0 { .None } else { .Some(base.tok.metafy(bytes)) }
 }
 

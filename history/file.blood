@@ -239,16 +239,47 @@ pub struct Reading {
     pub own_file: bool = false,
 }
 
-priv fn read_all(fd: i32) -> Vec<u8> needs { bzsys.Posix } fails { std.os.Errno } {
-    let out: Vec<u8> = []
-    let chunk: Vec<u8> = Vec.filled(65536, 0)
+/// The longest event that a file may have.
+priv const MOST_EVENT: u64 = 1 << 26
+
+/// A history file that is read a part at a time, because the list keeps only its last events.
+priv struct Source {
+    fd: i32,
+    data: Vec<u8> = [],
+    /// Where `data` is in the file.
+    from: u64 = 0,
+    ended: bool = false,
+}
+
+/// Goes on at `at`.
+priv fn go_to(mut s: Source, at: u64) needs { bzsys.Files } fails { std.os.Errno } {
+    bzsys.seek(s.fd, at.to_i64())?
+    s.data = []
+    s.from = at
+    s.ended = false
+}
+
+/// The event at `at`, which is where `go_to` or the event before it left off. `EFBIG` if it is too long.
+priv fn next_event(mut s: Source, at: u64) -> Option<Line> needs { bzsys.Posix } fails { Corrupt, std.os.Errno } {
     loop {
-        let n = posix.read(fd, mut chunk) catch {
+        let here = std.num.min(at - s.from, s.data.len())
+        if read_event(s.data, here)? is .Some(found) {
+            // One that the end of `data` cuts off may go on in the file.
+            if s.ended || s.data[found.next - 1] == '\n' { return .Some(Line { next: found.next + s.from, ..found }) }
+        }
+        if s.ended { return .None }
+        if s.data.len() - here > MOST_EVENT { fail std.os.Errno { code: std.os.EFBIG } }
+        let rest = s.data.view_of()[here..].to_vec()
+        // More each time, so that a long event isn't read over and over.
+        let part: Vec<u8> = Vec.filled(std.num.max(rest.len(), 65536), 0)
+        let n = posix.read(s.fd, mut part) catch {
             std.os.Errno { code } if code == std.os.EINTR => { continue },
             _ => ?,
         }
-        if n == 0 { return out }
-        add(mut out, chunk.view_of()[0..n])
+        add(mut rest, part.view_of()[0..n])
+        s.data = move rest
+        s.from = at
+        s.ended = n == 0
     }
 }
 
@@ -261,8 +292,10 @@ pub fn History.read_file(
     opts: base.Options,
 ) -> Vec<Trouble> needs { bzsys.Files, bzsys.Posix } {
     let told: Vec<Trouble> = []
+    h.unread = false
     let info = bzsys.file_info(real_bytes(f.path, b""), true) catch { std.os.Errno { .. } => { return told } }
     if info.size == 0 { return told }
+    h.unread = true
     if how.fast {
         if h.list.file.size == info.size && h.list.file.mtime == info.mtime { return told }
         if lock(mut h, f, false, opts) != .Yes { return told }
@@ -280,30 +313,29 @@ pub fn History.read_file(
             },
         }
     }
-    let data: Option<Vec<u8>> = .None
     let opened = try bzsys.private_open(real_bytes(f.path, b""), .Read)
     if opened is .Ok(fd) {
-        let got = try read_all(fd)
+        let got = try h.list.take_events(Source { fd }, how, opts, bzsys.now())
         close_quietly(fd)
-        data = (move got).ok()
+        if got is .Ok(good) {
+            h.unread = false
+            if !good { told.push(trouble("corrupt history file ?", f.path, 0)) }
+        }
     }
-    if data is .Some(bytes) {
-        if !h.list.take_events(bytes, how, opts, bzsys.now()) { told.push(trouble("corrupt history file ?", f.path, 0)) }
-    } else if loud {
-        told.push(trouble("can't read history file ?", f.path, 0))
-    }
+    if h.unread && loud { told.push(trouble("can't read history file ?", f.path, 0)) }
     unlock(mut h, f)
     told
 }
 
-/// Adds what is in `data`. False if it is corrupt, after adding what comes before that.
-priv fn List.take_events(mut l: List, data: [u8], how: Reading, opts: base.Options, now: i64) -> bool {
+/// Adds what is in a file. False if it is corrupt, after adding what comes before that.
+priv fn List.take_events(mut l: List, move source: Source, how: Reading, opts: base.Options, now: i64) -> bool
+    needs { bzsys.Files, bzsys.Posix } fails { std.os.Errno } {
     let at: u64 = 0
     // Go on after the last event we know, if it is still where it was; else look for newer ones.
     let check = false
     let search = false
     if how.fast && l.file.text is .Some(_) {
-        if l.file.pos < l.file.size { at = std.num.min(l.file.pos.to_u64(), data.len()); check = true } else {
+        if l.file.pos < l.file.size { at = l.file.pos.to_u64(); check = true; go_to(mut source, at)? } else {
             l.file.lines = 0
             search = true
         }
@@ -313,7 +345,7 @@ priv fn List.take_events(mut l: List, data: [u8], how: Reading, opts: base.Optio
     let last: Option<Vec<u8>> = .None
     let ok = true
     loop {
-        let line = read_event(data, at) catch { Corrupt { .. } => { ok = false; break } }
+        let line = next_event(mut source, at) catch { Corrupt { .. } => { ok = false; break }, _ => ? }
         let .Some(found) = line else { break }
         let Line { text, next } = move found
         let from = at
@@ -322,7 +354,7 @@ priv fn List.take_events(mut l: List, data: [u8], how: Reading, opts: base.Optio
         if check {
             check = false
             let same = if l.file.text is .Some(t) { e.start == l.file.start && same_text(e.text, t) } else { false }
-            if !same { at = 0; l.file.lines = 0; search = true }
+            if !same { at = 0; l.file.lines = 0; search = true; go_to(mut source, 0)? }
             continue
         }
         if search && e.start < l.file.start { l.file.lines += 1; continue }
@@ -550,7 +582,8 @@ priv fn History.trim_file(
     let mine = std.mem.replace(mut h.list, new_list(save, save))
     h.list.unique = opts.is_on(.HistIgnoreAllDups) || opts.is_on(.HistSaveNoDups)
     for t in h.read_file(f, .{}, loud, opts) { told.push(t.clone()) }
-    for t in h.write_file(f, .{}, loud, opts, skip) { told.push(t.clone()) }
+    // Without all of it, writing would lose the rest.
+    if !h.unread { for t in h.write_file(f, .{}, loud, opts, skip) { told.push(t.clone()) } }
     h.list = move mine
 }
 

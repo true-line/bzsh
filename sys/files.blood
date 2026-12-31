@@ -32,6 +32,7 @@ pub extern service Files {
     priv fn setlocale(what: i32, @ptr name: [u8]) -> u64 = "setlocale";
     priv fn parse_time(@ptr text: [u8], @ptr format: [u8], mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_parse_time";
     priv fn read_link(@ptr path: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "readlink";
+    priv fn read_link_at(at: i32, @ptr path: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "readlinkat";
     priv fn id_name(id: u32, group: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_id_name";
     priv fn groups(mut out: [u32]) -> i64 fails { std.os.Errno } = "bzsys_groups";
     priv fn users_start() = "setpwent";
@@ -179,15 +180,18 @@ priv fn c_bytes(path: [u8]) -> Vec<u8> fails { std.os.Errno } {
 
 /// Opens a file on a close-on-exec descriptor. A new file can only be read by its owner. `Append` and
 /// `Truncate` fail with `EPERM` on a file of another user, who could read what is written, unless that
-/// user is root, or root is the one who opens it. They follow a link only if it belongs to this user or
+/// user is root, or root is the one who opens it. All of them follow a link only if it belongs to this user or
 /// root, or leads to a file of its own owner.
 pub fn private_open(path: [u8], how: PrivateOpen) -> i32 needs { Files } fails { std.os.Errno } {
     let p = c_bytes(path)?
     let base = O_NOCTTY | std.os.O_CLOEXEC
     let new = std.os.O_WRONLY | std.os.O_CREAT
     match how {
-        .Read => Files.open(p, std.os.O_RDONLY | base, 0o600)?,
-        .ReadWrite => Files.open(p, std.os.O_RDWR | base, 0o600)?,
+        .Read | .ReadWrite => {
+            let _ = link_owner(path)?
+            // A pipe would wait for its other end.
+            Files.open(p, (if how == .Read { std.os.O_RDONLY } else { std.os.O_RDWR }) | std.os.O_NONBLOCK | base, 0o600)?
+        },
         .Fresh => Files.open(p, new | std.os.O_EXCL | base, 0o600)?,
         .Append | .Truncate => {
             let owner = link_owner(path)?

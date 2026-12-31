@@ -11,7 +11,7 @@ fn Shell.apply_jobs(mut sh: Shell, move out: jobs.Outcome, from: [u8], fd: i32) 
     let to_terminal = posix.is_tty(fd)
     for piece in out.out {
         match piece {
-            .Text { text: t } => { text.push_bytes(t) },
+            .Text { text: t } => { text.push_bytes(if to_terminal { tame_lines(t) } else { t }) },
             .Dir { path } => { text.push_bytes(dir_text(mut sh, path, false, to_terminal)) },
             .Ended { job } => { sh.report_time(job) },
         }
