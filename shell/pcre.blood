@@ -1,4 +1,4 @@
-// Ported from zsh 5.9 `Src/Modules/pcre.c`. See LICENSE-zsh.
+// Ported from zsh 5.9 `Src/Modules/pcre.c`. See LICENSE-zsh and LICENSE-zsh-notices.
 namespace shell
 
 priv fn warn_of_nul(mut sh: Shell, name: Option<Vec<u8>>, re: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {

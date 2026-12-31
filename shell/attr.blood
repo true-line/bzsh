@@ -1,4 +1,4 @@
-// Ported from zsh 5.9 `Src/Modules/attr.c`. See LICENSE-zsh.
+// Ported from zsh 5.9 `Src/Modules/attr.c`. See LICENSE-zsh and LICENSE-zsh-notices.
 namespace shell
 
 @derive(Copy, Eq)

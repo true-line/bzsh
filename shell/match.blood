@@ -1,5 +1,5 @@
 // Ported from zsh 5.9: `=~` from `Src/Modules/regex.c` and `Src/cond.c`, and `subst` in `Src/hist.c` for
-// `histsubstpattern`. See LICENSE-zsh.
+// `histsubstpattern`. See LICENSE-zsh and LICENSE-zsh-notices.
 namespace shell
 
 /// `[[ left =~ right ]]`, which loads the module that does it.

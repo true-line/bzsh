@@ -17,8 +17,7 @@ and startup files. Still missing: the module `zsh/db/gdbm`, which Apple's zsh do
   the C library. The C files hold what runs between `fork` and `exec` or needs C headers.
 - `demo/` (`bzdemo`): a throwaway job-control shell that proves `posix` on a real terminal.
 
-[docs/architecture.md](docs/architecture.md) has the plan and the rules the port follows. Code ported
-from zsh is under [its licence](LICENSE-zsh).
+[docs/architecture.md](docs/architecture.md) has the plan and the rules the port follows.
 
 ## Install
 
@@ -147,3 +146,14 @@ changes, and `skills` says when it has. `skills -i FOLDER` writes it to another 
   control and invisible characters as `?`.
 - A program or function called `skills`: `command skills` runs the program, `disable skills` turns the builtin
   off, and a function goes before it.
+
+## Licence
+
+Code written for bzsh is under [MIT No Attribution](LICENSE) (MIT-0): do what you like with it, with no need
+to credit anyone or to keep the notice.
+
+Most of the shell is ported from zsh and stays under [zsh's licence](LICENSE-zsh), including our changes to
+it. Those files name `LICENSE-zsh` at the top. zsh's licence asks you to keep its notices, and those of
+[single files](LICENSE-zsh-notices), in every copy.
+
+`posix/` is under [the MIT licence](posix/LICENSE).

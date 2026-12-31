@@ -1,6 +1,7 @@
 namespace zle
 
 // The tables of keys have what zsh 5.9 with Apple's patches gives. The other tests follow its source.
+// See LICENSE-zsh.
 // `tests/compare_zle.py` compares many more keys and `bindkey` commands with real zsh.
 
 /// The keys in zsh's `Test/X02zlevi.ztst`, and the text and cursor after them.

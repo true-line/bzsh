@@ -2,7 +2,7 @@
 class Bzsh < Formula
   desc "Port of zsh to the Blood language"
   homepage "https://github.com/true-line/bzsh"
-  license "MIT-Modern-Variant"
+  license all_of: ["MIT-0", "MIT", "MIT-Modern-Variant"]
   # Set HOMEBREW_BZSH_BRANCH to build another branch.
   head "https://github.com/true-line/bzsh.git", branch: ENV.fetch("HOMEBREW_BZSH_BRANCH", "main")
 
@@ -31,7 +31,8 @@ class Bzsh < Formula
     # HOMEBREW_BZSH_BRANCH can name a branch without the page.
     man1.install "docs/skills.1" if File.exist?("docs/skills.1")
     bin.install "bzsh-program" => "bzsh"
-    prefix.install "LICENSE-zsh"
+    prefix.install Dir["LICENSE*"]
+    prefix.install "posix/LICENSE" => "LICENSE-posix"
   end
 
   def caveats

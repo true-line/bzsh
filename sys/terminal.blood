@@ -1,4 +1,4 @@
-/// The line editor's side of the terminal.
+/// The line editor's side of the terminal. The modes follow zsh 5.9 `Src/Zle/zle_main.c`. See LICENSE-zsh.
 namespace bzsys
 
 /// What the line editor has to know about the terminal's settings.

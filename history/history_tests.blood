@@ -1,6 +1,7 @@
 namespace history
 
 // Expected values come from real zsh 5.9; the first tests are those of its `Test/W01history.ztst`.
+// See LICENSE-zsh.
 
 priv fn no_shell(ask: Ask) -> Option<Vec<u8>> {
     match ask {

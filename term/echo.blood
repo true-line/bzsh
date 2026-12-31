@@ -1,5 +1,5 @@
 // Ported from `bin_echotc` in zsh 5.9 `Src/Modules/termcap.c` and `bin_echoti` in
-// `Src/Modules/terminfo.c`. See LICENSE-zsh.
+// `Src/Modules/terminfo.c`. See LICENSE-zsh and LICENSE-zsh-notices.
 namespace term
 
 pub enum Echo {

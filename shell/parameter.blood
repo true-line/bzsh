@@ -1,5 +1,5 @@
 // Ported from zsh 5.9 `Src/Modules/parameter.c`, with the parameters of `datetime.c` and `system.c`.
-// See LICENSE-zsh.
+// See LICENSE-zsh and LICENSE-zsh-notices.
 //
 // A live parameter shows a table of the shell itself. It is in the parameter table like any other, with
 // `Attrs.live` set, and `Shell.freshen` fills in its value just before something reads all of it.
