@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Starts a program over and over from interactive shells on terminals of their own, many at once.
+"""Starts a program and a subshell over and over from interactive shells on terminals of their own, many at once.
 
 usage: start_many.py SHELL [ROUNDS]
 
-Each program gets a process group and the terminal, as at a prompt. The shell must never say that it could not
-start one."""
+Each gets a process group and the terminal, as at a prompt. None may fail to start."""
 import os, pty, re, select, shutil, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -35,7 +34,7 @@ def run(shell, rounds):
     try:
         read(rb"ready> ", 20)
         seen = b""
-        os.write(fd, b"bad=0; for i in {1..%d}; do $HOME/program || (( bad++ )); done; print failed=$bad.\r" % rounds)
+        os.write(fd, b"bad=0; for i in {1..%d}; do $HOME/program || (( bad++ )); (exit 0) || (( bad++ )); done; print failed=$bad.\r" % rounds)
         read(rb"failed=\d+\.", 120)
         found = re.search(rb"failed=(\d+)\.", seen)
         said = [l for l in seen.decode(errors="replace").splitlines() if "/program" in l and "for i in" not in l]
@@ -51,7 +50,7 @@ def main():
     with ThreadPoolExecutor(SHELLS) as pool:
         results = list(pool.map(lambda _: run(shell, rounds), range(SHELLS)))
     said = [l for _, lines in results for l in lines]
-    print(f"{SHELLS} shells, {rounds} programs each; failed: {[n for n, _ in results]}")
+    print(f"{SHELLS} shells, {rounds} programs and subshells each; failed: {[n for n, _ in results]}")
     print(*said[:20], sep="\n")
     sys.exit(1 if said or any(n for n, _ in results) else 0)
 

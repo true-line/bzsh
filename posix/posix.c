@@ -322,10 +322,15 @@ static void reset_child_signals(int keep_traps) {
     }
 }
 
-/* Puts the calling child in its job. Every signal is blocked here, so tcsetpgrp cannot stop us. */
+/* Puts the calling child in its job. Every signal is blocked here, so tcsetpgrp cannot stop us.
+ * On macOS setpgid can fail with EPERM while the parent does the same for this child (a few times in
+ * 10,000). It works a moment later. */
 static int enter_job(int pgid, int tty) {
     if (pgid < 0) return 0;
-    if (setpgid(0, pgid) != 0) return -1;
+    for (int tries = 0; setpgid(0, pgid) != 0; ++tries) {
+        if (errno != EPERM || tries == 100) return -1;
+        usleep(10);
+    }
     if (tty >= 0 && tcsetpgrp(tty, pgid == 0 ? getpid() : pgid) != 0) return -1;
     return 0;
 }
@@ -527,7 +532,7 @@ int bposix_spawn(const char *path, const uint8_t *argv, size_t argv_len, const u
         _exit(126);
     }
     saved = errno;
-    if (pid > 0 && pgid >= 0) setpgid(pid, pgid);
+    /* No setpgid here: the read below only ends once the child has done it. */
     sigprocmask(SIG_SETMASK, &old, NULL);
     close(ew);
     ew = -1;

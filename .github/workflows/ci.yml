@@ -69,8 +69,7 @@ jobs:
       - name: Start programs many times
         if: ${{ !cancelled() }}
         run: |
-          python3 tests/start_many.py "$RUNNER_TEMP/bzsh" 1000
-          python3 tests/start_many.py /bin/zsh 1000
+          python3 tests/start_many.py "$RUNNER_TEMP/bzsh" 3000
       - name: Compare sessions with plugins
         if: ${{ !cancelled() }}
         run: |
@@ -79,18 +78,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           "$RUNNER_TEMP/venv/bin/python" tests/compare_compctl.py "$RUNNER_TEMP/bzsh" /bin/zsh
-  # Temporary: finds out why a job sometimes can't start.
-  group-probe:
-    runs-on: macos-15
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v5
-      - run: |
-          cc -O1 -Wall -o "$RUNNER_TEMP/probe" tests/group_probe.c
-          for mode in 0 1 2; do
-            for i in 1 2 3 4 5 6 7 8; do "$RUNNER_TEMP/probe" $mode 4000 & done
-            wait
-          done
   # What people run to install it.
   brew:
     runs-on: macos-15
