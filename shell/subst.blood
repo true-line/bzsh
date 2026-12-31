@@ -17,7 +17,7 @@ priv fn output_without_fork(mut sh: Shell, p: base.ast.Program) -> Option<Vec<u8
     if line != base.ast.NO_LINE && !sh.keeps_line { sh.line = line }
     let out: Option<Vec<u8>> = .None
     if expand_words(mut sh, words, false) is .Some(argv) {
-        if argv.len() > 0 && !is_prefix(argv[0]) && !(sh.options.is_on(.CopyOnWrite) && makes_copies(argv[0])) && sh.find_function(argv[0]) is .None {
+        if argv.len() > 0 && !is_prefix(argv[0]) && !(makes_copies(argv[0]) && shares_worktrees(sh)) && sh.find_function(argv[0]) is .None {
             match sh.find_builtin(argv[0]) {
                 .Some(which) => { if only_prints(TABLE[which].1, argv) { out = .Some(builtin_output(mut sh, which, argv)) } },
                 .None => { if !sh.modules.has_stub('b', argv[0]) { out = program_output(mut sh, argv) } },

@@ -29,6 +29,15 @@ test "zmodload lists, loads and turns features off" {
     }
 }
 
+test "zsh/newuser leaves a user with startup files alone" {
+    provide { std.sys.Host, bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let t = std.r#test.TempDir.with_prefix("bznew")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        bzsys.write_regular(std.bytes.of_str("${t.path()}/.zlogin"), b"")?
+        assert output("ZDOTDIR=${t.path()}; zmodload zsh/newuser; print $$? $${(M)$$(zmodload):#*newuser}; zmodload -u zsh/newuser; print $$?")? == "0 zsh/newuser\n0\n=0"
+    }
+}
+
 test "strftime both ways" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         assert output("zmodload zsh/datetime; TZ=UTC; strftime '%F %T' 86399; strftime -s x %Y 0; print $$x; strftime -r %Y-%m-%d 1970-01-02")? ==

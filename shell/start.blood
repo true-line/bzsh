@@ -685,6 +685,23 @@ priv fn source_own(mut sh: Shell, name: str) needs { bzsys.Posix, bzsys.Files, b
     if sh.options.is_on(.Rcs) && !sh.options.is_on(.Privileged) { source_home(mut sh, name) }
 }
 
+/// Runs a script for new users, for someone without any startup files: an administrator's, or else zsh's,
+/// which Apple leaves out. (C: `Modules/newuser.c`)
+fn greet_new_user(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if sh.options.emulation != .Zsh { return }
+    let functions = system_functions()
+    let of_version = joined(functions[..functions.len() - "functions".len()], "scripts/newuser")
+    for script in [std.bytes.of_str("$ZSH_SHARE/scripts/newuser"), of_version] {
+        if !has_file(script) { continue }
+        let dir: Vec<u8> = if sh.params.get("ZDOTDIR") is .Some(p) { p.text() } else if sh.params.get("HOME") is .Some(p) { p.text() } else { return }
+        for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin"] { if has_file(joined(dir, "/$name")) { return } }
+        source_if_there(mut sh, script)
+        return
+    }
+}
+
+priv fn has_file(path: [u8]) -> bool needs { bzsys.Dirs } { path_status(base.tok.unmetafy(path), true) is .Ok(_) }
+
 /// Runs the startup files. (C: `run_init_scripts`)
 priv fn run_startup_files(mut sh: Shell, login: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let quiet = std.mem.replace(mut sh.quiet, true)
@@ -702,6 +719,7 @@ priv fn run_startup_files(mut sh: Shell, login: bool) needs { bzsys.Posix, bzsys
         }
     } else {
         source_system(mut sh, "/etc/zshenv")
+        if interactive && sh.options.is_on(.Rcs) && !sh.options.is_on(.Privileged) { greet_new_user(mut sh) }
         source_own(mut sh, ".zshenv")
         if login { source_global(mut sh, "/etc/zprofile"); source_own(mut sh, ".zprofile") }
         if interactive { source_global(mut sh, "/etc/zshrc"); source_own(mut sh, ".zshrc") }
