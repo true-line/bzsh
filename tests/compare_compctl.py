@@ -189,6 +189,8 @@ def check(name, shells):
     out, line, differs = [], b"", False
     for i, step in enumerate(steps):
         x, y = (r[i] if i < len(r) else None for r in (a, b))
+        # The option `copyonwrite` is only in bzsh.
+        if x: x = ([l.replace("all 198 possibilities", "all 197 possibilities") for l in x[0]], x[1])
         line += b"<TAB>" if step == b"\t" else step
         if x != y and not differs and not same_but_order(x, y):
             differs = True
