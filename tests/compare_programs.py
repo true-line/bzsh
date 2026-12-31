@@ -28,6 +28,8 @@ print("files", files, file=note)
 print("ignored", [s for s in range(1, 32) if s not in (13, signal.SIGXFSZ) and signal.getsignal(s) == signal.SIG_IGN], file=note)
 print("blocked", sorted(map(int, signal.pthread_sigmask(signal.SIG_BLOCK, []))), file=note)
 print("environment", sorted(k for k in os.environ if k not in ("SHLVL", "_", "OLDPWD", "__CF_USER_TEXT_ENCODING")), file=note)
+# Apple's /usr/bin/python3 adds to the environment and others don't, so it matters which one ran.
+print("found", sys.executable, "in", os.environ["PATH"].replace(os.environ["HOME"], "~"), file=note)
 server = subprocess.Popen(["sleep", "30"], start_new_session=True)
 tty.setraw(0)
 raw = modes()
@@ -116,7 +118,7 @@ def run(shell, zsh, start, before):
 
 def main():
     ours, zsh = map(os.path.abspath, sys.argv[1:3])
-    bad = 0
+    bad, found = 0, set()
     cases = [(how, start, name, before) for how, start in STARTS.items() for name, before in BEFORE.items()]
     with ThreadPoolExecutor(6) as pool:
         both = [[pool.submit(run, shell, zsh, start, before) for shell in (zsh, ours)] for _, start, _, before in cases]
@@ -124,9 +126,11 @@ def main():
             want, got = (r.result() for r in results)
             fine = want == got and "typed keys q" in got and "the modes changed" not in got
             print("ok  " if fine else "FAIL", f"started {how}, {name}")
+            found.update(l for r in (want, got) for l in r.splitlines() if l.startswith("found "))
             if not fine:
                 bad += 1
                 print("zsh:\n" + want + "bzsh:\n" + got)
+    print(*sorted(found), sep="\n")
     sys.exit(1 if bad else 0)
 
 
