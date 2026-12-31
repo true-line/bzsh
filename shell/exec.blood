@@ -1233,7 +1233,11 @@ priv fn run_program(mut sh: Shell, assigns: Vec<base.ast.Assign>, argv: Vec<Vec<
     if sh.failed { sh.trace_end(trace_to); sh.status = 1; return }
     let changes_user = false
     for a in assigns { if is_identity(a.name) { changes_user = true } }
-    if !changes_user { launch(mut sh, own, argv, last, how, trace_to); return }
+    if !changes_user {
+        if !how.exec && sh.options.is_on(.CopyOnWrite) && new_worktree(sh, own, argv) is .Some(dir) { add_worktree(mut sh, own, argv, dir, last, how, trace_to) }
+        else { launch(mut sh, own, argv, last, how, trace_to) }
+        return
+    }
     // `UID=1 program`: only the program runs as that user, and if that fails it doesn't run at all.
     if !last {
         let .Some(job) = sh.need_job() else { return }
@@ -1292,12 +1296,13 @@ priv fn launch(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, la
         let own_path = own.index_of_slice_opt(b"PATH") is .Some(_)
         let env: Vec<u8> = if how.clear_env { Vec.new<u8>() } else { environment(sh, own) }
         let shared = env.len()
+        let clones = sh.options.is_on(.CopyOnWrite) && may_clone(argv)
         for path in candidates(sh, name, how.usual_path, own.get_cloned(b"PATH".to_vec())) {
             let p = base.tok.unmetafy(path)
             env.truncate(shared)
             if !how.clear_env { push_place(sh, mut env, name, path) }
             let by_reader = false
-            let ran = try { start_program(mut sh, p, args, env, ends)?; true } catch { std.os.Errno { code } => {
+            let ran = try { start_program(mut sh, p, if clones && p == b"/bin/cp" { with_clone_flag(args) } else { args.clone() }, env, ends)?; true } catch { std.os.Errno { code } => {
                 if code == ENOEXEC || code == std.os.ENOENT {
                     match reader_of(mut sh, p, args, code) {
                         .Runs { program, args: all } => {

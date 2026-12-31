@@ -47,6 +47,8 @@ pub enum Opt {
     CompleteAliases,
     CompleteInWord,
     ContinueOnError,
+    /// Only in bzsh: `cp` and `git worktree add` share the blocks of equal files.
+    CopyOnWrite,
     Correct,
     CorrectAll,
     CshJunkieHistory,
@@ -202,7 +204,7 @@ priv enum Reset {
 }
 
 /// The name of each `Opt`, the emulations it starts out on in (`Emulation.bit`), and its `Reset`.
-priv const SPECS: [(str, u8, Reset); 185] = [
+priv const SPECS: [(str, u8, Reset); 186] = [
     ("aliases", 30, .Any),
     ("aliasfuncdef", 12, .Any),
     ("allexport", 0, .Any),
@@ -246,6 +248,7 @@ priv const SPECS: [(str, u8, Reset); 185] = [
     ("completealiases", 0, .Full),
     ("completeinword", 0, .Full),
     ("continueonerror", 0, .Full),
+    ("copyonwrite", 0, .Full),
     ("correct", 0, .Full),
     ("correctall", 0, .Full),
     ("cshjunkiehistory", 2, .Any),
@@ -529,14 +532,14 @@ pub fn is_restricted_name(name: [u8]) -> bool { name.len() > 0 && name[0] == 'r'
 /// The state of every option, and the emulation that chose the defaults.
 /// Checks such as "`interactive` cannot change" belong to the caller.
 pub struct Options {
-    priv on: [bool; 185],
+    priv on: [bool; 186],
     pub emulation: Emulation,
     /// `emulate -R` was used.
     pub fully: bool,
 }
 
 pub fn Options.new(e: Emulation) -> Options {
-    let o = Options { on: [false; 185], emulation: e, fully: true }
+    let o = Options { on: [false; 186], emulation: e, fully: true }
     o.emulate(e, true)
     o
 }
