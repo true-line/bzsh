@@ -228,8 +228,7 @@ pub fn fact(which: Fact) -> Vec<u8> needs { Files } {
     }
 }
 
-priv fn until_byte(text: [u8], b: u8) -> [u8] from { text } { text[..std.bytes.find_byte(text, 0, text.len(), b)] 
-}
+priv fn until_byte(text: [u8], b: u8) -> [u8] from { text } { text[..std.bytes.find_byte(text, 0, text.len(), b)] }
 
 // ---- descriptors ----
 
