@@ -2,7 +2,7 @@
 class BzshDev < Formula
   desc "Port of zsh to the Blood language, work in progress"
   homepage "https://github.com/true-line/bzsh"
-  license "MIT-Modern-Variant"
+  license all_of: ["MIT-0", "MIT", "MIT-Modern-Variant"]
   # Set HOMEBREW_BZSH_DEV_BRANCH to build another branch.
   head "https://github.com/true-line/bzsh.git", branch: ENV.fetch("HOMEBREW_BZSH_DEV_BRANCH", "claude/next")
 
@@ -24,7 +24,8 @@ class BzshDev < Formula
       #!/bin/sh
       exec "#{opt_libexec}/bzsh" "$@"
     SH
-    prefix.install "LICENSE-zsh"
+    prefix.install Dir["LICENSE*"]
+    prefix.install "posix/LICENSE" => "LICENSE-posix"
   end
 
   def caveats

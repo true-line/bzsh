@@ -1,4 +1,4 @@
-// Expected values come from zsh 5.9 itself and from its `Test/B03print.ztst`.
+// Expected values come from zsh 5.9 itself and from its `Test/B03print.ztst`. See LICENSE-zsh.
 namespace format
 
 priv fn setting() -> Setting {

@@ -1,5 +1,5 @@
 // Ported from the parts of zsh 5.9 `Src/init.c` and `Src/params.c` that look up `$TERM`, and from
-// `Src/Modules/termcap.c` and `Src/Modules/terminfo.c`. See LICENSE-zsh.
+// `Src/Modules/termcap.c` and `Src/Modules/terminfo.c`. See LICENSE-zsh and LICENSE-zsh-notices.
 namespace shell
 
 /// What is known about `$TERM`.

@@ -1,6 +1,6 @@
 // Reads compiled terminfo files, which zsh leaves to the curses library. The answers follow
 // `Src/Modules/terminfo.c` and `Src/Modules/termcap.c` in zsh 5.9 and what ncurses tells them.
-// See LICENSE-zsh.
+// See LICENSE-zsh and LICENSE-zsh-notices.
 namespace term
 
 /// The description of one kind of terminal.

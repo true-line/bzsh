@@ -64,4 +64,5 @@ the definitions, `shell/older.blood` finds what they offer, and `complete/older.
   The one new builtin is `skills`. A new feature that agents should know of needs a line in
   `shell/own_skills.blood`.
 - **Name the C file you ported from** at the top of each file, and mention `LICENSE-zsh`. Keep extra
-  notices that a C file carries, such as the one in `pattern.c`.
+  notices that a C file carries, such as the one in `pattern.c`: if it names a copyright holder that
+  `LICENSE-zsh` doesn't, copy it to `LICENSE-zsh-notices` and mention that file too.

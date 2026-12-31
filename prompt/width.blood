@@ -1,5 +1,5 @@
 // Ported from zsh 5.9 `Src/wcwidth9.h`, and from `countprompt` in `Src/prompt.c`, `mb_metastrlenend`,
-// `nicechar` and `wcs_nicechar` in `Src/utils.c`. See LICENSE-zsh.
+// `nicechar` and `wcs_nicechar` in `Src/utils.c`. See LICENSE-zsh and LICENSE-zsh-notices.
 namespace prompt
 
 // Apple builds zsh with its own Unicode 9 widths, not the C library's. `PACKED` holds them as runs

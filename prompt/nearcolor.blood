@@ -1,4 +1,4 @@
-// Ported from zsh 5.9 `Src/Modules/nearcolor.c`. See LICENSE-zsh.
+// Ported from zsh 5.9 `Src/Modules/nearcolor.c`. See LICENSE-zsh and LICENSE-zsh-notices.
 namespace prompt
 
 /// The colors of a terminal, to find the one nearest to any other. `zsh/nearcolor` turns this on for
