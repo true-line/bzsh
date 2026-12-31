@@ -558,28 +558,6 @@ fail:
     return -1;
 }
 
-/* Returns the pid, or 0 if `nohang` and nothing changed.
- * kind: 0 exited, 1 killed, 2 stopped, 3 continued. value: exit status or signal number. */
-int bzsys_wait(int pid, int nohang, int *kind, int *value) {
-    int st = 0;
-    int got = waitpid(pid, &st, WUNTRACED | WCONTINUED | (nohang ? WNOHANG : 0));
-    if (got <= 0) return got;
-    if (WIFEXITED(st)) {
-        *kind = 0;
-        *value = WEXITSTATUS(st);
-    } else if (WIFSIGNALED(st)) {
-        *kind = 1;
-        *value = WTERMSIG(st);
-    } else if (WIFSTOPPED(st)) {
-        *kind = 2;
-        *value = WSTOPSIG(st);
-    } else {
-        *kind = 3;
-        *value = SIGCONT;
-    }
-    return got;
-}
-
 /* ---- terminal ---- */
 
 /* Works from a background group too: SIGTTOU is blocked for the call. */
@@ -616,48 +594,12 @@ int64_t bzsys_stack_left(void) {
     return here > lowest ? (int64_t)(here - lowest) : 0;
 }
 
-int bzsys_local_now(int64_t *out, size_t n) {
-    struct timespec ts;
-    struct tm tm;
-    if (n < 9) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return -1;
-    tzset();
-    if (!localtime_r(&ts.tv_sec, &tm)) return -1;
-    out[0] = (int64_t)ts.tv_sec;
-    out[1] = (int64_t)ts.tv_nsec;
-    out[2] = (int64_t)tm.tm_year + 1900;
-    out[3] = tm.tm_mon;
-    out[4] = tm.tm_mday;
-    out[5] = tm.tm_hour;
-    out[6] = tm.tm_min;
-    out[7] = tm.tm_sec;
-    out[8] = tm.tm_wday;
-    return 0;
-}
-
-int64_t bzsys_time_text(int64_t seconds, const char *format, char *buf, size_t len) {
-    time_t t = (time_t)seconds;
-    struct tm tm;
-    if (len == 0 || !localtime_r(&t, &tm)) return 0;
-    bzsys_need_locale();
-    return (int64_t)strftime(buf, len, format, &tm);
-}
-
-/* The next three give the length, 0 if there is no answer. */
+/* The next two give the length, 0 if there is no answer. */
 static int64_t bz_copy(char *buf, size_t len, const char *s) {
     size_t n = s ? strlen(s) : 0;
     if (n > len) n = 0;
     if (n) memcpy(buf, s, n);
     return (int64_t)n;
-}
-
-int64_t bzsys_host_name(char *buf, size_t len) {
-    if (len == 0 || gethostname(buf, len) != 0) return 0;
-    buf[len - 1] = 0;
-    return (int64_t)strlen(buf);
 }
 
 int64_t bzsys_user_name(char *buf, size_t len) {

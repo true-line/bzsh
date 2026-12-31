@@ -1,0 +1,41 @@
+namespace bzsys
+
+test "sockets" {
+    provide { std.sys.Host, Posix, Files, Dirs } {
+        // The usual folder on macOS leaves too little of the 104 bytes for the name.
+        let t = std.r#test.TempDir.new_in("/tmp", "bzsock")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for at in [Address.Path { path: std.bytes.of_str("${t.path()}/s") }, .Inet { host: 0x7f000001, port: 0 }] {
+            let server = new_socket(at)?
+            defer shut(server)
+            bind_socket(server, at)?
+            listen(server)?
+            let to = if at is .Path { .. } { at.clone() } else {
+                // The system chose the port.
+                let raw: Vec<u8> = Vec.filled(128, 0)
+                let len: u32 = 128
+                let _ = Files.getsockname(server, mut raw, mut len)?
+                address_of(raw)
+            }
+            let client = new_socket(to)?
+            connect(client, to)?
+            end_connect(client)?
+            let (got, from) = accept(server)?
+            if at is .Path { .. } { assert from == .Path { path: [] } } else {
+                assert from is .Inet { host, port } && host == 0x7f000001 && port > 0
+            }
+            write_all(client, b"hi")?
+            let buf: Vec<u8> = Vec.filled(4, 0)
+            assert Posix.read(got, mut buf)? == 2 && buf[0] == 'h'
+            shut(client)
+            shut(got)
+        }
+        let long = Address.Path { path: Vec.filled(200, 'a') }
+        let s = new_socket(long)?
+        defer shut(s)
+        assert bound(s, long) == std.os.ENAMETOOLONG
+        assert bound(s, .Path { path: b"/no/such/folder/s".to_vec() }) == std.os.ENOENT
+    }
+}
+
+priv fn bound(fd: i32, a: Address) -> i32 needs { Files } { try { bind_socket(fd, a)?; 0 } catch { std.os.Errno { code } => code } }

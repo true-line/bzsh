@@ -13,7 +13,10 @@ pub extern service Posix {
         tty: i32,
     ) -> i32 fails { std.os.Errno } = "bzsys_spawn";
     priv fn exec(@ptr path: [u8], argv: [u8], env: [u8], inherit_env: i32) -> i32 fails { std.os.Errno } = "bzsys_exec";
-    priv fn wait(pid: i32, nohang: i32, mut kind: i32, mut value: i32) -> i32 fails { std.os.Errno } = "bzsys_wait";
+    priv fn wait4(pid: i32, mut status: i32, how: i32, mut used: RawUsage) -> i32 fails { std.os.Errno } = "wait4";
+    priv fn getrusage(who: i32, mut used: RawUsage) -> i32 fails { std.os.Errno } = "getrusage";
+    priv fn clock_gettime(clock: i32, mut out: std.os.Timespec) -> i32 fails { std.os.Errno } = "clock_gettime";
+    priv fn sysconf(which: i32) -> i64 = "sysconf";
     priv fn exit_now(code: i32) = "_exit";
     priv fn getpid() -> i32 = "getpid";
     priv fn getpgrp() -> i32 = "getpgrp";
@@ -28,18 +31,12 @@ pub extern service Posix {
     priv fn stack_left() -> i64 = "bzsys_stack_left";
     priv fn euid() -> u32 = "geteuid";
     priv fn egid() -> u32 = "getegid";
-    priv fn is_elevated() -> i32 = "bzsys_is_elevated";
+    priv fn uid() -> u32 = "getuid";
+    priv fn gid() -> u32 = "getgid";
     priv fn drop_privileges() -> i32 fails { std.os.Errno } = "bzsys_drop_privileges";
     priv fn in_installer() -> i32 = "bzsys_in_installer";
 
-    priv fn reap(pid: i32, nohang: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_reap";
-    priv fn usage(children: i32, mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_usage";
-    priv fn clock_us(mut us: i64) -> i32 fails { std.os.Errno } = "bzsys_clock_us";
     priv fn set_title(title: [u8]) = "bzsys_set_title";
-    priv fn child_max() -> i64 = "bzsys_child_max";
-    priv fn signal_count() -> i32 = "bzsys_signal_count";
-    priv fn signal_name(signo: i32, mut out: [u8]) -> i64 = "bzsys_signal_name";
-    priv fn signal_number(name: [u8]) -> i32 = "bzsys_signal_number";
 
     priv fn signo(tag: i32) -> i32 fails { std.os.Errno } = "bzsys_signo";
     priv fn signal(tag: i32, action: i32) -> i32 fails { std.os.Errno } = "bzsys_signal";
@@ -76,9 +73,12 @@ pub extern service Posix {
     priv fn tcgetpgrp(tty: i32) -> i32 fails { std.os.Errno } = "tcgetpgrp";
     priv fn set_foreground(tty: i32, pgid: i32) -> i32 fails { std.os.Errno } = "bzsys_set_foreground";
     priv fn be_nice(more: i32) -> i32 fails { std.os.Errno } = "bzsys_be_nice";
-    priv fn local_now(mut out: [i64]) -> i32 fails { std.os.Errno } = "bzsys_local_now";
-    priv fn time_text(seconds: i64, @ptr format: [u8], mut buf: [u8]) -> i64 = "bzsys_time_text";
-    priv fn host_name(mut buf: [u8]) -> i64 = "bzsys_host_name";
+    priv fn need_locale() = "bzsys_need_locale";
+    priv fn tzset() = "tzset";
+    priv fn localtime_r(@ptr seconds: [i64], mut out: RawTime) -> u64 = "localtime_r";
+    priv fn gmtime_r(@ptr seconds: [i64], mut out: RawTime) -> u64 = "gmtime_r";
+    priv fn strftime(mut buf: [u8], @ptr format: [u8], time: RawTime) -> u64 = "strftime";
+    priv fn gethostname(mut buf: [u8]) -> i32 = "gethostname";
     priv fn user_name(mut buf: [u8]) -> i64 = "bzsys_user_name";
     priv fn user_home(@ptr name: [u8], mut buf: [u8]) -> i64 = "bzsys_user_home";
 }
@@ -229,18 +229,13 @@ pub struct Waited {
     change: Change
 }
 
+/// `nohang` is `WNOHANG` or 0.
 priv fn wait_raw(pid: i32, nohang: i32) -> Option<Waited> needs { Posix } fails { std.os.Errno } {
-    let kind: i32 = 0
-    let value: i32 = 0
-    let got = Posix.wait(pid, nohang, mut kind, mut value)?
+    let used = no_usage()
+    let status: i32 = 0
+    let got = Posix.wait4(pid, mut status, WUNTRACED | WCONTINUED | nohang, mut used)?
     if got == 0 { return .None }
-    let change: Change = match kind {
-        0 => .Exited { status: value },
-        1 => .Killed { signo: value },
-        2 => .Stopped { signo: value },
-        _ => .Continued,
-    }
-    .Some(Waited { pid: got, change })
+    .Some(Waited { pid: got, change: change_of(status) })
 }
 
 /// Blocks until a child changes state. `target` is `waitpid`'s: a pid, `-1` for any child, or
@@ -253,7 +248,7 @@ pub fn wait(target: i32) -> Waited needs { Posix } fails { std.os.Errno } {
 
 /// Like `wait`, but returns `.None` when nothing has changed.
 pub fn poll_child(target: i32) -> Option<Waited> needs { Posix } fails { std.os.Errno } {
-    wait_raw(target, 1)?
+    wait_raw(target, WNOHANG)?
 }
 
 pub fn is_executable(path: str) -> bool needs { Posix } {
@@ -298,7 +293,7 @@ pub fn user() -> u32 needs { Posix } { Posix.euid() }
 pub fn group() -> u32 needs { Posix } { Posix.egid() }
 
 /// Whether this process has rights that the user who started it lacks.
-pub fn is_elevated() -> bool needs { Posix } { Posix.is_elevated() != 0 }
+pub fn is_elevated() -> bool needs { Posix } { Posix.uid() != Posix.euid() || Posix.gid() != Posix.egid() }
 
 /// Gives those rights up for good. Fails if any could be taken back.
 pub fn drop_privileges() needs { Posix } fails { std.os.Errno } { let _ = Posix.drop_privileges()? }
@@ -574,21 +569,56 @@ pub fn make_blocking(fd: i32) needs { Posix } fails { std.os.Errno } {
 /// The local time: seconds since 1970, nanoseconds, year, month from 0, day, hour, minute, second,
 /// and weekday from 0 for Sunday.
 pub fn local_now(mut out: [i64]) -> bool needs { Posix } {
-    try { let _ = Posix.local_now(mut out)?; true } catch { std.os.Errno { .. } => false }
+    let t = std.os.Timespec { sec: 0, nsec: 0 }
+    try { let _ = Posix.clock_gettime(0, mut t)? } catch { std.os.Errno { .. } => return false }
+    // `localtime_r` alone doesn't look at a new `TZ`.
+    Posix.tzset()
+    let .Some(raw) = raw_time(t.sec, false) else { return false }
+    let all = time_numbers(raw, t.sec, t.nsec)
+    for i in 0..all.len() { out[i] = all[i] }
+    true
+}
+
+/// `struct tm`: nine numbers of 4 bytes, a gap, and what the C library knows of the zone.
+@repr(C)
+@derive(Copy)
+priv struct RawTime { words: [i64; 7] }
+
+/// `.None` for a year that doesn't fit.
+priv fn raw_time(seconds: i64, gmt: bool) -> Option<RawTime> needs { Posix } {
+    let raw = RawTime { words: [0; 7] }
+    let got = if gmt { Posix.gmtime_r([seconds], mut raw) } else { Posix.localtime_r([seconds], mut raw) }
+    if got == 0 { .None } else { .Some(raw) }
+}
+
+priv fn low(x: i64) -> i64 { x << 32 >> 32 }
+
+/// What `local_now` gives.
+priv fn time_numbers(t: RawTime, seconds: i64, nanos: i64) -> [i64; 9] {
+    let w = t.words
+    // Two numbers to a word, the first one low.
+    [seconds, nanos, low(w[2] >> 32) + 1900, low(w[2]), low(w[1] >> 32), low(w[1]), low(w[0] >> 32), low(w[0]), low(w[3])]
+}
+
+/// `strftime` with room for `most` bytes. `format` ends in NUL.
+priv fn formatted(seconds: i64, gmt: bool, format: [u8], most: u64) -> Vec<u8> needs { Posix } {
+    let .Some(raw) = raw_time(seconds, gmt) else { return [] }
+    Posix.need_locale()
+    let buf: Vec<u8> = Vec.filled(most + 1, 0)
+    let n = Posix.strftime(mut buf, format, raw)
+    buf.truncate(n)
+    buf
 }
 
 /// `strftime` for a local time.
 pub fn time_text(seconds: i64, format: [u8]) -> Vec<u8> needs { Posix } {
-    let buf: Vec<u8> = Vec.filled(1024, 0)
-    let n = Posix.time_text(seconds, until_nul(format), mut buf)
-    buf.truncate(n.to_u64())
-    buf
+    formatted(seconds, false, until_nul(format), 1023)
 }
 
 pub fn host_name() -> Vec<u8> needs { Posix } {
     let buf: Vec<u8> = Vec.filled(256, 0)
-    let n = Posix.host_name(mut buf)
-    buf.truncate(n.to_u64())
+    if Posix.gethostname(mut buf) != 0 { return [] }
+    buf.truncate(std.bytes.find_byte(buf, 0, buf.len() - 1, 0))
     buf
 }
 
