@@ -1,0 +1,39 @@
+/// Resource limits, for this process and for those it starts.
+namespace posix
+
+/// The limits this system has are numbered from 0 up to this.
+pub fn limit_count() -> i32 { if std.os.linux() { 16 } else { 9 } }
+
+priv const LIMIT_KINDS: [u64; 16] = if std.os.linux() { [0, 1, 2, 3, 4, 7, 8, 5, 9, 6, 10, 11, 12, 13, 14, 15] } else { [0, 1, 2, 3, 4, 6, 9, 8, 5, 0, 0, 0, 0, 0, 0, 0] }
+
+/// Which limit a number stands for, as a place in this list: processor time, file size, data, stack,
+/// core files, open files, address space, resident size, processes, locked memory, file locks, waiting
+/// signals, message queues, niceness, real-time priority and real-time processor time. macOS has one
+/// number for resident size and address space, and nothing after locked memory.
+pub fn limit_kind(which: i32) -> Option<u64> {
+    if which < 0 || which >= limit_count() { .None } else { .Some(LIMIT_KINDS[which.to_u64()]) }
+}
+
+/// The largest number stands for no limit.
+pub const NO_LIMIT: u64 = 18446744073709551615
+
+@derive(Copy, Eq, Show)
+pub struct Limit { pub soft: u64, pub hard: u64 }
+
+pub fn limit_of(which: i32) -> Limit needs { Sys } fails { std.os.Errno } {
+    let out: Vec<u64> = [0, 0]
+    let _ = Sys.limit_get(which, 0, mut out)?
+    Limit { soft: out[0], hard: out[1] }
+}
+
+/// What processes that this one starts will get.
+pub fn wanted_limit(which: i32) -> Limit needs { Sys } fails { std.os.Errno } {
+    let out: Vec<u64> = [0, 0]
+    let _ = Sys.limit_get(which, 1, mut out)?
+    Limit { soft: out[0], hard: out[1] }
+}
+
+/// Sets a limit for the processes that this one starts, but not for itself.
+pub fn want_limit(which: i32, l: Limit) needs { Sys } { Sys.limit_want(which, l.soft, l.hard) }
+
+pub fn set_limit(which: i32, l: Limit) needs { Sys } fails { std.os.Errno } { let _ = Sys.limit_set(which, l.soft, l.hard)? }

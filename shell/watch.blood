@@ -63,7 +63,7 @@ priv fn tell_logins(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs 
     }
     sh.modules.watching.known = .Some(move new)
     sh.modules.watching.looked = bzsys.now()
-    let _ = try { bzsys.write_all(1, out)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { posix.write_all(1, out)?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// Whether `$watch` asks for this user. (C: `watchlog`)

@@ -110,7 +110,7 @@ pub linear struct Shell {
     /// The line editor, from when something first asks for it, such as `bindkey` in `.zshrc`.
     priv editor: Option<zle.Editor>,
     /// The terminal settings that commands get. (C: `shttyinfo`)
-    priv tty_mode: Option<bzsys.TtyMode>,
+    priv tty_mode: Option<posix.TtyMode>,
     /// Above 0 after a warning about jobs, when the next try to leave succeeds. (C: `stopmsg`)
     priv leave_warned: u32,
     /// A line is being typed. `editor` and `desk` are out of the shell then.
@@ -184,14 +184,14 @@ pub fn Shell.new(name: [u8], options: base.Options) -> Shell needs { bzsys.Posix
     Shell {
         params: move params, utf8_locale: false,
         buffer: [],
-        env: pattern.Env.new(base.tok.DEFAULT_IFS, base.tok.DEFAULT_WORDCHARS, options), env_ifs: move ifs, env_chars: std.bytes.of_str(base.tok.DEFAULT_WORDCHARS), patterns: pattern.Cache.new(), matcher: .None, last_word: [], pwd: [], old_pwd: [], dirs: [], last_from: .None, last_to: [], options: options.clone(), pid: bzsys.pid(),
+        env: pattern.Env.new(base.tok.DEFAULT_IFS, base.tok.DEFAULT_WORDCHARS, options), env_ifs: move ifs, env_chars: std.bytes.of_str(base.tok.DEFAULT_WORDCHARS), patterns: pattern.Cache.new(), matcher: .None, last_word: [], pwd: [], old_pwd: [], dirs: [], last_from: .None, last_to: [], options: options.clone(), pid: posix.pid(),
         quiet_return: false, keeps_line: false, nested_here: false, trace_to: -1, warned_off: false, math: math.State.new(), name: name.to_vec(), arg0: name.to_vec(), args: [],
         status: 0, output_status: 0, pipe_status: [], last_background: 0, line: 0, subshell: 0, fork_level: 0,
         breaks: 0, continuing: false, loops: 0, returning: false, sourcing: 0, evals: 0, file: name.to_vec(), specials: Specials.new(), look: .{}, screen: Screen.new(), exiting: false, hung_up: false, no_exit_hook: false, failed: false,
         quiet: false, quiet_until_command: false, item_quiet: false, around: [],
-        started_us: bzsys.clock_us(), timing: false, front_text: .None, child_due: false, front: Front {}, behind: false,
+        started_us: posix.clock_us(), timing: false, front_text: .None, child_due: false, front: Front {}, behind: false,
         depth: 0,
-        jobs: jobs.Table.new(bzsys.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, spelled: .None, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, broken: false, trace: [], own_output: false, capture: .None, given_fds: [], functions: Map.new(), moving: .None, bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
+        jobs: jobs.Table.new(posix.process_group(), .None), job_status: 0, history: history.History.new(DEFAULT_HISTSIZE, 0), typed_event: 0, spelled: .None, names: NameTable.new(), traps: Traps.new(), sticky: .None, substs: [], coproc: .None, in_cond: false, broken: false, trace: [], own_output: false, capture: .None, given_fds: [], functions: Map.new(), moving: .None, bodies: Vec.new_linear(), free_bodies: [], math_functions: [],
         calls: [], traced_here: false, contents: [], commands: Map.new(), named_dirs: Map.new(), off_patterns: pattern.Disabled.new(), modules: Modules.new(),
         assist: Assist {}, compctls: CompctlRules.new(),
         editor: .None, desk: .None, tty_mode: .None, leave_warned: 0, editing: false, in_widget: false, spare_editors: [], watchers: [], covered: [], held_news: .None,
@@ -292,9 +292,9 @@ pub fn Shell.warn_from(mut sh: Shell, command: [u8], message: [u8]) needs { bzsy
     }
     format.push_nice(mut out, base.tok.unmetafy(message), .{ utf8: sh.utf8_locale, eight_bit: sh.options.is_on(.PrintEightBit) })
     out.push('\n')
-    if sh.editing && bzsys.is_tty(2) { sh.make_room() }
+    if sh.editing && posix.is_tty(2) { sh.make_room() }
     // There is nowhere left to report that standard error is closed.
-    let _ = try { bzsys.write_all(2, out)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { posix.write_all(2, out)?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// `warn`, and give up on the current command line. Only the first message of a line shows.
@@ -355,7 +355,7 @@ priv fn run_list(mut sh: Shell, list: base.ast.List, last: bool) needs { bzsys.P
         if !until { sh.quiet = outer; sh.quiet_return = outer_return }
         // Ctrl-C at a prompt's command that runs in the shell itself.
         let broken = std.mem.replace(mut sh.broken, false)
-        if broken || (sh.options.is_on(.Interactive) && bzsys.take_signal(.Int) && !sh.trapped((bzsys.signal_number("INT") ?? 2).to_u64())) {
+        if broken || (sh.options.is_on(.Interactive) && posix.take_signal(.Int) && !sh.trapped((posix.signal_number("INT") ?? 2).to_u64())) {
             sh.failed = true
             sh.status = broken_status(item.chain)
             if sh.pipe_status.len() == 1 && !needs_no_job(item.chain.first) { sh.pipe_status = [sh.status] }
@@ -418,15 +418,15 @@ priv fn chain_part(mut sh: Shell, p: base.ast.Pipeline, is_end: bool, run: base.
 // ---- processes ----
 
 /// `keep_traps` is for one side of a pipeline, which isn't a subshell of its own.
-fn Shell.fork(mut sh: Shell, keep_traps: bool) -> bzsys.Forked needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+fn Shell.fork(mut sh: Shell, keep_traps: bool) -> posix.Forked needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
     sh.fork_into(.Same, .None, keep_traps)?
 }
 
-fn Shell.fork_into(mut sh: Shell, group: bzsys.Group, tty: Option<i32>, keep_traps: bool) -> bzsys.Forked needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
-    let side = bzsys.fork(group, tty)?
+fn Shell.fork_into(mut sh: Shell, group: posix.Group, tty: Option<i32>, keep_traps: bool) -> posix.Forked needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let side = posix.fork(group, tty)?
     if side == .Child {
         sh.inherit_traps(keep_traps)
-        if !keep_traps { bzsys.forget_ignored() }
+        if !keep_traps { posix.forget_ignored() }
         sh.subshell = sh.subshell + 1
         sh.fork_level = sh.params.level()
         sh.jobs.enter_subshell(sh.options, false)
@@ -446,14 +446,14 @@ fn Shell.fork_failed(mut sh: Shell, code: i32) needs { bzsys.Posix, bzsys.Files,
 fn Shell.leave_child(mut sh: Shell, is_list: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if is_list || sh.exiting { sh.run_exit_trap() }
     sh.give_back_screen()
-    bzsys.exit_now(if sh.failed && sh.status == 0 { 1 } else { sh.status })
+    posix.exit_now(if sh.failed && sh.status == 0 { 1 } else { sh.status })
 }
 
 /// The status of a child once it ends. A stopped child is waited for further.
 priv fn wait_for(pid: i32) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     while true {
-        if bzsys.hangup_due() { return 1 }
-        let got: Option<bzsys.Waited> = try { .Some(bzsys.wait(pid)?) } catch {
+        if posix.hangup_due() { return 1 }
+        let got: Option<posix.Waited> = try { .Some(posix.wait(pid)?) } catch {
             std.os.Errno { code } => if code == std.os.EINTR { .None } else { return 127 },
         }
         if got is .Some(w) {
@@ -470,7 +470,7 @@ priv fn wait_for(pid: i32) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs }
 priv fn run_last_apart(mut sh: Shell, c: base.ast.Command, ends: Ends) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let .Some(job) = sh.need_job() else { drop_ends(ends); return }
     let place = sh.front_place(job)
-    let began = bzsys.clock_us()
+    let began = posix.clock_us()
     let side = sh.fork_into(place.group, place.tty, false) catch { std.os.Errno { code } => { drop_ends(ends); sh.fork_failed(code); return } }
     match side {
         .Child => {
@@ -523,11 +523,11 @@ priv fn run_pipeline(mut sh: Shell, p: base.ast.Pipeline, last: bool) needs { bz
         for i in 0..n - 1 {
             if i > 0 { sh.around.push(.Pipe) }
             try {
-                let next = bzsys.pipe()?
+                let next = posix.pipe()?
                 let subshell = p.commands[i].kind is .Subshell { .. }
                 sh.note_text(p.commands[i], true)
                 let place = sh.front_place(job)
-                let began = bzsys.clock_us()
+                let began = posix.clock_us()
                 match sh.fork_into(place.group, place.tty, !subshell)? {
                     .Child => {
                         close_quietly(next.r)
@@ -536,8 +536,8 @@ priv fn run_pipeline(mut sh: Shell, p: base.ast.Pipeline, last: bool) needs { bz
                     },
                     .Parent { pid } => { sh.add_front(job, pid, began, place) },
                 }
-                bzsys.close(next.w)?
-                if input is .Some(fd) { bzsys.close(fd)? }
+                posix.close(next.w)?
+                if input is .Some(fd) { posix.close(fd)? }
                 input = .Some(next.r)
             } catch { std.os.Errno { code } => { sh.fork_failed(code); break } }
         }
@@ -672,7 +672,7 @@ priv fn run_subshell(mut sh: Shell, body: base.ast.List, last: bool, behind: boo
     }
     let .Some(job) = sh.need_job() else { return }
     let place = sh.front_place(job)
-    let began = bzsys.clock_us()
+    let began = posix.clock_us()
     let side = sh.fork_into(place.group, place.tty, false) catch { std.os.Errno { code } => { sh.fork_failed(code); return } }
     match side {
         .Child => {
@@ -1243,7 +1243,7 @@ priv fn run_program(mut sh: Shell, assigns: Vec<base.ast.Assign>, argv: Vec<Vec<
     if !last {
         let .Some(job) = sh.need_job() else { return }
         let place = sh.front_place(job)
-        let began = bzsys.clock_us()
+        let began = posix.clock_us()
         match sh.fork_into(place.group, place.tty, false) catch { std.os.Errno { code } => { sh.fork_failed(code); return } } {
             .Child => {},
             .Parent { pid } => { sh.run_front(job, pid, began, place); return },
@@ -1357,11 +1357,11 @@ priv fn say_as_copy(mut sh: Shell, message: [u8]) needs { bzsys.Posix, bzsys.Fil
 
 /// Runs a program in place of this shell, or waits for it.
 priv fn start_program(mut sh: Shell, path: [u8], args: [u8], env: [u8], replaces: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
-    if replaces { bzsys.exec_raw(path, args, env)?; return }
+    if replaces { posix.exec_raw(path, args, env)?; return }
     let .Some(job) = sh.need_job() else { return }
     let place = sh.front_place(job)
-    let began = bzsys.clock_us()
-    let pid = bzsys.spawn_raw(path, args, env, place.group, place.tty)?
+    let began = posix.clock_us()
+    let pid = posix.spawn_raw(path, args, env, place.group, place.tty)?
     sh.run_front(job, pid, began, place)
 }
 
@@ -1374,7 +1374,7 @@ priv fn reader_of(mut sh: Shell, path: [u8], args: [u8], code: i32) -> Launch ne
     let buf: Vec<u8> = Vec.filled(1024, 0)
     let n: u64 = try {
         let fd = bzsys.open(path, .Read)?
-        let got = bzsys.read(fd, mut buf) catch { std.os.Errno { .. } => 0 }
+        let got = posix.read(fd, mut buf) catch { std.os.Errno { .. } => 0 }
         close_quietly(fd)
         got
     } catch { std.os.Errno { .. } => { return .Nothing } }
@@ -1428,7 +1428,7 @@ priv fn reader_of(mut sh: Shell, path: [u8], args: [u8], code: i32) -> Launch ne
 /// For `printexitvalue`.
 priv fn say_status(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let text = std.bytes.of_str("zsh: exit ${sh.status}\n")
-    let _ = try { bzsys.write_all(2, text)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { posix.write_all(2, text)?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// `command_not_found_handler` runs in a process of its own. (C: `commandnotfound`)

@@ -26,7 +26,7 @@ priv fn settle_fd(mut sh: Shell, name: [u8], fd: i32, wanted: i32, lift: bool) -
     if fd == wanted || (wanted == 0 && (!lift || fd >= 10)) { return .Some(fd) }
     try {
         let to = wanted
-        if wanted > 0 { bzsys.dup2(fd, wanted)? } else { to = bzsys.dup_high(fd)?; bzsys.close_on_exec(to, false)? }
+        if wanted > 0 { posix.dup2(fd, wanted)? } else { to = posix.dup_high(fd)?; bzsys.close_on_exec(to, false)? }
         close_quietly(fd)
         .Some(to)
     } catch { std.os.Errno { code } => {
@@ -84,7 +84,7 @@ priv fn open_connection(mut sh: Shell, name: [u8], all: [bzsys.Address], wanted:
 
 /// Waits for a connection or, with `-t`, only takes one that is there.
 priv fn take_connection(mut sh: Shell, name: [u8], listener: i32, tests: bool, wanted: i32) -> Option<(i32, bzsys.Address)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    if tests && !bzsys.ready(listener, 0) { return .None }
+    if tests && !posix.ready(listener, 0) { return .None }
     while true {
         let (fd, from) = bzsys.accept(listener) catch { std.os.Errno { code } => {
             if code == std.os.EINTR && !sh.is_interrupted() { continue }
@@ -198,7 +198,7 @@ priv fn keep_session(mut sh: Shell, s: Session) needs { bzsys.Posix, bzsys.Files
 
 priv fn close_session(mut sh: Shell, fd: i32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     sh.modules.sessions.retain { x => x.fd != fd }
-    let problem = try { bzsys.close(fd)?; 0 } catch { std.os.Errno { code } => code }
+    let problem = try { posix.close(fd)?; 0 } catch { std.os.Errno { code } => code }
     if problem != 0 { sh.warn(joined("connection close failed: ", error_text(problem))) }
 }
 

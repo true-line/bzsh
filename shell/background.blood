@@ -31,12 +31,12 @@ priv fn start_behind(mut sh: Shell, p: base.ast.Pipeline, how: Behind, timed: bo
     let input = how.input
     for i in 0..n {
         try {
-            let next: Option<bzsys.Pipe> = if i + 1 < n { .Some(bzsys.pipe()?) } else { .None }
+            let next: Option<posix.Pipe> = if i + 1 < n { .Some(posix.pipe()?) } else { .None }
             let output: Option<i32> = if next is .Some(x) { .Some(x.w) } else { how.output }
             let leader = if sh.jobs.get(job) is .Some(j) { j.leader } else { 0 }
-            let group: bzsys.Group = if !monitor { .Same } else if leader == 0 { .New } else { .Join { pgid: leader } }
+            let group: posix.Group = if !monitor { .Same } else if leader == 0 { .New } else { .Join { pgid: leader } }
             sh.note_text(p.commands[i], true)
-            let began = bzsys.clock_us()
+            let began = posix.clock_us()
             match sh.fork_into(group, .None, false)? {
                 .Child => {
                     if next is .Some(x) { close_quietly(x.r) }
@@ -53,8 +53,8 @@ priv fn start_behind(mut sh: Shell, p: base.ast.Pipeline, how: Behind, timed: bo
                     sh.jobs.add(job, pid, std.mem.take(mut sh.front_text) ?? [], began, .None)
                 },
             }
-            if next is .Some(x) { bzsys.close(x.w)? }
-            if i > 0 && input is .Some(fd) { bzsys.close(fd)? }
+            if next is .Some(x) { posix.close(x.w)? }
+            if i > 0 && input is .Some(fd) { posix.close(fd)? }
             input = if next is .Some(x) { .Some(x.r) } else { .None }
         } catch { std.os.Errno { code } => {
             if i > 0 && input is .Some(fd) { close_quietly(fd) }
@@ -77,7 +77,7 @@ priv fn start_behind(mut sh: Shell, p: base.ast.Pipeline, how: Behind, timed: bo
 }
 
 priv fn lower_priority(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let _ = try { bzsys.be_nice(5)?; true } catch { std.os.Errno { code } => { sh.warn(joined("nice(5) failed: ", error_text(code))); false } }
+    let _ = try { posix.be_nice(5)?; true } catch { std.os.Errno { code } => { sh.warn(joined("nice(5) failed: ", error_text(code))); false } }
 }
 
 /// Whether a command names a job that is to go on: `%2`, or with `autoresume` a single word that a job
@@ -117,13 +117,13 @@ priv fn leave_keyboard(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Di
     for name in ["INT", "QUIT"] {
         if trap_place(std.bytes.of_str(name)) is .Some(at) { let _ = set_trap(mut sh, at, Trap { kind: .Ignored, ..Trap.none() }) }
     }
-    if !bzsys.is_tty(0) { return }
+    if !posix.is_tty(0) { return }
     try {
         let null = bzsys.open(b"/dev/null", .ReadWrite)?
-        if null != 0 { bzsys.dup2(null, 0)?; bzsys.close(null)? }
+        if null != 0 { posix.dup2(null, 0)?; posix.close(null)? }
     } catch { std.os.Errno { code } => {
         sh.warn(joined("can't open /dev/null: ", error_text(code)))
-        bzsys.exit_now(1)
+        posix.exit_now(1)
     } }
 }
 
@@ -131,8 +131,8 @@ priv fn leave_keyboard(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Di
 priv fn run_coproc(mut sh: Shell, p: base.ast.Pipeline) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if sh.coproc is .Some(old) { close_quietly(old.r); close_quietly(old.w); sh.coproc = .None }
     try {
-        let from = bzsys.pipe()?
-        let to = bzsys.pipe() catch { std.os.Errno { code } => {
+        let from = posix.pipe()?
+        let to = posix.pipe() catch { std.os.Errno { code } => {
             close_quietly(from.r)
             close_quietly(from.w)
             fail std.os.Errno { code }

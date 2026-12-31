@@ -164,7 +164,7 @@ priv fn unary(mut sh: Shell, op: u8, a: [u8], from: Option<Vec<u8>>) -> i32 need
         'z' => return truth(a.len() == 0),
         't' => {
             let .Some(n) = sh.arith_int(a) else { return 2 }
-            return truth(bzsys.is_tty(n.to_i32()))
+            return truth(posix.is_tty(n.to_i32()))
         },
         'v' => {
             let at: u64 = 0

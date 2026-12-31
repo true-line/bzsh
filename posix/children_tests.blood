@@ -1,7 +1,7 @@
-namespace bzsys
+namespace posix
 
 test "signals have names and numbers" {
-    provide { Posix } {
+    provide { Sys } {
         assert signal_count() == 31
         assert signal_name(2) == b"INT"
         assert signal_name(15) == b"TERM"
@@ -18,7 +18,7 @@ test "signals have names and numbers" {
 }
 
 test "reaping tells status, time and usage" {
-    provide { Posix } {
+    provide { Sys } {
         let before = clock_us()
         let a = spawn(sh("i=0; while [ $$i -lt 20000 ]; do i=$$((i+1)); done; exit 7"))?
         let .Some(r) = reap(a, true)? else { assert false; return }
@@ -34,7 +34,7 @@ test "reaping tells status, time and usage" {
 }
 
 test "reaping without blocking" {
-    provide { Posix } {
+    provide { Sys } {
         let a = spawn(sh("exec sleep 60"))?
         assert kill_number(a, 0)? == ()
         kill_number(a, 9)?
@@ -46,7 +46,7 @@ test "reaping without blocking" {
 }
 
 test "reaping a child that stops and goes on" {
-    provide { Posix } {
+    provide { Sys } {
         let a = spawn(sh("kill -STOP $$$$; exit 3"))?
         let .Some(r) = reap(a, true)? else { assert false; return }
         assert r.change is .Stopped { signo } && signal_name(signo) == b"STOP"

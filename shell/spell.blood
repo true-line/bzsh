@@ -276,7 +276,7 @@ priv fn small(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 /// Shows `$SPROMPT` and waits for one of its answers. What was typed before the question means no.
 priv fn ask_about(mut sh: Shell, typed: [u8], new: [u8]) -> u8 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let .Some(tty) = sh.jobs.tty else { return 'n' }
-    if bzsys.ready(tty, 0) { return 'n' }
+    if posix.ready(tty, 0) { return 'n' }
     sh.spelled = .Some((base.tok.untokenize(typed), base.tok.untokenize(new)))
     let asks = text_of(sh, "SPROMPT")
     let shown = base.tok.unmetafy(sh.expand_prompt(asks))
@@ -298,7 +298,7 @@ priv fn ask_letter(mut sh: Shell, tty: i32, letters: [u8]) -> u8 needs { bzsys.P
     let mode = set_mode(tty, !whole_lines, true)
     let one: Vec<u8> = [0]
     let answer: u8 = 0
-    if bzsys.ready(tty, 0) {
+    if posix.ready(tty, 0) {
         put_prompt(tty, b"n\n")
         answer = 'n'
     } else {
@@ -312,6 +312,6 @@ priv fn ask_letter(mut sh: Shell, tty: i32, letters: [u8]) -> u8 needs { bzsys.P
             break
         }
     }
-    if mode is .Some(m) { let _ = try { bzsys.restore_mode(tty, m)?; true } catch { std.os.Errno { .. } => false } }
+    if mode is .Some(m) { let _ = try { posix.restore_mode(tty, m)?; true } catch { std.os.Errno { .. } => false } }
     answer
 }

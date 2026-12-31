@@ -11,17 +11,17 @@ fn options(on: Vec<base.Opt>) -> base.Options {
 
 /// Starts `sleep 30`, in a group of its own or in the group `leader`.
 fn sleeper(leader: Option<i32>) -> i32 needs { bzsys.Posix } fails { std.os.Errno } {
-    let group: bzsys.Group = if leader is .Some(pgid) { .Join { pgid } } else { .New }
-    bzsys.spawn(bzsys.Spawn { path: "/bin/sleep", argv: ["sleep", "30"], group })?
+    let group: posix.Group = if leader is .Some(pgid) { .Join { pgid } } else { .New }
+    posix.spawn(posix.Spawn { path: "/bin/sleep", argv: ["sleep", "30"], group })?
 }
 
-fn change(pid: i32, change: bzsys.Change) -> bzsys.Reaped {
-    bzsys.Reaped { pid, change, core: false, at: 5, usage: bzsys.Usage {} }
+fn change(pid: i32, change: posix.Change) -> posix.Reaped {
+    posix.Reaped { pid, change, core: false, at: 5, usage: posix.Usage {} }
 }
 
 /// Waits for the next change of `pid` and hands it to the table.
 fn next(mut t: Table, pid: i32, o: base.Options, mut out: Outcome) needs { bzsys.Posix, bzsys.Files } fails { std.os.Errno } {
-    if bzsys.reap(pid, true)? is .Some(c) { t.take(c, o, b"/", mut out) }
+    if posix.reap(pid, true)? is .Some(c) { t.take(c, o, b"/", mut out) }
 }
 
 fn shown(out: Outcome) -> Vec<u8> {
@@ -121,7 +121,7 @@ test "stopping is not the end of a background process" {
         let o = options([.Monitor])
         let t = listed(["x"], o)
         let out = Outcome {}
-        let stop = bzsys.Signal.Stop.number()?
+        let stop = posix.Signal.Stop.number()?
         t.take(change(1000001, .Stopped { signo: stop }), o, b"/", mut out)
         assert t.state_text(1) == .Some(b"suspended:+:1000001=suspended (signal)".to_vec())
         assert t.take_status(1000001) == .None
@@ -204,7 +204,7 @@ test "leftovers go with the job, but not with a disowned one" {
         for disown in [false, true] {
             let path = "${dir.path()}/x"
             std.sys.write_text(path, "x")?
-            let ends = bzsys.pipe()?
+            let ends = posix.pipe()?
             let t = Table.new(1, .None)
             let n = t.begin() ?? 0
             t.with_job(n) { mut j =>
@@ -213,8 +213,8 @@ test "leftovers go with the job, but not with a disowned one" {
             }
             t.close_fds(n)
             let buf: Vec<u8> = Vec.filled(1, 0)
-            assert bzsys.read(ends.r, mut buf)? == 0
-            bzsys.close(ends.r)?
+            assert posix.read(ends.r, mut buf)? == 0
+            posix.close(ends.r)?
             assert std.sys.Fs.exists(path)?
             let out = Outcome {}
             let _ = t.delete(n, disown, o, mut out)
@@ -237,7 +237,7 @@ test "signals reach every process of a job" {
             let out = Outcome {}
             t.send_back(o, mut out)
             assert t.signal(n, 0, o) == 0
-            assert t.signal(n, bzsys.Signal.Stop.number()?, o) == 0
+            assert t.signal(n, posix.Signal.Stop.number()?, o) == 0
             next(mut t, a, o, mut out)?
             next(mut t, b, o, mut out)?
             assert t.objection(o) == .Some("you have suspended jobs.")
@@ -256,7 +256,7 @@ test "a stopped pipeline whose end ran in the shell" {
         let o = options([.Monitor])
         let t = Table.new(1, .None)
         t.feeding = true
-        let stop = bzsys.Signal.Stop.number()?
+        let stop = posix.Signal.Stop.number()?
         // `sleep 30 | while read x; do sleep 30; done`, stopped in the loop.
         let first = t.begin() ?? 0
         let a = sleeper(.None)?
@@ -272,8 +272,8 @@ test "a stopped pipeline whose end ran in the shell" {
         next(mut t, a, o, mut out)?
         // The shell forks, and the fork waits for the job in the loop.
         let shell = sleeper(.None)?
-        bzsys.kill_number(shell, stop)?
-        let _ = bzsys.reap(shell, true)?
+        posix.kill_number(shell, stop)?
+        let _ = posix.reap(shell, true)?
         t.split(first, inner, shell)
         t.this = .None
         t.feeding = false
@@ -291,13 +291,13 @@ test "a stopped pipeline whose end ran in the shell" {
         assert t.look(first) is .Some(j) && !j.stopped
         next(mut t, a, o, mut out)?
         next(mut t, b, o, mut out)?
-        bzsys.kill_number(b, 15)?
+        posix.kill_number(b, 15)?
         next(mut t, b, o, mut out)?
         // The kernel may leave out that it was continued first.
-        let end = bzsys.reap(shell, true)?
-        if end is .Some(c) && c.change is .Continued { end = bzsys.reap(shell, true)? }
+        let end = posix.reap(shell, true)?
+        if end is .Some(c) && c.change is .Continued { end = posix.reap(shell, true)? }
         let .Some(c) = end else { assert false; return }
-        assert c.change == bzsys.Change.Killed { signo: 15 }
+        assert c.change == posix.Change.Killed { signo: 15 }
         t.take(c, o, b"/", mut out)
         next(mut t, a, o, mut out)?
         t.report(o, b"/", mut out)
@@ -316,8 +316,8 @@ test "signal messages" {
     provide { bzsys.Posix } {
         assert signal_message(1) == b"hangup"
         assert signal_message(11) == b"segmentation fault"
-        assert signal_message(bzsys.Signal.Tstp.number()?) == b"suspended"
-        assert signal_message(bzsys.Signal.Ttin.number()?) == b"suspended (tty input)"
+        assert signal_message(posix.Signal.Tstp.number()?) == b"suspended"
+        assert signal_message(posix.Signal.Ttin.number()?) == b"suspended (tty input)"
         assert signal_message(77) == b"unknown signal"
     }
 }

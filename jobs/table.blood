@@ -30,7 +30,7 @@ pub struct Process {
     /// Microseconds since 1970.
     pub began: i64,
     pub ended: i64 = 0,
-    pub usage: bzsys.Usage = bzsys.Usage {},
+    pub usage: posix.Usage = posix.Usage {},
 }
 
 /// Something to tidy up when a job ends.
@@ -57,7 +57,7 @@ pub struct Job {
     pub leftovers: Vec<Leftover> = [],
     /// The command sets `STTY`, so the terminal settings belong to the job.
     pub own_mode: bool = false,
-    pub mode: Option<bzsys.TtyMode> = .None,
+    pub mode: Option<posix.TtyMode> = .None,
 
     /// Changed since it was last reported.
     pub changed: bool = false,
@@ -366,7 +366,7 @@ fn Table.owner_of(t: Table, n: u64) -> Option<u64> {
 // ---- background processes that ended ----
 
 fn Table.remember(mut t: Table, pid: i32, status: i32) needs { bzsys.Posix } {
-    if t.most_ended == 0 { t.most_ended = bzsys.child_max() }
+    if t.most_ended == 0 { t.most_ended = posix.child_max() }
     if t.ended.len() >= t.most_ended { t.ended = t.ended[1..].to_vec() }
     t.ended.push(Ended { pid, status })
 }
@@ -388,7 +388,7 @@ pub fn Table.close_fds(mut t: Table, n: u64) needs { bzsys.Posix } {
     let kept: Vec<Leftover> = []
     for x in move std.mem.take(mut t.jobs[n].leftovers) {
         match x {
-            .Fd { fd } => { let _ = try { bzsys.close(fd)?; true } catch { std.os.Errno { .. } => false } },
+            .Fd { fd } => { let _ = try { posix.close(fd)?; true } catch { std.os.Errno { .. } => false } },
             .File { path } => { kept.push(.File { path: path.clone() }) },
         }
     }

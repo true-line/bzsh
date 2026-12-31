@@ -1,8 +1,8 @@
-namespace bzsys
+namespace posix
 
 priv fn sh(script: str) -> Spawn { Spawn { path: "/bin/sh", argv: ["sh", "-c", script.clone()] } }
 
-priv fn drain(fd: i32) -> str needs { Posix } fails { std.os.Errno, std.Malformed } {
+priv fn drain(fd: i32) -> str needs { Sys } fails { std.os.Errno, std.Malformed } {
     let out = std.bytes.Bytes.new()
     let buf: Vec<u8> = Vec.filled(4096, 0)
     loop {
@@ -14,7 +14,7 @@ priv fn drain(fd: i32) -> str needs { Posix } fails { std.os.Errno, std.Malforme
 }
 
 test "exit status and signals decode" {
-    provide { Posix } {
+    provide { Sys } {
         let a = spawn(sh("exit 42"))?
         assert wait(a)? == Waited { pid: a, change: .Exited { status: 42 } }
         let b = spawn(sh("kill -TERM $$$$"))?
@@ -25,7 +25,7 @@ test "exit status and signals decode" {
 }
 
 test "a missing program fails in the caller and leaves no child" {
-    provide { Posix } {
+    provide { Sys } {
         let code: i32 = try {
             let _ = spawn(Spawn { path: "/nonexistent/x", argv: ["x"] })?
             0
@@ -37,7 +37,7 @@ test "a missing program fails in the caller and leaves no child" {
 }
 
 test "programs that can't run say why, and leave no child" {
-    provide { Posix } {
+    provide { Sys } {
         for (path, want) in [("/", std.os.EACCES), ("/etc/passwd", std.os.EACCES), ("/etc/passwd/x", std.os.ENOTDIR)] {
             let code: i32 = try { let _ = spawn(Spawn { path: path.clone(), argv: ["x"] })?; 0 } catch { std.os.Errno { code } => code }
             assert code == want
@@ -48,7 +48,7 @@ test "programs that can't run say why, and leave no child" {
 }
 
 test "a program can lead a group or join one without redirections" {
-    provide { Posix } {
+    provide { Sys } {
         let a = spawn(Spawn { path: "/bin/sh", argv: ["sh", "-c", "kill -STOP $$$$; exit 3"], group: .New })?
         assert wait(a)?.change is .Stopped { .. }
         let b = spawn(Spawn { path: "/bin/sh", argv: ["sh", "-c", "kill -STOP $$$$; exit 4"], group: .Join { pgid: a } })?
@@ -61,7 +61,7 @@ test "a program can lead a group or join one without redirections" {
 }
 
 test "a NUL in an argument is refused" {
-    provide { Posix } {
+    provide { Sys } {
         let code: i32 = try {
             let _ = spawn(Spawn { path: "/bin/echo", argv: ["echo", "a\0b"] })?
             0
@@ -71,7 +71,7 @@ test "a NUL in an argument is refused" {
 }
 
 test "a pipeline shares a group and passes data along" {
-    provide { Posix } {
+    provide { Sys } {
         let first = pipe()?
         let last = pipe()?
         let a = spawn(Spawn {
@@ -97,7 +97,7 @@ test "a pipeline shares a group and passes data along" {
 }
 
 test "redirects apply as if at once" {
-    provide { Posix } {
+    provide { Sys } {
         let out = pipe()?
         let err = pipe()?
         // 3 -> out, 4 -> err, then swap them inside one spawn by crossing sources and targets.
@@ -119,7 +119,7 @@ test "redirects apply as if at once" {
 }
 
 test "the environment can be replaced" {
-    provide { Posix } {
+    provide { Sys } {
         let out = pipe()?
         let s = Spawn {
             path: "/usr/bin/env", argv: ["env"], env: .Some(["A=1", "B=two"]),
@@ -134,7 +134,7 @@ test "the environment can be replaced" {
 }
 
 test "stop and continue are reported" {
-    provide { Posix } {
+    provide { Sys } {
         let s = sh("kill -STOP $$$$; exit 5")
         s.group = .New
         let p = spawn(s)?
@@ -147,7 +147,7 @@ test "stop and continue are reported" {
 }
 
 test "caught signals are recorded, wake the descriptor and reset in children" {
-    provide { Posix } {
+    provide { Sys } {
         let _ = signal_fd()?
         on_signal(.Usr1, .Catch)?
         on_signal(.Usr2, .Ignore)?
@@ -164,7 +164,7 @@ test "caught signals are recorded, wake the descriptor and reset in children" {
 }
 
 test "a signal right after a fork reaches the child, though the parent ignores it" {
-    provide { Posix } {
+    provide { Sys } {
         on_signal(.Term, .Ignore)?
         for _ in 0u64..300 {
             match fork(.Same, .None)? {
@@ -182,7 +182,7 @@ test "a signal right after a fork reaches the child, though the parent ignores i
 }
 
 test "a forked child keeps running Blood code, nested" {
-    provide { Posix } {
+    provide { Sys } {
         for round in 0u64..50 {
             match fork(.Same, .None)? {
                 .Child => {

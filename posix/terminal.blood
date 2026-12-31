@@ -1,0 +1,214 @@
+/// Terminals: their settings, their size, and which group has one.
+namespace posix
+
+pub fn is_tty(fd: i32) -> bool needs { Sys } { Sys.isatty(fd) == 1 }
+
+pub fn foreground(tty: i32) -> i32 needs { Sys } fails { std.os.Errno } { Sys.tcgetpgrp(tty)? }
+
+/// Gives the terminal to a group. Safe to call from a background group.
+pub fn set_foreground(tty: i32, pgid: i32) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.set_foreground(tty, pgid)?
+}
+
+/// Makes this process a job-control shell on `tty`: waits until it is in the foreground, leads its
+/// own group and owns the terminal. Keyboard stop signals are ignored and Ctrl-C is caught.
+pub fn take_terminal(tty: i32) -> i32 needs { Sys } fails { std.os.Errno } {
+    // Stops this shell until it is in front. A group that nobody can continue isn't stopped, so give up
+    // after a while, as zsh does.
+    for round in 0..100 {
+        if foreground(tty)? == Sys.getpgrp() { break }
+        kill(-Sys.getpgrp(), .Ttin)?
+    }
+    on_signal(.Int, .Catch)?
+    on_signal(.Quit, .Ignore)?
+    on_signal(.Tstp, .Ignore)?
+    on_signal(.Ttin, .Ignore)?
+    on_signal(.Ttou, .Ignore)?
+    let me = Sys.getpid()
+    if Sys.getpgrp() != me { let _ = Sys.setpgid(0, me)? }
+    set_foreground(tty, me)?
+    me
+}
+
+/// Saved terminal settings, in the platform's own layout.
+pub struct TtyMode {
+    priv raw: std.sys.TtyMode
+}
+
+// `struct termios` is four sets of flags and then the control characters. macOS has 8 bytes for each
+// set, Linux has 4 and one more byte before the characters. `numbers.c` checks all of this against the
+// system's headers.
+
+pub const LINUX: bool = std.os.linux()
+
+/// The sets of flags, in the order both systems have them.
+pub const INPUT: u64 = 0
+
+pub const OUTPUT: u64 = 1
+pub const LOCAL: u64 = 3
+
+/// Input flags.
+pub const INLCR: u64 = 0x40
+
+pub const ICRNL: u64 = 0x100
+pub const IXON: u64 = if LINUX { 0x400 } else { 0x200 }
+
+/// Output flags.
+pub const ONLCR: u64 = if LINUX { 4 } else { 2 }
+
+pub const EXPAND_TABS: u64 = if LINUX { 0x1800 } else { 4 }
+
+/// Local flags.
+pub const ECHO: u64 = 8
+
+pub const ISIG: u64 = if LINUX { 1 } else { 0x80 }
+pub const ICANON: u64 = if LINUX { 2 } else { 0x100 }
+pub const IEXTEN: u64 = if LINUX { 0x8000 } else { 0x400 }
+pub const FLUSHO: u64 = if LINUX { 0x1000 } else { 0x80_0000 }
+
+/// Control characters.
+priv const CHARACTERS_AT: u64 = if LINUX { 17 } else { 32 }
+
+pub const VEOF: u64 = if LINUX { 4 } else { 0 }
+pub const VQUIT: u64 = if LINUX { 1 } else { 9 }
+pub const VSUSP: u64 = 10
+pub const VSTART: u64 = if LINUX { 8 } else { 12 }
+pub const VSTOP: u64 = if LINUX { 9 } else { 13 }
+pub const VLNEXT: u64 = if LINUX { 15 } else { 14 }
+pub const VDISCARD: u64 = if LINUX { 13 } else { 15 }
+pub const VMIN: u64 = if LINUX { 6 } else { 16 }
+pub const VTIME: u64 = if LINUX { 5 } else { 17 }
+
+/// Only macOS has this one.
+pub const VDSUSP: u64 = 11
+
+/// What a control character is when it is turned off.
+pub const OFF: u8 = if LINUX { 0 } else { 0xff }
+
+/// Where a set of flags is: its word, and how far up in it.
+priv fn place(set: u64) -> (u64, u64) { if LINUX { (set / 2, set % 2 * 32) } else { (set, 0) } }
+
+pub fn TtyMode.has(m: TtyMode, set: u64, flags: u64) -> bool {
+    let (word, up) = place(set)
+    (m.raw.words[word] >> up) & flags == flags
+}
+
+pub fn TtyMode.turn_on(mut m: TtyMode, set: u64, flags: u64) {
+    let (word, up) = place(set)
+    m.raw.words[word] = m.raw.words[word] | (flags << up)
+}
+
+pub fn TtyMode.turn_off(mut m: TtyMode, set: u64, flags: u64) {
+    let (word, up) = place(set)
+    m.raw.words[word] = m.raw.words[word] & ~(flags << up)
+}
+
+pub fn TtyMode.character(m: TtyMode, which: u64) -> u8 {
+    let at = CHARACTERS_AT + which
+    ((m.raw.words[at / 8] >> (at % 8 * 8)) & 0xff).to_u8()
+}
+
+pub fn TtyMode.set_character(mut m: TtyMode, which: u64, to: u8) {
+    let at = CHARACTERS_AT + which
+    let up = at % 8 * 8
+    m.raw.words[at / 8] = (m.raw.words[at / 8] & ~(0xffu64 << up)) | (to.to_u64() << up)
+}
+
+/// `read` returns as soon as there is one byte.
+pub fn TtyMode.byte_by_byte(mut m: TtyMode) {
+    m.turn_off(LOCAL, ICANON)
+    m.set_character(VMIN, 1)
+    m.set_character(VTIME, 0)
+}
+
+pub fn save_mode(tty: i32) -> TtyMode needs { Sys } fails { std.os.Errno } {
+    let raw = std.sys.TtyMode { words: [0; 9] }
+    let _ = Sys.tcgetattr(tty, mut raw)?
+    TtyMode { raw }
+}
+
+/// Waits for the output so far, then changes the settings. A process in the background may do it too:
+/// it isn't stopped for it.
+pub fn restore_mode(tty: i32, m: TtyMode) needs { Sys } fails { std.os.Errno } {
+    let ttou = std.sys.SigSet { words: [0; 16] }
+    ttou.words[0] = 1u64 << 21
+    let before = std.sys.SigSet { words: [0; 16] }
+    let _ = Sys.sigprocmask(std.sys.SIG_BLOCK, ttou, mut before)
+    defer {
+        let now = std.sys.SigSet { words: [0; 16] }
+        let _ = Sys.sigprocmask(std.sys.SIG_SETMASK, before, mut now)
+    }
+    loop {
+        let done = try { let _ = Sys.tcsetattr(tty, std.os.TCSADRAIN, m.raw)?; true } catch { std.os.Errno { code } => {
+            if code != std.os.EINTR { fail std.os.Errno { code } }
+            false
+        } }
+        if done { break }
+    }
+}
+
+/// Turns line input and echo back on in saved settings, in case a program left them off.
+pub fn TtyMode.make_usable(mut m: TtyMode) {
+    m.turn_on(LOCAL, ICANON | ECHO)
+    m.turn_off(LOCAL, FLUSHO)
+}
+
+/// Input comes byte by byte, not line by line.
+pub fn by_key_mode(tty: i32) needs { Sys } fails { std.os.Errno } {
+    let m = save_mode(tty)?
+    m.byte_by_byte()
+    restore_mode(tty, m)?
+}
+
+/// What is typed doesn't show.
+pub fn quiet_mode(tty: i32) needs { Sys } fails { std.os.Errno } {
+    let m = save_mode(tty)?
+    m.turn_off(LOCAL, ECHO)
+    restore_mode(tty, m)?
+}
+
+/// Line-editor mode: no echo, input byte by byte, Ctrl-C and Ctrl-Z as ordinary bytes. Output is
+/// processed as before.
+pub fn raw_mode(tty: i32) needs { Sys } fails { std.os.Errno } {
+    let m = save_mode(tty)?
+    m.turn_off(INPUT, ICRNL | INLCR | IXON)
+    m.turn_off(LOCAL, ECHO | ISIG | IEXTEN)
+    m.byte_by_byte()
+    restore_mode(tty, m)?
+}
+
+@derive(Copy, Eq, Show)
+pub struct TtySize {
+    rows: i32
+    cols: i32
+}
+
+pub fn tty_size(tty: i32) -> TtySize needs { Sys } fails { std.os.Errno } {
+    let v = std.os.SockValue { bytes: [0; 128] }
+    let _ = Sys.ioctl(tty, std.os.TIOCGWINSZ, mut v)?
+    let both = v.load_u32_le(0)
+    TtySize { rows: (both & 0xffff).to_i32(), cols: (both >> 16).to_i32() }
+}
+
+/// How many typed bytes nobody has read yet. (C: `noquery`)
+pub fn waiting_bytes(tty: i32) -> i64 needs { Sys } {
+    let v = std.os.SockValue { bytes: [0; 128] }
+    try { let _ = Sys.ioctl(tty, std.os.FIONREAD, mut v)?; v.load_u32_le(0).to_i64() } catch { std.os.Errno { .. } => 0 }
+}
+
+/// The path of the terminal on `fd`, or nothing.
+pub fn name_of_tty(fd: i32) -> Vec<u8> needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(1024, 0)
+    if Sys.isatty(fd) == 0 || Sys.ttyname_r(fd, mut buf) != 0 { return [] }
+    buf.truncate(std.bytes.find_byte(buf, 0, buf.len(), 0))
+    buf
+}
+
+/// The path of the terminal on standard input, output or error, or nothing.
+pub fn tty_name() -> Vec<u8> needs { Sys } {
+    for fd in 0i32..3 {
+        let name = name_of_tty(fd)
+        if name.len() > 0 { return name }
+    }
+    []
+}

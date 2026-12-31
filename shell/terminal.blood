@@ -31,7 +31,7 @@ priv fn look_up_terminal(sh: Shell, old: [u8]) -> Option<Screen> needs { bzsys.P
     if term.load(name, places) is .Some(found) {
         let info = found.clone()
         // As curses does, the size is the window's where there is one.
-        let size = try { bzsys.tty_size(1)? } catch { std.os.Errno { .. } => bzsys.TtySize { rows: 0, cols: 0 } }
+        let size = try { posix.tty_size(1)? } catch { std.os.Errno { .. } => posix.TtySize { rows: 0, cols: 0 } }
         info.resize(size.rows, size.cols)
         s.caps = term.Caps.of(info)
         s.info = .Some(move info)
@@ -87,7 +87,7 @@ priv fn run_echo_cap(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>, code: bool) 
             for p in pieces {
                 say(mut sh, name, 1, p.bytes)
                 if sh.status != 0 { return }
-                if p.wait_ms > 0 { bzsys.pause(p.wait_ms) }
+                if p.wait_ms > 0 { posix.pause(p.wait_ms) }
             }
         },
     }

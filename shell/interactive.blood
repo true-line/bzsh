@@ -9,7 +9,7 @@ priv struct Desk {
     keys: term.Keys,
     signals: i32,
     screen: screen.Screen,
-    size: bzsys.TtySize,
+    size: posix.TtySize,
     /// The terminal has the editor's settings. They stay until the command is complete, because
     /// changing them can lose what was typed ahead.
     in_use: bool,
@@ -53,7 +53,7 @@ fn Desk.new(tty: i32, signals: i32, utf8: bool) -> Desk {
     let keys = term.Keys.new(tty, utf8)
     keys.signals = signals
     Desk {
-        tty, keys, signals, screen: screen.Screen.new(), size: bzsys.TtySize { rows: 24, cols: 80 },
+        tty, keys, signals, screen: screen.Screen.new(), size: posix.TtySize { rows: 24, cols: 80 },
         in_use: false, lost_mode: false, looks: [], expands_tabs: false, edits: Map.new(), left: "PS1", right: ["RPROMPT", "RPS1"], before: [],
         near: .None, next_event: .None, next_cursor: .None, inserted: [], inserted_at: 0, inserted_from: 0, took_back: false, vared: .None, own_prompts: .None, status: 0, prompting: 0, gone: false,
     }
@@ -131,15 +131,15 @@ priv fn open_desk(mut sh: Shell) -> bool needs { bzsys.Posix, bzsys.Files, bzsys
 priv fn desk_on(sh: Shell, tty: i32) -> Option<Desk> needs { bzsys.Posix } {
     let utf8 = sh.utf8()
     try {
-        for s in [bzsys.Signal.Int, .Winch] { bzsys.on_signal(s, .Catch)? }
-        .Some(Desk.new(tty, bzsys.signal_fd()?, utf8))
+        for s in [posix.Signal.Int, .Winch] { posix.on_signal(s, .Catch)? }
+        .Some(Desk.new(tty, posix.signal_fd()?, utf8))
     } catch { std.os.Errno { .. } => .None }
 }
 
 /// Takes the size of the window, and shows it in `$COLUMNS` and `$LINES`.
 priv fn measure_window(mut sh: Shell, mut d: Desk) needs { bzsys.Posix } {
-    let now = try { bzsys.tty_size(d.tty)? } catch { std.os.Errno { .. } => bzsys.TtySize { rows: 0, cols: 0 } }
-    d.size = bzsys.TtySize { rows: if now.rows > 0 { now.rows } else { 24 }, cols: if now.cols > 0 { now.cols } else { 80 } }
+    let now = try { posix.tty_size(d.tty)? } catch { std.os.Errno { .. } => posix.TtySize { rows: 0, cols: 0 } }
+    d.size = posix.TtySize { rows: if now.rows > 0 { now.rows } else { 24 }, cols: if now.cols > 0 { now.cols } else { 80 } }
     for (name, n) in [("COLUMNS", d.size.cols), ("LINES", d.size.rows)] {
         let _ = try { sh.params.set_int(name, n.to_i64())?; true } catch { Refused { .. } => false }
     }
@@ -178,7 +178,7 @@ priv fn run_editing(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs 
 /// What happens before the prompt of a new command. (C: `preprompt`)
 priv fn before_prompt(mut sh: Shell, after_end: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     // The last command may have left this off, and the next one gets the same input. (C: `setblock_stdin`)
-    let _ = try { bzsys.make_blocking(0)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { posix.make_blocking(0)?; true } catch { std.os.Errno { .. } => false }
     let .Some(d) = std.mem.replace(mut sh.desk, .None) else { return }
     measure_window(mut sh, mut d)
     // After the end-of-file key this would hide the message about it.
@@ -212,7 +212,7 @@ priv fn mark_open_line(mut sh: Shell, d: Desk) needs { bzsys.Posix, bzsys.Files,
 /// The terminal may be gone. Then reading from it says so.
 priv fn send(d: Desk, text: [u8]) needs { bzsys.Posix } {
     if text.len() == 0 { return }
-    let _ = try { bzsys.write_all(d.tty, text)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { posix.write_all(d.tty, text)?; true } catch { std.os.Errno { .. } => false }
 }
 
 // ---- one line ----
@@ -244,7 +244,7 @@ fn Shell.leave_editing(mut sh: Shell) needs { bzsys.Posix } {
     let .Some(d) = std.mem.replace(mut sh.desk, .None) else { return }
     if d.in_use {
         if sh.tty_mode is .Some(m) {
-            let _ = try { bzsys.restore_mode(d.tty, m)?; true } catch { std.os.Errno { .. } => false }
+            let _ = try { posix.restore_mode(d.tty, m)?; true } catch { std.os.Errno { .. } => false }
         }
         watch_signals(sh, .Default)
         d.in_use = false
@@ -255,9 +255,9 @@ fn Shell.leave_editing(mut sh: Shell) needs { bzsys.Posix } {
 
 /// Only the editor needs to hear about children: commands would be interrupted. A trap has set this up
 /// its own way.
-priv fn watch_signals(sh: Shell, a: bzsys.Action) needs { bzsys.Posix } {
-    if bzsys.signal_number("CHLD") is .Some(n) && sh.trapped(n.to_u64()) { return }
-    let _ = try { bzsys.on_signal(.Chld, a)?; true } catch { std.os.Errno { .. } => false }
+priv fn watch_signals(sh: Shell, a: posix.Action) needs { bzsys.Posix } {
+    if posix.signal_number("CHLD") is .Some(n) && sh.trapped(n.to_u64()) { return }
+    let _ = try { posix.on_signal(.Chld, a)?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// Takes in what happened to children, and shows what is to be told at once above a new prompt.
@@ -279,7 +279,7 @@ priv fn unedited_line(mut sh: Shell, first: bool) -> Entry needs { bzsys.Posix, 
     show_prompt(mut sh, first)
     sh.note_hangup()
     if sh.hung_up { return .End }
-    let _ = bzsys.take_signals()
+    let _ = posix.take_signals()
     watch_signals(sh, .Catch)
     let entry = read_unedited(mut sh, 0)
     watch_signals(sh, .Default)
@@ -292,22 +292,22 @@ priv fn read_unedited(mut sh: Shell, fd: i32) -> Entry needs { bzsys.Posix, bzsy
     let one: Vec<u8> = [0]
     let found: Vec<i32> = [0, 0]
     let broken = false
-    let signals = try { bzsys.signal_fd()? } catch { std.os.Errno { .. } => -1 }
+    let signals = try { posix.signal_fd()? } catch { std.os.Errno { .. } => -1 }
     // What ended before anyone listened.
     while sh.reap_child(false) {}
     loop {
         sh.note_hangup()
         if sh.hung_up { return .End }
         let n = try {
-            let _ = bzsys.wait_any([fd, signals], mut found, -1)?
+            let _ = posix.wait_any([fd, signals], mut found, -1)?
             if found[1] != 0 { fail std.os.Errno { code: std.os.EINTR } }
-            bzsys.read(fd, mut one)?
+            posix.read(fd, mut one)?
         } catch { std.os.Errno { code } => {
             if code != std.os.EINTR { return .End }
-            let set = bzsys.take_signals()
+            let set = posix.take_signals()
             if set.has(.Hup) { hang_up(mut sh) }
             if set.has(.Chld) { while sh.reap_child(false) {} }
-            let trapped = sh.trapped((bzsys.signal_number("INT") ?? 2).to_u64())
+            let trapped = sh.trapped((posix.signal_number("INT") ?? 2).to_u64())
             sh.poll_traps()
             if sh.exiting { return .End }
             if set.has(.Int) && !trapped { sh.status = 130; broken = true }
@@ -341,9 +341,9 @@ priv fn watched_ready(mut sh: Shell, mut d: Desk, mut e: zle.Editor, fd: i32, st
         e.run_hook_with(function, args[0]) { x, q => answer_editor(mut sh, mut d, mut x, q) }
         if d.screen.reset { draw(mut sh, mut d, mut e, false) }
     } else {
-        if state & bzsys.ERROR != 0 { args.push(b"err".to_vec()) }
-        if state & bzsys.HANGUP != 0 { args.push(b"hup".to_vec()) }
-        if state & bzsys.NOT_OPEN != 0 { args.push(b"nval".to_vec()) }
+        if state & posix.ERROR != 0 { args.push(b"err".to_vec()) }
+        if state & posix.HANGUP != 0 { args.push(b"hup".to_vec()) }
+        if state & posix.NOT_OPEN != 0 { args.push(b"nval".to_vec()) }
         while_typing(mut sh, mut d, mut e, .Ready { function, args })
     }
     let ok = !sh.failed
@@ -362,7 +362,7 @@ priv fn type_line(mut sh: Shell, mut e: zle.Editor, mut d: Desk, how: Typing) ->
     sh.note_hangup()
     if sh.hung_up { return .End }
     set_menus(sh.modules, mut e)
-    let _ = bzsys.take_signals()
+    let _ = posix.take_signals()
     e.rules = editor_rules(sh)
     e.first_line = how.first
     e.has_history = how.has_history
@@ -603,7 +603,7 @@ priv fn next_key(mut sh: Shell, mut d: Desk, mut e: zle.Editor, timed: bool) -> 
             },
             .End => { sh.note_hangup(); d.gone = true; return .End },
             .Interrupted | .Watched { .. } => {
-                let set = bzsys.take_signals()
+                let set = posix.take_signals()
                 if set.has(.Winch) {
                     measure_window(mut sh, mut d)
                     show_prompts(mut sh, mut d, mut e)
@@ -615,9 +615,9 @@ priv fn next_key(mut sh: Shell, mut d: Desk, mut e: zle.Editor, timed: bool) -> 
                 if set.has(.Hup) { hang_up(mut sh) }
                 if sh.hung_up { d.gone = true; return .End }
                 if set.has(.Chld) { note_children(mut sh, mut d, mut e) }
-                let trapped = sh.trapped((bzsys.signal_number("INT") ?? 2).to_u64())
+                let trapped = sh.trapped((posix.signal_number("INT") ?? 2).to_u64())
                 // Without traps nobody takes these, and the next trap to be set would run for them.
-                if sh.traps.count > 0 { while_typing(mut sh, mut d, mut e, .Traps) } else { let _ = bzsys.take_traps() }
+                if sh.traps.count > 0 { while_typing(mut sh, mut d, mut e, .Traps) } else { let _ = posix.take_traps() }
                 if set.has(.Int) && !trapped { sh.status = 130; return .End }
                 if sh.stops() { return .End }
             },

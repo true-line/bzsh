@@ -140,7 +140,7 @@ priv fn ask_below(mut sh: Shell, mut d: Desk, mut e: zle.Editor, question: [u8],
 
 /// Reads the answer and shows it. What was typed before the question came up means no.
 priv fn wants_all(mut sh: Shell, mut d: Desk, mut e: zle.Editor) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    if bzsys.ready(d.tty, 0) { send(d, b"n"); return false }
+    if posix.ready(d.tty, 0) { send(d, b"n"); return false }
     // An interrupt only ends the question.
     let status = sh.status
     let key = next_key(mut sh, mut d, mut e, false)

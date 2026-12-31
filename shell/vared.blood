@@ -57,7 +57,7 @@ priv fn terminal_for(mut sh: Shell, name: [u8], path: Option<Vec<u8>>) -> Option
     let tty = try {
         if path is .Some(p) { bzsys.sys_open(base.tok.unmetafy(p), [.ReadWrite, .CloseOnExec], 0)? } else { bzsys.open_terminal()? }
     } catch { std.os.Errno { .. } => { sh.warn_from(name, "can't access terminal"); return .None } }
-    if bzsys.is_tty(tty) { return .Some(tty) }
+    if posix.is_tty(tty) { return .Some(tty) }
     sh.warn_from(name, joined(path ?? [], ": not a terminal"))
     close_quietly(tty)
     .None
@@ -101,8 +101,8 @@ priv fn run_vared(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<
             sh.failed = true
             if sh.status != 130 { sh.status = 1; return }
             // A script dies from Ctrl-C, so that whoever started it can tell. The terminal is in order by now.
-            let trapped = sh.trapped((bzsys.signal_number("INT") ?? 2).to_u64())
-            if !sh.options.is_on(.Interactive) && !trapped { let _ = try { bzsys.kill(bzsys.pid(), .Int)?; true } catch { std.os.Errno { .. } => false } }
+            let trapped = sh.trapped((posix.signal_number("INT") ?? 2).to_u64())
+            if !sh.options.is_on(.Interactive) && !trapped { let _ = try { posix.kill(posix.pid(), .Int)?; true } catch { std.os.Errno { .. } => false } }
         },
         .End => { sh.status = 1 },
     }
@@ -110,7 +110,7 @@ priv fn run_vared(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<
 
 /// `edit_value` on a terminal that is not the shell's.
 priv fn edit_on(mut sh: Shell, name: [u8], flags: format.Flags, target: [u8], move start: Vec<u8>, tty: i32) -> Entry needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let mode: Option<bzsys.TtyMode> = try { .Some(bzsys.save_mode(tty)?) } catch { std.os.Errno { .. } => .None }
+    let mode: Option<posix.TtyMode> = try { .Some(posix.save_mode(tty)?) } catch { std.os.Errno { .. } => .None }
     if mode is .None { return .End }
     let old_mode = std.mem.replace(mut sh.tty_mode, move mode)
     let had_mode = old_mode is .Some(_)
@@ -121,7 +121,7 @@ priv fn edit_on(mut sh: Shell, name: [u8], flags: format.Flags, target: [u8], mo
     sh.tty_mode = move old_mode
     // A shell without a terminal of its own leaves these signals alone.
     if !had_mode { for signal in ["INT", "WINCH"] {
-        if bzsys.signal_number(signal) is .Some(n) && !sh.trapped(n.to_u64()) { untrap_signal(sh, n.to_u64()) }
+        if posix.signal_number(signal) is .Some(n) && !sh.trapped(n.to_u64()) { untrap_signal(sh, n.to_u64()) }
     } }
     entry
 }

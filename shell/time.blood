@@ -5,12 +5,12 @@ const DEFAULT_TIMEFMT: str = "%J  %U user %S system %P cpu %*E total"
 
 /// `time` without a command: what the shell and its children have used so far.
 fn Shell.report_shell_time(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let real = bzsys.clock_us() - sh.started_us
+    let real = posix.clock_us() - sh.started_us
     let format = time_format(sh)
     let out: Vec<u8> = []
     try {
-        push_time(mut out, format, real, bzsys.usage(false)?, b"shell")
-        push_time(mut out, format, real, bzsys.usage(true)?, b"children")
+        push_time(mut out, format, real, posix.usage(false)?, b"shell")
+        push_time(mut out, format, real, posix.usage(true)?, b"children")
     } catch { std.os.Errno { code } => { sh.warn(error_text(code)) } }
     print_times(out)
 }
@@ -31,7 +31,7 @@ fn Shell.watches_time(sh: Shell) -> bool {
 
 /// Whether the first process of a job used so much that it is reported without being asked.
 /// zsh compares whole seconds.
-priv fn passes_limit(mut sh: Shell, u: bzsys.Usage) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn passes_limit(mut sh: Shell, u: posix.Usage) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !sh.watches_time() { return false }
     let seconds = limit(mut sh, b"REPORTTIME")
     let memory = limit(mut sh, b"REPORTMEMORY")
@@ -47,7 +47,7 @@ priv fn limit(mut sh: Shell, name: [u8]) -> i64 needs { bzsys.Posix, bzsys.Files
 const SECOND: i64 = 1000000
 
 /// zsh divides by 1024 what the system calls `ru_maxrss`: bytes on macOS, so this is in kilobytes there.
-priv fn report_memory(u: bzsys.Usage) -> i64 { u.max_rss }
+priv fn report_memory(u: posix.Usage) -> i64 { u.max_rss }
 
 priv fn time_format(sh: Shell) -> Vec<u8> {
     if sh.params.get(b"TIMEFMT") is .Some(p) { return base.tok.unmetafy(p.text()) }
@@ -58,7 +58,7 @@ priv fn time_format(sh: Shell) -> Vec<u8> {
 priv fn run_times(mut sh: Shell, name: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let out: Vec<u8> = []
     for children in [false, true] {
-        let u = bzsys.usage(children) catch { std.os.Errno { .. } => { sh.status = 1; return } }
+        let u = posix.usage(children) catch { std.os.Errno { .. } => { sh.status = 1; return } }
         push_minutes(mut out, u.user)
         out.push(' ')
         push_minutes(mut out, u.system)
@@ -79,11 +79,11 @@ priv fn push_minutes(mut out: Vec<u8>, us: i64) {
 }
 
 priv fn print_times(out: Vec<u8>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let _ = try { bzsys.write_all(2, out)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { posix.write_all(2, out)?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// One line for one process. Times are in microseconds. (`printtime`)
-fn push_time(mut out: Vec<u8>, format: [u8], real: i64, u: bzsys.Usage, text: [u8]) {
+fn push_time(mut out: Vec<u8>, format: [u8], real: i64, u: posix.Usage, text: [u8]) {
     let total = u.user + u.system
     let i: u64 = 0
     while i < format.len {
@@ -129,7 +129,7 @@ fn push_time(mut out: Vec<u8>, format: [u8], real: i64, u: bzsys.Usage, text: [u
     out.push('\n')
 }
 
-priv fn clock_for(c: u8, real: i64, u: bzsys.Usage) -> Option<i64> {
+priv fn clock_for(c: u8, real: i64, u: posix.Usage) -> Option<i64> {
     match c { 'E' => .Some(real), 'U' => .Some(u.user), 'S' => .Some(u.system), _ => .None }
 }
 

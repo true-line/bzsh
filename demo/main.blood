@@ -12,10 +12,10 @@ priv struct Job {
     last_pid: i32
     status: i32
     stopped: bool
-    mode: Option<bzsys.TtyMode>
+    mode: Option<posix.TtyMode>
 }
 
-priv fn say(s: str) needs { bzsys.Posix } fails { std.os.Errno } { bzsys.write_all(1, "$s\n")? }
+priv fn say(s: str) needs { bzsys.Posix } fails { std.os.Errno } { posix.write_all(1, "$s\n")? }
 
 priv fn find(name: str) -> str needs { bzsys.Posix, std.sys.Env } {
     if name.contains("/") { return name.clone() }
@@ -42,16 +42,16 @@ priv fn launch(line: str, tty: Option<i32>) -> Job needs { bzsys.Posix, std.sys.
     let input: Option<i32> = .None
     for i in 0u64..parts.len() {
         let argv = words(parts[i])
-        let next: Option<bzsys.Pipe> = if i + 1 < parts.len() { .Some(bzsys.pipe()?) } else { .None }
-        let redirects: Vec<bzsys.Redirect> = []
-        if input is .Some(fd) { redirects.push(bzsys.Redirect { from: fd, to: 0 }) }
-        if next is .Some(p) { redirects.push(bzsys.Redirect { from: p.w, to: 1 }) }
-        let group: bzsys.Group = if tty is .None { .Same } else if job.pgid == 0 { .New } else { .Join { pgid: job.pgid } }
+        let next: Option<posix.Pipe> = if i + 1 < parts.len() { .Some(posix.pipe()?) } else { .None }
+        let redirects: Vec<posix.Redirect> = []
+        if input is .Some(fd) { redirects.push(posix.Redirect { from: fd, to: 0 }) }
+        if next is .Some(p) { redirects.push(posix.Redirect { from: p.w, to: 1 }) }
+        let group: posix.Group = if tty is .None { .Same } else if job.pgid == 0 { .New } else { .Join { pgid: job.pgid } }
         if argv.len() > 0 {
             let path = find(argv[0])
             let name = argv[0].clone()
             try {
-                let pid = bzsys.spawn(bzsys.Spawn { path, argv, redirects, group, foreground: tty })?
+                let pid = posix.spawn(posix.Spawn { path, argv, redirects, group, foreground: tty })?
                 if job.pgid == 0 { job.pgid = pid }
                 job.last_pid = pid
                 job.left += 1
@@ -63,10 +63,10 @@ priv fn launch(line: str, tty: Option<i32>) -> Job needs { bzsys.Posix, std.sys.
                 },
             }
         }
-        if input is .Some(fd) { bzsys.close(fd)? }
+        if input is .Some(fd) { posix.close(fd)? }
         input = .None
         if next is .Some(p) {
-            bzsys.close(p.w)?
+            posix.close(p.w)?
             input = .Some(p.r)
         }
     }
@@ -74,9 +74,9 @@ priv fn launch(line: str, tty: Option<i32>) -> Job needs { bzsys.Posix, std.sys.
 }
 
 /// Waits for the job to finish or stop, then takes the terminal back.
-priv fn wait_job(mut job: Job, shell: i32, mode: bzsys.TtyMode) needs { bzsys.Posix } fails { std.os.Errno } {
+priv fn wait_job(mut job: Job, shell: i32, mode: posix.TtyMode) needs { bzsys.Posix } fails { std.os.Errno } {
     while job.left > 0 && !job.stopped {
-        let w: Option<bzsys.Waited> = try { .Some(bzsys.wait(-job.pgid)?) } catch {
+        let w: Option<posix.Waited> = try { .Some(posix.wait(-job.pgid)?) } catch {
             std.os.Errno { code } if code == std.os.EINTR => .None,
             _ => ?,
         }
@@ -94,16 +94,16 @@ priv fn wait_job(mut job: Job, shell: i32, mode: bzsys.TtyMode) needs { bzsys.Po
             }
         }
     }
-    bzsys.set_foreground(TTY, shell)?
-    if job.stopped { job.mode = .Some(bzsys.save_mode(TTY)?) }
-    bzsys.restore_mode(TTY, mode)?
+    posix.set_foreground(TTY, shell)?
+    if job.stopped { job.mode = .Some(posix.save_mode(TTY)?) }
+    posix.restore_mode(TTY, mode)?
 }
 
-priv fn resume(mut job: Job, shell: i32, mode: bzsys.TtyMode) needs { bzsys.Posix } fails { std.os.Errno } {
-    if job.mode is .Some(m) { bzsys.restore_mode(TTY, m)? }
-    bzsys.set_foreground(TTY, job.pgid)?
+priv fn resume(mut job: Job, shell: i32, mode: posix.TtyMode) needs { bzsys.Posix } fails { std.os.Errno } {
+    if job.mode is .Some(m) { posix.restore_mode(TTY, m)? }
+    posix.set_foreground(TTY, job.pgid)?
     job.stopped = false
-    bzsys.kill(-job.pgid, .Cont)?
+    posix.kill(-job.pgid, .Cont)?
     wait_job(mut job, shell, mode)?
 }
 
@@ -111,7 +111,7 @@ priv fn resume(mut job: Job, shell: i32, mode: bzsys.TtyMode) needs { bzsys.Posi
 priv fn subshell(line: str) -> i32 needs { bzsys.Posix, std.sys.Env } fails { std.os.Errno } {
     let job = launch(line, .None)?
     while job.left > 0 {
-        let w = bzsys.wait(-1)?
+        let w = posix.wait(-1)?
         if !(w.change is .Stopped { .. } | .Continued) {
             job.left -= 1
             if w.pid == job.last_pid { job.status = w.change.status() }
@@ -121,14 +121,14 @@ priv fn subshell(line: str) -> i32 needs { bzsys.Posix, std.sys.Env } fails { st
 }
 
 /// Shows what is typed in the line editor's mode, up to `q`.
-priv fn edit(mode: bzsys.TtyMode) needs { bzsys.Posix } fails { std.os.Errno } {
+priv fn edit(mode: posix.TtyMode) needs { bzsys.Posix } fails { std.os.Errno } {
     let m = bzsys.edit_mode(TTY, mode, false)?
     let keys = term.Keys.new(TTY, true)
     say("editing, eof ${m.eof}")?
     while true {
         let first: u8 = match keys.next(-1, [])? {
             .Byte(c) => c,
-            .Interrupted => { let _ = bzsys.take_signals(); say("interrupted")?; continue },
+            .Interrupted => { let _ = posix.take_signals(); say("interrupted")?; continue },
             _ => break,
         }
         let rest: Vec<u8> = []
@@ -139,7 +139,7 @@ priv fn edit(mode: bzsys.TtyMode) needs { bzsys.Posix } fails { std.os.Errno } {
             _ => break,
         }
     }
-    bzsys.restore_mode(TTY, mode)?
+    posix.restore_mode(TTY, mode)?
 }
 
 pub fn main() -> u8 {
@@ -152,22 +152,22 @@ pub fn main() -> u8 {
 }
 
 priv fn shell() -> u8 needs { bzsys.Posix, std.sys.Env } fails { std.os.Errno } {
-    if !bzsys.is_tty(TTY) {
+    if !posix.is_tty(TTY) {
         say("bzdemo: needs a terminal on standard input")?
         return 2
     }
-    let me = bzsys.take_terminal(TTY)?
-    let mode = bzsys.save_mode(TTY)?
+    let me = posix.take_terminal(TTY)?
+    let mode = posix.save_mode(TTY)?
     let jobs: Vec<Job> = []
     let status: i32 = 0
     let buf: Vec<u8> = Vec.filled(4096, 0)
     while true {
-        bzsys.write_all(1, "[$status]> ")?
-        let n: Option<u64> = try { .Some(bzsys.read(TTY, mut buf)?) } catch {
+        posix.write_all(1, "[$status]> ")?
+        let n: Option<u64> = try { .Some(posix.read(TTY, mut buf)?) } catch {
             std.os.Errno { code } if code == std.os.EINTR => .None,
             _ => ?,
         }
-        if bzsys.take_signals().has(.Int) {
+        if posix.take_signals().has(.Int) {
             say("")?
             status = 130
         }
@@ -186,10 +186,10 @@ priv fn shell() -> u8 needs { bzsys.Posix, std.sys.Env } fails { std.os.Errno } 
             "exit" => { return status.to_u8() },
             "jobs" => { for j in jobs { say("${j.pgid} stopped ${j.text}")? } },
             "key" => {
-                bzsys.raw_mode(TTY)?
+                posix.raw_mode(TTY)?
                 say("press a key")?
-                let got = bzsys.read(TTY, mut buf)?
-                bzsys.restore_mode(TTY, mode)?
+                let got = posix.read(TTY, mut buf)?
+                posix.restore_mode(TTY, mode)?
                 say("read $got byte(s), first ${buf[0]}")?
             },
             "edit" => { edit(mode)? },
@@ -205,10 +205,10 @@ priv fn shell() -> u8 needs { bzsys.Posix, std.sys.Env } fails { std.os.Errno } 
             },
             "sub" => {
                 let rest = line[3..line.len()]
-                match bzsys.fork(.New, .Some(TTY))? {
+                match posix.fork(.New, .Some(TTY))? {
                     .Child => {
                         let rc: i32 = try { subshell(rest)? } catch { std.os.Errno { .. } => 125 }
-                        bzsys.exit_now(rc)
+                        posix.exit_now(rc)
                     },
                     .Parent { pid } => {
                         let job = Job { pgid: pid, text: line.clone(), left: 1, last_pid: pid, status: 0, stopped: false, mode: .None }

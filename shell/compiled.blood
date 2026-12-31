@@ -62,7 +62,7 @@ priv fn u32_at(s: [u8], at: u64) -> u32 {
 priv fn read_up_to(fd: i32, mut out: Vec<u8>, n: u64) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let buf: Vec<u8> = Vec.filled(std.num.min(std.num.max(n, 1), 65536), 0)
     while out.len() < n {
-        let got = bzsys.read(fd, mut buf) catch { std.os.Errno { code } => { if code == std.os.EINTR { continue }; return false } }
+        let got = posix.read(fd, mut buf) catch { std.os.Errno { code } => { if code == std.os.EINTR { continue }; return false } }
         if got == 0 { return false }
         out.push_bytes(buf[..got])
     }
@@ -303,7 +303,7 @@ priv fn start_compiled(mut sh: Shell, command: [u8], path: [u8]) -> Option<Unfin
 /// Fills in a compiled file, or removes it when there is nothing to write after a message.
 priv fn finish_compiled(mut sh: Shell, command: [u8], u: Unfinished, all: Option<Vec<ToPack>>, map: Option<bool>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let good = false
-    if all is .Some(list) { good = try { bzsys.write_all(u.fd, compiled_bytes(list, map))?; true } catch { std.os.Errno { .. } => false } }
+    if all is .Some(list) { good = try { posix.write_all(u.fd, compiled_bytes(list, map))?; true } catch { std.os.Errno { .. } => false } }
     close_quietly(u.fd)
     if good { good = try { bzsys.rename(u.part, base.tok.unmetafy(u.path))?; true } catch { std.os.Errno { .. } => false } }
     if good { sh.status = 0; return }

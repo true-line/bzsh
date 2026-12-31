@@ -13,7 +13,7 @@ priv struct Outer {
 /// Where a new process of a foreground job goes. The terminal is for the group.
 @derive(Copy)
 priv struct Post {
-    group: bzsys.Group,
+    group: posix.Group,
     tty: Option<i32>,
 }
 
@@ -38,7 +38,7 @@ fn Shell.leave_pipeline(mut sh: Shell, move outer: Outer) needs { bzsys.Posix, b
         settle_front(mut sh, n)
     }
     // The shell that goes on with a stopped command ends with that command.
-    if sh.front.is_heir && sh.depth == 0 { bzsys.exit_now(0) }
+    if sh.front.is_heir && sh.depth == 0 { posix.exit_now(0) }
     // It has no jobs from before.
     sh.jobs.this = if outer.job is .Some(o) && sh.jobs.get(o) is .Some(_) && !sh.front.is_heir { .Some(o) } else { .None }
     sh.front.fed = outer.fed
@@ -109,7 +109,7 @@ fn Shell.note_text(mut sh: Shell, c: base.ast.Command, wanted: bool) {
 fn Shell.front_place(sh: Shell, n: u64) -> Post needs { bzsys.Posix } {
     if !sh.options.is_on(.Monitor) { return Post { group: .Same, tty: .None } }
     let leader = if sh.jobs.get(n) is .Some(j) { j.leader } else { 0 }
-    if leader == 0 && sh.front.fed && sh.front.job is .Some(f) && sh.jobs.get(f) is .Some(j) && j.leader != 0 && !bzsys.is_group_gone(j.leader) {
+    if leader == 0 && sh.front.fed && sh.front.job is .Some(f) && sh.jobs.get(f) is .Some(j) && j.leader != 0 && !posix.is_group_gone(j.leader) {
         // What a loop runs stops and goes on together with what feeds the loop.
         leader = j.leader
     }

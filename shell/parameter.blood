@@ -143,7 +143,7 @@ priv fn live_pairs(mut sh: Shell, name: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> needs {
             for g in all { if bzsys.id_name(g, true) is .Some(n) { out.push((base.tok.metafy(n), std.bytes.of_str("$g"))) } }
         },
         "sysparams" => {
-            let me = bzsys.pid()
+            let me = posix.pid()
             let parent = bzsys.ppid()
             out.push((b"pid".to_vec(), std.bytes.of_str("$me")))
             out.push((b"ppid".to_vec(), std.bytes.of_str("$parent")))

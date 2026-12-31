@@ -6,13 +6,13 @@ namespace jobs
 /// 0 would mean the shell's own.
 priv fn send(target: i32, signo: i32) -> i32 needs { bzsys.Posix } {
     if target == 0 || target == -1 { return std.os.ESRCH }
-    try { bzsys.kill_number(target, signo)?; 0 } catch { std.os.Errno { code } => code }
+    try { posix.kill_number(target, signo)?; 0 } catch { std.os.Errno { code } => code }
 }
 
 priv fn is_gone(group: i32) -> bool needs { bzsys.Posix } { send(-group, 0) == std.os.ESRCH }
 
 /// This platform's number, which every platform has.
-priv fn number(s: bzsys.Signal) -> i32 needs { bzsys.Posix } {
+priv fn number(s: posix.Signal) -> i32 needs { bzsys.Posix } {
     s.number() catch { std.os.Errno { .. } => 0 }
 }
 
@@ -20,7 +20,7 @@ priv fn number(s: bzsys.Signal) -> i32 needs { bzsys.Posix } {
 fn Table.attach(mut t: Table, group: i32, o: base.Options, mut out: Outcome) needs { bzsys.Posix } {
     if !o.is_on(.Monitor) || !o.is_on(.Interactive) { return }
     if t.tty is .Some(tty) && !t.tty_failed {
-        let code: i32 = try { bzsys.set_foreground(tty, group)?; 0 } catch { std.os.Errno { code } => code }
+        let code: i32 = try { posix.set_foreground(tty, group)?; 0 } catch { std.os.Errno { code } => code }
         if code != 0 {
             if group != t.group && send(-group, 0) != 0 {
                 t.attach(t.group, o, mut out)
@@ -246,7 +246,7 @@ pub fn Table.resume(mut t: Table, n: u64, front: bool, o: base.Options, dir: [u8
         }
         t.attach(group, o, mut out)
         if stopped && t.jobs[n].mode is .Some(m) && t.tty is .Some(tty) {
-            let _ = try { bzsys.restore_mode(tty, m)?; true } catch { std.os.Errno { .. } => false }
+            let _ = try { posix.restore_mode(tty, m)?; true } catch { std.os.Errno { .. } => false }
         }
     }
     if stopped { let _ = t.signal(n, number(.Cont), o) }
@@ -345,7 +345,7 @@ pub fn Table.hang_up(t: Table, by_signal: bool, o: base.Options, mut out: Outcom
     for i in 1..t.jobs.len() {
         let j = t.jobs.get_view(i)
         if j is .Some(job) && (by_signal || t.this != .Some(i)) && job.complete && !job.hidden && !job.stopped
-            && job.leader != bzsys.pid() && send(-job.leader, number(.Hup)) == 0 { count += 1 }
+            && job.leader != posix.pid() && send(-job.leader, number(.Hup)) == 0 { count += 1 }
     }
     if count > 0 { out.warnings.push(std.bytes.of_str("warning: $count jobs SIGHUPed")) }
 }

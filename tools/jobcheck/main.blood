@@ -6,13 +6,13 @@ priv const TTY: i32 = 0
 priv struct Shell {
     jobs: jobs.Table
     options: base.Options
-    mode: bzsys.TtyMode
+    mode: posix.TtyMode
     status: i32
     last: i32
     pipe: Vec<i32>
 }
 
-priv fn say(s: [u8]) needs { bzsys.Posix } { let _ = try { bzsys.write_all(1, s)?; true } catch { std.os.Errno { .. } => false } }
+priv fn say(s: [u8]) needs { bzsys.Posix } { let _ = try { posix.write_all(1, s)?; true } catch { std.os.Errno { .. } => false } }
 
 priv fn complain(s: [u8]) needs { bzsys.Posix } {
     say(b"zsh: ")
@@ -33,13 +33,13 @@ priv fn apply(mut sh: Shell, move out: jobs.Outcome) needs { bzsys.Posix, bzsys.
     if out.status is .Some(s) { sh.status = s }
     if out.last is .Some(s) { sh.last = s }
     if out.pipe is .Some(p) { sh.pipe = p.each.clone() }
-    if out.adopt_mode { sh.mode = bzsys.save_mode(TTY) catch { std.os.Errno { .. } => sh.mode.clone() } }
+    if out.adopt_mode { sh.mode = posix.save_mode(TTY) catch { std.os.Errno { .. } => sh.mode.clone() } }
     if out.stop is .Signal { signo } { sh.status = 128 + signo }
 }
 
 /// Takes in what happened to children. With `block`, waits for something to happen first.
 priv fn reap(mut sh: Shell, block: bool) -> bool needs { bzsys.Posix, bzsys.Files } {
-    let got = bzsys.reap(-1, block) catch { std.os.Errno { code } => { return code == std.os.EINTR } }
+    let got = posix.reap(-1, block) catch { std.os.Errno { code } => { return code == std.os.EINTR } }
     let .Some(c) = got else { return false }
     let out = jobs.Outcome {}
     sh.jobs.take(c, sh.options, b"/", mut out)
@@ -76,20 +76,20 @@ priv fn launch(mut sh: Shell, line: str) needs { bzsys.Posix, bzsys.Files } fail
     let leader: i32 = 0
     for i in 0..parts.len() {
         let argv = words(parts[i])
-        let redirects: Vec<bzsys.Redirect> = []
-        if input is .Some(fd) { redirects.push(bzsys.Redirect { from: fd, to: 0 }) }
-        let next: Option<bzsys.Pipe> = if i + 1 < parts.len() { .Some(bzsys.pipe()?) } else { .None }
-        if next is .Some(p) { redirects.push(bzsys.Redirect { from: p.w, to: 1 }) }
-        let group: bzsys.Group = if leader == 0 { .New } else { .Join { pgid: leader } }
-        let began = bzsys.clock_us()
+        let redirects: Vec<posix.Redirect> = []
+        if input is .Some(fd) { redirects.push(posix.Redirect { from: fd, to: 0 }) }
+        let next: Option<posix.Pipe> = if i + 1 < parts.len() { .Some(posix.pipe()?) } else { .None }
+        if next is .Some(p) { redirects.push(posix.Redirect { from: p.w, to: 1 }) }
+        let group: posix.Group = if leader == 0 { .New } else { .Join { pgid: leader } }
+        let began = posix.clock_us()
         let foreground: Option<i32> = if back { .None } else { .Some(TTY) }
-        let pid = bzsys.spawn(bzsys.Spawn { path: path_of(argv[0]), argv, redirects, group, foreground })?
+        let pid = posix.spawn(posix.Spawn { path: path_of(argv[0]), argv, redirects, group, foreground })?
         if leader == 0 { leader = pid }
         sh.jobs.add(n, pid, std.bytes.of_str(parts[i]), began, if back { .None } else { .Some(leader) })
-        if input is .Some(fd) { bzsys.close(fd)? }
+        if input is .Some(fd) { posix.close(fd)? }
         input = .None
         if next is .Some(p) {
-            bzsys.close(p.w)?
+            posix.close(p.w)?
             input = .Some(p.r)
         }
     }
@@ -116,7 +116,7 @@ priv fn job_command(mut sh: Shell, argv: Vec<str>) needs { bzsys.Posix, bzsys.Fi
     let keep: [bool; 2] = [false, false]
     while at < argv.len() && argv[at].starts_with("-") {
         let o = argv[at]
-        if name == "kill" { signo = bzsys.signal_number(std.bytes.of_str(o[1..])) ?? 0 }
+        if name == "kill" { signo = posix.signal_number(std.bytes.of_str(o[1..])) ?? 0 }
         else if o == "-l" { how.format = .Long }
         else if o == "-p" { how.format = .Group }
         else if o == "-d" { how.dirs = true }
@@ -163,8 +163,8 @@ priv fn job_command(mut sh: Shell, argv: Vec<str>) needs { bzsys.Posix, bzsys.Fi
             "kill" => {
                 let stopped = if sh.jobs.look(n) is .Some(j) { j.stopped } else { false }
                 let _ = sh.jobs.signal(n, signo, sh.options)
-                if stopped && signo != 9 && signo != (bzsys.signal_number(b"CONT") ?? 0) {
-                    let _ = sh.jobs.signal(n, bzsys.signal_number(b"CONT") ?? 0, sh.options)
+                if stopped && signo != 9 && signo != (posix.signal_number(b"CONT") ?? 0) {
+                    let _ = sh.jobs.signal(n, posix.signal_number(b"CONT") ?? 0, sh.options)
                 }
             },
             "wait" => { wait_for(mut sh, n) },
@@ -218,17 +218,17 @@ priv fn run(mut sh: Shell, line: str) needs { bzsys.Posix, bzsys.Files } fails {
 }
 
 priv fn shell() -> u8 needs { bzsys.Posix, bzsys.Files } fails { std.os.Errno } {
-    let me = bzsys.take_terminal(TTY)?
+    let me = posix.take_terminal(TTY)?
     let o = base.Options.new(.Zsh)
     for x in [base.Opt.Monitor, .Interactive, .ShinStdin] { o.set(x, true) }
-    let sh = Shell { jobs: jobs.Table.new(me, .Some(TTY)), options: move o, mode: bzsys.save_mode(TTY)?, status: 0, last: 0, pipe: [] }
+    let sh = Shell { jobs: jobs.Table.new(me, .Some(TTY)), options: move o, mode: posix.save_mode(TTY)?, status: 0, last: 0, pipe: [] }
     let buf: Vec<u8> = Vec.filled(4096, 0)
     while true {
         while reap(mut sh, false) {}
         report(mut sh)
-        bzsys.restore_mode(TTY, sh.mode)?
+        posix.restore_mode(TTY, sh.mode)?
         say(std.bytes.of_str("[${sh.status}]> "))
-        let n = bzsys.read(TTY, mut buf) catch { std.os.Errno { code } => {
+        let n = posix.read(TTY, mut buf) catch { std.os.Errno { code } => {
             if code != std.os.EINTR { return 1 }
             say(b"\n")
             continue

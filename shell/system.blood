@@ -33,14 +33,14 @@ priv fn run_sysread(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Ve
     if flags.value('t') is .Some(text) {
         let .Some(n) = sh.arith(text) else { return }
         let ms = n.to_float() * 1000.0
-        if !bzsys.ready(from.to_i32(), if ms < 0.0 { -1 } else if ms > 2147483647.0 { 2147483647 } else { math.Number.Float { value: ms }.to_int() }) { sh.status = 4; return }
+        if !posix.ready(from.to_i32(), if ms < 0.0 { -1 } else if ms > 2147483647.0 { 2147483647 } else { math.Number.Float { value: ms }.to_int() }) { sh.status = 4; return }
     }
     let buf: Vec<u8> = Vec.filled(std.num.min(size, MOST_READ).to_u64(), 0)
     let n: i64 = -1
     let again = true
     while again {
         again = false
-        n = try { bzsys.read(from.to_i32(), mut buf)?.to_i64() } catch { std.os.Errno { code } => {
+        n = try { posix.read(from.to_i32(), mut buf)?.to_i64() } catch { std.os.Errno { code } => {
             if code == std.os.EINTR && !sh.stops() { again = true } else { note_errno(mut sh, code) }
             -1
         } }
@@ -67,7 +67,7 @@ priv fn run_sysread(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Ve
 priv fn write_all_of(mut sh: Shell, fd: i32, bytes: [u8]) -> u64 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let at: u64 = 0
     while at < bytes.len() {
-        let go_on = try { at += bzsys.write_some(fd, bytes[at..])?; true } catch { std.os.Errno { code } => {
+        let go_on = try { at += posix.write_some(fd, bytes[at..])?; true } catch { std.os.Errno { code } => {
             let again = code == std.os.EINTR && !sh.stops()
             if !again { note_errno(mut sh, code) }
             again
@@ -138,8 +138,8 @@ priv fn run_sysopen(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Ve
     } }
     let moved = try {
         let to: i32 = fd
-        if explicit is .Some(n) { if n != fd { bzsys.dup2(fd, n)?; close_quietly(fd); to = n } }
-        else if fd < 10 { to = bzsys.dup_high(fd)?; close_quietly(fd) }
+        if explicit is .Some(n) { if n != fd { posix.dup2(fd, n)?; close_quietly(fd); to = n } }
+        else if fd < 10 { to = posix.dup_high(fd)?; close_quietly(fd) }
         bzsys.close_on_exec(to, !keep)?
         to
     } catch { std.os.Errno { code } => {
@@ -265,7 +265,7 @@ priv fn flock(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) -> i32 needs { bzsy
         return 1
     } }
     if fd < 10 {
-        let high = bzsys.dup_high(fd) catch { std.os.Errno { .. } => -1 }
+        let high = posix.dup_high(fd) catch { std.os.Errno { .. } => -1 }
         close_quietly(fd)
         if high < 0 { return 1 }
         fd = high
@@ -368,7 +368,7 @@ priv fn run_zselect(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys
     let ready: i32 = -1
     while true {
         let code: i32 = 0
-        ready = try { bzsys.wait_many(mut items, ms)? } catch { std.os.Errno { code: e } => { code = e; -1 } }
+        ready = try { posix.wait_many(mut items, ms)? } catch { std.os.Errno { code: e } => { code = e; -1 } }
         if ready >= 0 { break }
         if code == std.os.EINTR && !sh.failed { continue }
         sh.warn_from(name, joined("error on select: ", error_text(code)))

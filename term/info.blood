@@ -89,7 +89,7 @@ priv fn read_file(path: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix } {
     let buf: Vec<u8> = Vec.filled(8192, 0)
     let good = true
     while good && out.len() <= MOST {
-        let n = try { bzsys.read(fd, mut buf)? } catch { std.os.Errno { code } => {
+        let n = try { posix.read(fd, mut buf)? } catch { std.os.Errno { code } => {
             if code == std.os.EINTR { continue }
             good = false
             0
@@ -97,7 +97,7 @@ priv fn read_file(path: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix } {
         if n == 0 { break }
         out.push_bytes(buf[..n])
     }
-    let _ = try { bzsys.close(fd)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { posix.close(fd)?; true } catch { std.os.Errno { .. } => false }
     if good && out.len() <= MOST { .Some(out) } else { .None }
 }
 

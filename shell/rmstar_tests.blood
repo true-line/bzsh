@@ -36,9 +36,9 @@ test "the question before a directory is emptied" {
 /// Expands `*` as if after `rm`, while a child at the other end of the terminal types `keys` once it
 /// has read the question. Gives whether the words came out.
 priv fn answered(keys: str) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
-    let pty = bzsys.open_pty()?
+    let pty = posix.open_pty()?
     let tty = bzsys.open(pty.name, .ReadWrite)?
-    let side = bzsys.fork(.Same, .None)?
+    let side = posix.fork(.Same, .None)?
     if side is .Parent { pid } {
         let sh = Shell.new("zsh", base.Options.new(.Zsh))
         sh.jobs.tty = .Some(tty)
@@ -46,23 +46,23 @@ priv fn answered(keys: str) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs
         let got = expand_as(mut sh, [[base.tok.STAR]], Mode { guards: true })
         let stopped = sh.failed
         let _ = move sh.close()
-        let _ = bzsys.wait(pid)?
-        bzsys.close(tty)?
-        bzsys.close(pty.fd)?
+        let _ = posix.wait(pid)?
+        posix.close(tty)?
+        posix.close(pty.fd)?
         assert (got is .None) == stopped
         return got is .Some(_)
     }
     let seen: Vec<u8> = []
     let buf: Vec<u8> = Vec.filled(256, 0)
     try {
-        while seen.len() == 0 || seen[seen.len() - 1] != 7 { let n = bzsys.read(pty.fd, mut buf)?; seen.push_bytes(buf[..n]) }
+        while seen.len() == 0 || seen[seen.len() - 1] != 7 { let n = posix.read(pty.fd, mut buf)?; seen.push_bytes(buf[..n]) }
         // What is typed before the question is thrown away.
-        bzsys.pause(200)
-        bzsys.write_all(pty.fd, keys)?
+        posix.pause(200)
+        posix.write_all(pty.fd, keys)?
         // On macOS the shell can't change the terminal back before its answer has been read.
-        while seen[seen.len() - 1] != '\n' { let n = bzsys.read(pty.fd, mut buf)?; seen.push_bytes(buf[..n]) }
-    } catch { std.os.Errno { .. } => { bzsys.exit_now(1) } }
-    bzsys.exit_now(0)
+        while seen[seen.len() - 1] != '\n' { let n = posix.read(pty.fd, mut buf)?; seen.push_bytes(buf[..n]) }
+    } catch { std.os.Errno { .. } => { posix.exit_now(1) } }
+    posix.exit_now(0)
     false
 }
 

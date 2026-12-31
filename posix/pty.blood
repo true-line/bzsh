@@ -1,5 +1,5 @@
-// Pseudo terminals, for zsh/zpty.
-namespace bzsys
+/// Pseudo terminals.
+namespace posix
 
 /// The two ends of a pseudo terminal.
 pub struct Pty {
@@ -9,15 +9,15 @@ pub struct Pty {
     pub name: Vec<u8>,
 }
 
-pub fn open_pty() -> Pty needs { Files } fails { std.os.Errno } {
-    let low = Files.posix_openpt(std.os.O_RDWR | O_NOCTTY)?
-    defer { let _ = try { Files.close(low)? } catch { std.os.Errno { .. } => 0 } }
-    let fd = Files.fcntl(low, F_DUPFD_CLOEXEC, 10)?
-    errdefer { let _ = try { Files.close(fd)? } catch { std.os.Errno { .. } => 0 } }
-    let _ = Files.grantpt(fd)?
-    let _ = Files.unlockpt(fd)?
+pub fn open_pty() -> Pty needs { Sys } fails { std.os.Errno } {
+    let low = Sys.posix_openpt(std.os.O_RDWR | O_NOCTTY)?
+    defer { let _ = try { Sys.close(low)? } catch { std.os.Errno { .. } => 0 } }
+    let fd = Sys.fcntl(low, F_DUPFD_CLOEXEC, 10)?
+    errdefer { let _ = try { Sys.close(fd)? } catch { std.os.Errno { .. } => 0 } }
+    let _ = Sys.grantpt(fd)?
+    let _ = Sys.unlockpt(fd)?
     let name: Vec<u8> = Vec.filled(256, 0)
-    if Files.ptsname_r(fd, mut name) != 0 { fail std.os.Errno { code: std.os.ENOTTY } }
+    if Sys.ptsname_r(fd, mut name) != 0 { fail std.os.Errno { code: std.os.ENOTTY } }
     name.truncate(std.bytes.find_byte(name, 0, name.len(), 0))
     Pty { fd, name }
 }
@@ -30,9 +30,9 @@ priv const TIOCSCTTY: u64 = if std.os.linux() { 0x540e } else { 0x20007461 }
 
 /// In a forked child: leads a session on the terminal `name`, which becomes its input, output and
 /// errors. A size of 0 by 0 stays as it is.
-pub fn enter_pty(name: [u8], size: TtySize, echo: bool) needs { Files, Posix } fails { std.os.Errno } {
-    let _ = Files.setsid()?
-    let fd = Files.open(c_bytes(name)?, std.os.O_RDWR | O_NOCTTY, 0)?
+pub fn enter_pty(name: [u8], size: TtySize, echo: bool) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.setsid()?
+    let fd = Sys.open(c_bytes(name)?, std.os.O_RDWR | O_NOCTTY, 0)?
     // Without these the session still works.
     let _ = try {
         if size.rows > 0 || size.cols > 0 {
@@ -41,18 +41,18 @@ pub fn enter_pty(name: [u8], size: TtySize, echo: bool) needs { Files, Posix } f
             v.bytes[1] = (size.rows >> 8 & 0xff).to_u8()
             v.bytes[2] = (size.cols & 0xff).to_u8()
             v.bytes[3] = (size.cols >> 8 & 0xff).to_u8()
-            let _ = Posix.ioctl(fd, TIOCSWINSZ, mut v)?
+            let _ = Sys.ioctl(fd, TIOCSWINSZ, mut v)?
         }
         true
     } catch { std.os.Errno { .. } => false }
     if !echo { let _ = try { quiet_mode(fd)?; true } catch { std.os.Errno { .. } => false } }
-    let _ = try { Files.ioctl_number(fd, TIOCSCTTY, 0)? } catch { std.os.Errno { .. } => 0 }
-    for to in 0i32..3 { if fd != to { let _ = Posix.dup2(fd, to)? } }
-    if fd > 2 { let _ = Files.close(fd)? }
+    let _ = try { Sys.ioctl_number(fd, TIOCSCTTY, 0)? } catch { std.os.Errno { .. } => 0 }
+    for to in 0i32..3 { if fd != to { let _ = Sys.dup2(fd, to)? } }
+    if fd > 2 { let _ = Sys.close(fd)? }
 }
 
 /// From now on reading and writing fail with `EAGAIN` where they would have to wait.
-pub fn never_wait(fd: i32) needs { Files } fails { std.os.Errno } {
-    let flags = Files.fcntl(fd, std.os.F_GETFL, 0)?
-    let _ = Files.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK)?
+pub fn never_wait(fd: i32) needs { Sys } fails { std.os.Errno } {
+    let flags = Sys.fcntl(fd, std.os.F_GETFL, 0)?
+    let _ = Sys.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK)?
 }

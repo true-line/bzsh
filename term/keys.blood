@@ -26,7 +26,7 @@ pub enum Event {
     Interrupted,
     /// The terminal is gone. zsh with `ignoreeof` tries up to 20 times before it believes this.
     End,
-    /// The descriptor with this index in `watch` has something. `state` is made of `bzsys.READY` and
+    /// The descriptor with this index in `watch` has something. `state` is made of `posix.READY` and
     /// its neighbors.
     Watched { index: u64, state: i32 },
 }
@@ -59,7 +59,7 @@ pub fn Keys.next(mut k: Keys, wait_ms: i64, watch: [i32]) -> Event needs { bzsys
         let fds: Vec<i32> = [k.fd]
         for fd in watch { fds.push(fd) }
         let found: Vec<i32> = Vec.filled(fds.len(), 0)
-        let n: i32 = try { bzsys.wait_any(fds, mut found, wait_ms)? } catch { std.os.Errno { code } => {
+        let n: i32 = try { posix.wait_any(fds, mut found, wait_ms)? } catch { std.os.Errno { code } => {
             if code == std.os.EINTR { return .Interrupted }
             fail std.os.Errno { code }
         } }
@@ -67,15 +67,15 @@ pub fn Keys.next(mut k: Keys, wait_ms: i64, watch: [i32]) -> Event needs { bzsys
         if found[0] == 0 {
             for i in 0..watch.len() { if found[i + 1] != 0 { return .Watched { index: i, state: found[i + 1] } } }
         // The signal may have come at the end of the wait, which then doesn't tell.
-        } else if k.signals >= 0 && bzsys.ready(k.signals, 0) { return .Interrupted }
+        } else if k.signals >= 0 && posix.ready(k.signals, 0) { return .Interrupted }
     }
     let one: Vec<u8> = [0]
     let unblocked = false
     while true {
-        let n = try { bzsys.read(k.fd, mut one)? } catch { std.os.Errno { code } => {
+        let n = try { posix.read(k.fd, mut one)? } catch { std.os.Errno { code } => {
             if code == std.os.EINTR { return .Interrupted }
             // Another program left the terminal in non-blocking mode.
-            if code == std.os.EAGAIN && !unblocked { bzsys.make_blocking(k.fd)?; unblocked = true; continue }
+            if code == std.os.EAGAIN && !unblocked { posix.make_blocking(k.fd)?; unblocked = true; continue }
             fail std.os.Errno { code }
         } }
         if n == 0 { return .End }
