@@ -1,0 +1,333 @@
+// The builtin `skills`, which zsh doesn't have: lists the skills for coding agents that can be seen from here,
+// and prints those that are part of bzsh. A skill is a folder with a `SKILL.md`, see agentskills.io.
+// It only reads files. Those in a repository are by strangers, so nothing in them reaches a terminal unchecked.
+namespace shell
+
+/// A skill in a file. All real bytes, and safe to print once `safe` has seen them.
+priv struct Skill { name: Vec<u8>, about: Vec<u8>, path: Vec<u8> }
+
+/// The most of a `SKILL.md` that is read, in bytes, and the most entries of a folder.
+priv const MOST_SKILL: i64 = 1 << 20
+priv const MOST_ENTRIES: u64 = 2000
+
+/// How much of a description the list shows without `-l`, in bytes.
+priv const SHORT_ABOUT: u64 = 200
+
+priv fn run_skills(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let words = [base.tok.unmetafy(a) for a in args]
+    if flags.has('i') { install_skill(mut sh, name, words); return }
+    if words.len() == 0 { say(mut sh, name, 1, skill_list(sh, flags.has('l'))); return }
+    let out: Vec<u8> = []
+    let missing = false
+    for word in words {
+        match skill_text(sh, word) {
+            .Some(t) => { out.push_bytes(t) },
+            .None => { sh.warn_from(name, joined("no such skill: ", base.tok.metafy(safe(word, false)))); missing = true },
+        }
+    }
+    if out.len() > 0 { say(mut sh, name, 1, out) }
+    if missing { sh.status = 1 }
+}
+
+/// The text of the first skill with this name. One of bzsh's own goes first, so that no repository can pose as it.
+priv fn skill_text(sh: Shell, name: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    for (own, text) in OWN_SKILLS { if std.bytes.of_str(own) == name { return .Some(std.bytes.of_str(text)) } }
+    for (_, skills) in all_skills(sh) {
+        for s in skills {
+            if s.name != name { continue }
+            return try { .Some(safe(bzsys.read_regular(s.path)?, true)) } catch { std.os.Errno { .. } => .None }
+        }
+    }
+    .None
+}
+
+priv fn skill_list(sh: Shell, long: bool) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out = b"Part of bzsh. Read one with `skills NAME`:\n".to_vec()
+    for (own, text) in OWN_SKILLS {
+        let (_, about) = front_matter(std.bytes.of_str(text))
+        push_skill(mut out, std.bytes.of_str(own), [], about, long)
+    }
+    for (title, skills) in all_skills(sh) {
+        if skills.len() == 0 { continue }
+        out.push('\n')
+        out.push_bytes(std.bytes.of_str(title))
+        out.push_bytes(":\n")
+        for s in skills { push_skill(mut out, s.name, s.path, s.about, long) }
+    }
+    out
+}
+
+priv fn push_skill(mut out: Vec<u8>, name: [u8], path: [u8], about: [u8], long: bool) {
+    out.push_bytes(safe(name, false))
+    if path.len() > 0 { out.push_bytes("  "); out.push_bytes(safe(path, false)) }
+    out.push_bytes("\n    ")
+    if about.len() == 0 { out.push_bytes("(no description)\n"); return }
+    let end = about.len()
+    if !long && end > SHORT_ABOUT {
+        end = SHORT_ABOUT
+        // Not in the middle of a character.
+        while end > 0 && about[end] & 0xc0 == 0x80 { end -= 1 }
+    }
+    out.push_bytes(safe(about[..end], false))
+    out.push_bytes(if end < about.len() { "...\n" } else { "\n" })
+}
+
+/// Text that others chose, with a `?` for whatever a terminal may obey or a reader can't see. `lines` keeps
+/// line ends and tabs.
+priv fn safe(text: [u8], lines: bool) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        if c < 128 {
+            out.push(if (c >= 32 && c != 127) || (lines && (c == '\n' || c == '\t')) { c } else { '?' })
+            i += 1
+            continue
+        }
+        let n: u64 = try { std.bytes.decode_utf8_at(text, i)?.len } catch { std.Malformed { .. } => 0 }
+        if n == 0 || is_unseen(text[i..i + n]) { out.push('?') } else { out.push_bytes(text[i..i + n]) }
+        i += std.num.max(n, 1)
+    }
+    out
+}
+
+/// Whether this character of two bytes or more is a control character, has no width, changes the direction of
+/// the text or is one of the tags that can hide a message.
+priv fn is_unseen(c: [u8]) -> bool {
+    match c.len() {
+        2 => c[0] == 0xc2 && (c[1] < 0xa0 || c[1] == 0xad),
+        // U+200B to U+200F, U+2028 to U+202E, U+2060 to U+206F, U+FEFF
+        3 => (c[0] == 0xe2 && c[1] == 0x80 && ((c[2] >= 0x8b && c[2] <= 0x8f) || (c[2] >= 0xa8 && c[2] <= 0xae))) ||
+            (c[0] == 0xe2 && c[1] == 0x81 && c[2] >= 0xa0 && c[2] <= 0xaf) || (c[0] == 0xef && c[1] == 0xbb && c[2] == 0xbf),
+        // U+E0000 to U+E0FFF
+        4 => c[0] == 0xf3 && c[1] == 0xa0,
+        _ => false,
+    }
+}
+
+// ---- where they are ----
+
+/// The skills in files, by who put them there. A file that has two names counts once.
+priv fn all_skills(sh: Shell) -> Vec<(str, Vec<Skill>)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let seen: Vec<(i64, i64)> = []
+    let home = base.tok.unmetafy(text_of(sh, "HOME"))
+    let yours: Vec<Skill> = []
+    for dir in home_folders(sh, home) { add_skills(mut yours, mut seen, dir) }
+    let machine: Vec<Skill> = []
+    for dir in ["/etc/codex/skills", "/etc/claude-code/.claude/skills", "/Library/Application Support/ClaudeCode/.claude/skills"] {
+        add_skills(mut machine, mut seen, std.bytes.of_str(dir))
+    }
+    let project: Vec<Skill> = []
+    for dir in project_folders(home) { for f in agent_folders(dir) { add_skills(mut project, mut seen, f) } }
+    [("Yours", move yours), ("For everyone on this computer", move machine), ("From this project, by its authors", move project)]
+}
+
+/// Agents each have a folder with a dot, such as `~/.claude/skills`. Many share `~/.agents/skills`.
+priv fn home_folders(sh: Shell, home: [u8]) -> Vec<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out: Vec<Vec<u8>> = []
+    for name in ["CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
+        let dir = base.tok.unmetafy(text_of(sh, name))
+        if at_or_0(dir, 0) == '/' { out.push(slashed(dir, b"skills")) }
+    }
+    if at_or_0(home, 0) != '/' { return out }
+    for f in agent_folders(home) { out.push(f.clone()) }
+    let config = base.tok.unmetafy(text_of(sh, "XDG_CONFIG_HOME"))
+    if at_or_0(config, 0) != '/' { config = slashed(home, b".config") }
+    for name in entry_names(config) { out.push(slashed(slashed(config, name), b"skills")) }
+    out
+}
+
+/// `skills` and `agent/skills` in each folder here whose name starts with a dot.
+priv fn agent_folders(dir: [u8]) -> Vec<Vec<u8>> needs { bzsys.Dirs } {
+    let out: Vec<Vec<u8>> = []
+    for name in entry_names(dir) {
+        if name[0] != '.' || name == b".git" { continue }
+        let own = slashed(if dir == b"/" { dir[..0] } else { dir }, name)
+        out.push(slashed(own, b"skills"))
+        out.push(slashed(own, b"agent/skills"))
+    }
+    out
+}
+
+/// The current directory and those above it, up to the top of the repository. Without one, only the first.
+priv fn project_folders(home: [u8]) -> Vec<Vec<u8>> needs { bzsys.Files, bzsys.Dirs } {
+    let here = try { bzsys.cwd()? } catch { std.os.Errno { .. } => return [] }
+    let out: Vec<Vec<u8>> = []
+    let dir = here.clone()
+    while dir != home {
+        out.push(dir.clone())
+        // A worktree has a file with this name.
+        if path_status(slashed(dir, b".git"), false) is .Ok(_) { return out }
+        if dir.len() <= 1 { break }
+        let end = dir.len() - file_part(dir).len()
+        dir = dir[..std.num.max(end - 1, 1)].to_vec()
+    }
+    if here == home { [] } else { [here] }
+}
+
+priv fn add_skills(mut out: Vec<Skill>, mut seen: Vec<(i64, i64)>, dir: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    for entry in entry_names(dir) {
+        let path = slashed(slashed(dir, entry), b"SKILL.md")
+        let .Ok(s) = path_status(path, true) else { continue }
+        if s.kind() != .Regular || seen.contains((s.dev, s.ino)) { continue }
+        seen.push((s.dev, s.ino))
+        let text: Vec<u8> = if s.size > MOST_SKILL { [] } else { try { bzsys.read_regular(path)? } catch { std.os.Errno { .. } => [] } }
+        // What `skills -i` wrote says nothing that the list doesn't.
+        if entry == b"bzsh" && text == std.bytes.of_str(BZSH_SKILL) { continue }
+        let (name, about) = front_matter(text)
+        out.push(Skill { name: if name.len() > 0 { name } else { entry.clone() }, about, path })
+    }
+}
+
+/// The names in a folder, sorted. None if it can't be read.
+priv fn entry_names(dir: [u8]) -> Vec<Vec<u8>> needs { bzsys.Dirs } {
+    let out: Vec<Vec<u8>> = []
+    let buf: Vec<u8> = Vec.filled(16384, 0)
+    let _ = try {
+        let d = bzsys.Dir.open(bzsys.At.here(), dir)?
+        defer d.close()
+        while out.len() < MOST_ENTRIES {
+            let used = d.read(mut buf)?
+            if used == 0 { break }
+            let all = bzsys.Entries.new()
+            while all.next(buf, used) is .Some(e) { out.push(buf[e.from..e.to].to_vec()) }
+        }
+        0
+    } catch { std.os.Errno { code } => code }
+    out.sort_by { a, b => std.bytes.cmp(a, b) }
+    out
+}
+
+// ---- the lines at the start of a SKILL.md ----
+
+/// The name and the description from the YAML between the two `---`, on one line each. Empty if missing.
+/// Only what skills use: plain and quoted text, also over several lines, and blocks after `|` or `>`.
+priv fn front_matter(text: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let name: Vec<u8> = []
+    let about: Vec<u8> = []
+    let lines = parts_of(text, '\n')
+    if lines.len() == 0 || trimmed(lines[0]) != b"---" { return (name, about) }
+    let i: u64 = 1
+    while i < lines.len() && trimmed(lines[i]) != b"---" {
+        let line = lines[i].clone()
+        i += 1
+        let is_name = std.bytes.starts_with(line, b"name:")
+        if !is_name && !std.bytes.starts_with(line, b"description:") { continue }
+        let value = trimmed(line[if is_name { 5 } else { 12 }..])
+        let first = at_or_0(value, 0)
+        let block = first == '|' || first == '>'
+        if block { value = [] }
+        while i < lines.len() && (trimmed(lines[i]).len() == 0 || lines[i][0] == ' ' || lines[i][0] == '\t') {
+            value.push(' ')
+            value.push_bytes(trimmed(lines[i]))
+            i += 1
+        }
+        value = one_spaced(if block { value } else { unquoted(trimmed(value)) })
+        if is_name { name = value } else { about = value }
+    }
+    (name, about)
+}
+
+priv fn is_blank_byte(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+priv fn trimmed(text: [u8]) -> Vec<u8> {
+    let from: u64 = 0
+    let to = text.len()
+    while from < to && is_blank_byte(text[from]) { from += 1 }
+    while to > from && is_blank_byte(text[to - 1]) { to -= 1 }
+    text[from..to].to_vec()
+}
+
+/// With one space for each run of blanks.
+priv fn one_spaced(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in trimmed(text) {
+        if !is_blank_byte(c) { out.push(c) } else if out[out.len() - 1] != ' ' { out.push(' ') }
+    }
+    out
+}
+
+/// A YAML value without its quotes, or a plain one without the comment after it.
+priv fn unquoted(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let quote = at_or_0(text, 0)
+    let quoted = quote == '"' || quote == '\''
+    let i: u64 = if quoted { 1 } else { 0 }
+    while i < text.len() {
+        let c = text[i]
+        let next = at_or_0(text, i + 1)
+        if quoted && c == quote {
+            if quote == '"' || next != quote { break }
+            i += 1
+        } else if quote == '"' && c == '\\' && next != 0 {
+            i += 1
+            c = if next == 'n' || next == 't' { ' ' } else { next }
+        } else if !quoted && c == '#' && i > 0 && is_blank_byte(text[i - 1]) {
+            break
+        }
+        out.push(c)
+        i += 1
+    }
+    out
+}
+
+// ---- skills -i ----
+
+/// Writes the skill `bzsh` where agents look, so that they learn of this builtin. Only a folder of that name
+/// changes, and only if it is ours. The file just points to `skills`, so an update of bzsh doesn't outdate it.
+priv fn install_skill(mut sh: Shell, name: [u8], dirs: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    sh.status = 1
+    if sh.options.is_on(.Restricted) { sh.warn_from(name, "-i: restricted"); return }
+    let into = dirs.clone()
+    if into.len() == 0 {
+        let home = base.tok.unmetafy(text_of(sh, "HOME"))
+        if at_or_0(home, 0) != '/' { sh.warn_from(name, "-i: HOME not set"); return }
+        into.push(slashed(home, b".agents/skills"))
+        // Claude Code doesn't look there.
+        let claude = base.tok.unmetafy(text_of(sh, "CLAUDE_CONFIG_DIR"))
+        if at_or_0(claude, 0) != '/' { claude = slashed(home, b".claude") }
+        if path_status(claude, true) is .Ok(_) { into.push(slashed(claude, b"skills")) }
+    }
+    let (_, text) = OWN_SKILLS[0]
+    let done: Vec<u8> = []
+    let bad = false
+    for dir in into {
+        let folder = slashed(dir, b"bzsh")
+        let path = slashed(folder, b"SKILL.md")
+        let shown = base.tok.metafy(safe(path, false))
+        let problem = try {
+            make_dirs(folder)?
+            match path_status(path, false) {
+                .Ok(s) => {
+                    let ours = s.kind() == .Regular && s.size < MOST_SKILL && has_mark(bzsys.read_regular(path)?)
+                    if !ours { sh.warn_from(name, joined("not written by bzsh, left as it is: ", shown)); bad = true; continue }
+                },
+                .Err(e) => { if e.code != std.os.ENOENT { fail std.os.Errno { code: e.code } } },
+            }
+            bzsys.write_regular(path, std.bytes.of_str(text))?
+            0
+        } catch { std.os.Errno { code } => code }
+        if problem != 0 {
+            sh.warn_from(name, joined(joined(shown, ": "), error_text(problem)))
+            bad = true
+            continue
+        }
+        done.push_bytes(safe(path, false))
+        done.push('\n')
+    }
+    if done.len() > 0 { say(mut sh, name, 1, done) }
+    if bad { sh.status = 1 }
+}
+
+priv const MARK_OF_OURS: str = "<!-- Written by `skills -i` of bzsh. -->"
+
+priv fn has_mark(text: [u8]) -> bool { parts_of(text, '\n').contains(std.bytes.of_str(MARK_OF_OURS)) }
+
+/// A folder and those above it that are missing.
+priv fn make_dirs(path: [u8]) needs { bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    for end in 1..path.len() + 1 {
+        if end < path.len() && path[end] != '/' { continue }
+        if path_status(path[..end], true) is .Ok(_) { continue }
+        bzsys.make_dir(path[..end], 0o777)?
+    }
+}
