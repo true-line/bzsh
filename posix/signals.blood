@@ -1,7 +1,7 @@
 /// Signals: what they do here, and which ones came.
 namespace posix
 
-/// Same order as `SIGNALS` in `bzsys.c`.
+/// Same order as `SIGNALS` in `posix.c`.
 @derive(Copy, Eq, Show, std.arena.Ordinal)
 pub enum Signal {
     Hup,
@@ -24,7 +24,7 @@ pub enum Signal {
 
 priv fn Signal.tag(s: Signal) -> i32 { std.arena.Ordinal.index(s).to_i32() }
 
-/// In the order `bzsys_signal` in `bzsys.c` numbers them.
+/// In the order `bposix_signal` in `posix.c` numbers them.
 @derive(Copy, Eq, Show, std.arena.Ordinal)
 pub enum Action {
     Default,

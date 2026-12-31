@@ -1,0 +1,81 @@
+/// The examples of README.md, as tests so that they stay right.
+namespace posix
+
+priv fn read_all(fd: i32) -> Vec<u8> needs { Sys } fails { std.os.Errno } {
+    let out: Vec<u8> = []
+    let part: Vec<u8> = Vec.filled(4096, 0)
+    loop {
+        let n = read(fd, mut part)?
+        if n == 0 { return out }
+        out.push_bytes(part[..n])
+    }
+}
+
+/// What a program prints, and how it ended.
+priv fn output_of(move path: str, move argv: Vec<str>) -> (Vec<u8>, Change) needs { Sys } fails { std.os.Errno } {
+    let p = pipe()?
+    defer shut(p.r)
+    let child = try { spawn(Spawn { path: move path, argv: move argv, redirects: [Redirect { from: p.w, to: 1 }] })? } catch {
+        std.os.Errno { code } => { shut(p.w); fail std.os.Errno { code } }
+    }
+    // Reading ends when nobody has the other end open any more.
+    close(p.w)?
+    let text = read_all(p.r)?
+    (text, wait(child)?.change)
+}
+
+test "example: the output of a program" {
+    provide { Sys } {
+        let (text, change) = output_of("/bin/echo", ["echo", "hello"])?
+        assert text == b"hello\n".to_vec() && change == .Exited { status: 0 }
+    }
+}
+
+test "example: a time limit for a job" {
+    provide { Sys } {
+        let job = spawn(Spawn { path: "/bin/sh", argv: ["sh", "-c", "sleep 60 | cat"], group: .New })?
+        let limit = clock_us() + 50000
+        while poll_child(job)? is .None {
+            // The whole group, so that `sleep` ends too.
+            if clock_us() > limit { kill(-job, .Kill)?; break }
+            pause(10)
+        }
+        assert is_group_gone(job) || wait(job)?.change is .Killed { .. }
+    }
+}
+
+test "example: waiting for input or a signal" {
+    provide { Sys } {
+        let p = pipe()?
+        defer { shut(p.r); shut(p.w) }
+        on_signal(.Usr1, .Catch)?
+        kill(pid(), .Usr1)?
+        let found: [i32; 2] = [0, 0]
+        let _ = wait_any([p.r, signal_fd()?], mut found, -1)?
+        assert found[0] == 0 && found[1] == READY && take_signals().has(.Usr1)
+        on_signal(.Usr1, .Default)?
+    }
+}
+
+test "example: a program on a terminal of its own" {
+    provide { Sys } {
+        let t = open_pty()?
+        defer shut(t.fd)
+        match fork(.Same, .None)? {
+            .Child => {
+                let _ = try {
+                    enter_pty(t.name, TtySize { rows: 24, cols: 80 }, true)?
+                    exec("/bin/sh", ["sh", "-c", "test -t 0 && stty size"], .None)?
+                    0
+                } catch { std.os.Errno { code } => code }
+                exit_now(127)
+            },
+            .Parent { pid } => {
+                let part: Vec<u8> = Vec.filled(64, 0)
+                let n = read(t.fd, mut part)?
+                assert std.bytes.starts_with(part[..n], b"24 80")
+                assert wait(pid)?.change == .Exited { status: 0 }
+            },
+        }
+    }
+}

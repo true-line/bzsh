@@ -300,6 +300,8 @@ a() { zle -M "${(j:,:)${(qq)killring}} $#killring" }; w a '^Xa'; b() { killring=
     "exit in a function": ([b"sleep 9 &\r", b"f() { exit 2; echo in }; f; echo no\r", b"echo $?\r", b"f\r", b"f\r"], ""),
     "end of file with a job": ([b"sleep 9 &\r", D, D], ""),
     "interrupt a pipeline": ([b"sleep 9 | cat\r", C, b"echo $? $pipestatus\r"], ""),
+    "stop a subshell with more to do": ([b"(sleep 2; print done $?)\r", Z, b"fg\r", *WAIT * 2, b"echo $?\r", b"(sleep 1 | cat; print done $?) | cat\r", Z, b"fg\r", *WAIT, b"(sleep 1 & wait; print done $?)\r", Z, b"fg\r", *WAIT, b"(sleep 99; print done $?)\r", Z, b"fg\r", Z, b"fg\r", C, b"echo $?\r"], ""),
+    "stop nested subshells": ([b"(sleep 1; (sleep .8; print in $?); print out $?)\r", Z, b"bg\r", *WAIT * 3, b"jobs\r"], ""),
     # With the longer waits of a second try, these take more than 9 seconds.
     "resume by number": ([b"sleep 2\r", Z, b"%1\r", *WAIT * 2, b"echo $?\r", b"sleep 99\r", Z, b"%1 &\r", b"jobs\r", b"%5\r", b"echo $?\r", b"%%\r", C, b"sleep 9\r", Z, b"%1 &|\r", b"jobs\r", b"x=1 %1\r", b"echo %1\r"], ""),
     "resume by name": ([b"sleep 99\r", Z, b"sleep 0\r", b"sleep >/dev/null\r", b"sleep | :\r", b"sl\r", Z, b"sleep\r", C, b"sleep\r", b"cat\r", Z, b"sleep 99\r", Z, b"cat\r", D, b"jobs\r", b"unsetopt autoresume\r", b"sleep\r", b"kill %sleep\r"], "setopt autoresume"),

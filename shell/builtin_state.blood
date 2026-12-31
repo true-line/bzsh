@@ -521,7 +521,7 @@ priv fn run_unset(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<
         // Not worth loading a module for.
         if !has_index && sh.modules.has_stub('p', var) { sh.modules.drop_stub('p', var); continue }
         if sh.params.find(var) is .None { let _ = sh.load_param(var) }
-        if sh.params.get(var) is .None && (has_index || !is_read_only(var)) { continue }
+        if sh.params.get(var) is .None && (has_index || !(only_declared(sh, var) || is_read_only(var))) { continue }
         if !has_index { if !forget(mut sh, name, var) { bad = true }; continue }
         if !unset_part(mut sh, name, a, var, a[open + 1..a.len() - 1]) { bad = true }
     }

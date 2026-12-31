@@ -316,11 +316,16 @@ pub fn Table.is_busy(t: Table, n: u64, o: base.Options) -> bool {
     n < t.jobs.len() && t.jobs[n].used && !t.jobs[n].done && !(o.is_on(.Interactive) && t.jobs[n].stopped)
 }
 
+/// Nobody else could wake a job that stops inside a subshell. (C: the `subsh` case of `zwaitjob`)
+pub fn Table.wake_inner(mut t: Table, n: u64, o: base.Options) needs { bzsys.Posix } {
+    if !t.in_subshell || n >= t.jobs.len() || !t.jobs[n].used || !t.jobs[n].stopped { return }
+    if t.signal(n, number(.Cont), o) == 0 { t.make_running(n) }
+}
+
 /// Call after each change while waiting for job `n`. True if the wait is over.
 pub fn Table.waited(mut t: Table, n: u64, o: base.Options, dir: [u8], mut out: Outcome) -> bool needs { bzsys.Posix, bzsys.Files } {
     if n >= t.jobs.len() || !t.jobs[n].used { return true }
-    // Nobody could wake a job that stops inside a subshell.
-    if t.in_subshell && t.jobs[n].stopped { let _ = t.signal(n, number(.Cont), o) }
+    t.wake_inner(n, o)
     if t.jobs[n].has_sub && t.follow_sub(n, true, o, dir, mut out) { return true }
     !t.is_busy(n, o)
 }
