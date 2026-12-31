@@ -1,4 +1,4 @@
-// zsh/curses. Ported from zsh 5.9 `Src/Modules/curses.c`. See LICENSE-zsh.
+// zsh/curses. Ported from zsh 5.9 `Src/Modules/curses.c`. See LICENSE-zsh and LICENSE-zsh-notices.
 namespace shell
 
 /// C: `zc_win`

@@ -1,3 +1,4 @@
+Changes zsh so that it writes down what completion saw. The code around the changes is zsh's: see LICENSE-zsh.
 --- a/Src/Zle/compcore.c
 +++ b/Src/Zle/compcore.c
 @@ -277,6 +277,40 @@

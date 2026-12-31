@@ -1,4 +1,4 @@
-// Ported from zsh 5.9 `Src/Modules/datetime.c`. See LICENSE-zsh.
+// Ported from zsh 5.9 `Src/Modules/datetime.c`. See LICENSE-zsh and LICENSE-zsh-notices.
 namespace shell
 
 /// Makes local times follow `$TZ`, and names of months the locale. With `any` a `TZ` that is not

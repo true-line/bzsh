@@ -1,4 +1,5 @@
-// Ported from zsh 5.9 `Src/Modules/files.c`, `langinfo.c` and `mapfile.c`. See LICENSE-zsh.
+// Ported from zsh 5.9 `Src/Modules/files.c`, `langinfo.c` and `mapfile.c`.
+// See LICENSE-zsh and LICENSE-zsh-notices.
 //
 // Going through a tree never changes the current directory: each directory is opened from the one
 // above it, and never through a symbolic link, so nothing can be swapped in while it runs.
