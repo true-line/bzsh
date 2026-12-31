@@ -66,6 +66,11 @@ jobs:
       - name: Compare what a full-screen program gets
         if: ${{ !cancelled() }}
         run: python3 tests/compare_programs.py "$RUNNER_TEMP/bzsh" /bin/zsh
+      - name: Start programs many times
+        if: ${{ !cancelled() }}
+        run: |
+          python3 tests/start_many.py "$RUNNER_TEMP/bzsh" 1000
+          python3 tests/start_many.py /bin/zsh 1000
       - name: Compare sessions with plugins
         if: ${{ !cancelled() }}
         run: |

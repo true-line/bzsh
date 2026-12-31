@@ -207,6 +207,11 @@ int bposix_signal_fd(void) {
     }
     wake_fds[0] = r;
     wake_fds[1] = w;
+    /* One that came before there was a pipe. If it comes right now, this is one byte too many. */
+    if (atomic_load(&pending) != 0) {
+        ssize_t n = write(w, "", 1);
+        (void)n;
+    }
     return r;
 }
 
