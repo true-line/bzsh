@@ -7,7 +7,7 @@ inside a signal handler; the rest is Blood that calls the C library directly.
 ## Adding it
 
 ```sh
-blood pkg add github:true-line/bzsh@TAG --path posix --allow-ffi
+blood pkg add github:true-line/bzsh@v0.1.0-posix --path posix --allow-ffi
 ```
 
 `main` provides the raw operations, and every function that uses them says `needs { posix.Sys }`:
