@@ -89,14 +89,14 @@ priv fn lock_fd(mut l: Lock, f: File, patient: bool) -> Locked needs { bzsys.Fil
     .Busy
 }
 
-priv fn close_quietly(fd: i32) needs { bzsys.Posix } { bzsys.close(fd) ?? {} }
+priv fn close_quietly(fd: i32) needs { bzsys.Posix } { posix.close(fd) ?? {} }
 
 /// A symbolic link that names its owner, which works on network disks too.
 priv fn lock_link(f: File, patient: bool) -> Locked needs { bzsys.Files, bzsys.Posix } {
     let path = real_bytes(f.path, b".LOCK")
     let target = std.bytes.Bytes.new()
     target.push_str("/pid-")
-    target.push_i64(bzsys.pid().to_i64())
+    target.push_i64(posix.pid().to_i64())
     target.push_str("/host-")
     target.push_bytes(base.tok.unmetafy(f.host))
     let wait: i64 = 67
@@ -243,7 +243,7 @@ priv fn read_all(fd: i32) -> Vec<u8> needs { bzsys.Posix } fails { std.os.Errno 
     let out: Vec<u8> = []
     let chunk: Vec<u8> = Vec.filled(65536, 0)
     loop {
-        let n = bzsys.read(fd, mut chunk) catch {
+        let n = posix.read(fd, mut chunk) catch {
             std.os.Errno { code } if code == std.os.EINTR => { continue },
             _ => ?,
         }
@@ -410,7 +410,7 @@ pub fn History.write_file(
         let result = try h.list.put_events(out.fd, from, flags, extended, skip)
         let saved: i32 = 0
         if result is .Err(e) { saved = e.code }
-        try { bzsys.close(out.fd)? } catch { std.os.Errno { code } => { if saved == 0 { saved = code } } }
+        try { posix.close(out.fd)? } catch { std.os.Errno { code } => { if saved == 0 { saved = code } } }
         if saved != 0 {
             failed = .Some(trouble(
                 if out.copy { "failed to write history file ?.new: %e" } else { "failed to write history file ?: %e" },
@@ -527,7 +527,7 @@ priv fn List.put_events(
             l.file.lines += 1
         }
     }
-    bzsys.write_all(fd, out)?
+    posix.write_all(fd, out)?
     if last is .Some(k) && how.own_file {
         let info = bzsys.fd_info(fd)?
         l.file.size = info.size

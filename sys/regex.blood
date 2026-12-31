@@ -25,21 +25,48 @@ priv fn until_nul(s: [u8]) -> Vec<u8> {
 /// Looks for the extended regular expression `re` in `text`, as the system's `regexec` does it. Both
 /// end at a NUL, if they have one.
 pub fn find_regex(re: [u8], text: [u8], any_case: bool) -> RegexResult needs { Posix } {
-    // No expression has more groups than parentheses.
-    let pairs: u64 = 1
-    for c in re { if c == '(' { pairs += 1 } }
-    let raw: Vec<i64> = Vec.filled(pairs * 2, 0)
-    let msg: Vec<u8> = Vec.filled(256, 0)
-    let n = Posix.regex(until_nul(re), until_nul(text), if any_case { 1 } else { 0 }, mut raw, mut msg)
-    if n == 0 { return .NotFound }
-    if n < 0 {
-        msg.truncate(std.bytes.find_byte(msg, 0, msg.len(), 0))
-        return if n == -1 { .BadRegex { text: msg } } else { .Failed { text: msg } }
-    }
+    Own.need_locale()
+    let raw = RawRegex { words: [0; 8] }
+    let wrong = Own.regcomp(mut raw, until_nul(re), REG_EXTENDED | (if any_case { REG_ICASE } else { 0 }))
+    if wrong != 0 { return .BadRegex { text: why(wrong, raw) } }
+    defer { Own.regfree(mut raw) }
+    let pairs = raw.words[GROUPS_AT] + 1
+    // Two numbers for each, of 4 bytes on Linux and 8 on macOS, which this fills from `found[0]` on.
+    let wide: u64 = if std.os.linux() { 1 } else { 2 }
+    let found: Vec<i32> = Vec.filled(pairs * 2 * wide, 0)
+    let rc = Own.regexec(raw, until_nul(text), pairs, mut found, 0)
+    if rc == REG_NOMATCH { return .NotFound }
+    if rc != 0 { return .Failed { text: why(rc, raw) } }
     let places: Vec<Option<Place>> = []
-    for i in 0..n.to_u64() {
-        let from = raw[2 * i]
-        places.push(if from < 0 { .None } else { .Some(Place { from: from.to_u64(), to: raw[2 * i + 1].to_u64() }) })
+    for i in 0..pairs {
+        let from = offset(found, 2 * i * wide)
+        places.push(if from < 0 { .None } else { .Some(Place { from: from.to_u64(), to: offset(found, (2 * i + 1) * wide).to_u64() }) })
     }
     .Found { places }
+}
+
+/// `regex_t`: 64 bytes on Linux and 32 on macOS.
+@repr(C)
+@derive(Copy)
+priv struct RawRegex { words: [u64; 8] }
+
+/// Which word of it has the number of groups.
+priv const GROUPS_AT: u64 = if std.os.linux() { 6 } else { 1 }
+
+priv const REG_EXTENDED: i32 = 1
+priv const REG_ICASE: i32 = 2
+priv const REG_NOMATCH: i32 = 1
+
+/// The number at `i`, which goes on in the next place on macOS.
+priv fn offset(found: [i32], i: u64) -> i64 {
+    if std.os.linux() { return found[i].to_i64() }
+    found[i + 1].to_i64() << 32 | (found[i].to_i64() & 0xffffffff)
+}
+
+/// The system's own words for an error.
+priv fn why(code: i32, raw: RawRegex) -> Vec<u8> needs { Posix } {
+    let msg: Vec<u8> = Vec.filled(256, 0)
+    let _ = Own.regerror(code, raw, mut msg)
+    msg.truncate(std.bytes.find_byte(msg, 0, msg.len(), 0))
+    msg
 }

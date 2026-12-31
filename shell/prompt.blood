@@ -79,7 +79,7 @@ priv fn answer_prompt(mut sh: Shell, ask: prompt.Ask) -> prompt.Answer needs { b
         },
         .Host => param_text(mut sh, "HOST"),
         .User => param_text(mut sh, "USERNAME"),
-        .Tty => .Text(base.tok.metafy(bzsys.tty_name())),
+        .Tty => .Text(base.tok.metafy(posix.tty_name())),
         .Script => .Text(sh.name.clone()),
         .File => {
             let n = sh.calls.len()

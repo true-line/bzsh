@@ -10,8 +10,8 @@ test "every builtin is found by name" {
 priv fn front(path: [u8], n: u64) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
     let fd = bzsys.private_open(path, .Read)?
     let buf: Vec<u8> = Vec.filled(n, 0)
-    let got = bzsys.read(fd, mut buf)?
-    bzsys.close(fd)?
+    let got = posix.read(fd, mut buf)?
+    posix.close(fd)?
     buf.truncate(got)
     buf
 }
@@ -28,17 +28,17 @@ test "reading ahead leaves a file where the last character ended" {
         from.settle()
         let _ = move sh.close()
         let next: Vec<u8> = [0]
-        assert bzsys.read(fd, mut next)? == 1
+        assert posix.read(fd, mut next)? == 1
         assert next[0] == all[1500]
-        bzsys.close(fd)?
+        posix.close(fd)?
     }
 }
 
 test "a pipe is read no further than asked" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-        let p = bzsys.pipe()?
-        bzsys.write_all(p.w, b"a\xc3b\xc3\xa9z")?
-        bzsys.close(p.w)?
+        let p = posix.pipe()?
+        posix.write_all(p.w, b"a\xc3b\xc3\xa9z")?
+        posix.close(p.w)?
         let sh = Shell.new("zsh", base.Options.new(.Zsh))
         let from = Source.new(p.r, true)
         assert from.character(mut sh) == b"a"
@@ -49,9 +49,9 @@ test "a pipe is read no further than asked" {
         from.settle()
         let _ = move sh.close()
         let rest: Vec<u8> = [0, 0]
-        assert bzsys.read(p.r, mut rest)? == 1
+        assert posix.read(p.r, mut rest)? == 1
         assert rest[0] == 'z'
-        bzsys.close(p.r)?
+        posix.close(p.r)?
     }
 }
 
@@ -59,9 +59,9 @@ test "a pipe is read no further than asked" {
 test "read -q takes only y and Y for yes" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         for (typed, status, answer) in [("y", 0i32, "y"), ("Yes", 0, "y"), ("n", 1, "n"), ("\n", 1, "n"), ("\u{e9}", 1, "n"), ("", 2, "n")] {
-            let p = bzsys.pipe()?
-            bzsys.write_all(p.w, std.bytes.of_str(typed))?
-            bzsys.close(p.w)?
+            let p = posix.pipe()?
+            posix.write_all(p.w, std.bytes.of_str(typed))?
+            posix.close(p.w)?
             let sh = Shell.new("zsh", base.Options.new(.Zsh))
             let flags = format.Flags.new()
             flags.set('q')
@@ -70,7 +70,7 @@ test "read -q takes only y and Y for yes" {
             assert sh.status == status
             assert text_of(sh, "x") == std.bytes.of_str(answer)
             let _ = move sh.close()
-            bzsys.close(p.r)?
+            posix.close(p.r)?
         }
     }
 }

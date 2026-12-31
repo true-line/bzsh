@@ -4,5 +4,5 @@ Package {
     name: "jobcheck"
     version: "0.1.0"
     entry: "jobcheck.main"
-    deps: [Dep { name: "base" }, Dep { name: "bzsys", allow_ffi: true }, Dep { name: "jobs", allow_ffi: true }]
+    deps: [Dep { name: "base" }, Dep { name: "bzsys", allow_ffi: true }, Dep { name: "posix", allow_ffi: true }, Dep { name: "jobs", allow_ffi: true }]
 }

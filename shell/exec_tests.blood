@@ -97,12 +97,12 @@ priv fn assign(name: str, value: str) -> base.ast.Assign {
 /// What a script printed on both outputs, then `=` and its exit status.
 priv fn result(items: Vec<base.ast.Item>, on: Vec<base.Opt>) -> str
     needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno, std.Malformed } {
-    let p = bzsys.pipe()?
-    let out = bzsys.dup_high(1)?
-    let err = bzsys.dup_high(2)?
-    bzsys.dup2(p.w, 1)?
-    bzsys.dup2(p.w, 2)?
-    bzsys.close(p.w)?
+    let p = posix.pipe()?
+    let out = posix.dup_high(1)?
+    let err = posix.dup_high(2)?
+    posix.dup2(p.w, 1)?
+    posix.dup2(p.w, 2)?
+    posix.close(p.w)?
     let options = base.Options.new(.Zsh)
     for o in on { options.set(o, true) }
     let sh = Shell.new("zsh", options)
@@ -110,18 +110,18 @@ priv fn result(items: Vec<base.ast.Item>, on: Vec<base.Opt>) -> str
     assert known
     sh.run(program(items), false)
     let status = move sh.close()
-    bzsys.dup2(out, 1)?
-    bzsys.dup2(err, 2)?
-    bzsys.close(out)?
-    bzsys.close(err)?
+    posix.dup2(out, 1)?
+    posix.dup2(err, 2)?
+    posix.close(out)?
+    posix.close(err)?
     let all = std.bytes.Bytes.new()
     let buf: Vec<u8> = Vec.filled(4096, 0)
     loop {
-        let n = bzsys.read(p.r, mut buf)?
+        let n = posix.read(p.r, mut buf)?
         if n == 0 { break }
         all.push_bytes(buf.view_of()[0..n])
     }
-    bzsys.close(p.r)?
+    posix.close(p.r)?
     let text = all.to_str()?
     "$text=$status"
 }

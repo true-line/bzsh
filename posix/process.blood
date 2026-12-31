@@ -1,0 +1,281 @@
+/// Processes: starting them, and learning what became of them.
+namespace posix
+
+/// Which process group a new child belongs to.
+@derive(Copy, Eq, Show)
+pub enum Group {
+    /// Stay in the caller's group: no job control.
+    Same,
+    /// Lead a new group, whose id is the child's pid.
+    New,
+    /// Join the group with this id.
+    Join { pgid: i32 },
+}
+
+priv fn Group.raw(g: Group) -> i32 {
+    match g {
+        .Same => -1,
+        .New => 0,
+        .Join { pgid } => pgid,
+    }
+}
+
+/// `to` in the child becomes a copy of the caller's `from`.
+@derive(Copy, Eq, Show)
+pub struct Redirect {
+    from: i32
+    to: i32
+}
+
+pub struct Spawn {
+    /// Resolved path; no `PATH` search happens here.
+    path: str
+    /// Includes `argv[0]`. No string may contain a NUL byte.
+    argv: Vec<str>
+    /// `NAME=value` strings, or `.None` to pass on this process's environment.
+    env: Option<Vec<str>> = .None
+    /// Applied as if all at once, so `0 <-> 1` swaps work.
+    redirects: Vec<Redirect> = []
+    group: Group = .Same
+    /// Hand this terminal to the child's group before it runs.
+    foreground: Option<i32> = .None
+}
+
+priv fn nul_joined(xs: Vec<str>) -> std.bytes.Bytes fails { std.os.Errno } {
+    let out = std.bytes.Bytes.new()
+    for x in xs {
+        if x.contains("\0") { fail std.os.Errno { code: std.os.EINVAL } }
+        out.push_str(x)
+        out.push_byte(0)
+    }
+    out
+}
+
+/// Starts a program. A failed `exec` (such as `ENOENT` or `EACCES`) fails here, with the child reaped
+/// and the terminal back with the caller's group if the child led a new one.
+/// Caught and ignored signals go back to what they were when this process started.
+pub fn spawn(s: Spawn) -> i32 needs { Sys } fails { std.os.Errno } {
+    let argv = nul_joined(s.argv)?
+    let env = std.bytes.Bytes.new()
+    let inherit: i32 = 1
+    if s.env is .Some(vars) {
+        env = nul_joined(vars)?
+        inherit = 0
+    }
+    let fds: Vec<i32> = []
+    for r in s.redirects {
+        fds.push(r.from)
+        fds.push(r.to)
+    }
+    Sys.spawn(c_bytes(std.bytes.of_str(s.path))?, argv, env, inherit, fds, s.group.raw(), s.foreground ?? -1)?
+}
+
+/// Which side of a `fork` is running.
+@derive(Copy, Eq, Show)
+pub enum Forked {
+    Child,
+    Parent { pid: i32 },
+}
+
+/// Splits this process for a subshell. The child keeps running Blood code and must finish with
+/// `exit_now`, so that it never unwinds into the parent's cleanup.
+pub fn fork(group: Group, foreground: Option<i32>) -> Forked needs { Sys } fails { std.os.Errno } {
+    let pid = Sys.fork(group.raw(), foreground ?? -1)?
+    if pid == 0 { .Child } else { .Parent { pid } }
+}
+
+/// Replaces this process with a program; comes back only by failing.
+pub fn exec(path: str, argv: Vec<str>, env: Option<Vec<str>>) needs { Sys } fails { std.os.Errno } {
+    let args = nul_joined(argv)?
+    let vars = std.bytes.Bytes.new()
+    let inherit: i32 = 1
+    if env is .Some(list) {
+        vars = nul_joined(list)?
+        inherit = 0
+    }
+    let _ = Sys.exec(c_bytes(std.bytes.of_str(path))?, args, vars, inherit)?
+}
+
+/// Ends the process at once, without running `defer`s.
+pub fn exit_now(code: i32) needs { Sys } { Sys.exit_now(code) }
+
+/// Lowers the priority of this process.
+pub fn be_nice(more: i32) needs { Sys } fails { std.os.Errno } { let _ = Sys.be_nice(more)? }
+
+/// `exec` for byte strings that need not be UTF-8. `argv` and `env` hold NUL-terminated strings back
+/// to back.
+pub fn exec_raw(path: [u8], argv: [u8], env: [u8]) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.exec(c_bytes(path)?, argv, env, 0)?
+}
+
+/// `spawn` for byte strings, laid out as for `exec_raw`.
+pub fn spawn_raw(path: [u8], argv: [u8], env: [u8], group: Group, foreground: Option<i32>) -> i32 needs { Sys } fails { std.os.Errno } {
+    Sys.spawn(c_bytes(path)?, argv, env, 0, [], group.raw(), foreground ?? -1)?
+}
+
+/// `spawn_raw` in this process's group, with `out` as the program's standard output.
+pub fn spawn_output(path: [u8], argv: [u8], env: [u8], out: i32) -> i32 needs { Sys } fails { std.os.Errno } {
+    Sys.spawn(c_bytes(path)?, argv, env, 0, [out, 1], -1, -1)?
+}
+
+pub fn pid() -> i32 needs { Sys } { Sys.getpid() }
+
+/// Signal numbers here are the platform's own, as `$?` and `kill -l` need them.
+@derive(Copy, Eq, Show)
+pub enum Change {
+    Exited { status: i32 },
+    Killed { signo: i32 },
+    Stopped { signo: i32 },
+    Continued,
+}
+
+/// The `$?` value: the exit status, or 128 plus the signal number.
+pub fn Change.status(c: Change) -> i32 {
+    match c {
+        .Exited { status } => status,
+        .Killed { signo } => 128 + signo,
+        .Stopped { signo } => 128 + signo,
+        .Continued => 0,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Waited {
+    pid: i32
+    change: Change
+}
+
+/// `nohang` is `WNOHANG` or 0.
+priv fn wait_raw(pid: i32, nohang: i32) -> Option<Waited> needs { Sys } fails { std.os.Errno } {
+    let used = no_usage()
+    let status: i32 = 0
+    let got = Sys.wait4(pid, mut status, WUNTRACED | WCONTINUED | nohang, mut used)?
+    if got == 0 { return .None }
+    .Some(Waited { pid: got, change: change_of(status) })
+}
+
+/// Blocks until a child changes state. `target` is `waitpid`'s: a pid, `-1` for any child, or
+/// `-pgid` for any child in that group. Fails with `EINTR` when a caught signal arrives and
+/// `ECHILD` when no child matches.
+pub fn wait(target: i32) -> Waited needs { Sys } fails { std.os.Errno } {
+    let .Some(w) = wait_raw(target, 0)? else { fail std.os.Errno { code: std.os.ECHILD } }
+    w
+}
+
+/// Like `wait`, but returns `.None` when nothing has changed.
+pub fn poll_child(target: i32) -> Option<Waited> needs { Sys } fails { std.os.Errno } {
+    wait_raw(target, WNOHANG)?
+}
+
+/// What `getrusage` tells. Times are in microseconds and sizes in kilobytes.
+@derive(Eq, Show)
+pub struct Usage {
+    pub user: i64 = 0,
+    pub system: i64 = 0,
+    pub max_rss: i64 = 0,
+    pub shared: i64 = 0,
+    pub data: i64 = 0,
+    pub stack: i64 = 0,
+    pub minor_faults: i64 = 0,
+    pub major_faults: i64 = 0,
+    pub swaps: i64 = 0,
+    pub blocks_in: i64 = 0,
+    pub blocks_out: i64 = 0,
+    pub sent: i64 = 0,
+    pub received: i64 = 0,
+    pub signals: i64 = 0,
+    pub waits: i64 = 0,
+    pub preempted: i64 = 0,
+}
+
+/// `struct rusage`: two times of two words, and 14 numbers.
+@repr(C)
+priv struct RawUsage { words: [i64; 18] }
+
+priv fn no_usage() -> RawUsage { RawUsage { words: [0; 18] } }
+
+/// macOS has only 4 bytes for the microseconds, and then a gap.
+priv fn micros(seconds: i64, more: i64) -> i64 { seconds * 1000000 + (more & 0xffff_ffff) }
+
+priv fn usage_of(raw: RawUsage) -> Usage {
+    let w = raw.words
+    Usage {
+        user: micros(w[0], w[1]), system: micros(w[2], w[3]),
+        // macOS counts this one in bytes.
+        max_rss: if std.os.linux() { w[4] } else { w[4] / 1024 },
+        shared: w[5], data: w[6], stack: w[7], minor_faults: w[8], major_faults: w[9], swaps: w[10], blocks_in: w[11],
+        blocks_out: w[12], sent: w[13], received: w[14], signals: w[15], waits: w[16], preempted: w[17],
+    }
+}
+
+/// What this process used, or, with `children`, the ones it has waited for.
+pub fn usage(children: bool) -> Usage needs { Sys } fails { std.os.Errno } {
+    let raw = no_usage()
+    let _ = Sys.getrusage(if children { -1 } else { 0 }, mut raw)?
+    usage_of(raw)
+}
+
+/// Microseconds since 1970.
+pub fn clock_us() -> i64 needs { Sys } {
+    let t = std.os.Timespec { sec: 0, nsec: 0 }
+    try { let _ = Sys.clock_gettime(0, mut t)?; t.sec * 1000000 + t.nsec / 1000 } catch { std.os.Errno { .. } => 0 }
+}
+
+/// A child that changed state.
+@derive(Eq, Show)
+pub struct Reaped {
+    pub pid: i32,
+    pub change: Change,
+    /// It was killed and left a core dump.
+    pub core: bool,
+    /// When it was noticed, as `clock_us` counts.
+    pub at: i64,
+    pub usage: Usage,
+}
+
+/// `wait` or, without `block`, `poll_child`, with what the child used. `.None` means that nothing has
+/// changed. Fails as `wait` does.
+pub fn reap(target: i32, block: bool) -> Option<Reaped> needs { Sys } fails { std.os.Errno } {
+    let raw = no_usage()
+    let status: i32 = 0
+    let pid = Sys.wait4(target, mut status, WUNTRACED | WCONTINUED | (if block { 0 } else { WNOHANG }), mut raw)?
+    if pid == 0 { return .None }
+    let change = change_of(status)
+    .Some(Reaped { pid, change, core: change is .Killed { .. } && status & 0x80 != 0, at: clock_us(), usage: usage_of(raw) })
+}
+
+priv const WNOHANG: i32 = 1
+priv const WUNTRACED: i32 = 2
+priv const WCONTINUED: i32 = if std.os.linux() { 8 } else { 16 }
+
+/// What the status that `wait` gives means.
+priv fn change_of(status: i32) -> Change {
+    let low = status & 0x7f
+    let high = (status >> 8) & 0xff
+    if low == 0 { return .Exited { status: high } }
+    if low != 0x7f { return .Killed { signo: low } }
+    // Linux has its own value for a child that goes on. macOS says that it stopped for SIGCONT.
+    if if std.os.linux() { status == 0xffff } else { high == 19 } { return .Continued }
+    .Stopped { signo: high }
+}
+
+/// How many finished children POSIX has a shell remember.
+pub fn child_max() -> u64 needs { Sys } {
+    let n = Sys.sysconf(if std.os.linux() { 1 } else { 2 })
+    if n > 0 { n.to_u64() } else { 1024 }
+}
+
+/// This process's group.
+pub fn process_group() -> i32 needs { Sys } { Sys.getpgrp() }
+
+/// Whether no process is left in a group.
+pub fn is_group_gone(group: i32) -> bool needs { Sys } {
+    try { kill_number(-group, 0)?; false } catch { std.os.Errno { code } => code == std.os.ESRCH }
+}
+
+/// Makes this process the leader of a group, and returns that group.
+pub fn lead_group() -> i32 needs { Sys } fails { std.os.Errno } {
+    let me = Sys.getpid()
+    if Sys.getpgrp() != me { let _ = Sys.setpgid(0, me)? }
+    me
+}

@@ -27,7 +27,7 @@ priv fn respelled(line: str, file: str) -> str needs { bzsys.Posix, bzsys.Files,
     let t = std.r#test.TempDir.with_prefix("bzspell")?
     defer std.r#test.TempDir.close_quiet(move t)
     let place = "${t.path()}"
-    bzsys.close(bzsys.open(std.bytes.of_str("$place/$file"), .ReadWrite)?)?
+    posix.close(bzsys.open(std.bytes.of_str("$place/$file"), .ReadWrite)?)?
     let sh = Shell.new(b"zsh", base.Options.new(.Zsh))
     sh.options.set(.BangHist, true)
     sh.assign(b"histchars", b"!^#".to_vec())

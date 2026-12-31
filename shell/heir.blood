@@ -36,28 +36,28 @@ fn Shell.can_split(sh: Shell) -> bool {
 /// failed and `n` runs again instead. In the forked shell this returns only when that is continued.
 fn Shell.split_off(mut sh: Shell, n: u64) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let .Some(first) = sh.front.job else { return true }
-    let stop = bzsys.signal_number(b"STOP") ?? 0
-    let began = bzsys.clock_us()
+    let stop = posix.signal_number(b"STOP") ?? 0
+    let began = posix.clock_us()
     let side = sh.fork_into(.New, .None, false) catch { std.os.Errno { .. } => {
-        let _ = try { bzsys.write_all(2, b"zsh: job can't be suspended\n")?; true } catch { std.os.Errno { .. } => false }
+        let _ = try { posix.write_all(2, b"zsh: job can't be suspended\n")?; true } catch { std.os.Errno { .. } => false }
         sh.jobs.make_running(n)
-        let _ = sh.jobs.signal(n, bzsys.signal_number(b"CONT") ?? 0, sh.options)
+        let _ = sh.jobs.signal(n, posix.signal_number(b"CONT") ?? 0, sh.options)
         return false
     } }
     match side {
         .Child => {
             sh.options.set(.Interactive, false)
             sh.front.is_heir = true
-            let _ = try { bzsys.kill_number(bzsys.pid(), stop)?; true } catch { std.os.Errno { .. } => false }
+            let _ = try { posix.kill_number(posix.pid(), stop)?; true } catch { std.os.Errno { .. } => false }
         },
         .Parent { pid } => {
             // It must have stopped before anything continues it.
-            let _ = try { bzsys.reap(pid, true)?; true } catch { std.os.Errno { .. } => false }
+            let _ = try { posix.reap(pid, true)?; true } catch { std.os.Errno { .. } => false }
             let leader = if sh.jobs.get(first) is .Some(j) { j.leader } else { 0 }
-            sh.front.heir = .Some(Heir { pid, began, alone: leader != 0 && bzsys.is_group_gone(leader), status: sh.status })
+            sh.front.heir = .Some(Heir { pid, began, alone: leader != 0 && posix.is_group_gone(leader), status: sh.status })
             sh.jobs.split(first, n, pid)
             if sh.front.fed && leader != 0 && sh.jobs.has_processes(first) {
-                let _ = try { bzsys.kill_number(-leader, stop)?; true } catch { std.os.Errno { .. } => false }
+                let _ = try { posix.kill_number(-leader, stop)?; true } catch { std.os.Errno { .. } => false }
             }
         },
     }

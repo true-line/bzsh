@@ -1,19 +1,25 @@
-namespace bzsys
+namespace posix
+
+priv const TERMINAL: i32 = std.os.O_RDWR | O_NOCTTY | std.os.O_CLOEXEC
+
+priv fn code_of(r: Result<i32, std.os.Errno>) -> i32 {
+    match r { .Ok(_) => 0, .Err(e) => e.code }
+}
 
 /// A new terminal: its other end, and itself.
-priv fn new_terminal() -> (i32, i32) needs { Posix, Files } fails { std.os.Errno } {
+priv fn new_terminal() -> (i32, i32) needs { Sys } fails { std.os.Errno } {
     let p = open_pty()?
-    let tty = Posix.open(c_bytes(p.name)?, TERMINAL, 0)?
+    let tty = Sys.open(c_bytes(p.name)?, TERMINAL, 0)?
     (p.fd, lift(tty)?)
 }
 
 test "terminal size and typed bytes" {
-    provide { Posix, Files } {
+    provide { Sys } {
         let (other, tty) = new_terminal()?
         defer { shut(other); shut(tty) }
         let v = std.os.SockValue { bytes: [0; 128] }
         v.put_u32_le(0, 40 | (100 << 16))
-        let _ = Posix.ioctl(tty, if std.os.linux() { 0x5414 } else { 0x80087467 }, mut v)?
+        let _ = Sys.ioctl(tty, if std.os.linux() { 0x5414 } else { 0x80087467 }, mut v)?
         assert tty_size(tty)? == TtySize { rows: 40, cols: 100 }
         by_key_mode(tty)?
         assert waiting_bytes(tty) == 0 && !ready(tty, 0)
@@ -25,7 +31,7 @@ test "terminal size and typed bytes" {
 }
 
 test "waiting for several descriptors" {
-    provide { Posix, Files } {
+    provide { Sys } {
         let p = pipe()?
         defer shut(p.r)
         // Copies, because macOS reports a descriptor once if it is there twice.
@@ -48,5 +54,33 @@ test "waiting for several descriptors" {
         assert select_any([p.r, -1], mut found, 0)? == 1 && found[0] == READY && found[1] == 0
         let bad: [i64; 2] = [1000, 1]
         assert code_of(try wait_many(mut bad, 0)) == std.os.EBADF
+    }
+}
+
+test "terminal modes" {
+    provide { Sys } {
+        let p = open_pty()?
+        let tty = lift(Sys.open(c_bytes(p.name)?, TERMINAL, 0)?)?
+        defer { shut(p.fd); shut(tty) }
+        let first = save_mode(tty)?
+        assert first.has(LOCAL, ICANON | ECHO | ISIG) && first.has(INPUT, ICRNL)
+        assert first.character(VEOF) == 4 && first.character(VQUIT) == 0x1c
+
+        by_key_mode(tty)?
+        quiet_mode(tty)?
+        let quiet = save_mode(tty)?
+        assert !quiet.has(LOCAL, ICANON) && !quiet.has(LOCAL, ECHO) && quiet.has(LOCAL, ISIG)
+        assert quiet.character(VMIN) == 1 && quiet.character(VTIME) == 0
+
+        raw_mode(tty)?
+        let raw = save_mode(tty)?
+        assert !raw.has(LOCAL, ISIG) && !raw.has(LOCAL, IEXTEN) && !raw.has(INPUT, ICRNL)
+        raw.make_usable()
+        assert raw.has(LOCAL, ICANON | ECHO)
+        restore_mode(tty, first)?
+        let last = save_mode(tty)?
+        // macOS turns on PENDIN by itself when line input comes back.
+        if !LINUX { last.turn_off(LOCAL, 0x2000_0000) }
+        assert last.raw.words == first.raw.words
     }
 }

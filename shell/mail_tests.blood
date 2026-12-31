@@ -4,29 +4,29 @@ namespace shell
 /// Runs a script in one shell, then twice what happens before a prompt. Gives what all of it prints.
 priv fn prompted(script: str) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno, syntax.SyntaxError } {
     let parsed = syntax.parse(std.bytes.of_str(script), NameTable.new(), base.Options.new(.Zsh), 1)?
-    let p = bzsys.pipe()?
-    let out = bzsys.dup_high(1)?
-    let err = bzsys.dup_high(2)?
-    bzsys.dup2(p.w, 1)?
-    bzsys.dup2(p.w, 2)?
-    bzsys.close(p.w)?
+    let p = posix.pipe()?
+    let out = posix.dup_high(1)?
+    let err = posix.dup_high(2)?
+    posix.dup2(p.w, 1)?
+    posix.dup2(p.w, 2)?
+    posix.close(p.w)?
     let sh = Shell.new("zsh", base.Options.new(.Zsh))
     sh.run(program(parsed.body.items), false)
     sh.run_prompt_hooks()
     sh.run_prompt_hooks()
     let _ = move sh.close()
-    bzsys.dup2(out, 1)?
-    bzsys.dup2(err, 2)?
-    bzsys.close(out)?
-    bzsys.close(err)?
+    posix.dup2(out, 1)?
+    posix.dup2(err, 2)?
+    posix.close(out)?
+    posix.close(err)?
     let all: Vec<u8> = []
     let buf: Vec<u8> = Vec.filled(4096, 0)
     loop {
-        let n = bzsys.read(p.r, mut buf)?
+        let n = posix.read(p.r, mut buf)?
         if n == 0 { break }
         all.push_bytes(buf[..n])
     }
-    bzsys.close(p.r)?
+    posix.close(p.r)?
     std.text.from_utf8_lossy(all)
 }
 

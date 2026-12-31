@@ -1,15 +1,14 @@
-/// `bzsys`: the only package in bzsh that talks to the operating system for processes, job control,
-/// signals, descriptors and terminals. `bzsys.c` holds what needs C headers or must be
-/// async-signal-safe; everything else is declared straight against libc.
+/// `bzsys`: what bzsh needs from the operating system beyond the general package `posix`: files,
+/// folders, users, times, the line editor's terminal mode, and what zsh's modules ask for. The C files
+/// hold what needs C headers; everything else is declared straight against libc.
 Package {
     name: "bzsys"
     src: "."
     caps: []
     test_caps: [.Env, .Fs]
-    deps: []
+    deps: [Dep { name: "posix", allow_ffi: true }]
     ffi: Ffi {
         symbols: [
-            "_exit",
             "accept",
             "access",
             "acos",
@@ -58,11 +57,11 @@ Package {
             "getpgrp",
             "getpid",
             "getppid",
-            "getrusage",
             "getsockname",
             "getsockopt",
             "getuid",
             "gmtime_r",
+            "grantpt",
             "hypot",
             "ilogb",
             "ioctl",
@@ -70,10 +69,9 @@ Package {
             "j0",
             "j1",
             "jn",
-            "kill",
             "ldexp",
             "lgamma",
-            "linkat", "renameat", "symlinkat",
+            "linkat",
             "listen",
             "localtime_r",
             "log",
@@ -88,15 +86,20 @@ Package {
             "nextafter",
             "open",
             "openat",
-            "poll",
+            "posix_openpt",
             "pread",
+            "ptsname_r",
             "rand",
             "read",
             "readlink",
+            "regcomp",
+            "regerror",
+            "regexec",
+            "regfree",
             "rename",
+            "renameat",
             "rint",
             "scalbn",
-            "select",
             "setegid",
             "setenv",
             "seteuid",
@@ -104,9 +107,9 @@ Package {
             "setlocale",
             "setpgid",
             "setpwent",
+            "setsid",
             "setsockopt",
             "setuid",
-            "sigprocmask",
             "sin",
             "sinh",
             "socket",
@@ -115,35 +118,30 @@ Package {
             "stat",
             "strftime",
             "symlink",
+            "symlinkat",
             "sync",
-            "sysconf",
             "tan",
             "tanh",
-            "tcgetattr",
-            "tcgetpgrp",
-            "tcsetattr",
             "tgamma",
             "time",
-            "ttyname_r",
             "tzset",
             "umask",
             "uname",
             "unlink",
             "unlinkat",
+            "unlockpt",
             "unsetenv",
-            "wait4",
-            "write",
             "y0",
             "y1",
             "yn",
         ]
         macos: Link {
-            c_sources: ["bzsys.c", "files.c", "dirs.c", "children.c", "modules.c", "fileops.c", "regex.c", "pcre.c", "pty.c", "net.c", "ftp.c", "curses.c", "attr.c", "numbers.c"]
+            c_sources: ["bzsys.c", "files.c", "dirs.c", "children.c", "modules.c", "fileops.c", "pcre.c", "net.c", "ftp.c", "curses.c", "attr.c", "numbers.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
             libs: ["iconv"]
         }
         linux: Link {
-            c_sources: ["bzsys.c", "files.c", "dirs.c", "children.c", "modules.c", "fileops.c", "regex.c", "pcre.c", "pty.c", "net.c", "ftp.c", "curses.c", "attr.c", "numbers.c"]
+            c_sources: ["bzsys.c", "files.c", "dirs.c", "children.c", "modules.c", "fileops.c", "pcre.c", "net.c", "ftp.c", "curses.c", "attr.c", "numbers.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
             libs: ["m"]
         }

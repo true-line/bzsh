@@ -1,0 +1,49 @@
+/// `posix`: processes, job control, signals, descriptors, terminals and pseudo terminals for programs
+/// on macOS and Linux. It uses no other package.
+Package {
+    name: "posix"
+    src: "."
+    caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: [
+            "_exit",
+            "bposix_*",
+            "clock_gettime",
+            "close",
+            "fcntl",
+            "getpgrp",
+            "getpid",
+            "getrusage",
+            "grantpt",
+            "ioctl",
+            "isatty",
+            "kill",
+            "open",
+            "poll",
+            "posix_openpt",
+            "ptsname_r",
+            "read",
+            "select",
+            "setpgid",
+            "setsid",
+            "sigprocmask",
+            "sysconf",
+            "tcgetattr",
+            "tcgetpgrp",
+            "tcsetattr",
+            "ttyname_r",
+            "unlockpt",
+            "wait4",
+            "write",
+        ]
+        macos: Link {
+            c_sources: ["posix.c", "numbers.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+        linux: Link {
+            c_sources: ["posix.c", "numbers.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+    }
+}

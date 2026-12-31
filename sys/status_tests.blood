@@ -10,7 +10,7 @@ test "every field of a file's status" {
         make_dir(made, 0o751)?
         let file = in_dir(made, b"file")
         let fd = private_open(file, .Fresh)?
-        assert write_some(fd, b"twelve bytes")? == 12
+        assert posix.write_some(fd, b"twelve bytes")? == 12
         transfer(.Link, file, in_dir(made, b"twin"))?
         transfer(.Symlink, b"file", in_dir(made, b"sign"))?
         chmod_at(At.here(), file, 0o4640, true)?
@@ -41,7 +41,7 @@ test "every field of a file's status" {
         for name in [b"file".to_vec(), b"twin".to_vec(), b"sign".to_vec()] { remove_at(there, name, false)? }
         there.leave()
         remove_at(At.here(), made, true)?
-        close(fd)?
+        posix.close(fd)?
         let _ = umask(was)
     }
 }
@@ -49,28 +49,28 @@ test "every field of a file's status" {
 test "descriptor flags and places in a file" {
     provide { Posix, Files, Dirs } {
         let fd = temp(b"0123456789")?
-        assert is_private(fd) && !is_private(1) && !is_private(900)
-        share(fd)?
-        assert !is_private(fd)
+        assert posix.is_private(fd) && !posix.is_private(1) && !posix.is_private(900)
+        posix.share(fd)?
+        assert !posix.is_private(fd)
         close_on_exec(fd, true)?
-        assert is_private(fd)
+        assert posix.is_private(fd)
         close_on_exec(fd, false)?
-        assert !is_private(fd)
+        assert !posix.is_private(fd)
 
         let out: Vec<u8> = Vec.filled(4, 0)
         assert seek_to(fd, -7, 2)? == 3 && look_ahead(fd, mut out)? == 4 && out == b"3456".to_vec()
         assert seek_to(fd, 0, 1)? == 3
         assert (try { seek_to(fd, 0, 3)? } catch { std.os.Errno { code } => code.to_i64() }) == std.os.EINVAL.to_i64()
-        close(fd)?
+        posix.close(fd)?
 
-        let p = pipe()?
+        let p = posix.pipe()?
         assert (try { look_ahead(p.r, mut out)?; 0 } catch { std.os.Errno { code } => code }) == std.os.ESPIPE
-        never_wait(p.r)?
-        assert (try { let _ = read(p.r, mut out)?; 0 } catch { std.os.Errno { code } => code }) == std.os.EAGAIN
-        make_blocking(p.r)?
-        assert Posix.fcntl(p.r, std.os.F_GETFL, 0)? & std.os.O_NONBLOCK == 0
-        close(p.r)?
-        close(p.w)?
+        posix.never_wait(p.r)?
+        assert (try { let _ = posix.read(p.r, mut out)?; 0 } catch { std.os.Errno { code } => code }) == std.os.EAGAIN
+        posix.make_blocking(p.r)?
+        assert Own.fcntl(p.r, std.os.F_GETFL, 0)? & std.os.O_NONBLOCK == 0
+        posix.close(p.r)?
+        posix.close(p.w)?
 
         let from = steady_us()?
         sleep_us(3000)?

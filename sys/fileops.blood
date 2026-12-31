@@ -76,8 +76,6 @@ pub fn main_group(uid: i64) -> Option<i64> needs { Files } {
     if g < 0 { .None } else { .Some(g) }
 }
 
-priv fn shut(fd: i32) needs { Posix } { let _ = try { Posix.close(fd)? } catch { std.os.Errno { .. } => 0 } }
-
 /// A descriptor and the size, but only for a regular file. FIFOs and terminals don't hold it up.
 priv fn open_regular(path: [u8], flags: i32) -> (i32, i64) needs { Files } fails { std.os.Errno } {
     let fd = Files.open(c_bytes(path)?, flags | O_NOCTTY | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0o666)?
@@ -100,11 +98,11 @@ pub fn read_regular(path: [u8]) -> Vec<u8> needs { Files, Posix } fails { std.os
     let part: Vec<u8> = Vec.filled(if problem == 0 { std.num.min(size, 1 << 20).to_u64() } else { 0 }, 0)
     while problem == 0 && out.len() < size.to_u64() {
         let most = std.num.min(size.to_u64() - out.len(), part.len())
-        let n: u64 = read(fd, mut part[..most]) catch { std.os.Errno { code } => { problem = code; 0 } }
+        let n: u64 = posix.read(fd, mut part[..most]) catch { std.os.Errno { code } => { problem = code; 0 } }
         if n == 0 { break }
         out.push_bytes(part[..n])
     }
-    shut(fd)
+    posix.shut(fd)
     if problem != 0 { fail std.os.Errno { code: problem } }
     out
 }
@@ -112,8 +110,8 @@ pub fn read_regular(path: [u8]) -> Vec<u8> needs { Files, Posix } fails { std.os
 /// Gives a regular file new contents, in place.
 pub fn write_regular(path: [u8], bytes: [u8]) needs { Files, Posix } fails { std.os.Errno } {
     let (fd, _) = open_regular(path, std.os.O_RDWR | std.os.O_CREAT)?
-    let problem = try { write_all(fd, bytes)?; let _ = Files.cut_file(fd, bytes.len().to_i64())?; 0 } catch { std.os.Errno { code } => code }
-    shut(fd)
+    let problem = try { posix.write_all(fd, bytes)?; let _ = Files.cut_file(fd, bytes.len().to_i64())?; 0 } catch { std.os.Errno { code } => code }
+    posix.shut(fd)
     if problem != 0 { fail std.os.Errno { code: problem } }
 }
 

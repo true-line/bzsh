@@ -14,39 +14,39 @@ test "ways to open a file" {
         let was = umask(0o22)
         assert code_of(try open(file, .AppendExisting)) == std.os.ENOENT
         let fd = open(file, .FreshOrEmpty)?
-        assert is_private(fd) && fd_info(fd)?.mode & 0o777 == 0o644
-        close(fd)?
+        assert posix.is_private(fd) && fd_info(fd)?.mode & 0o777 == 0o644
+        posix.close(fd)?
         // An empty file counts as new for one of them only.
         assert code_of(try open(file, .Fresh)) == std.os.EEXIST
         let again = open(file, .FreshOrEmpty)?
-        write_all(again, b"one")?
-        close(again)?
+        posix.write_all(again, b"one")?
+        posix.close(again)?
         assert code_of(try open(file, .FreshOrEmpty)) == std.os.EEXIST
         // An empty file behind a link doesn't, but what isn't a file still opens.
-        close(open(at_dir(t.path(), "empty"), .Fresh)?)?
+        posix.close(open(at_dir(t.path(), "empty"), .Fresh)?)?
         transfer(.Symlink, b"empty", at_dir(t.path(), "to_empty"))?
         assert code_of(try open(at_dir(t.path(), "to_empty"), .FreshOrEmpty)) == std.os.EEXIST
         transfer(.Symlink, b"/dev/null", at_dir(t.path(), "to_null"))?
-        close(open(at_dir(t.path(), "to_null"), .FreshOrEmpty)?)?
+        posix.close(open(at_dir(t.path(), "to_null"), .FreshOrEmpty)?)?
         let more = open(file, .Append)?
-        write_all(more, b" two")?
-        close(more)?
+        posix.write_all(more, b" two")?
+        posix.close(more)?
         assert read_regular(file)? == b"one two".to_vec()
         let short = open(file, .Truncate)?
-        close(short)?
+        posix.close(short)?
         assert read_regular(file)?.len() == 0
         write_regular(file, b"whole")?
         assert read_regular(file)? == b"whole".to_vec()
-        for how in [Open.Fresh, .FreshOrEmpty, .Truncate, .Append] { let n = open(b"/dev/null", how)?; close(n)? }
+        for how in [Open.Fresh, .FreshOrEmpty, .Truncate, .Append] { let n = open(b"/dev/null", how)?; posix.close(n)? }
         assert code_of(try open(b"/", .Fresh)) != 0 && (try read_regular(b"/")).is_err() && (try read_regular(b"/dev/null")).is_err()
 
         let own = private_open(at_dir(t.path(), "own"), .Append)?
-        assert fd_info(own)?.mode & 0o777 == 0o600 && Posix.fcntl(own, std.os.F_GETFL, 0)? & std.os.O_NONBLOCK == 0
-        write_all(own, b"abc")?
+        assert fd_info(own)?.mode & 0o777 == 0o600 && Own.fcntl(own, std.os.F_GETFL, 0)? & std.os.O_NONBLOCK == 0
+        posix.write_all(own, b"abc")?
         let emptied = private_open(at_dir(t.path(), "own"), .Truncate)?
         assert fd_info(emptied)?.size == 0 && code_of(try private_open(at_dir(t.path(), "own"), .Fresh)) == std.os.EEXIST
-        close(own)?
-        close(emptied)?
+        posix.close(own)?
+        posix.close(emptied)?
         let _ = umask(was)
     }
 }
@@ -61,8 +61,8 @@ test "a private file behind a link" {
         transfer(.Symlink, b"file", link)?
         transfer(.Symlink, b"new", at_dir(t.path(), "to_new"))?
         let fd = private_open(link, .Append)?
-        write_all(fd, b"abc")?
-        close(fd)?
+        posix.write_all(fd, b"abc")?
+        posix.close(fd)?
         assert read_regular(file)? == b"abc".to_vec()
         if effective_user() == 0 {
             // A stranger's link may only lead to the stranger's own file.
@@ -73,7 +73,7 @@ test "a private file behind a link" {
             }
             assert read_regular(file)? == b"abc".to_vec() && (try file_info(new, false)).is_err()
             chown_at(At.here(), file, 12345, -1, false)?
-            close(private_open(link, .Append)?)?
+            posix.close(private_open(link, .Append)?)?
         }
     }
 }
@@ -87,7 +87,7 @@ test "a file too large to be text" {
         let _ = Files.cut_file(fd, 3 << 20)?
         assert read_regular(file)?.len() == 3 << 20
         let _ = Files.cut_file(fd, MOST_TEXT + 1)?
-        close(fd)?
+        posix.close(fd)?
         assert (match try read_regular(file) { .Ok(_) => 0, .Err(e) => e.code }) == std.os.EFBIG
     }
 }
@@ -99,18 +99,18 @@ test "each flag of an open, and links on the way" {
         let file = at_dir(t.path(), "file")
         let link = at_dir(t.path(), "link")
         let fd = sys_open(file, [.ReadWrite, .Create, .Exclusive, .CloseOnExec, .Sync, .NonBlock], 0o600)?
-        assert Posix.fcntl(fd, F_GETFD, 0)? & 1 == 1 && Posix.fcntl(fd, std.os.F_GETFL, 0)? & std.os.O_NONBLOCK != 0
-        assert write_some(fd, b"12345")? == 5
-        close(fd)?
+        assert Own.fcntl(fd, F_GETFD, 0)? & 1 == 1 && Own.fcntl(fd, std.os.F_GETFL, 0)? & std.os.O_NONBLOCK != 0
+        assert posix.write_some(fd, b"12345")? == 5
+        posix.close(fd)?
         assert code_of(try sys_open(file, [.Write, .Create, .Exclusive], 0o600)) == std.os.EEXIST
         transfer(.Symlink, b"file", link)?
         assert code_of(try sys_open(link, [.NoFollow], 0)) == std.os.ELOOP
         let end = sys_open(link, [.Write, .Append], 0)?
-        assert write_some(end, b"6")? == 1 && fd_info(end)?.size == 6
-        close(end)?
+        assert posix.write_some(end, b"6")? == 1 && fd_info(end)?.size == 6
+        posix.close(end)?
         let none = sys_open(file, [.Write, .Truncate], 0)?
         assert fd_info(none)?.size == 0
-        close(none)?
+        posix.close(none)?
         if !has_noatime() { assert code_of(try sys_open(file, [.NoAtime], 0)) == std.os.EINVAL }
 
         make_dir(at_dir(t.path(), "a"), 0o700)?
@@ -141,21 +141,21 @@ test "a lock keeps another process out" {
         let file = at_dir(t.path(), "file")
         for (mine, theirs, free) in [(Lock.Exclusive, Lock.Exclusive, false), (.Exclusive, .Shared, false), (.Shared, .Exclusive, false), (.Shared, .Shared, true)] {
             let fd = private_open(file, .Append)?
-            close(fd)?
+            posix.close(fd)?
             let held = private_open(file, .ReadWrite)?
             lock_file(held, mine, false)?
-            match fork(.Same, .None)? {
+            match posix.fork(.Same, .None)? {
                 .Child => {
                     let code = try {
                         let other = private_open(file, .ReadWrite)?
                         lock_file(other, theirs, false)?
                         0
                     } catch { std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EACCES { 7 } else { 1 } }
-                    exit_now(code)
+                    posix.exit_now(code)
                 },
-                .Parent { pid } => { assert wait(pid)?.change == Change.Exited { status: if free { 0 } else { 7 } } },
+                .Parent { pid } => { assert posix.wait(pid)?.change == posix.Change.Exited { status: if free { 0 } else { 7 } } },
             }
-            close(held)?
+            posix.close(held)?
         }
     }
 }

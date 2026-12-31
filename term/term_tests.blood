@@ -151,11 +151,11 @@ test "this system's own descriptions" {
 
 test "typed bytes and characters" {
     provide { bzsys.Posix } {
-        let p = bzsys.pipe()?
-        let other = bzsys.pipe()?
+        let p = posix.pipe()?
+        let other = posix.pipe()?
         let k = Keys.new(p.r, true)
         assert k.next(0, [])? == .TimedOut
-        bzsys.write_all(p.w, b"\r\n\xc3\xa9\xe0\x80")?
+        posix.write_all(p.w, b"\r\n\xc3\xa9\xe0\x80")?
         assert k.next(0, [other.r])? == .Byte('\n')
         assert k.next(-1, [])? == .Byte('\r')
         k.give_back(b"ab")
@@ -168,15 +168,15 @@ test "typed bytes and characters" {
         assert k.next(0, [])? == .Byte(0xe0)
         assert k.finish(0xe0, 0, mut rest)? == .Bad
         assert k.finish(0xe2, 0, mut rest)? == .Partial
-        bzsys.write_all(other.w, b"x")?
-        assert k.next(-1, [other.r])? == .Watched { index: 0, state: bzsys.READY }
-        bzsys.write_all(p.w, b"c")?
+        posix.write_all(other.w, b"x")?
+        assert k.next(-1, [other.r])? == .Watched { index: 0, state: posix.READY }
+        posix.write_all(p.w, b"c")?
         k.signals = other.r
         assert k.next(-1, [other.r])? == .Interrupted
         k.signals = -1
         assert k.next(-1, [other.r])? == .Byte('c')
-        bzsys.close(p.w)?
+        posix.close(p.w)?
         assert k.next(-1, [])? == .End
-        for fd in [p.r, other.r, other.w] { bzsys.close(fd)? }
+        for fd in [p.r, other.r, other.w] { posix.close(fd)? }
     }
 }

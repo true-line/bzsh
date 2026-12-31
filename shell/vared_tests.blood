@@ -6,9 +6,9 @@ namespace shell
 priv fn vared_on_pty(script: str, mark: str, keys: str) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs }
     fails { std.os.Errno, syntax.SyntaxError } {
     let program = syntax.parse(std.bytes.of_str(script), NameTable.new(), base.Options.new(.Zsh), 1)?
-    let pty = bzsys.open_pty()?
+    let pty = posix.open_pty()?
     let held = bzsys.open(pty.name, .ReadWrite)?
-    let side = bzsys.fork(.Same, .None)?
+    let side = posix.fork(.Same, .None)?
     if side is .Parent { pid } {
         let sh = Shell.new("zsh", base.Options.new(.Zsh))
         sh.assign("tty", pty.name.clone())
@@ -16,9 +16,9 @@ priv fn vared_on_pty(script: str, mark: str, keys: str) -> str needs { bzsys.Pos
         sh.run(program, false)
         let out = std.text.from_utf8_lossy(text_of(sh, "result"))
         let status = move sh.close()
-        let _ = bzsys.wait(pid)?
-        bzsys.close(held)?
-        bzsys.close(pty.fd)?
+        let _ = posix.wait(pid)?
+        posix.close(held)?
+        posix.close(pty.fd)?
         return "$out=$status"
     }
     let seen: Vec<u8> = []
@@ -26,14 +26,14 @@ priv fn vared_on_pty(script: str, mark: str, keys: str) -> str needs { bzsys.Pos
     let sign = std.bytes.of_str(mark)
     try {
         while std.bytes.find(seen, 0, seen.len(), sign) >= seen.len() {
-            let n = bzsys.read(pty.fd, mut buf)?
+            let n = posix.read(pty.fd, mut buf)?
             seen.push_bytes(buf[..n])
         }
-        bzsys.write_all(pty.fd, keys)?
+        posix.write_all(pty.fd, keys)?
         // What the editor draws has to go somewhere.
-        while bzsys.ready(pty.fd, 1000) { if bzsys.read(pty.fd, mut buf)? == 0 { break } }
-    } catch { std.os.Errno { .. } => { bzsys.exit_now(1) } }
-    bzsys.exit_now(0)
+        while posix.ready(pty.fd, 1000) { if posix.read(pty.fd, mut buf)? == 0 { break } }
+    } catch { std.os.Errno { .. } => { posix.exit_now(1) } }
+    posix.exit_now(0)
     ""
 }
 

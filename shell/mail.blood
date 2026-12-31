@@ -117,5 +117,5 @@ priv fn check_mail(mut sh: Shell, paths: [Vec<u8>]) needs { bzsys.Posix, bzsys.F
 priv fn tell_mail(mut sh: Shell, text: [u8]) needs { bzsys.Posix } {
     let line = text.to_vec()
     line.push('\n')
-    let _ = try { bzsys.write_all(sh.jobs.tty ?? 2, line)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { posix.write_all(sh.jobs.tty ?? 2, line)?; true } catch { std.os.Errno { .. } => false }
 }

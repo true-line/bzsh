@@ -3,18 +3,20 @@
 Blood Z-Shell: a zsh-compatible shell for macOS, written in [Blood](https://blood-lang.org/).
 
 `bzsh` runs scripts and interactive sessions, with zsh's line editor, completion, history, job control
-and startup files. Still missing: `menu select`, spelling correction, zsh/curses and the old `compctl`
-completion.
+and startup files. Still missing: the `(p)` flag in subscripts, some assignments to a single character
+of a parameter, and the modules `zsh/newuser` and `zsh/db/gdbm`.
 
 - `bzsh/`: the program. `shell/` is what it runs: parameters, expansion, execution and builtins.
 - `base/`: options, token bytes, character classes and the syntax tree, ported from zsh.
 - `syntax/`, `pattern/`, `glob/`, `math/`, `text/`, `format/`, `prompt/`, `history/`,
   `term/`, `zle/`, `screen/`, `listing/`, `complete/`: parts of zsh that work on their own.
 - `jobs/`: the job table, for scripts and terminals. `tools/jobcheck/` is a tiny shell that tests it.
-- `sys/` (`bzsys`): processes, job control, signals, descriptors and terminals. The rest of the shell
-  goes through it and never calls the OS for these directly. Most calls go from Blood straight to
+- `posix/`: processes, job control, signals, descriptors and terminals, for any Blood program (MIT licence,
+  see `posix/LICENSE`).
+- `sys/` (`bzsys`): what else bzsh needs from the system, such as folders, users and times. The rest of the
+  shell goes through these two and never calls the OS for such things directly. Most calls go from Blood straight to
   the C library. The C files hold what runs between `fork` and `exec` or needs C headers.
-- `demo/` (`bzdemo`): a throwaway job-control shell that proves `bzsys` on a real terminal.
+- `demo/` (`bzdemo`): a throwaway job-control shell that proves `posix` on a real terminal.
 
 [docs/architecture.md](docs/architecture.md) has the plan and the rules the port follows. Code ported
 from zsh is under [its licence](LICENSE-zsh).

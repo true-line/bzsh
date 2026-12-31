@@ -98,17 +98,12 @@ pub extern service Files {
     priv fn ilogb(a: f64) -> i32 = "ilogb";
     priv fn signgam() -> i64 = "bzsys_signgam";
     priv fn erand48(@ptr mut seed: [u16]) -> f64 = "erand48";
-    priv fn limit_get(which: i32, wanted: i32, mut out: [u64]) -> i32 fails { std.os.Errno } = "bzsys_limit_get";
-    priv fn limit_want(which: i32, soft: u64, hard: u64) = "bzsys_limit_want";
-    priv fn limit_set(which: i32, soft: u64, hard: u64) -> i32 fails { std.os.Errno } = "bzsys_limit_set";
     priv fn logins(mut out: [u8]) -> i64 = "bzsys_logins";
     priv fn logout_time(@ptr name: [u8], @ptr line: [u8], at: i64, since: i64) -> i64 = "bzsys_logout_time";
     priv fn pcre_version() -> i32 = "bzsys_pcre_version";
     priv fn pcre_ready(slot: i32) -> i32 = "bzsys_pcre_ready";
     priv fn pcre_compile(slot: i32, @ptr re: [u8], how: i32, mut msg: [u8]) -> i32 = "bzsys_pcre_compile";
     priv fn pcre_match(slot: i32, text: [u8], start: i64, mut out: [i64]) -> i64 = "bzsys_pcre_match";
-    priv fn pty_open(mut name: [u8]) -> i32 fails { std.os.Errno } = "bzsys_pty_open";
-    priv fn pty_enter(@ptr name: [u8], rows: i32, cols: i32, echo: i32) -> i32 fails { std.os.Errno } = "bzsys_pty_enter";
     priv fn attr_get(@ptr path: [u8], @ptr name: [u8], itself: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_attr_get";
     priv fn attr_list(@ptr path: [u8], itself: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "bzsys_attr_list";
     priv fn attr_set(@ptr path: [u8], @ptr name: [u8], itself: i32, value: [u8]) -> i32 fails { std.os.Errno } = "bzsys_attr_set";

@@ -219,62 +219,6 @@ int bzsys_in_installer(void) {
     return getenv("APPLE_PKGKIT_ESCALATING_ROOT") ? 1 : 0;
 }
 
-/* ---- resource limits ---- */
-
-#ifdef __APPLE__
-#define LIMIT_COUNT RLIM_NLIMITS
-#else
-#define LIMIT_COUNT 16
-#endif
-
-/* Limits for the processes to come. `limit_waits` marks those that differ from this process's own. */
-static struct rlimit limit_wanted[LIMIT_COUNT];
-static unsigned char limit_waits[LIMIT_COUNT];
-static int any_limit_waits;
-
-/* In a new process, or just before another program takes over. Async-signal-safe. */
-void bzsys_apply_limits(void) {
-    if (!any_limit_waits) return;
-    for (int i = 0; i < LIMIT_COUNT; ++i) {
-        if (limit_waits[i]) setrlimit(i, &limit_wanted[i]);
-        limit_waits[i] = 0;
-    }
-    any_limit_waits = 0;
-}
-
-int bzsys_limits_wait(void) { return any_limit_waits; }
-
-static uint64_t limit_out(rlim_t v) { return v == RLIM_INFINITY ? UINT64_MAX : (uint64_t)v; }
-static rlim_t limit_in(uint64_t v) { return v == UINT64_MAX ? RLIM_INFINITY : (rlim_t)v; }
-
-int bzsys_limit_get(int which, int wanted, uint64_t *out, size_t n) {
-    struct rlimit l;
-    if (n < 2) return invalid();
-    if (wanted && which >= 0 && which < LIMIT_COUNT && limit_waits[which]) {
-        l = limit_wanted[which];
-    } else if (getrlimit(which, &l) != 0) {
-        return -1;
-    }
-    out[0] = limit_out(l.rlim_cur);
-    out[1] = limit_out(l.rlim_max);
-    return 0;
-}
-
-void bzsys_limit_want(int which, uint64_t soft, uint64_t hard) {
-    if (which < 0 || which >= LIMIT_COUNT) return;
-    limit_wanted[which].rlim_cur = limit_in(soft);
-    limit_wanted[which].rlim_max = limit_in(hard);
-    limit_waits[which] = 1;
-    any_limit_waits = 1;
-}
-
-/* Sets a limit at once. Whether or not that works, nothing waits for new processes then. */
-int bzsys_limit_set(int which, uint64_t soft, uint64_t hard) {
-    struct rlimit l = {.rlim_cur = limit_in(soft), .rlim_max = limit_in(hard)};
-    if (which >= 0 && which < LIMIT_COUNT) limit_waits[which] = 0;
-    return setrlimit(which, &l);
-}
-
 /* ---- who is logged in ---- */
 
 /* Time, name, line and host of everyone, each with a NUL. Gives the size of it all, even if `out` is

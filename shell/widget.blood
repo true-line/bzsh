@@ -110,16 +110,16 @@ priv fn call_widget(mut sh: Shell, mut d: Desk, mut e: zle.Editor, name: [u8], a
 
 /// Descriptor 0 becomes /dev/null until `take_input_back`. Gives whether it was a terminal.
 priv fn put_input_aside(mut io: Io) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let typed = bzsys.is_tty(0)
+    let typed = posix.is_tty(0)
     save_fd(mut io, 0)
-    let _ = try { let null = bzsys.open(b"/dev/null", .Read)?; bzsys.dup2(null, 0)?; bzsys.close(null)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { let null = bzsys.open(b"/dev/null", .Read)?; posix.dup2(null, 0)?; posix.close(null)?; true } catch { std.os.Errno { .. } => false }
     typed
 }
 
 /// Without a terminal to read, every later command would be lost, so this doesn't rely on the copy alone.
 priv fn take_input_back(sh: Shell, move io: Io, typed: bool) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     restore_fds(move io)
-    if typed && !bzsys.is_tty(0) && sh.jobs.tty is .Some(tty) { let _ = try { bzsys.dup2(tty, 0)?; true } catch { std.os.Errno { .. } => false } }
+    if typed && !posix.is_tty(0) && sh.jobs.tty is .Some(tty) { let _ = try { posix.dup2(tty, 0)?; true } catch { std.os.Errno { .. } => false } }
 }
 
 /// They are locals of the function itself, so `local CURSOR` in it is the same one. With `fixed`,
@@ -156,7 +156,7 @@ priv fn widget_data(mut sh: Shell, name: [u8]) -> Option<Data> needs { bzsys.Pos
         "KEYS_QUEUED_COUNT" => .Some(e.input.waiting()),
         "MARK" => .Some(e.mark),
         "NUMERIC" => .Some(e.modifier.count),
-        "PENDING" => .Some(bzsys.waiting_bytes(d.tty)),
+        "PENDING" => .Some(posix.waiting_bytes(d.tty)),
         "REGION_ACTIVE" => .Some(match e.selection { .None => 0, .Chars => 1, .Lines => 2 }),
         "UNDO_LIMIT_NO" => .Some(e.undo.limit),
         "YANK_START" => .Some(e.pasted_from),
@@ -401,7 +401,7 @@ priv fn call_from_function(mut sh: Shell, mut d: Desk, mut e: zle.Editor, name: 
 /// editor's back.
 fn Shell.restore_tty_for_output(mut sh: Shell) needs { bzsys.Posix } {
     let .Some(d) = std.mem.replace(mut sh.desk, .None) else { return }
-    if sh.tty_mode is .Some(m) { let _ = try { bzsys.restore_mode(d.tty, m)?; true } catch { std.os.Errno { .. } => false } }
+    if sh.tty_mode is .Some(m) { let _ = try { posix.restore_mode(d.tty, m)?; true } catch { std.os.Errno { .. } => false } }
     d.lost_mode = true
     sh.desk = .Some(move d)
 }

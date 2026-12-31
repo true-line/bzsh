@@ -3,7 +3,7 @@ namespace jobs
 
 /// What zsh says about a process that this signal ended or stopped. (`sigmsg`)
 pub fn signal_message(signo: i32) -> Vec<u8> needs { bzsys.Posix } {
-    let name = bzsys.signal_name(signo)
+    let name = posix.signal_name(signo)
     if name.len() == 0 { return b"unknown signal".to_vec() }
     for (known, text) in MESSAGES { if std.bytes.of_str(known) == name { return std.bytes.of_str(text) } }
     let out = b"SIG".to_vec()

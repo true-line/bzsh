@@ -92,7 +92,7 @@ priv fn dir_text(mut sh: Shell, d: [u8], long: bool, to_terminal: bool) -> Vec<u
 }
 
 /// Whether what a builtin says goes to a terminal, where control characters in a name could do harm.
-fn Shell.says_to_terminal(sh: Shell) -> bool needs { bzsys.Posix } { sh.capture is .None && bzsys.is_tty(1) }
+fn Shell.says_to_terminal(sh: Shell) -> bool needs { bzsys.Posix } { sh.capture is .None && posix.is_tty(1) }
 
 /// Compiles an argument of a builtin's `-m`. A bad one has its message out.
 fn Shell.name_pattern(mut sh: Shell, command: [u8], arg: [u8]) -> Option<pattern.Prog> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
