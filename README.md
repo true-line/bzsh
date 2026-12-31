@@ -100,7 +100,19 @@ setopt copy_on_write 2>/dev/null   # zsh doesn't know it, and says so without th
   locked or hidden, or whose mode the umask changes. Clones keep the date of the original.
 - `git worktree add` runs as always. Then each tracked file that is the same in another worktree of the
   repository becomes a clone of it. Dates, modes and `git status` stay as git left them. It reads the files
-  once more for that, which took 4.5 seconds for 10,000 files on CI's Mac. Ignored folders such as
-  `node_modules` aren't copied, as without the option.
+  once more for that, which took 4.5 seconds for 10,000 files on CI's Mac.
 - It only works for what this shell starts itself, also in functions and `$(...)`. Scripts, editors and other
   programs that run `cp` or `git` aren't affected, nor is another `cp` than `/bin/cp`, or a git alias.
+
+New worktrees have no `node_modules` or build output, because git ignores those. To bring some of them along as
+clones, name them:
+
+```sh
+worktree_clones=(node_modules target)
+```
+
+- After `git worktree add`, each folder with such a name that git ignores is cloned from another worktree, also
+  deeper in the tree. `some/place` means only that one. This works with or without `copy_on_write`.
+- They are as they were there, so run the install command again if the new branch needs other versions. Tools that
+  store absolute paths, such as Python's `.venv`, may still point to the old place.
+- Where clones aren't possible, nothing is copied.

@@ -52,6 +52,12 @@ test "copyonwrite: where git puts a worktree" {
     }
 }
 
+test "worktree_clones: which ignored folders" {
+    let listed = std.bytes.of_str("node_modules/\0a/node_modules/\0a/b.o\0my_node_modules/\0target\0x/target/\0out/deep/\0")
+    let names = [std.text.from_utf8_lossy(p) for p in wanted_folders(listed, words_of("node_modules target/ out/deep deep/x"))]
+    assert names == ["node_modules", "a/node_modules", "x/target", "out/deep"]
+}
+
 test "copyonwrite changes no results" {
     provide { std.sys.Host, bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         let t = std.r#test.TempDir.with_prefix("bzcow")?

@@ -1234,7 +1234,7 @@ priv fn run_program(mut sh: Shell, assigns: Vec<base.ast.Assign>, argv: Vec<Vec<
     let changes_user = false
     for a in assigns { if is_identity(a.name) { changes_user = true } }
     if !changes_user {
-        if !how.exec && sh.options.is_on(.CopyOnWrite) && new_worktree(sh, own, argv) is .Some(dir) { add_worktree(mut sh, own, argv, dir, last, how, trace_to) }
+        if !how.exec && file_part(argv[0]) == b"git" && shares_worktrees(sh) && new_worktree(sh, own, argv) is .Some(dir) { add_worktree(mut sh, own, argv, dir, last, how, trace_to) }
         else { launch(mut sh, own, argv, last, how, trace_to) }
         return
     }

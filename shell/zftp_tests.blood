@@ -3,7 +3,7 @@
 namespace shell
 
 /// A server for one connection, in the background. After it, it prints the commands it got, once somebody connects again.
-priv const FTP_SERVER: str = "zmodload zsh/net/tcp zsh/zftp; ZFTP_TMOUT=20; ztcp -l 45391; l=$$REPLY; ztcp -l 45392; d=$$REPLY; serve() { local c x log; ztcp -a $$l; c=$$REPLY; print -u $$c '220 hi\\r'; while read -r -u $$c x; do x=$${x%$$'\\r'}; log+=\"<$$x>\"; case $$x in (USER*) print -u $$c '331 pw\\r';; (PASS*) print -u $$c '230 in\\r';; (SYST) print -u $$c '215 UNIX Type: L8\\r';; (PWD) print -u $$c '257 \"/a\"\"b\" here\\r';; (PASV) print -u $$c '227 ok (203,0,113,9,177,80)\\r';; (RETR*|STOR*) print -u $$c '150 go (6 bytes)\\r'; ztcp -a $$d; if [[ $$x = R* ]]; then print -n 'a\\r\\nb\\r\\n' >&$$REPLY; else log+=\"[$$(cat <&$$REPLY)]\"; fi; ztcp -c $$REPLY; print -u $$c '226-all\\r\\n226 done\\r';; (QUIT) print -u $$c '221 bye\\r'; break;; (421) print -u $$c '421 going\\r'; break;; (*) print -u $$c '200 fine\\r';; esac; done; ztcp -a $$l; print -r -- $$log; }; serve & "
+priv const FTP_SERVER: str = "zmodload zsh/net/tcp zsh/zftp; ZFTP_TMOUT=20; ztcp -l 25391; l=$$REPLY; ztcp -l 25392; d=$$REPLY; serve() { local c x log; ztcp -a $$l; c=$$REPLY; print -u $$c '220 hi\\r'; while read -r -u $$c x; do x=$${x%$$'\\r'}; log+=\"<$$x>\"; case $$x in (USER*) print -u $$c '331 pw\\r';; (PASS*) print -u $$c '230 in\\r';; (SYST) print -u $$c '215 UNIX Type: L8\\r';; (PWD) print -u $$c '257 \"/a\"\"b\" here\\r';; (PASV) print -u $$c '227 ok (203,0,113,9,99,48)\\r';; (RETR*|STOR*) print -u $$c '150 go (6 bytes)\\r'; ztcp -a $$d; if [[ $$x = R* ]]; then print -n 'a\\r\\nb\\r\\n' >&$$REPLY; else log+=\"[$$(cat <&$$REPLY)]\"; fi; ztcp -c $$REPLY; print -u $$c '226-all\\r\\n226 done\\r';; (QUIT) print -u $$c '221 bye\\r'; break;; (421) print -u $$c '421 going\\r'; break;; (*) print -u $$c '200 fine\\r';; esac; done; ztcp -a $$l; print -r -- $$log; }; serve & "
 
 test "zftp without a server" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
@@ -17,10 +17,10 @@ test "zftp with a server" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         // The address in the reply to `PASV` is another host's, where zsh would connect to. It also takes
         // the name of the directory to end at the first quote.
-        assert output("${FTP_SERVER}zftp open 127.0.0.1:45391 me secret; print $$? $$ZFTP_TYPE $$ZFTP_PWD $$ZFTP_IP; zftp get x; zftp ascii; zftp get x; print -l 1 2 | zftp put y; print $$? $$ZFTP_CODE $$ZFTP_REPLY; zftp close; x=$$?; ztcp 127.0.0.1 45391; wait; ztcp -c; print $$x $$+ZFTP_HOST")? ==
+        assert output("${FTP_SERVER}zftp open 127.0.0.1:25391 me secret; print $$? $$ZFTP_TYPE $$ZFTP_PWD $$ZFTP_IP; zftp get x; zftp ascii; zftp get x; print -l 1 2 | zftp put y; print $$? $$ZFTP_CODE $$ZFTP_REPLY; zftp close; x=$$?; ztcp 127.0.0.1 25391; wait; ztcp -c; print $$x $$+ZFTP_HOST")? ==
             "0 I /a\"b 127.0.0.1\na\r\nb\r\nall\na\nb\nall\nall\n0 226 226 done\n<USER me><PASS secret><SYST><PWD><TYPE I><PASV><RETR x><TYPE A><PASV><RETR x><PASV><STOR y>[1\r\n2\r]<QUIT>\n0 0\n=0"
         // zsh would send two commands.
-        assert output("${FTP_SERVER}zftp open 127.0.0.1:45391 me secret; zftp cd $$'x\\r\\nDELE y'; print $$?; zftp quote 421; x=$$?; ztcp 127.0.0.1 45391; wait; ztcp -c; print $$x $$+ZFTP_HOST")? ==
+        assert output("${FTP_SERVER}zftp open 127.0.0.1:25391 me secret; zftp cd $$'x\\r\\nDELE y'; print $$?; zftp quote 421; x=$$?; ztcp 127.0.0.1 25391; wait; ztcp -c; print $$x $$+ZFTP_HOST")? ==
             "zsh:zftp send:1: line break in an argument\n1\n421 going\nzsh:zftp:1: remote server has closed connection\n<USER me><PASS secret><SYST><PWD><421>\n1 0\n=0"
     }
 }
@@ -28,8 +28,8 @@ test "zftp with a server" {
 // zsh waits as long as lines keep coming.
 test "a reply that never ends" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-        let server = "zmodload zsh/net/tcp zsh/zftp zsh/zselect; ztcp -l 45393; l=$$REPLY; { ztcp -a $$l; c=$$REPLY; for i in {1..50}; do print -u $$c '220-hi\\r'; zselect -t 20; done } 2>/dev/null & "
-        assert output("${server}ZFTP_TMOUT=1; ZFTP_VERBOSE=; SECONDS=0; zftp open 127.0.0.1:45393; print $$? $$(( SECONDS < 5 )); kill %1")? == "zsh:zftp:1: timeout getting response\n1 1\n=0"
+        let server = "zmodload zsh/net/tcp zsh/zftp zsh/zselect; ztcp -l 25393; l=$$REPLY; { ztcp -a $$l; c=$$REPLY; for i in {1..50}; do print -u $$c '220-hi\\r'; zselect -t 20; done } 2>/dev/null & "
+        assert output("${server}ZFTP_TMOUT=1; ZFTP_VERBOSE=; SECONDS=0; zftp open 127.0.0.1:25393; print $$? $$(( SECONDS < 5 )); kill %1")? == "zsh:zftp:1: timeout getting response\n1 1\n=0"
     }
 }
 
@@ -46,17 +46,17 @@ test "a listing for a terminal" {
 // zsh gives a server that never stops sending all the time it wants.
 test "a reply without an end or a pause" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-        let server = "zmodload zsh/net/tcp zsh/zftp; ztcp -l 45394; l=$$REPLY; { ztcp -a $$l; c=$$REPLY; x=$${(l:7000::220-hi\n:)}; SECONDS=0; while (( SECONDS < 15 )); do print -rn -u $$c -- $$x || break; done } 2>/dev/null & "
-        assert output("${server}ZFTP_TMOUT=1; ZFTP_VERBOSE=; SECONDS=0; zftp open 127.0.0.1:45394; print $$? $$(( SECONDS < 8 )); kill %1 2>/dev/null; true")? == "zsh:zftp:2: timeout getting response\n1 1\n=0"
+        let server = "zmodload zsh/net/tcp zsh/zftp; ztcp -l 25394; l=$$REPLY; { ztcp -a $$l; c=$$REPLY; x=$${(l:7000::220-hi\n:)}; SECONDS=0; while (( SECONDS < 15 )); do print -rn -u $$c -- $$x || break; done } 2>/dev/null & "
+        assert output("${server}ZFTP_TMOUT=1; ZFTP_VERBOSE=; SECONDS=0; zftp open 127.0.0.1:25394; print $$? $$(( SECONDS < 8 )); kill %1 2>/dev/null; true")? == "zsh:zftp:2: timeout getting response\n1 1\n=0"
     }
 }
 
 test "replies about the data connection" {
-    assert pasv_port(b"ok (127,0,0,1,177,80).") == .Some(45392)
+    assert pasv_port(b"ok (127,0,0,1,99,48).") == .Some(25392)
     assert pasv_port(b"ok (127,0,0,1,177)") == .None
     assert pasv_port(b"ok (127,0,0,1,300,80)") == .None
-    assert epsv_port(b"ok (|||45392|)") == .Some(45392)
+    assert epsv_port(b"ok (|||25392|)") == .Some(25392)
     assert epsv_port(b"ok (|||99999|)") == .None
-    assert epsv_port(b"ok (||45392|)") == .None
+    assert epsv_port(b"ok (||25392|)") == .None
     assert epsv_port(b"") == .None
 }
