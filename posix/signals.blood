@@ -1,0 +1,123 @@
+/// Signals: what they do here, and which ones came.
+namespace posix
+
+/// Same order as `SIGNALS` in `bzsys.c`.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Signal {
+    Hup,
+    Int,
+    Quit,
+    Pipe,
+    Alrm,
+    Term,
+    Chld,
+    Cont,
+    Stop,
+    Tstp,
+    Ttin,
+    Ttou,
+    Usr1,
+    Usr2,
+    Winch,
+    Kill,
+}
+
+priv fn Signal.tag(s: Signal) -> i32 { std.arena.Ordinal.index(s).to_i32() }
+
+/// In the order `bzsys_signal` in `bzsys.c` numbers them.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Action {
+    Default,
+    Ignore,
+    /// Record it for `take_signals` and interrupt a blocking `read` or `wait`.
+    Catch,
+}
+
+pub fn on_signal(s: Signal, a: Action) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.signal(s.tag(), std.arena.Ordinal.index(a).to_i32())?
+}
+
+/// This platform's number for a signal.
+pub fn Signal.number(s: Signal) -> i32 needs { Sys } fails { std.os.Errno } {
+    Sys.signo(s.tag())?
+}
+
+/// Sends `s` to a pid, or to a whole group when `target` is `-pgid`.
+pub fn kill(target: i32, s: Signal) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.kill(target, s.number()?)?
+}
+
+/// The signals caught since the last call.
+@derive(Copy, Eq, Show)
+pub struct SignalSet {
+    bits: u32
+}
+
+pub fn SignalSet.has(set: SignalSet, s: Signal) -> bool {
+    ((set.bits >> s.tag().to_u32()) & 1) == 1
+}
+
+/// Whether this caught signal arrived since the last call. The others stay for `take_signals`.
+pub fn take_signal(s: Signal) -> bool needs { Sys } { Sys.signal_take(s.tag()) != 0 }
+
+/// Whether `HUP` came, has no trap and hasn't been taken yet: what blocks should give up.
+pub fn hangup_due() -> bool needs { Sys } { Sys.hangup_due() != 0 }
+
+/// Whether the signal was ignored when this process started, as by `nohup`.
+pub fn was_ignored(s: Signal) -> bool needs { Sys } { Sys.signal_ignored(s.tag()) != 0 }
+
+/// The same for any signal by number. False once `trap_signal` changed it.
+pub fn number_ignored(signo: i32) -> bool needs { Sys } { Sys.number_ignored(signo) != 0 }
+
+/// Gives those signals their default action, here and in children.
+pub fn forget_ignored() needs { Sys } { Sys.forget_ignored() }
+
+pub fn take_signals() -> SignalSet needs { Sys } { SignalSet { bits: Sys.signals_take() } }
+
+/// Sets what a signal with any number does, for `trap`. What a handler recorded that is taken away
+/// again happens after all. Nothing can be done about `KILL` and `STOP`.
+pub fn trap_signal(signo: i32, a: Action) needs { Sys } {
+    let _ = try { Sys.trap_signal(signo, std.arena.Ordinal.index(a).to_i32())? } catch { std.os.Errno { .. } => 0 }
+}
+
+/// The signals caught since the last call, as a bit for each number.
+pub fn take_traps() -> u64 needs { Sys } { Sys.traps_take() }
+
+/// A descriptor that turns readable when a caught signal arrives, for `poll`.
+pub fn signal_fd() -> i32 needs { Sys } fails { std.os.Errno } { Sys.signal_fd()? }
+
+/// The names zsh shows, without `SIG`. The first belongs to signal 1. `numbers.c` checks the order.
+priv const SIGNAL_NAMES: [str; 31] = if std.os.linux() {
+    ["HUP", "INT", "QUIT", "ILL", "TRAP", "IOT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT",
+     "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "POLL", "PWR", "SYS"]
+} else {
+    ["HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "EMT", "FPE", "KILL", "BUS", "SEGV", "SYS", "PIPE", "ALRM", "TERM", "URG",
+     "STOP", "TSTP", "CONT", "CHLD", "TTIN", "TTOU", "IO", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "INFO", "USR1", "USR2"]
+}
+
+/// The highest signal number that has a name.
+pub fn signal_count() -> i32 { 31 }
+
+/// The name zsh shows for a signal, such as `INT`; empty if the number has none.
+pub fn signal_name(signo: i32) -> Vec<u8> {
+    if signo < 1 || signo > signal_count() { return [] }
+    std.bytes.of_str(SIGNAL_NAMES[(signo - 1).to_u64()])
+}
+
+priv fn same_text(a: [u8], b: [u8]) -> bool { a == b }
+
+/// The number of a signal. The name is in capitals, with or without `SIG` in front, and may be one of
+/// the older ones: `IOT`, `CLD`, `POLL`.
+pub fn signal_number(name: [u8]) -> Option<i32> {
+    let short = if name.len >= 3 && name[..3] == b"SIG" { name[3..] } else { name }
+    for i in 0..SIGNAL_NAMES.len() { if same_text(short, SIGNAL_NAMES[i]) { return .Some(i.to_i32() + 1) } }
+    if short == b"ABRT" || short == b"IOT" { return .Some(6) }
+    if short == b"CLD" { return .Some(if std.os.linux() { 17 } else { 20 }) }
+    if short == b"IO" { return .Some(29) }
+    .None
+}
+
+/// `kill(2)` with any signal number; 0 only checks that the target is there.
+pub fn kill_number(target: i32, signo: i32) needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.kill(target, signo)?
+}

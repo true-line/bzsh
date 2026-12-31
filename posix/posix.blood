@@ -1,0 +1,81 @@
+/// Processes, job control, signals, descriptors, terminals and pseudo terminals, for macOS and Linux.
+/// `posix.c` holds what needs C headers or must be async-signal-safe; everything else is declared
+/// straight against libc.
+namespace posix
+
+/// The raw operations. `main` provides this; the functions of this package are what to call.
+pub extern service Sys {
+    priv fn fork(pgid: i32, tty: i32) -> i32 fails { std.os.Errno } = "bposix_fork";
+    priv fn spawn(
+        @ptr path: [u8],
+        argv: [u8],
+        env: [u8],
+        inherit_env: i32,
+        fds: [i32],
+        pgid: i32,
+        tty: i32,
+    ) -> i32 fails { std.os.Errno } = "bposix_spawn";
+    priv fn exec(@ptr path: [u8], argv: [u8], env: [u8], inherit_env: i32) -> i32 fails { std.os.Errno } = "bposix_exec";
+    priv fn wait4(pid: i32, mut status: i32, how: i32, mut used: RawUsage) -> i32 fails { std.os.Errno } = "wait4";
+    priv fn getrusage(who: i32, mut used: RawUsage) -> i32 fails { std.os.Errno } = "getrusage";
+    priv fn clock_gettime(clock: i32, mut out: std.os.Timespec) -> i32 fails { std.os.Errno } = "clock_gettime";
+    priv fn sysconf(which: i32) -> i64 = "sysconf";
+    priv fn exit_now(code: i32) = "_exit";
+    priv fn getpid() -> i32 = "getpid";
+    priv fn getpgrp() -> i32 = "getpgrp";
+    priv fn setpgid(pid: i32, pgid: i32) -> i32 fails { std.os.Errno } = "setpgid";
+    priv fn kill(pid: i32, signo: i32) -> i32 fails { std.os.Errno } = "kill";
+    priv fn signo(tag: i32) -> i32 fails { std.os.Errno } = "bposix_signo";
+    priv fn signal(tag: i32, action: i32) -> i32 fails { std.os.Errno } = "bposix_signal";
+    priv fn signal_take(tag: i32) -> i32 = "bposix_signal_take";
+    priv fn signals_take() -> u32 = "bposix_signals_take";
+    priv fn hangup_due() -> i32 = "bposix_hangup_due";
+    priv fn signal_ignored(tag: i32) -> i32 = "bposix_signal_ignored";
+    priv fn number_ignored(signo: i32) -> i32 = "bposix_number_ignored";
+    priv fn forget_ignored() = "bposix_forget_ignored";
+    priv fn trap_signal(signo: i32, action: i32) -> i32 fails { std.os.Errno } = "bposix_trap_signal";
+    priv fn traps_take() -> u64 = "bposix_traps_take";
+    priv fn signal_fd() -> i32 fails { std.os.Errno } = "bposix_signal_fd";
+    priv fn pipe(mut r: i32, mut w: i32) -> i32 fails { std.os.Errno } = "bposix_pipe";
+    priv fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "bposix_dup2";
+    priv fn dup_high(fd: i32) -> i32 fails { std.os.Errno } = "bposix_dup_high";
+    priv fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    priv fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    priv fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    priv fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    priv fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
+    priv fn isatty(fd: i32) -> i32 = "isatty";
+    priv fn ttyname_r(fd: i32, mut buf: [u8]) -> i32 = "ttyname_r";
+    priv fn tcgetattr(tty: i32, mut mode: std.sys.TtyMode) -> i32 fails { std.os.Errno } = "tcgetattr";
+    priv fn tcsetattr(tty: i32, when: i32, mode: std.sys.TtyMode) -> i32 fails { std.os.Errno } = "tcsetattr";
+    priv fn ioctl(fd: i32, request: u64, ...mut value: std.os.SockValue) -> i32 fails { std.os.Errno } = "ioctl";
+    priv fn sigprocmask(how: i32, set: std.sys.SigSet, mut old: std.sys.SigSet) -> i32 = "sigprocmask";
+    priv fn poll(@ptr mut fds: [std.os.PollFd], n: std.ffi.CNfds, ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    priv fn select(top: i32, @ptr mut read: [u64], @ptr write: Option<[u64]>, @ptr except: Option<[u64]>, @ptr time: Option<[i64]>) -> i32 fails { std.os.Errno } = "select";
+    priv fn tcgetpgrp(tty: i32) -> i32 fails { std.os.Errno } = "tcgetpgrp";
+    priv fn set_foreground(tty: i32, pgid: i32) -> i32 fails { std.os.Errno } = "bposix_set_foreground";
+    priv fn be_nice(more: i32) -> i32 fails { std.os.Errno } = "bposix_be_nice";
+    priv fn limit_get(which: i32, wanted: i32, mut out: [u64]) -> i32 fails { std.os.Errno } = "bposix_limit_get";
+    priv fn limit_want(which: i32, soft: u64, hard: u64) = "bposix_limit_want";
+    priv fn limit_set(which: i32, soft: u64, hard: u64) -> i32 fails { std.os.Errno } = "bposix_limit_set";
+    priv fn posix_openpt(flags: i32) -> i32 fails { std.os.Errno } = "posix_openpt";
+    priv fn grantpt(fd: i32) -> i32 fails { std.os.Errno } = "grantpt";
+    priv fn unlockpt(fd: i32) -> i32 fails { std.os.Errno } = "unlockpt";
+    priv fn ptsname_r(fd: i32, mut name: [u8]) -> i32 = "ptsname_r";
+    priv fn setsid() -> i32 fails { std.os.Errno } = "setsid";
+    priv fn ioctl_number(fd: i32, request: u64, ...value: i32) -> i32 fails { std.os.Errno } = "ioctl";
+}
+
+/// `std.os` lacks these. The second is the same on macOS and Linux.
+priv const O_NOCTTY: i32 = if std.os.linux() { 0x100 } else { 0x20000 }
+priv const F_GETFD: i32 = 1
+
+/// A path as C takes it. Fails on a NUL inside. Every function that takes a path calls this, so callers
+/// never add the NUL.
+priv fn c_bytes(path: [u8]) -> Vec<u8> fails { std.os.Errno } {
+    if std.bytes.find_byte(path, 0, path.len(), 0) < path.len() { fail std.os.Errno { code: std.os.EINVAL } }
+    let out = Vec.with_capacity<u8>(path.len() + 1)
+    out.push_bytes(path)
+    out.push(0)
+    out
+}
