@@ -63,7 +63,7 @@ priv fn option_line(o: base.Options, opt: base.Opt) -> Vec<u8> {
 /// Every option in the order zsh lists them.
 priv fn all_options() -> Vec<base.Opt> {
     let out = Vec.new<base.Opt>()
-    for i in 0..185 { out.push(std.arena.Ordinal.of(i)) }
+    for i in 0..186 { out.push(std.arena.Ordinal.of(i)) }
     out.sort_by_key { o => std.bytes.of_str(o.name()) }
     out
 }

@@ -55,6 +55,7 @@ jobs:
       - run: blood build jobcheck.main -o "$RUNNER_TEMP/jobcheck"
       - run: python3 tests/compare_jobs.py "$RUNNER_TEMP/jobcheck" /bin/zsh
       - run: python3 tests/compare_modules.py "$RUNNER_TEMP/bzsh" /bin/zsh
+      - run: python3 tests/copy_on_write.py "$RUNNER_TEMP/bzsh"
       - run: python3 tests/compare_compiled.py "$RUNNER_TEMP/bzsh" /bin/zsh
       - run: python3 tests/bench.py /bin/zsh "$RUNNER_TEMP/bzsh"
       - name: Compare typed sessions with macOS's own zsh

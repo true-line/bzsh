@@ -60,5 +60,6 @@ the definitions, `shell/older.blood` finds what they offer, and `complete/older.
 - **Options are passed in**, as `base.Options`. No package reads the environment.
 - **Better than the original where it is cheap:** bounds are checked, recursion has a limit, and a
   pattern must not take exponential time where zsh's matcher does. Don't change visible behavior.
+- **What zsh doesn't have is an option that starts off**, like `copyonwrite` in `shell/sharing.blood`.
 - **Name the C file you ported from** at the top of each file, and mention `LICENSE-zsh`. Keep extra
   notices that a C file carries, such as the one in `pattern.c`.

@@ -1,0 +1,242 @@
+// The option `copyonwrite`, which zsh doesn't have: copies share the blocks of the original on the disk until
+// one of them changes. macOS can do that on APFS volumes. Only programs that this shell starts take part.
+namespace shell
+
+/// The last part of a path.
+priv fn file_part(path: [u8]) -> [u8] {
+    let from = path.len()
+    while from > 0 && path[from - 1] != '/' { from -= 1 }
+    path[from..]
+}
+
+/// Whether the option may change how a program with this name runs.
+priv fn makes_copies(name: [u8]) -> bool { let last = file_part(name); last == b"cp" || last == b"git" }
+
+priv fn path_status(path: [u8], follow: bool) -> Result<bzsys.Status, std.os.Errno> needs { bzsys.Dirs } {
+    try bzsys.status(bzsys.At.here(), path, follow)
+}
+
+/// Whether nothing has this name, not even a link that leads nowhere.
+priv fn is_free(path: [u8]) -> bool needs { bzsys.Dirs } {
+    match path_status(path, false) { .Ok(_) => false, .Err(e) => e.code == std.os.ENOENT }
+}
+
+// ---- cp ----
+
+/// Whether `cp -c` does what these words ask for. It replaces a file that is there already, where `cp` writes
+/// into it, so other names of that file and links to it would lose it. So every copy must be new.
+priv fn may_clone(argv: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Dirs } {
+    if !std.os.macos() || file_part(argv[0]) != b"cp" { return false }
+    is_new_copy(argv)
+}
+
+/// The part of `may_clone` that is the same on every system.
+priv fn is_new_copy(argv: Vec<Vec<u8>>) -> bool needs { bzsys.Posix, bzsys.Dirs } {
+    let at: u64 = 1
+    let deep = false
+    let keeps_mode = false
+    while at < argv.len() && argv[at].len() > 1 && argv[at][0] == '-' {
+        at += 1
+        if argv[at - 1] == b"--" { break }
+        for c in argv[at - 1][1..] {
+            match c {
+                'R' | 'r' => { deep = true },
+                'a' => { deep = true; keeps_mode = true },
+                'p' => { keeps_mode = true },
+                'H' | 'L' | 'P' | 'f' | 'i' | 'n' | 'v' | 'x' => {},
+                // Links, or a say in how the bytes are copied.
+                _ => { return false },
+            }
+        }
+    }
+    if argv.len() < at + 2 { return false }
+    let from = argv[at..argv.len() - 1]
+    let to = base.tok.unmetafy(argv[argv.len() - 1])
+    let into = match path_status(to, true) {
+        .Ok(s) => { if s.kind() != .Dir { return false }; true },
+        .Err(_) => { if from.len() != 1 || !is_free(to) { return false }; false },
+    }
+    let mask = bzsys.umask(0o77)
+    let _ = bzsys.umask(mask)
+    for word in from {
+        let source = base.tok.unmetafy(word)
+        let .Ok(s) = path_status(source, true) else { return false }
+        match s.kind() {
+            .Regular => { if !keeps_mode && s.perms() & (mask.to_i64() | 0o7000) != 0 { return false } },
+            .Dir => { if !deep { return false } },
+            _ => { return false },
+        }
+        if into {
+            // `cp -R a/ b` copies what is in `a`.
+            let name = file_part(source)
+            if name.len() == 0 || name == b"." || name == b".." { return false }
+            if !is_free(slashed(to, name)) { return false }
+        }
+    }
+    true
+}
+
+/// `args` with `-c` after the first; each ends in a NUL.
+priv fn with_clone_flag(args: [u8]) -> Vec<u8> {
+    let end = std.num.min(std.bytes.find_byte(args, 0, args.len(), 0) + 1, args.len())
+    let out = args[..end].to_vec()
+    out.push_bytes(b"-c\0")
+    out.push_bytes(args[end..])
+    out
+}
+
+// ---- git worktree add ----
+
+/// Where `git worktree add` puts the new worktree, if that is what these words run. Real bytes.
+priv fn new_worktree(sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    if file_part(argv[0]) != b"git" { return .None }
+    // These would lead the questions below to another repository.
+    for name in [b"GIT_DIR".to_vec(), b"GIT_WORK_TREE".to_vec(), b"GIT_INDEX_FILE".to_vec()] {
+        if sh.params.get(name) is .Some(_) || own.index_of_slice_opt(name) is .Some(_) { return .None }
+    }
+    worktree_path([base.tok.unmetafy(a) for a in argv])
+}
+
+priv fn worktree_path(argv: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    let from: Vec<u8> = []
+    let i: u64 = 1
+    while i < argv.len() && argv[i].len() > 0 && argv[i][0] == '-' {
+        let a = argv[i]
+        if a == b"-C" || a == b"-c" {
+            if i + 1 >= argv.len() { return .None }
+            if a == b"-C" { from = beside(from, argv[i + 1]) }
+            i += 1
+        } else if a != b"-P" && a != b"--no-pager" && a != b"--no-optional-locks" && a != b"--no-advice" { return .None }
+        i += 1
+    }
+    if i + 2 >= argv.len() || argv[i] != b"worktree" || argv[i + 1] != b"add" { return .None }
+    i += 2
+    while i < argv.len() {
+        let a = argv[i]
+        i += 1
+        if a == b"--" { break }
+        if a.len() < 2 || a[0] != '-' { i -= 1; break }
+        if a == b"--no-checkout" { return .None }
+        if a == b"-b" || a == b"-B" || a == b"--reason" { i += 1 }
+    }
+    if i < argv.len() && argv[i].len() > 0 { .Some(beside(from, argv[i])) } else { .None }
+}
+
+/// `path` as seen from the folder `from`; empty is the current one.
+priv fn beside(from: [u8], path: [u8]) -> Vec<u8> {
+    if from.len() == 0 || at_or_0(path, 0) == '/' { path.to_vec() } else if path.len() == 0 { from.to_vec() } else { slashed(from, path) }
+}
+
+/// Runs `git worktree add` as always, then makes the files that are the same in another worktree share
+/// their blocks. All of it is one process for the job table, so Ctrl-C, Ctrl-Z and `&` reach it.
+priv fn add_worktree(mut sh: Shell, own: Map<Vec<u8>, Vec<u8>>, argv: Vec<Vec<u8>>, dir: [u8], last: bool, how: How, trace_to: i32)
+    needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !last {
+        let .Some(job) = sh.need_job() else { return }
+        let place = sh.front_place(job)
+        let began = posix.clock_us()
+        match sh.fork_into(place.group, place.tty, false) catch { std.os.Errno { code } => { sh.fork_failed(code); return } } {
+            // Git that Ctrl-Z stopped goes on together with this process, so it isn't over yet.
+            .Child => { sh.options.set(.Interactive, false) },
+            .Parent { pid } => { sh.run_front(job, pid, began, place); return },
+        }
+    }
+    launch(mut sh, own, argv, false, how, trace_to)
+    let status = sh.status
+    if status == 0 && !sh.failed { share_worktree(mut sh, argv[0], dir) }
+    sh.status = status
+    if last { sh.exiting = true } else { sh.leave_child(false) }
+}
+
+/// What `git -C dir words` prints as real bytes, or nothing if it fails.
+priv fn ask_git(mut sh: Shell, git: [u8], dir: [u8], move words: Vec<Vec<u8>>) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let argv: Vec<Vec<u8>> = [git.to_vec(), b"-C".to_vec(), base.tok.metafy(dir)]
+    argv.append_move(move words)
+    let out = base.tok.unmetafy(program_output(mut sh, argv) ?? [])
+    if sh.status == 0 { out } else { [] }
+}
+
+/// `text` in parts that `end` ends.
+priv fn parts_of(text: [u8], end: u8) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let to = std.bytes.find_byte(text, from, text.len(), end)
+        out.push(text[from..to].to_vec())
+        from = to + 1
+    }
+    out
+}
+
+priv fn begins(text: [u8], with: str) -> bool { text.len() >= with.len() && text[..with.len()] == std.bytes.of_str(with) }
+
+/// The worktree to share with, from `git worktree list --porcelain`: one at the same commit as `dir`, or
+/// else the first.
+priv fn other_worktree(list: [u8], dir: [u8]) -> Option<Vec<u8>> needs { bzsys.Dirs } {
+    let .Ok(own) = path_status(dir, true) else { return .None }
+    let own_head: Vec<u8> = []
+    let others: Vec<(Vec<u8>, Vec<u8>)> = []
+    let path: Vec<u8> = []
+    for line in parts_of(list, '\n') {
+        if begins(line, "worktree ") { path = line[9..].to_vec() }
+        // One without files has no such line.
+        else if begins(line, "HEAD ") && path_status(path, true) is .Ok(s) {
+            if s.dev == own.dev && s.ino == own.ino { own_head = line[5..].to_vec() } else { others.push((path.clone(), line[5..].to_vec())) }
+        }
+    }
+    if own_head.len() == 0 { return .None }
+    for (place, head) in others { if head == own_head { return .Some(place.clone()) } }
+    if others.len() > 0 { .Some(others[0].0.clone()) } else { .None }
+}
+
+priv fn share_worktree(mut sh: Shell, git: [u8], dir: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if !std.os.macos() { return }
+    let list = ask_git(mut sh, git, dir, move [b"worktree".to_vec(), b"list".to_vec(), b"--porcelain".to_vec()])
+    let .Some(source) = other_worktree(list, dir) else { return }
+    // A clone that Ctrl-C leaves behind is out of sight there, and goes with the worktree.
+    let private = ask_git(mut sh, git, dir, move [b"rev-parse".to_vec(), b"--absolute-git-dir".to_vec()])
+    if private.len() < 2 { return }
+    let spare = slashed(private[..private.len() - 1], std.bytes.of_str("bzsh-clone.${posix.pid()}"))
+    let files = ask_git(mut sh, git, dir, move [b"ls-files".to_vec(), b"-s".to_vec(), b"-z".to_vec()])
+    let shared = false
+    for entry in parts_of(files, 0) {
+        // Links and submodules have other modes.
+        if !begins(entry, "100") { continue }
+        let tab = std.bytes.find_byte(entry, 0, entry.len(), '\t')
+        if tab >= entry.len() { continue }
+        let name = entry[tab + 1..]
+        match try share_one(slashed(source, name), slashed(dir, name), spare) {
+            .Ok(done) => { shared = shared || done },
+            .Err(e) => { if e.code == std.os.EXDEV || e.code == std.os.ENOTSUP || e.code == std.os.ENOSPC { break } },
+        }
+    }
+    // Git takes the clones for changed files until it has looked at them once.
+    if shared { let _ = ask_git(mut sh, git, dir, move [b"update-index".to_vec(), b"-q".to_vec(), b"--refresh".to_vec()]) }
+}
+
+/// Puts a clone of `old` in the place of `new` if they hold the same bytes. `new` keeps its mode and times, and
+/// is there at every moment.
+priv fn share_one(old: [u8], new: [u8], spare: [u8]) -> bool needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
+    let here = bzsys.At.here()
+    let a = bzsys.status(here, old, false)?
+    let b = bzsys.status(here, new, false)?
+    if a.kind() != .Regular || b.kind() != .Regular || a.size != b.size || b.size == 0 || b.links != 1 { return false }
+    if a.dev == b.dev && a.ino == b.ino { return false }
+    if !bzsys.have_same_bytes(old, new) { return false }
+    bzsys.share_file(old, spare, b)?
+    try {
+        // Something else may have written to either file meanwhile.
+        let same = bzsys.status(here, spare, false)?.size == b.size && is_unwritten(b, bzsys.status(here, new, false)?) && is_unwritten(a, bzsys.status(here, old, false)?)
+        if same { bzsys.transfer(.Rename, spare, new)?; return true }
+        bzsys.remove_at(here, spare, false)?
+        false
+    } catch { std.os.Errno { code } => {
+        let _ = try { bzsys.remove_at(here, spare, false)?; true } catch { std.os.Errno { .. } => false }
+        fail std.os.Errno { code }
+    } }
+}
+
+/// Whether nobody wrote to a file between two looks. Reading it moves `atime`, and cloning it may move `ctime`.
+priv fn is_unwritten(a: bzsys.Status, b: bzsys.Status) -> bool {
+    a.ino == b.ino && a.size == b.size && a.mode == b.mode && a.mtime == b.mtime && a.mtime_ns == b.mtime_ns
+}

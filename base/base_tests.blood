@@ -21,6 +21,7 @@ test "option letters depend on the emulation" {
 test "the option table is in enum order" {
     assert Opt.Aliases.name() == "aliases"
     assert Opt.HistExpireDupsFirst.name() == "histexpiredupsfirst"
+    assert Opt.CopyOnWrite.name() == "copyonwrite" && Opt.Correct.name() == "correct"
     assert Opt.WarnNestedVar.name() == "warnnestedvar"
     assert Opt.Dvorak.name() == "dvorak"
 }

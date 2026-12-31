@@ -1,0 +1,54 @@
+namespace shell
+
+priv fn words_of(line: str) -> Vec<Vec<u8>> { parts_of(std.bytes.of_str(line), ' ') }
+
+test "copyonwrite: which cp makes only new files" {
+    provide { std.sys.Host, bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let t = std.r#test.TempDir.with_prefix("bzcow")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = t.path()
+        for name in ["a", "b", "open"] { bzsys.write_regular(std.bytes.of_str("$d/$name"), b"text")? }
+        for name in ["one", "two", "two/one"] { bzsys.make_dir(std.bytes.of_str("$d/$name"), 0o755)? }
+        for name in ["a", "b"] { bzsys.chmod_at(bzsys.At.here(), std.bytes.of_str("$d/$name"), 0o600, true)? }
+        bzsys.chmod_at(bzsys.At.here(), std.bytes.of_str("$d/open"), 0o666, true)?
+        bzsys.transfer(.Symlink, b"nowhere", std.bytes.of_str("$d/lost"))?
+        let was = bzsys.umask(0o22)
+        for good in ["cp $d/a $d/new", "/bin/cp -f $d/a $d/one", "cp -Rp $d/one $d/new", "cp -a -- $d/one $d/a $d/two/one", "cp $d/a $d/b $d/two", "cp -p $d/open $d/new"] {
+            assert "$good ${is_new_copy(words_of(good))}" == "$good true"
+        }
+        // In order: something in the way, the contents of a folder, a mode the mask changes, no `-R`, links and
+        // other wishes, words that are missing.
+        for bad in ["cp $d/a $d/b", "cp $d/a $d/lost", "cp $d/a $d", "cp -R $d/one $d/two", "cp -R $d/one/ $d/two", "cp -R $d/one/. $d/two", "cp $d/open $d/new",
+            "cp $d/one $d/new", "cp -l $d/a $d/new", "cp -X $d/a $d/new", "cp -c $d/a $d/new", "cp --help $d/a $d/new", "cp $d/none $d/new",
+            "cp /dev/null $d/new", "cp $d/a", "cp", "cp $d/a $d/b $d/new"] {
+            assert "$bad ${is_new_copy(words_of(bad))}" == "$bad false"
+        }
+        let _ = bzsys.umask(was)
+        assert with_clone_flag(b"cp\0a\0b\0") == b"cp\0-c\0a\0b\0".to_vec()
+    }
+}
+
+priv fn place_in(line: str) -> str {
+    match worktree_path(words_of(line)) { .Some(p) => std.text.from_utf8_lossy(p), .None => "none" }
+}
+
+test "copyonwrite: where git puts a worktree" {
+    assert place_in("git worktree add ../x") == "../x"
+    assert place_in("git worktree add -b topic --reason why --lock -f ../x main") == "../x"
+    assert place_in("git -C repo -c a.b=c -C sub worktree add -- -x") == "repo/sub/-x"
+    assert place_in("git -C repo worktree add /x") == "/x"
+    for line in ["git worktree add", "git worktree list x", "git worktree add --no-checkout x", "git --git-dir=y worktree add x", "git add x", "git", "git -C"] {
+        assert "$line ${place_in(line)}" == "$line none"
+    }
+}
+
+test "copyonwrite changes no results" {
+    provide { std.sys.Host, bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let t = std.r#test.TempDir.with_prefix("bzcow")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let start = "cd ${t.path()}; setopt copy_on_write; "
+        assert output("$start print one >a; cp a b; print two >>b; cat a b; cp nosuch c 2>/dev/null; print $$? $$(cp a c; cat c)")? == "one\none\ntwo\n1 one\n=0"
+        let git = "git init -q r; cd r; print x >f; git add f; git -c user.name=a -c user.email=a@b commit -qm m;"
+        assert output("$start $git git worktree add -q ../w; print $$? $$(cat ../w/f); git -C ../w status -s; git worktree add -q ../w 2>/dev/null; print $$?")? == "0 x\n128\n=0"
+    }
+}

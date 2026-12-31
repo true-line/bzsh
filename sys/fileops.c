@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <sys/clonefile.h>
 #include <xlocale.h>
 #endif
 
@@ -69,4 +70,30 @@ int64_t bzsys_language_fact(int which, const char *names, char *out, size_t n) {
         return -1;
     }
     return len;
+}
+
+/* Makes `to` a clone of the regular file `old`, with this mode and time of last change. */
+int bzsys_share_file(const char *old, const char *to, uint32_t mode, int64_t at, int64_t at_ns) {
+#ifdef __APPLE__
+    struct stat st;
+    if (lstat(old, &st)) return -1;
+    /* A clone would be locked or hidden like its source. */
+    if (st.st_flags & ~(uint32_t)(UF_COMPRESSED | UF_TRACKED)) {
+        errno = EPERM;
+        return -1;
+    }
+    if (clonefile(old, to, CLONE_NOFOLLOW | CLONE_NOOWNERCOPY)) return -1;
+    struct timespec times[2] = {{0, UTIME_NOW}, {(time_t)at, (long)at_ns}};
+    if (chmod(to, (mode_t)mode) || utimensat(AT_FDCWD, to, times, AT_SYMLINK_NOFOLLOW)) {
+        int code = errno;
+        unlink(to);
+        errno = code;
+        return -1;
+    }
+    return 0;
+#else
+    (void)old, (void)to, (void)mode, (void)at, (void)at_ns;
+    errno = ENOTSUP;
+    return -1;
+#endif
 }

@@ -107,6 +107,34 @@ pub fn read_regular(path: [u8]) -> Vec<u8> needs { Files, Posix } fails { std.os
     out
 }
 
+/// Makes `to` a new file that shares the blocks of `old` until one of them changes, with this mode and time
+/// of last change. Fails with `ENOTSUP` where the system or the volume can't.
+pub fn share_file(old: [u8], to: [u8], like: Status) needs { Files } fails { std.os.Errno } {
+    let _ = Files.share_file(c_bytes(old)?, c_bytes(to)?, c_mode(like.perms()), like.mtime, like.mtime_ns)?
+}
+
+/// Whether two regular files hold the same bytes. One that can't be read is like no other.
+pub fn have_same_bytes(a: [u8], b: [u8]) -> bool needs { Files, Posix } {
+    try {
+        let (one, size) = open_regular(a, std.os.O_RDONLY)?
+        let (other, size_b) = open_regular(b, std.os.O_RDONLY) catch { std.os.Errno { code } => { posix.shut(one); fail std.os.Errno { code } } }
+        let same = size == size_b
+        let left: Vec<u8> = Vec.filled(65536, 0)
+        let right: Vec<u8> = Vec.filled(65536, 0)
+        let at: i64 = 0
+        while same && at < size {
+            let n = Files.pread(one, mut left[..], at) catch { std.os.Errno { .. } => 0 }
+            let m = Files.pread(other, mut right[..], at) catch { std.os.Errno { .. } => 0 }
+            // A file that got shorter meanwhile ends in 0 bytes.
+            same = n > 0 && n == m && left[..n.to_u64()] == right[..n.to_u64()]
+            at += n
+        }
+        posix.shut(one)
+        posix.shut(other)
+        same
+    } catch { std.os.Errno { .. } => false }
+}
+
 /// Gives a regular file new contents, in place.
 pub fn write_regular(path: [u8], bytes: [u8]) needs { Files, Posix } fails { std.os.Errno } {
     let (fd, _) = open_regular(path, std.os.O_RDWR | std.os.O_CREAT)?
