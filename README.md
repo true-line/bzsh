@@ -53,6 +53,20 @@ both have one, put this in `~/.zshrc` before `compinit`:
 fpath=(/opt/homebrew/share/zsh/site-functions $fpath)
 ```
 
+### Work in progress
+
+`bzsh-dev` builds the branch `claude/next`, which can be broken. It has its own command and folder, so it
+never touches an installed `bzsh`:
+
+```sh
+brew install --HEAD true-line/bzsh/bzsh-dev
+bzsh-dev -l
+brew upgrade --fetch-HEAD bzsh-dev
+brew uninstall bzsh-dev
+```
+
+It shares `~/.zshrc` and the history file with your own shell; `bzsh-dev -f` starts without them.
+
 ## Build and test
 
 Needs the Blood version pinned in `workspace.blood`, and on macOS the Xcode Command Line Tools.
