@@ -1,0 +1,97 @@
+namespace shell
+
+priv fn about_of(text: str) -> str {
+    let (name, about) = front_matter(std.bytes.of_str(text))
+    "${std.text.from_utf8_lossy(name)}|${std.text.from_utf8_lossy(about)}"
+}
+
+test "skills: names and descriptions" {
+    assert about_of("---\nname: a\ndescription: Does  it. # not this\n---\ndescription: no\n") == "a|Does it."
+    assert about_of("---\r\nname: \"a \\\"b\\\"\"\r\ndescription: 'It''s: # all'\r\n---\r\n") == "a \"b\"|It's: # all"
+    assert about_of("---\ndescription: >-\n  One\n  two.\n\n  Three.\nmetadata:\n  name: no\nname: a\n---") == "a|One two. Three."
+    assert about_of("---\nname: a\ndescription: \"One\n  two\"\nx: y\n") == "a|One two"
+    for none in ["", "---", "name: a\n", "\n---\nname: a\n---\n", "---\nname:\ndescription: |\n---\n"] { assert about_of(none) == "|" }
+}
+
+test "skills: what others wrote can't reach the terminal" {
+    let bad = b"a\x1b[1m\x07\r\n\tb\xc2\x9b\xff\xe2\x80\xae\xe2\x81\xa6\xf3\xa0\x81\x81\xc3\xa9\xe2\x82\xac\x7f"
+    assert safe(bad, false) == b"a?[1m????b?????\xc3\xa9\xe2\x82\xac?"[..].to_vec()
+    assert safe(bad, true) == b"a?[1m??\n\tb?????\xc3\xa9\xe2\x82\xac?"[..].to_vec()
+}
+
+/// Runs a script in `$H/repo/app`, with skills around it and `$H` as the home. `S` shortens paths.
+priv fn with_skills(script: str) -> str needs { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Env, std.sys.Fs }
+    fails { std.os.Errno, std.Malformed, syntax.SyntaxError, std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("bzskills")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let start = r#"H=${PWD:A}; HOME=$H; unset CLAUDE_CONFIG_DIR CODEX_HOME XDG_CONFIG_HOME
+put() { command mkdir -p $1; print -r -- $'---\nname: '$2$'\ndescription: '$3$'\n---\nText.' >$1/SKILL.md; }
+S() { local x="$(skills $@ 2>&1)"; print -r -- ${${x//$H/H}#*bzsh-dev$'\n'*$'\n'}; }
+put .claude/skills/x mine 'My own'; put .config/goose/skills/g goose Goose; put repo/.agents/skills/top top Top
+command mkdir -p repo/.git repo/app .agents/skills; put repo/app/.claude/skills/e bzsh 'Not bzsh'
+command ln -s ../../.claude/skills/x .agents/skills/x; put skills/no no No; command mkfifo repo/app/.claude/skills/SKILL.md
+cd repo/app; "#
+    output("(cd ${t.path()}; $start$script)")?
+}
+
+test "skills lists what can be seen from here" {
+    provide { std.sys.Host, bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert with_skills("S")? == r#"
+Yours:
+mine  H/.agents/skills/x/SKILL.md
+    My own
+goose  H/.config/goose/skills/g/SKILL.md
+    Goose
+
+From this project, by its authors:
+bzsh  H/repo/app/.claude/skills/e/SKILL.md
+    Not bzsh
+top  H/repo/.agents/skills/top/SKILL.md
+    Top
+=0"#
+        // At home nothing counts twice, and without a repository only the folder itself counts.
+        assert with_skills("cd ..; rmdir .git; cd app; x=$$(S); print $${(M)$${(f)x}:#(top|bzsh|mine) *}; cd; x=$$(S); print $${(M)$${(f)x}:#(top|bzsh|mine) *}")? ==
+            "mine  H/.agents/skills/x/SKILL.md bzsh  H/repo/app/.claude/skills/e/SKILL.md\nmine  H/.agents/skills/x/SKILL.md\n=0"
+    }
+}
+
+test "skills NAME prints one" {
+    provide { std.sys.Host, bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert with_skills("skills top nope; print $$?; x=$$(skills bzsh); print $${x[(f)2]} $${#$${(M)x:#*Not bzsh*}}; whence -w skills")? ==
+            "zsh:skills:7: no such skill: nope\n---\nname: top\ndescription: Top\n---\nText.\n1\nname: bzsh 0\nskills: builtin\n=0"
+    }
+}
+
+test "skills -i writes only its own file" {
+    provide { std.sys.Host, bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let once = "H/.agents/skills/bzsh/SKILL.md\nH/.claude/skills/bzsh/SKILL.md"
+        assert with_skills("S -i; S -i; [[ $$(<~/.claude/skills/bzsh/SKILL.md) == $$(skills bzsh) ]]; print $$?; x=$$(S); print $${#$${(M)$${(f)x}:#bzsh *}}")? == "$once\n$once\n0\n1\n=0"
+        assert with_skills("command rm -r ~/.claude; S -i; S -i $$H/new/skills; cd; command ls -d .claude")?.starts_with("H/.agents/skills/bzsh/SKILL.md\nH/new/skills/bzsh/SKILL.md\n")
+        assert with_skills("put ~/.agents/skills/bzsh bzsh theirs; command rm -r ~/.claude; S -i; tail -n 1 ~/.agents/skills/bzsh/SKILL.md; command ln -sf $$H/made ~/.agents/skills/bzsh/SKILL.md; S -i; print $$H/made(N); setopt restricted; skills -i")? ==
+            "S:skills:1: not written by bzsh, left as it is: H/.agents/skills/bzsh/SKILL.md\nText.\nS:skills:1: not written by bzsh, left as it is: H/.agents/skills/bzsh/SKILL.md\n\nzsh:skills:7: -i: restricted\n=1"
+    }
+}
+
+test "the skills of bzsh are well formed" {
+    for (name, text) in OWN_SKILLS {
+        let (found, about) = front_matter(std.bytes.of_str(text))
+        assert found == std.bytes.of_str(name) && about.len() > 0 && about.len() <= 1024
+        assert safe(std.bytes.of_str(text), true) == std.bytes.of_str(text)
+    }
+    assert has_mark(std.bytes.of_str(BZSH_SKILL))
+}
+
+test "what bzsh-scripting says is so" {
+    provide { std.sys.Host, bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert output(r#"x='a b'; f() { print $#; }; f $x; f ${=x}; c() { print 'one 1\n\ntwo 2'; }
+l=(${(f)"$(c)"}); print $#l; l=("${(@f)$(c)}"); print $#l; l=(${(f)$(c)}); print $#l
+y=p,q; print ${(s:,:)y}; a=(p q r); print ${(j:,:)a} $a[1] $a[-1] $#a; a+=(s); print $a; print $'\n'x"#)? ==
+            "1\n2\n2\n3\n1\np q\np,q,r p r 3\np q r s\n\nx\n=0"
+        assert output(r#"typeset -A m; m=(k v); print $m[k] ${(k)m}; print /nope*(N); (print /nope*) 2>/dev/null; print $?; (print ==) 2>/dev/null; print $?
+[ a = a ]; print $?; p='a*'; [[ ab == $p ]]; print $?; [[ ab == ${~p} ]]; print $?; (status=1) 2>/dev/null; print $?"#)? ==
+            "v k\n\n1\n1\n0\n1\n0\n1\n=0"
+        assert output(r#"f() { local path=/x; whence -p sh; print $?; }; f; echo 'a\nb'; print -r -- 'a\nb'; false | true; print $pipestatus; print 7 | read x; print $x
+read -A w <<<'x y z'; print $#w; [[ abc =~ 'b(c)' ]]; print $MATCH $match[1]; n=x; print ${(P)n} ${(U)MATCH}"#)? ==
+            "1\na\nb\na\\nb\n1 0\n7\n3\nbc c\n7 BC\n=0"
+    }
+}

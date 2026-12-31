@@ -116,3 +116,29 @@ worktree_clones=(node_modules target)
 - They are as they were there, so run the install command again if the new branch needs other versions. Tools that
   store absolute paths, such as Python's `.venv`, may still point to the old place.
 - Where clones aren't possible, nothing is copied.
+
+## Skills for coding agents
+
+`skills` is a builtin that zsh doesn't have. It lists the skills that coding agents can use from the current
+directory, each with its path and a short description: those that come with bzsh, your own, and those of the
+project. A skill is a folder with a `SKILL.md`, as in [Agent Skills](https://agentskills.io/specification).
+
+```sh
+skills                  # the list; `skills -l` has full descriptions
+skills bzsh-scripting   # prints one
+skills -i               # tells agents that `skills` is there
+```
+
+bzsh's own skills explain to agents what it adds and where habits from bash fail. Agents only know what is in
+their own folders, so run `skills -i` once: it writes one short skill to `~/.agents/skills/bzsh`, and to
+`~/.claude/skills/bzsh` if you have a `~/.claude`. That one sends them to `skills`, so it stays right after
+updates. `skills -i FOLDER` writes it to another agent's folder instead, such as `~/.config/goose/skills`.
+Nothing is written until you ask.
+
+- It looks for `skills` and `agent/skills` in the folders in your home that start with a dot, for `skills` in
+  those in `~/.config`, and for the same in the current directory and those above it, up to the top of the
+  repository. Skills in plugins, and those built into an agent, aren't listed.
+- Skills of a project are by its authors, so read them before you trust them. `skills` runs nothing and shows
+  control and invisible characters as `?`.
+- A program or function called `skills`: `command skills` runs the program, `disable skills` turns the builtin
+  off, and a function goes before it.
