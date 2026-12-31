@@ -1,15 +1,14 @@
-/// `bzsys`: the only package in bzsh that talks to the operating system for processes, job control,
-/// signals, descriptors and terminals. `bzsys.c` holds what needs C headers or must be
-/// async-signal-safe; everything else is declared straight against libc.
+/// `bzsys`: what bzsh needs from the operating system beyond the general package `posix`: files,
+/// folders, users, times, the line editor's terminal mode, and what zsh's modules ask for. The C files
+/// hold what needs C headers; everything else is declared straight against libc.
 Package {
     name: "bzsys"
     src: "."
     caps: []
     test_caps: [.Env, .Fs]
-    deps: []
+    deps: [Dep { name: "posix", allow_ffi: true }]
     ffi: Ffi {
         symbols: [
-            "_exit",
             "accept",
             "access",
             "acos",
@@ -58,7 +57,6 @@ Package {
             "getpgrp",
             "getpid",
             "getppid",
-            "getrusage",
             "getsockname",
             "getsockopt",
             "getuid",
@@ -71,7 +69,6 @@ Package {
             "j0",
             "j1",
             "jn",
-            "kill",
             "ldexp",
             "lgamma",
             "linkat",
@@ -89,7 +86,6 @@ Package {
             "nextafter",
             "open",
             "openat",
-            "poll",
             "posix_openpt",
             "pread",
             "ptsname_r",
@@ -104,7 +100,6 @@ Package {
             "renameat",
             "rint",
             "scalbn",
-            "select",
             "setegid",
             "setenv",
             "seteuid",
@@ -115,7 +110,6 @@ Package {
             "setsid",
             "setsockopt",
             "setuid",
-            "sigprocmask",
             "sin",
             "sinh",
             "socket",
@@ -126,15 +120,10 @@ Package {
             "symlink",
             "symlinkat",
             "sync",
-            "sysconf",
             "tan",
             "tanh",
-            "tcgetattr",
-            "tcgetpgrp",
-            "tcsetattr",
             "tgamma",
             "time",
-            "ttyname_r",
             "tzset",
             "umask",
             "uname",
@@ -142,8 +131,6 @@ Package {
             "unlinkat",
             "unlockpt",
             "unsetenv",
-            "wait4",
-            "write",
             "y0",
             "y1",
             "yn",

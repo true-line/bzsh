@@ -24,11 +24,11 @@ priv fn run_clone(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.P
             // It is a shell of its own, not a subshell.
             sh.subshell = sh.subshell - 1
             sh.fork_level = level
-            sh.pid = bzsys.pid()
+            sh.pid = posix.pid()
             sh.specials.parent = bzsys.ppid()
             sh.last_background = 0
             move_to_terminal(mut sh, name, path, args[0])
-            sh.jobs = jobs.Table.new(bzsys.process_group(), sh.jobs.tty)
+            sh.jobs = jobs.Table.new(posix.process_group(), sh.jobs.tty)
             if sh.options.is_on(.Interactive) && sh.jobs.tty is .Some(_) { sh.options.set(.Monitor, monitor && sh.take_terminal()) }
             sh.assign("TTY", args[0].clone())
         },
@@ -36,12 +36,12 @@ priv fn run_clone(mut sh: Shell, name: [u8], args: Vec<Vec<u8>>) needs { bzsys.P
 }
 
 priv fn move_to_terminal(mut sh: Shell, name: [u8], path: [u8], shown: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let problem = try { bzsys.enter_pty(path, bzsys.TtySize { rows: 0, cols: 0 }, true)?; 0 } catch { std.os.Errno { code } => code }
+    let problem = try { posix.enter_pty(path, posix.TtySize { rows: 0, cols: 0 }, true)?; 0 } catch { std.os.Errno { code } => code }
     if problem != 0 { sh.warn_from(name, error_text(problem)) }
     if sh.coproc is .Some(c) { close_quietly(c.r); close_quietly(c.w); sh.coproc = .None }
     // The line editor keeps the number of this one.
-    if sh.jobs.tty is .Some(fd) { let _ = try { bzsys.dup2(0, fd)?; bzsys.close_on_exec(fd, true)?; true } catch { std.os.Errno { .. } => false } }
-    try { bzsys.close(bzsys.open_terminal()?)? } catch { std.os.Errno { .. } => {
+    if sh.jobs.tty is .Some(fd) { let _ = try { posix.dup2(0, fd)?; bzsys.close_on_exec(fd, true)?; true } catch { std.os.Errno { .. } => false } }
+    try { posix.close(bzsys.open_terminal()?)? } catch { std.os.Errno { .. } => {
         sh.warn_from(name, about("could not make ", shown, " my controlling tty, job control disabled", [], ""))
     } }
 }

@@ -145,7 +145,7 @@ priv fn add_facts(mut sh: Shell, move name: Vec<u8>) needs { bzsys.Posix, bzsys.
     for (fact, which) in [("CPUTYPE", bzsys.Fact.Cpu), ("MACHTYPE", .Machine), ("OSTYPE", .System), ("VENDOR", .Vendor)] {
         sh.assign(std.bytes.of_str(fact), base.tok.metafy(bzsys.fact(which)))
     }
-    sh.assign("TTY", base.tok.metafy(bzsys.tty_name()))
+    sh.assign("TTY", base.tok.metafy(posix.tty_name()))
     sh.assign("ZSH_NAME", move name)
     sh.assign("ZSH_VERSION", b"5.9".to_vec())
     sh.assign("ZSH_PATCHLEVEL", b"zsh-5.9-0-g73d3173".to_vec())
@@ -161,7 +161,7 @@ priv fn start_specials(mut sh: Shell) needs { bzsys.Posix, bzsys.Files, bzsys.Di
         attrs.exported = true
         sh.params.set_attrs("SHLVL", attrs)
     }
-    let size = bzsys.tty_size(0) catch { std.os.Errno { .. } => return }
+    let size = posix.tty_size(0) catch { std.os.Errno { .. } => return }
     for (name, n) in [("COLUMNS", size.cols), ("LINES", size.rows)] {
         if sh.params.get(name) is .Some(p) && p.data is .Int { value } && value == 0 { note(mut sh, name, n.to_i64()) }
     }

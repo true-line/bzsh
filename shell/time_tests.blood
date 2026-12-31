@@ -1,13 +1,13 @@
 namespace shell
 
-fn timed(format: [u8], real: i64, u: bzsys.Usage) -> Vec<u8> {
+fn timed(format: [u8], real: i64, u: posix.Usage) -> Vec<u8> {
     let out: Vec<u8> = []
     push_time(mut out, format, real, u, b"sleep 1")
     out
 }
 
 test "time formats" {
-    let u = bzsys.Usage { user: 1500000, system: 250000, max_rss: 2048, shared: 7, major_faults: 3 }
+    let u = posix.Usage { user: 1500000, system: 250000, max_rss: 2048, shared: 7, major_faults: 3 }
     assert timed(b"%J  %U user %S system %P cpu %*E total", 3500000, u) == b"sleep 1  1.50s user 0.25s system 50% cpu 3.500 total\n"
     assert timed(b"%mE %uS %*U %M %F %X", 2500, u) == b"2ms 250000us 1.500 2048 3 4\n"
     // Unknown letters stay, and a lone % at the end goes.
@@ -15,7 +15,7 @@ test "time formats" {
 }
 
 test "time over a minute" {
-    let u = bzsys.Usage {}
+    let u = posix.Usage {}
     assert timed(b"%*E", 61250000, u) == b"1:01.25\n"
     assert timed(b"%*E", 3723000000, u) == b"1:02:03.00\n"
     assert timed(b"%*E", 659500000, u) == b"10:59.50\n"

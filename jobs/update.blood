@@ -4,7 +4,7 @@ namespace jobs
 
 /// Takes in a child that changed state. Every change must come through here, or the job it belongs to
 /// never ends.
-pub fn Table.take(mut t: Table, c: bzsys.Reaped, o: base.Options, dir: [u8], mut out: Outcome) needs { bzsys.Posix, bzsys.Files } {
+pub fn Table.take(mut t: Table, c: posix.Reaped, o: base.Options, dir: [u8], mut out: Outcome) needs { bzsys.Posix, bzsys.Files } {
     let state: State = match c.change {
         .Exited { status } => .Exited { status },
         .Killed { signo } => .Killed { signo, core: c.core },
@@ -57,7 +57,7 @@ priv fn Table.update(mut t: Table, n: u64, o: base.Options, dir: [u8], mut out: 
 
     if any_stopped {
         if t.jobs[n].own_mode && t.jobs[n].mode is .None && t.tty is .Some(tty) {
-            t.jobs[n].mode = try { .Some(bzsys.save_mode(tty)?) } catch { std.os.Errno { .. } => .None }
+            t.jobs[n].mode = try { .Some(posix.save_mode(tty)?) } catch { std.os.Errno { .. } => .None }
         }
         if t.jobs[n].is_sub {
             t.jobs[n].changed = true
@@ -84,7 +84,7 @@ priv fn Table.update(mut t: Table, n: u64, o: base.Options, dir: [u8], mut out: 
 
     let by_key = last is .Killed { signo, .. } && (signo == number(.Int) || signo == number(.Quit))
     if o.is_on(.Monitor) {
-        let has_tty: i32 = if t.tty is .Some(tty) { bzsys.foreground(tty) catch { std.os.Errno { .. } => -1 } } else { -1 }
+        let has_tty: i32 = if t.tty is .Some(tty) { posix.foreground(tty) catch { std.os.Errno { .. } => -1 } } else { -1 }
         let empty = has_tty > 1 && is_gone(has_tty)
         if has_tty != t.group && (in_front || in_shell) && (t.jobs[n].leader == has_tty || empty) {
             if !t.feeding || any_stopped || empty {

@@ -42,7 +42,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
     sh.assign(b"ZSH_ARGZERO", arg0.clone())
     // How `login` and terminals ask for a login shell.
     if arg0.len() > 0 && arg0[0] == '-' { sh.options.set(.Login, true) }
-    let on_terminal = bzsys.is_tty(0)
+    let on_terminal = posix.is_tty(0)
     for o in [base.Opt.Zle, .Monitor] { sh.options.set(o, on_terminal) }
     if read_command_line(mut sh, typed) is .Some(start) {
         // The startup files may still change everything.
@@ -62,7 +62,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
         if start.script is .Some(path) { sh.assign("ZSH_SCRIPT", path.clone()); sh.assign("ZSH_ARGZERO", path.clone()) }
         default_prompts(mut sh, start.command is .None && start.script is .None && sh.options.is_on(.Interactive))
         sh.specials.origin = .None
-        if bzsys.was_ignored(.Hup) { sh.options.set(.Hup, false) } else { sh.catch_hangup() }
+        if posix.was_ignored(.Hup) { sh.options.set(.Hup, false) } else { sh.catch_hangup() }
         sh.modules.last_mail = bzsys.now()
         sh.specials.is_typed = sh.options.is_on(.Interactive) && (start.stdin || (start.command is .None && start.script is .None))
         run_startup_files(mut sh, sh.options.is_on(.Login))
@@ -84,7 +84,7 @@ pub fn main(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i32 needs { bzsys.Posix, b
         sh.release_terminal()
     }
     // The system frees memory faster than we would.
-    bzsys.exit_now(sh.status & 255)
+    posix.exit_now(sh.status & 255)
     sh.close()
 }
 
@@ -350,7 +350,7 @@ priv fn show_help(mut sh: Shell, program: [u8]) -> Option<Start> needs { bzsys.P
 }
 
 priv fn write_out(mut sh: Shell, text: [u8]) -> i32 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    try { bzsys.write_all(1, text)?; 0 } catch { std.os.Errno { code } => {
+    try { posix.write_all(1, text)?; 0 } catch { std.os.Errno { code } => {
         sh.warn(joined("write error: ", error_text(code)))
         1
     } }
@@ -370,7 +370,7 @@ priv fn read_script(mut sh: Shell, mut path: Vec<u8>) -> Vec<u8> needs { bzsys.P
 priv fn run_start(mut sh: Shell, start: Start) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     // What is typed is from no file.
     if start.command is .None && start.script is .None { sh.file.clear() }
-    if sh.options.is_on(.Interactive) && start.command is .None && start.script is .None && bzsys.is_tty(0) {
+    if sh.options.is_on(.Interactive) && start.command is .None && start.script is .None && posix.is_tty(0) {
         run_editing(mut sh)
         return
     }
@@ -406,7 +406,7 @@ priv fn read_file(path: [u8]) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys
     let out: Vec<u8> = []
     let buf: Vec<u8> = Vec.filled(65536, 0)
     while true {
-        let n = try { bzsys.read(fd, mut buf)? } catch { std.os.Errno { code } => {
+        let n = try { posix.read(fd, mut buf)? } catch { std.os.Errno { code } => {
             if code == std.os.EINTR { continue }
             close_quietly(fd)
             fail std.os.Errno { code }
@@ -472,7 +472,7 @@ priv fn run_file(mut sh: Shell, move text: Vec<u8>) -> Option<bool> needs { bzsy
 /// The `verbose` option shows each line that the shell reads. (C: `inputline`)
 fn show_input(sh: Shell, text: [u8]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     if !sh.options.is_on(.Verbose) || text.len() == 0 { return }
-    let _ = try { bzsys.write_all(2, base.tok.unmetafy(text))?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { posix.write_all(2, base.tok.unmetafy(text))?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// Runs standard input, which the commands read too: no byte is taken before it is needed.
@@ -503,10 +503,10 @@ priv fn read_line(fd: i32) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Di
     let line: Vec<u8> = []
     let one: Vec<u8> = [0]
     while true {
-        let n = try { bzsys.read(fd, mut one)? } catch {
+        let n = try { posix.read(fd, mut one)? } catch {
             std.os.Errno { code } => {
                 if code != std.os.EINTR { break }
-                if bzsys.hangup_due() { break }
+                if posix.hangup_due() { break }
                 continue
             },
         }

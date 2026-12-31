@@ -7,6 +7,6 @@ Package {
     deps: [
         Dep { name: "base", source: .Workspace },
         Dep { name: "pattern", source: .Workspace },
-        Dep { name: "bzsys", source: .Workspace, allow_ffi: true },
+        Dep { name: "bzsys", source: .Workspace, allow_ffi: true }, Dep { name: "posix", source: .Workspace, allow_ffi: true },
     ]
 }

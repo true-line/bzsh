@@ -27,7 +27,7 @@ priv fn Source.byte(mut s: Source, mut sh: Shell) -> Option<u8> needs { bzsys.Po
             if !s.regular { s.ahead = [0] }
         }
         while !s.regular {
-            s.held = bzsys.read(s.fd, mut s.ahead) catch { std.os.Errno { code } => {
+            s.held = posix.read(s.fd, mut s.ahead) catch { std.os.Errno { code } => {
                 if code == std.os.EINTR && !sh.is_interrupted() { continue }
                 0
             } }

@@ -10,13 +10,13 @@ pub fn set_zone(zone: Option<Vec<u8>>) needs { Files, Posix } fails { std.os.Err
         .Some(z) => { let _ = Files.setenv(b"TZ\0", c_bytes(z)?, 1)? },
         .None => { let _ = Files.unsetenv(b"TZ\0")? },
     }
-    Posix.tzset()
+    Own.tzset()
 }
 
 /// The language of month names and such. Fails if the system doesn't have it.
 pub fn set_time_locale(name: [u8]) needs { Files, Posix } fails { std.os.Errno } {
     let text = c_bytes(name)?
-    Posix.need_locale()
+    Own.need_locale()
     // `LC_TIME`
     if Files.setlocale(if std.os.linux() { 2 } else { 5 }, text) == 0 { fail std.os.Errno { code: std.os.EINVAL } }
 }
@@ -291,48 +291,6 @@ pub fn lock_file(fd: i32, how: Lock, wait: bool) needs { Files } fails { std.os.
 @repr(C)
 @derive(Copy)
 priv struct LockWords { words: [i64; 4] }
-
-/// One `write(2)`: how much of `bytes` went out.
-pub fn write_some(fd: i32, bytes: [u8]) -> u64 needs { Posix } fails { std.os.Errno } { Posix.write(fd, bytes)?.to_u64() }
-
-// ---- resource limits ----
-
-/// The limits this system has are numbered from 0 up to this.
-pub fn limit_count() -> i32 { if std.os.linux() { 16 } else { 9 } }
-
-priv const LIMIT_KINDS: [u64; 16] = if std.os.linux() { [0, 1, 2, 3, 4, 7, 8, 5, 9, 6, 10, 11, 12, 13, 14, 15] } else { [0, 1, 2, 3, 4, 6, 9, 8, 5, 0, 0, 0, 0, 0, 0, 0] }
-
-/// Which limit a number stands for, as a place in this list: processor time, file size, data, stack,
-/// core files, open files, address space, resident size, processes, locked memory, file locks, waiting
-/// signals, message queues, niceness, real-time priority and real-time processor time. macOS has one
-/// number for resident size and address space, and nothing after locked memory.
-pub fn limit_kind(which: i32) -> Option<u64> {
-    if which < 0 || which >= limit_count() { .None } else { .Some(LIMIT_KINDS[which.to_u64()]) }
-}
-
-/// The largest number stands for no limit.
-pub const NO_LIMIT: u64 = 18446744073709551615
-
-@derive(Copy, Eq, Show)
-pub struct Limit { pub soft: u64, pub hard: u64 }
-
-pub fn limit_of(which: i32) -> Limit needs { Files } fails { std.os.Errno } {
-    let out: Vec<u64> = [0, 0]
-    let _ = Files.limit_get(which, 0, mut out)?
-    Limit { soft: out[0], hard: out[1] }
-}
-
-/// What processes that this one starts will get.
-pub fn wanted_limit(which: i32) -> Limit needs { Files } fails { std.os.Errno } {
-    let out: Vec<u64> = [0, 0]
-    let _ = Files.limit_get(which, 1, mut out)?
-    Limit { soft: out[0], hard: out[1] }
-}
-
-/// Sets a limit for the processes that this one starts, but not for itself.
-pub fn want_limit(which: i32, l: Limit) needs { Files } { Files.limit_want(which, l.soft, l.hard) }
-
-pub fn set_limit(which: i32, l: Limit) needs { Files } fails { std.os.Errno } { let _ = Files.limit_set(which, l.soft, l.hard)? }
 
 // ---- who is logged in ----
 

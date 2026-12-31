@@ -3,5 +3,5 @@ Package {
     name: "tabcheck"
     version: "0.1.0"
     entry: "tabcheck.main"
-    deps: [Dep { name: "base" }, Dep { name: "syntax" }, Dep { name: "complete", allow_ffi: true }, Dep { name: "listing" }, Dep { name: "shell", allow_ffi: true }, Dep { name: "bzsys", allow_ffi: true }]
+    deps: [Dep { name: "base" }, Dep { name: "syntax" }, Dep { name: "complete", allow_ffi: true }, Dep { name: "listing" }, Dep { name: "shell", allow_ffi: true }, Dep { name: "bzsys", allow_ffi: true }, Dep { name: "posix", allow_ffi: true }]
 }

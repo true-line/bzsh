@@ -25,16 +25,16 @@ priv fn until_nul(s: [u8]) -> Vec<u8> {
 /// Looks for the extended regular expression `re` in `text`, as the system's `regexec` does it. Both
 /// end at a NUL, if they have one.
 pub fn find_regex(re: [u8], text: [u8], any_case: bool) -> RegexResult needs { Posix } {
-    Posix.need_locale()
+    Own.need_locale()
     let raw = RawRegex { words: [0; 8] }
-    let wrong = Posix.regcomp(mut raw, until_nul(re), REG_EXTENDED | (if any_case { REG_ICASE } else { 0 }))
+    let wrong = Own.regcomp(mut raw, until_nul(re), REG_EXTENDED | (if any_case { REG_ICASE } else { 0 }))
     if wrong != 0 { return .BadRegex { text: why(wrong, raw) } }
-    defer { Posix.regfree(mut raw) }
+    defer { Own.regfree(mut raw) }
     let pairs = raw.words[GROUPS_AT] + 1
     // Two numbers for each, of 4 bytes on Linux and 8 on macOS, which this fills from `found[0]` on.
     let wide: u64 = if std.os.linux() { 1 } else { 2 }
     let found: Vec<i32> = Vec.filled(pairs * 2 * wide, 0)
-    let rc = Posix.regexec(raw, until_nul(text), pairs, mut found, 0)
+    let rc = Own.regexec(raw, until_nul(text), pairs, mut found, 0)
     if rc == REG_NOMATCH { return .NotFound }
     if rc != 0 { return .Failed { text: why(rc, raw) } }
     let places: Vec<Option<Place>> = []
@@ -66,7 +66,7 @@ priv fn offset(found: [i32], i: u64) -> i64 {
 /// The system's own words for an error.
 priv fn why(code: i32, raw: RawRegex) -> Vec<u8> needs { Posix } {
     let msg: Vec<u8> = Vec.filled(256, 0)
-    let _ = Posix.regerror(code, raw, mut msg)
+    let _ = Own.regerror(code, raw, mut msg)
     msg.truncate(std.bytes.find_byte(msg, 0, msg.len(), 0))
     msg
 }

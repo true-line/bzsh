@@ -41,16 +41,8 @@ test "a time in parts and as text" {
     }
 }
 
-test "limits and what the system calls itself" {
+test "what the system calls itself" {
     provide { Posix, Files } {
-        let seen: Vec<bool> = Vec.filled(16, false)
-        for i in 0..limit_count() {
-            let _ = limit_of(i)?
-            let k = limit_kind(i) ?? 99
-            assert k < 16 && !seen[k]
-            seen[k] = true
-        }
-        assert limit_kind(-1) is .None && limit_kind(limit_count()) is .None
         assert fact(.Cpu).len() > 0 && fact(.Cpu) == fact(.Machine)
         let system = fact(.System)
         assert std.bytes.starts_with(system, if std.os.linux() { b"linux-gnu"[..] } else { b"darwin2"[..] })

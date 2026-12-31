@@ -92,36 +92,36 @@ priv fn run_read(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<
         try { .Some(bzsys.open_terminal()?) } catch { std.os.Errno { .. } => .None }
     } else { .None }
     if keys && tty is .None {
-        let _ = try { bzsys.write_all(2, b"not interactive and can't open terminal\n")?; true } catch { std.os.Errno { .. } => false }
+        let _ = try { posix.write_all(2, b"not interactive and can't open terminal\n")?; true } catch { std.os.Errno { .. } => false }
         return
     }
-    let mode: Option<bzsys.TtyMode> = .None
+    let mode: Option<posix.TtyMode> = .None
     if tty is .Some(t) {
         if keys { fd = t }
         // Emacs' own terminal sends whole lines.
         let whole_lines = keys && text_of(sh, "TERM") == b"emacs"
         mode = set_mode(t, (keys && !whole_lines) || flags.has('d'), flags.has('s'))
-        if asks is .Some(text) && (keys || bzsys.is_tty(0)) { put_prompt(if keys || own is .Some(_) { t } else { 2 }, text) }
+        if asks is .Some(text) && (keys || posix.is_tty(0)) { put_prompt(if keys || own is .Some(_) { t } else { 2 }, text) }
         read_from(mut sh, name, flags, move target, move args, count, fd, keys)
-        if mode is .Some(m) { let _ = try { bzsys.restore_mode(t, m)?; true } catch { std.os.Errno { .. } => false } }
+        if mode is .Some(m) { let _ = try { posix.restore_mode(t, m)?; true } catch { std.os.Errno { .. } => false } }
         if own is .None { close_quietly(t) }
     } else {
-        if asks is .Some(text) && bzsys.is_tty(0) { put_prompt(2, text) }
+        if asks is .Some(text) && posix.is_tty(0) { put_prompt(2, text) }
         read_from(mut sh, name, flags, move target, move args, count, fd, keys)
     }
 }
 
 priv fn put_prompt(fd: i32, text: [u8]) needs { bzsys.Posix } {
-    let _ = try { bzsys.write_all(fd, text)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { posix.write_all(fd, text)?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// Changes how the terminal takes input. Gives the settings to go back to.
-priv fn set_mode(tty: i32, by_key: bool, quiet: bool) -> Option<bzsys.TtyMode> needs { bzsys.Posix } {
+priv fn set_mode(tty: i32, by_key: bool, quiet: bool) -> Option<posix.TtyMode> needs { bzsys.Posix } {
     if !by_key && !quiet { return .None }
     try {
-        let old = bzsys.save_mode(tty)?
-        if by_key { bzsys.by_key_mode(tty)? }
-        if quiet { bzsys.quiet_mode(tty)? }
+        let old = posix.save_mode(tty)?
+        if by_key { posix.by_key_mode(tty)? }
+        if quiet { posix.quiet_mode(tty)? }
         .Some(move old)
     } catch { std.os.Errno { .. } => .None }
 }
@@ -138,7 +138,7 @@ priv fn read_from(mut sh: Shell, name: [u8], flags: format.Flags, move target: V
         }
         ms = std.num.max(ms, 0)
         let found: Vec<i32> = [0]
-        let ready = if keys { try { bzsys.wait_any([fd], mut found, ms)? > 0 } catch { std.os.Errno { .. } => false } } else { bzsys.ready(fd, ms) }
+        let ready = if keys { try { posix.wait_any([fd], mut found, ms)? > 0 } catch { std.os.Errno { .. } => false } } else { posix.ready(fd, ms) }
         if !ready { sh.status = if flags.has('q') { 2 } else { 1 }; return }
     }
     let utf8 = sh.utf8()

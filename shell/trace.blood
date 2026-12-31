@@ -41,7 +41,7 @@ fn Shell.trace_end(mut sh: Shell, fd: i32) needs { bzsys.Posix, bzsys.Files, bzs
     if sh.trace.len() == 0 { return }
     sh.trace_text(b"\n")
     let line = std.mem.take(mut sh.trace)
-    let _ = try { bzsys.write_all(if fd == 2 && sh.trace_to >= 0 { sh.trace_to } else { fd }, line)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { posix.write_all(if fd == 2 && sh.trace_to >= 0 { sh.trace_to } else { fd }, line)?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// The words of a command, and then the line is done.
@@ -151,7 +151,7 @@ priv fn read_reply(mut sh: Shell) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.
 priv fn show_menu(mut sh: Shell, items: [Vec<u8>], start: u64) -> u64 needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let columns: u64 = 80
     let rows: u64 = 24
-    let size: Option<bzsys.TtySize> = if bzsys.is_tty(2) { try { .Some(bzsys.tty_size(2)?) } catch { std.os.Errno { .. } => .None } } else { .None }
+    let size: Option<posix.TtySize> = if posix.is_tty(2) { try { .Some(posix.tty_size(2)?) } catch { std.os.Errno { .. } => .None } } else { .None }
     if size is .Some(t) { if t.cols > 0 { columns = t.cols.to_u64() }; if t.rows > 2 { rows = t.rows.to_u64() } }
     if sh.number_of("COLUMNS") is .Some(n) && n > 1 { columns = n.to_u64() }
     if sh.number_of("LINES") is .Some(n) && n > 2 { rows = n.to_u64() }
@@ -179,7 +179,7 @@ priv fn show_menu(mut sh: Shell, items: [Vec<u8>], start: u64) -> u64 needs { bz
         out.push('\n')
         row += 1
     }
-    let _ = try { bzsys.write_all(2, out)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { posix.write_all(2, out)?; true } catch { std.os.Errno { .. } => false }
     if row < deep { row } else { 0 }
 }
 
@@ -212,14 +212,14 @@ priv fn run_select(mut sh: Shell, name: [u8], over: base.ast.Over, body: base.as
             }
             let asks = match sh.params.get("PROMPT3") { .Some(p) => p.text(), .None => [] }
             let line = sh.expand_prompt(asks)
-            let _ = try { bzsys.write_all(2, line)?; true } catch { std.os.Errno { .. } => false }
+            let _ = try { posix.write_all(2, line)?; true } catch { std.os.Errno { .. } => false }
             let .Some(got) = read_reply(mut sh) else { ended = true; break }
             reply = move got
             if reply.len() == 0 { more = show_menu(mut sh, items, more) }
         }
         if ended {
             sh.assign(b"REPLY".to_vec(), [])
-            let _ = try { bzsys.write_all(2, b"\n")?; true } catch { std.os.Errno { .. } => false }
+            let _ = try { posix.write_all(2, b"\n")?; true } catch { std.os.Errno { .. } => false }
             break
         }
         let n: u64 = 0

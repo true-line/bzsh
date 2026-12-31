@@ -75,7 +75,7 @@ pub fn connect(fd: i32, a: Address) needs { Files } fails { std.os.Errno } {
 /// A signal doesn't stop `connect`, which goes on by itself. This waits for the end.
 pub fn end_connect(fd: i32) needs { Files, Posix } fails { std.os.Errno } {
     let one: Vec<std.os.PollFd> = [std.os.PollFd { fd, events: std.os.POLLOUT, revents: 0 }]
-    let _ = poll(mut one, -1)?
+    let _ = posix.poll(mut one, -1)?
     let code: i32 = 0
     let len: u32 = 4
     let _ = Files.getsockopt(fd, std.os.SOL_SOCKET, std.os.SO_ERROR, mut code, mut len)?

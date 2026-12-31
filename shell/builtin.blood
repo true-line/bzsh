@@ -488,7 +488,7 @@ priv fn say(mut sh: Shell, name: [u8], fd: i32, text: [u8]) needs { bzsys.Posix,
         sh.status = 0
         return
     }
-    sh.status = try { bzsys.write_all(fd, text)?; 0 } catch { std.os.Errno { code } => {
+    sh.status = try { posix.write_all(fd, text)?; 0 } catch { std.os.Errno { code } => {
         let m = joined("write error: ", error_text(code))
         // `print >&-` says nothing, and with it closed before that is no failure.
         if fd == 1 && code == std.os.EBADF {
@@ -584,7 +584,7 @@ priv fn run_print(mut sh: Shell, name: [u8], b: format.Builtin, move flags: form
     }
     if r.target is .Fd(n) {
         // The descriptor is only looked at once there is something to say.
-        let ok = try { let copy = bzsys.dup_high(n)?; close_quietly(copy); true } catch { std.os.Errno { .. } => false }
+        let ok = try { let copy = posix.dup_high(n)?; close_quietly(copy); true } catch { std.os.Errno { .. } => false }
         if !ok {
             sh.warn_from(name, std.bytes.of_str("bad file number: $n"))
             sh.status = 1

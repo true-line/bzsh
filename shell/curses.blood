@@ -16,8 +16,8 @@ priv struct Curses {
     /// The names of color pairs, such as `red/black`. The place is the number. Empty without colors.
     pairs: Vec<Vec<u8>> = [],
     /// The terminal's settings before `zcurses init`, and those since.
-    before: Option<bzsys.TtyMode> = .None,
-    during: Option<bzsys.TtyMode> = .None,
+    before: Option<posix.TtyMode> = .None,
+    during: Option<posix.TtyMode> = .None,
     /// The process that took over the screen. Its subshells must leave the screen alone when they end.
     owner: i32 = 0,
     /// `zcurses end` gave the screen back. Showing something takes it again.
@@ -140,18 +140,18 @@ priv fn start_screen(mut sh: Shell, name: [u8]) -> bool needs { bzsys.Posix, bzs
         pairs: if colors { [b"default/default".to_vec()] } else { [] },
         before: move before,
         during: screen_mode(sh),
-        owner: bzsys.pid(),
+        owner: posix.pid(),
     }
     true
 }
 
-priv fn screen_mode(sh: Shell) -> Option<bzsys.TtyMode> needs { bzsys.Posix } {
+priv fn screen_mode(sh: Shell) -> Option<posix.TtyMode> needs { bzsys.Posix } {
     let .Some(tty) = sh.jobs.tty else { return .None }
-    try { .Some(bzsys.save_mode(tty)?) } catch { std.os.Errno { .. } => .None }
+    try { .Some(posix.save_mode(tty)?) } catch { std.os.Errno { .. } => .None }
 }
 
-priv fn set_screen_mode(sh: Shell, mode: Option<bzsys.TtyMode>) needs { bzsys.Posix } {
-    if sh.jobs.tty is .Some(tty) && mode is .Some(m) { let _ = try { bzsys.restore_mode(tty, m)?; true } catch { std.os.Errno { .. } => false } }
+priv fn set_screen_mode(sh: Shell, mode: Option<posix.TtyMode>) needs { bzsys.Posix } {
+    if sh.jobs.tty is .Some(tty) && mode is .Some(m) { let _ = try { posix.restore_mode(tty, m)?; true } catch { std.os.Errno { .. } => false } }
 }
 
 /// C: `zccmd_endwin`
@@ -164,7 +164,7 @@ priv fn leave_screen(mut sh: Shell) needs { bzsys.Posix, bzsys.Files } {
 
 /// Whether this shell has to give the screen back.
 fn Shell.has_screen(sh: Shell) -> bool needs { bzsys.Posix, bzsys.Files } {
-    sh.modules.curses.panes.len() > 0 && sh.modules.curses.owner == bzsys.pid() && !(sh.modules.curses.ended && bzsys.curses_ended())
+    sh.modules.curses.panes.len() > 0 && sh.modules.curses.owner == posix.pid() && !(sh.modules.curses.ended && bzsys.curses_ended())
 }
 
 /// Gives it back before this shell ends or another program takes its place. zsh leaves the terminal as

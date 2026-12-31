@@ -3,5 +3,5 @@ Package {
     name: "screencheck"
     version: "0.1.0"
     entry: "screencheck.main"
-    deps: [Dep { name: "base" }, Dep { name: "bzsys", allow_ffi: true }, Dep { name: "prompt" }, Dep { name: "screen" }, Dep { name: "term" }]
+    deps: [Dep { name: "base" }, Dep { name: "bzsys", allow_ffi: true }, Dep { name: "posix", allow_ffi: true }, Dep { name: "prompt" }, Dep { name: "screen" }, Dep { name: "term" }]
 }

@@ -3,5 +3,5 @@ Package {
     name: "term"
     src: "."
     caps: []
-    deps: [Dep { name: "bzsys", allow_ffi: true }]
+    deps: [Dep { name: "bzsys", allow_ffi: true }, Dep { name: "posix", allow_ffi: true }]
 }

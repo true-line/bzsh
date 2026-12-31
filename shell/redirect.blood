@@ -48,16 +48,16 @@ fn Io.new() -> Io { Io { saved: [], many: [], copiers: [], takers: [] } }
 
 /// For descriptors that may be closed already.
 priv fn close_quietly(fd: i32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let _ = try { bzsys.close(fd)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { posix.close(fd)?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// Whether the shell itself needs this descriptor. A plugin may still have the number of one that it
 /// closed, and closing it again would take the terminal away. (C: `FDT_INTERNAL`)
-priv fn is_own_fd(sh: Shell, fd: i32) -> bool needs { bzsys.Posix } { bzsys.is_private(fd) && !sh.given_fds.contains(fd) }
+priv fn is_own_fd(sh: Shell, fd: i32) -> bool needs { bzsys.Posix } { posix.is_private(fd) && !sh.given_fds.contains(fd) }
 
 priv fn save_fd(mut io: Io, fd: i32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     for s in io.saved { if s.fd == fd { return } }
-    let copy: Option<i32> = try { .Some(bzsys.dup_high(fd)?) } catch { std.os.Errno { .. } => .None }
+    let copy: Option<i32> = try { .Some(posix.dup_high(fd)?) } catch { std.os.Errno { .. } => .None }
     io.saved.push(Saved { fd, copy })
 }
 
@@ -68,7 +68,7 @@ priv fn restore_fds(move io: Io) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } 
     for s in move saved {
         match s.copy {
             .Some(old) => {
-                let _ = try { bzsys.dup2(old, s.fd)?; true } catch { std.os.Errno { .. } => false }
+                let _ = try { posix.dup2(old, s.fd)?; true } catch { std.os.Errno { .. } => false }
                 close_quietly(old)
             },
             .None => { close_quietly(s.fd) },
@@ -116,8 +116,8 @@ priv fn add_fd(mut sh: Shell, mut io: Io, from: i32, to: i32, write: bool) -> bo
     while at < io.many.len() && io.many[at].fd != to { at += 1 }
     if at == io.many.len() || !sh.options.is_on(.Multios) {
         save_fd(mut io, to)
-        bzsys.dup2(from, to)?
-        bzsys.close(from)?
+        posix.dup2(from, to)?
+        posix.close(from)?
         if at == io.many.len() { io.many.push(Many { fd: to, write, ends: [] }) } else { io.many[at].write = write }
         return true
     }
@@ -127,10 +127,10 @@ priv fn add_fd(mut sh: Shell, mut io: Io, from: i32, to: i32, write: bool) -> bo
         return false
     }
     if io.many[at].ends.len() == 0 {
-        let first = bzsys.dup_high(to)?
-        let p = bzsys.pipe()?
-        bzsys.dup2(if write { p.w } else { p.r }, to)?
-        bzsys.close(if write { p.w } else { p.r })?
+        let first = posix.dup_high(to)?
+        let p = posix.pipe()?
+        posix.dup2(if write { p.w } else { p.r }, to)?
+        posix.close(if write { p.w } else { p.r })?
         io.many[at].pipe = if write { p.r } else { p.w }
         io.many[at].ends.push(first)
     }
@@ -142,7 +142,7 @@ priv fn add_fd(mut sh: Shell, mut io: Io, from: i32, to: i32, write: bool) -> bo
 priv fn start_copier(mut io: Io, fd: i32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
     for m in mut io.many {
         if m.fd != fd || m.ends.len() < 2 { continue }
-        match bzsys.fork(.Same, .None)? {
+        match posix.fork(.Same, .None)? {
             .Child => { copy_all(m) },
             .Parent { pid } => {
                 for end in m.ends { close_quietly(end) }
@@ -162,15 +162,15 @@ priv fn copy_all(m: Many) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         if !ours { close_quietly(fd) }
     }
     if m.write { copy_until_end(m.pipe, m.ends) } else { for end in m.ends { copy_until_end(end, [m.pipe]) } }
-    bzsys.exit_now(0)
+    posix.exit_now(0)
 }
 
 priv fn copy_until_end(from: i32, to: [i32]) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let buf: Vec<u8> = Vec.filled(16384, 0)
     while true {
-        let n: u64 = try { bzsys.read(from, mut buf)? } catch { std.os.Errno { code } => { if code == std.os.EINTR { continue }; return } }
+        let n: u64 = try { posix.read(from, mut buf)? } catch { std.os.Errno { code } => { if code == std.os.EINTR { continue }; return } }
         if n == 0 { return }
-        for fd in to { let _ = try { bzsys.write_all(fd, buf[..n])?; true } catch { std.os.Errno { .. } => false } }
+        for fd in to { let _ = try { posix.write_all(fd, buf[..n])?; true } catch { std.os.Errno { .. } => false } }
     }
 }
 
@@ -239,7 +239,7 @@ priv fn redirect_to(mut sh: Shell, r: base.ast.Redirect, given: base.ast.Op, wor
             return try {
                 if word != b"p" && is_own_fd(sh, fd) { fail std.os.Errno { code: std.os.EBADF } }
                 start_copier(mut io, fd)?
-                let copy = bzsys.dup_high(fd)?
+                let copy = posix.dup_high(fd)?
                 add_fd(mut sh, mut io, copy, r.fd, op == .MergeOut)?
             } catch { std.os.Errno { code } => {
                 let m = joined(shown, ": ")
@@ -277,7 +277,7 @@ priv fn redirect_to(mut sh: Shell, r: base.ast.Redirect, given: base.ast.Op, wor
             },
         }
         let both = op is .ErrWrite | .ErrWriteNow | .ErrAppend | .ErrAppendNow
-        let second: Option<i32> = if both { .Some(bzsys.dup_high(fd)?) } else { .None }
+        let second: Option<i32> = if both { .Some(posix.dup_high(fd)?) } else { .None }
         let write = !(op is .Read | .ReadWrite | .HereString)
         if !add_fd(mut sh, mut io, fd, r.fd, write)? { return false }
         if second is .Some(copy) { return add_fd(mut sh, mut io, copy, 2, true)? }
@@ -304,7 +304,7 @@ priv fn redirect_into(mut sh: Shell, r: base.ast.Redirect, var: [u8]) -> bool ne
                 return false
             }
             sh.given_fds = [x for x in sh.given_fds if x != fd]
-            let _ = try { bzsys.close(fd)?; true } catch { std.os.Errno { code } => {
+            let _ = try { posix.close(fd)?; true } catch { std.os.Errno { code } => {
                 sh.warn(joined(std.bytes.of_str("failed to close file descriptor $fd: "), error_text(code)))
                 false
             } }
@@ -323,7 +323,7 @@ priv fn redirect_into(mut sh: Shell, r: base.ast.Redirect, var: [u8]) -> bool ne
     // Opened in the usual way on a free descriptor, then kept.
     let plain = r.clone()
     plain.into = .None
-    let spare = try { bzsys.dup_high(2)? } catch { std.os.Errno { code } => { sh.warn_errno(code, var); return false } }
+    let spare = try { posix.dup_high(2)? } catch { std.os.Errno { code } => { sh.warn_errno(code, var); return false } }
     plain.fd = spare
     let ok = redirect(mut sh, .{}, [move plain], mut own)
     forget_fds(move own)
@@ -371,7 +371,7 @@ priv fn process_text(mut sh: Shell, s: [u8], at: u64) -> Option<(base.ast.Progra
 
 /// Starts it with a pipe to us, or from us unless `reads`. Gives the process and our end.
 priv fn start_process(mut sh: Shell, p: base.ast.Program, reads: bool) -> (i32, i32) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } fails { std.os.Errno } {
-    let pipe = bzsys.pipe()?
+    let pipe = posix.pipe()?
     let (ours, theirs, place) = if reads { (pipe.r, pipe.w, 1i32) } else { (pipe.w, pipe.r, 0i32) }
     let monitor = sh.options.is_on(.Monitor)
     match sh.fork(false)? {
@@ -381,7 +381,7 @@ priv fn start_process(mut sh: Shell, p: base.ast.Program, reads: bool) -> (i32, 
             // Those that are open stay so: this one may name them, as in `f() { cat <(cat $1); }; f <(x)`.
             sh.substs = []
             close_quietly(ours)
-            let _ = try { bzsys.dup2(theirs, place)?; true } catch { std.os.Errno { .. } => { bzsys.exit_now(1); false } }
+            let _ = try { posix.dup2(theirs, place)?; true } catch { std.os.Errno { .. } => { posix.exit_now(1); false } }
             close_quietly(theirs)
             sh.around.push(.CmdSubst)
             sh.enter_context(if reads { "outsubst" } else { "insubst" })
@@ -389,7 +389,7 @@ priv fn start_process(mut sh: Shell, p: base.ast.Program, reads: bool) -> (i32, 
             sh.leave_child(true)
         },
         .Parent { pid } => {
-            bzsys.close(theirs)?
+            posix.close(theirs)?
             return (pid, ours)
         },
     }
@@ -419,7 +419,7 @@ priv fn substitute_process(mut sh: Shell, s: [u8], at: u64) -> Option<(Vec<u8>, 
         }
         let reads = s[at] == base.tok.INANG
         let (pid, fd) = start_process(mut sh, p, reads)?
-        bzsys.share(fd)?
+        posix.share(fd)?
         sh.substs.push(Subst { fd: .Some(fd), file: .None, pid: if reads { .None } else { .Some(pid) } })
         .Some((std.bytes.of_str("/dev/fd/$fd"), end))
     } catch { std.os.Errno { code } => { sh.fork_failed(code); .None } }
@@ -433,7 +433,7 @@ priv fn output_file(mut sh: Shell, p: base.ast.Program) -> Vec<u8> needs { bzsys
     for c in suffix { if c == '/' { suffix = []; break } }
     let name: Vec<u8> = []
     let fd: i32 = -1
-    let seed = bzsys.clock_us().to_u64().wrapping_mul(0x9e3779b97f4a7c15) ^ bzsys.pid().to_u64()
+    let seed = posix.clock_us().to_u64().wrapping_mul(0x9e3779b97f4a7c15) ^ posix.pid().to_u64()
     for turn in 0..100u64 {
         name = base.tok.unmetafy(prefix)
         let left = seed.wrapping_add(turn.wrapping_mul(0xbf58476d1ce4e5b9))
@@ -446,7 +446,7 @@ priv fn output_file(mut sh: Shell, p: base.ast.Program) -> Vec<u8> needs { bzsys
     sh.substs.push(Subst { fd: .None, file: .Some(name.clone()), pid: .None })
     match sh.fork(false)? {
         .Child => {
-            let _ = try { bzsys.dup2(fd, 1)?; true } catch { std.os.Errno { .. } => { bzsys.exit_now(1); false } }
+            let _ = try { posix.dup2(fd, 1)?; true } catch { std.os.Errno { .. } => { posix.exit_now(1); false } }
             close_quietly(fd)
             sh.around.push(.CmdSubst)
             sh.enter_context("equalsubst")

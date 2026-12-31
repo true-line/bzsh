@@ -4,5 +4,5 @@ Package {
     src: "."
     caps: []
     test_caps: [.Fs, .Env]
-    deps: [Dep { name: "base" }, Dep { name: "text" }, Dep { name: "bzsys", allow_ffi: true }]
+    deps: [Dep { name: "base" }, Dep { name: "text" }, Dep { name: "bzsys", allow_ffi: true }, Dep { name: "posix", allow_ffi: true }]
 }

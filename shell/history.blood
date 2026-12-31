@@ -179,7 +179,7 @@ priv fn show_prompt(mut sh: Shell, first: bool) needs { bzsys.Posix, bzsys.Files
     if first { sh.run_events() }
     let asks = text_of(sh, if first { "PS1" } else { "PS2" })
     let line = base.tok.unmetafy(sh.expand_prompt(asks))
-    let _ = try { bzsys.write_all(2, line)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { posix.write_all(2, line)?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// Takes away `$KEYBOARD_HACK` at the end of a typed line: that key is next to Return. A quote stays
@@ -323,7 +323,7 @@ priv fn run_typed(mut sh: Shell, mut parser: syntax.Parser, mut lines: Lines) ->
     } else { sh.typed_event = if entered.stored { sh.history.current() } else { sh.history.current() + 1 } }
     if entered.show {
         let shown = joined(entered.text, "\n")
-        let _ = try { bzsys.write_all(2, base.tok.unmetafy(shown))?; true } catch { std.os.Errno { .. } => false }
+        let _ = try { posix.write_all(2, base.tok.unmetafy(shown))?; true } catch { std.os.Errno { .. } => false }
     }
     if entered.edit { sh.buffer.push(entered.text.clone()) }
     if !entered.run || wrong { return !ended }
@@ -514,7 +514,7 @@ priv fn run_fc(mut sh: Shell, name: [u8], flags: format.Flags, move args: Vec<Ve
             text = move changed
         }
     }
-    let _ = try { bzsys.write_all(2, text)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { posix.write_all(2, text)?; true } catch { std.os.Errno { .. } => false }
     let parser = syntax.Parser.new([], .Lines, 1)
     let lines = Lines { fd: -1, ready: .Some(base.tok.metafy(text)) }
     let _ = run_typed(mut sh, mut parser, mut lines)
@@ -528,7 +528,7 @@ priv fn edited(mut sh: Shell, editor: [u8], text: [u8]) -> Option<Vec<u8>> needs
     let real = base.tok.unmetafy(path)
     try {
         let fd = bzsys.private_open(real, .Fresh)?
-        let wrote = try bzsys.write_all(fd, text)
+        let wrote = try posix.write_all(fd, text)
         close_quietly(fd)
         wrote?
     } catch { std.os.Errno { code } => {
