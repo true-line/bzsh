@@ -85,6 +85,17 @@ priv fn tame(text: [u8]) -> Vec<u8> {
     out
 }
 
+/// The same for several lines.
+priv fn tame_lines(text: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(text.len())
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text[i] == '\n' { out.push_bytes(tame(text[from..i])); out.push('\n'); from = i + 1 }
+    }
+    out.push_bytes(tame(text[from..]))
+    out
+}
+
 /// A directory as `dirs` prints it, in real text that is safe for a terminal if it goes to one.
 priv fn dir_text(mut sh: Shell, d: [u8], long: bool, to_terminal: bool) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let text = base.tok.unmetafy(if long { d.to_vec() } else { sh.short_dir(d) })

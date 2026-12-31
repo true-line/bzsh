@@ -25,6 +25,19 @@ test "whose compiled files count" {
     }
 }
 
+// zsh runs all of them.
+test "whose compiled files run" {
+    provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {
+        let start = "print 'print compiled' >s; zcompile s; print 'print text' >s; touch -t 200001010000 s; "
+        assert in_empty_dir("$start. ./s; mkdir d; mv s.zwc d; ln -s d/s.zwc s.zwc; . ./s")? == "compiled\ncompiled\n=0"
+        if bzsys.effective_user() == 0 {
+            assert in_empty_dir("$start chown 12345 s.zwc; . ./s; chown 0 s.zwc; mkdir d; mv s.zwc d; ln -s d/s.zwc s.zwc; chown -h 12345 s.zwc; . ./s")? == "text\ntext\n=0"
+            // Without the text, the folder counts.
+            assert in_empty_dir("$start mv s t; chown 12345 s.zwc; . ./s; chown 12345 .; . ./s")? == "zsh:.:1: no such file or directory: ./s\ncompiled\n=0"
+        }
+    }
+}
+
 // zsh changes what the link in the tree points to.
 test "chmod -R and chown -R leave what links in a tree point to alone" {
     provide { bzsys.Posix, bzsys.Files, bzsys.Dirs, std.sys.Host } {

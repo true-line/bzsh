@@ -324,3 +324,40 @@ test "an expanded line keeps the backslash of a quoted !" {
     assert t.text() == b"echo a!b echo a!b "
     assert t.escaped_text() == b"echo a\\!b echo a\\!b "
 }
+
+test "a history file in parts" {
+    provide { std.sys.Host, bzsys.Posix, bzsys.Files } {
+        let t = std.r#test.TempDir.with_prefix("bzparts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = std.bytes.of_str("${t.path()}/h")
+        // Events of many lengths, so that parts end anywhere, some with lines that go on.
+        let text: Vec<u8> = []
+        let want: Vec<Vec<u8>> = []
+        for i in 0..3000 {
+            let e = std.bytes.of_str("e$i ")
+            for k in 0..(i * 7 % 300) { e.push(if k % 50 == 49 { '\n' } else { 'x' }) }
+            if i == 2000 { for _ in 0..400000 { e.push('y') } }
+            e.push('.')
+            for c in e { if c == '\n' { text.push('\\') }; text.push(c) }
+            text.push('\n')
+            want.push(move e)
+        }
+        text.push_bytes(b"last")
+        want.push(b"last".to_vec())
+        let fd = bzsys.private_open(path, .Append)?
+        posix.write_all(fd, text)?
+        posix.close(fd)?
+        let from = bzsys.private_open(path, .Read)?
+        let s = Source { fd: from }
+        let at: u64 = 0
+        for w in want {
+            let line = (next_event(mut s, at) catch { Corrupt { .. } => .None, _ => ? }) ?? Line { text: [], next: 0 }
+            assert line.text == w
+            at = line.next
+        }
+        assert at == text.len() && (next_event(mut s, at) catch { Corrupt { .. } => .None, _ => ? }) is .None
+        go_to(mut s, 0)?
+        assert (next_event(mut s, 0) catch { Corrupt { .. } => .None, _ => ? }) is .Some(first) && first.text == want[0]
+        posix.close(from)?
+    }
+}

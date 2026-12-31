@@ -91,7 +91,7 @@ Package {
             "ptsname_r",
             "rand",
             "read",
-            "readlink",
+            "readlink", "readlinkat",
             "regcomp",
             "regerror",
             "regexec",
