@@ -36,7 +36,7 @@ cd repo/app; "#
 
 test "skills lists what can be seen from here" {
     provide { std.sys.Host, bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-        assert with_skills("S")? == r#"
+        assert with_skills("S -a; [[ $$(skills -l) == $$(skills -a) ]] || print differ")? == r#"
 Yours:
 mine  H/.agents/skills/x/SKILL.md
     My own
@@ -48,10 +48,32 @@ bzsh  H/repo/app/.claude/skills/e/SKILL.md
     Not bzsh
 top  H/repo/.agents/skills/top/SKILL.md
     Top
+differ
 =0"#
         // At home nothing counts twice, and without a repository only the folder itself counts.
-        assert with_skills("cd ..; rmdir .git; cd app; x=$$(S); print $${(M)$${(f)x}:#(top|bzsh|mine) *}; cd; x=$$(S); print $${(M)$${(f)x}:#(top|bzsh|mine) *}")? ==
+        assert with_skills("cd ..; rmdir .git; cd app; x=$$(S -a); print $${(M)$${(f)x}:#(top|bzsh|mine) *}; cd; x=$$(S -a); print $${(M)$${(f)x}:#(top|bzsh|mine) *}")? ==
             "mine  H/.agents/skills/x/SKILL.md bzsh  H/repo/app/.claude/skills/e/SKILL.md\nmine  H/.agents/skills/x/SKILL.md\n=0"
+    }
+}
+
+test "skills alone only counts what isn't part of bzsh" {
+    provide { std.sys.Host, bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        let rest = "`skills WORD` finds some, `skills -a` lists all.\n"
+        assert with_skills("skills | tail -n 2")? == "\nNot shown: 2 of the user, 2 of this project. $rest=0"
+        assert with_skills("HOME=$$H/none; cd /; skills | command grep -c '^bzsh'; skills -h | head -n 1; [[ $$(skills --help) == $$(skills -h) ]]")? ==
+            "4\nskills           bzsh's own skills, and how many others there are\n=0"
+        // The short skill from another version, the same in a project, and then the right one.
+        assert with_skills("skills -i $$H/.claude/skills $$H/repo/.agents/skills >/dev/null; for d in $$H/.claude $$H/repo/.agents; do print more >>$$d/skills/bzsh/SKILL.md; done; S | tail -n 3; skills -i >/dev/null; skills | tail -n 1")? ==
+            "From another version of bzsh; the user can update it with `skills -i`: H/.claude/skills/bzsh/SKILL.md\n\nNot shown: 2 of the user, 3 of this project. ${rest}Not shown: 2 of the user, 3 of this project. $rest=0"
+    }
+}
+
+test "skills WORD finds some" {
+    provide { std.sys.Host, bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+        assert with_skills("x=$$(skills OWN my); print -r -- $${x//$$H/H}; skills git worktree | command grep -c '^bzsh-'; skills -a top | head -n 1")? ==
+            "Yours:\nmine  H/.agents/skills/x/SKILL.md\n    My own\n1\nFrom this project, by its authors:\n=0"
+        assert with_skills("skills top zzz | tail -n 1; skills no $$'z\\ez'; skills -x")? ==
+            "zsh:skills:7: no such skill: zzz\nText.\nzsh:skills:7: no such skill: no z?z\nzsh:skills:7: bad option: -x\n=1"
     }
 }
 
@@ -65,7 +87,7 @@ test "skills NAME prints one" {
 test "skills -i writes only its own file" {
     provide { std.sys.Host, bzsys.Posix, bzsys.Files, bzsys.Dirs } {
         let once = "H/.agents/skills/bzsh/SKILL.md\nH/.claude/skills/bzsh/SKILL.md"
-        assert with_skills("S -i; S -i; [[ $$(<~/.claude/skills/bzsh/SKILL.md) == $$(skills bzsh) ]]; print $$?; x=$$(S); print $${#$${(M)$${(f)x}:#bzsh *}}")? == "$once\n$once\n0\n1\n=0"
+        assert with_skills("S -i; S -i; [[ $$(<~/.claude/skills/bzsh/SKILL.md) == $$(skills bzsh) ]]; print $$?; x=$$(S -a); print $${#$${(M)$${(f)x}:#bzsh *}}")? == "$once\n$once\n0\n1\n=0"
         assert with_skills("command rm -r ~/.claude; S -i; S -i $$H/new/skills; cd; command ls -d .claude")?.starts_with("H/.agents/skills/bzsh/SKILL.md\nH/new/skills/bzsh/SKILL.md\n")
         assert with_skills("put ~/.agents/skills/bzsh bzsh theirs; command rm -r ~/.claude; S -i; tail -n 1 ~/.agents/skills/bzsh/SKILL.md; command ln -sf $$H/made ~/.agents/skills/bzsh/SKILL.md; S -i; print $$H/made(N); setopt restricted; skills -i")? ==
             "S:skills:1: not written by bzsh, left as it is: H/.agents/skills/bzsh/SKILL.md\nText.\nS:skills:1: not written by bzsh, left as it is: H/.agents/skills/bzsh/SKILL.md\n\nzsh:skills:7: -i: restricted\n=1"

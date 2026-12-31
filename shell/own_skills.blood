@@ -19,13 +19,13 @@ description: Use before writing shell commands or scripts when the shell is bzsh
 
 # bzsh
 
-bzsh runs zsh 5.9 scripts and has a few features of its own. Its builtin `skills` explains them, always for
-the version that is running:
+bzsh runs zsh 5.9 scripts and has a few features of its own. Its builtin `skills` explains them for the version
+that is running. Ask for one thing at a time:
 
-- `skills` lists the skills that can be seen from the current directory: those of bzsh, the user and the project.
-- `skills NAME` prints one. Read `bzsh-scripting` before you write more than a simple command, because habits
-  from bash fail in it.
-- `skills -l` lists them with full descriptions.
+- `skills bzsh-scripting` before you write more than a simple command, because habits from bash fail in it.
+- `skills bzsh-copies` before you copy large folders or add a git worktree on macOS.
+- `skills WORD` finds skills about something else, `skills` lists bzsh's own and `skills -h` has the rest.
+- `skills -a` lists all skills of the user and the project too, which can be long. You may know them already.
 
 If `whence -w skills` prints anything else, this isn't bzsh. Go on without this skill.
 

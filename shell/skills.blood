@@ -3,8 +3,12 @@
 // It only reads files. Those in a repository are by strangers, so nothing in them reaches a terminal unchecked.
 namespace shell
 
-/// A skill in a file. All real bytes, and safe to print once `safe` has seen them.
-priv struct Skill { name: Vec<u8>, about: Vec<u8>, path: Vec<u8> }
+/// A skill in a file. All real bytes, and safe to print once `safe` has seen them. An `old_copy` is what
+/// `skills -i` of another bzsh wrote.
+priv struct Skill { name: Vec<u8>, about: Vec<u8>, path: Vec<u8>, old_copy: bool }
+
+/// Whose they are, for the list and for the line that only counts them.
+priv struct Group { title: str, whose: str, skills: Vec<Skill> }
 
 /// The most of a `SKILL.md` that is read, in bytes, and the most entries of a folder.
 priv const MOST_SKILL: i64 = 1 << 20
@@ -13,27 +17,44 @@ priv const MOST_ENTRIES: u64 = 2000
 /// How much of a description the list shows without `-l`, in bytes.
 priv const SHORT_ABOUT: u64 = 200
 
-priv fn run_skills(mut sh: Shell, name: [u8], flags: format.Flags, args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv const SKILLS_HELP: str = r#"skills           bzsh's own skills, and how many others there are
+skills NAME      print that skill
+skills WORD ...  without a skill of that name: list those with all the words in name or description
+skills -a        list all: bzsh's, yours and the project's, with their paths
+skills -l        the same with full descriptions; also with WORD
+skills -i [DIR]  tell agents about bzsh: write its short skill to ~/.agents/skills and ~/.claude/skills, or DIR
+"#
+
+priv fn run_skills(mut sh: Shell, name: [u8], move args: Vec<Vec<u8>>) needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    if args.len() > 0 && args[0] == b"--help" { say(mut sh, name, 1, std.bytes.of_str(SKILLS_HELP)); return }
+    let .Some(given) = take_options(mut sh, name, Style { letters: "ahil" }, mut args) else { sh.status = 1; return }
+    let flags = given.minus.clone()
     let words = [base.tok.unmetafy(a) for a in args]
+    if flags.has('h') { say(mut sh, name, 1, std.bytes.of_str(SKILLS_HELP)); return }
     if flags.has('i') { install_skill(mut sh, name, words); return }
-    if words.len() == 0 { say(mut sh, name, 1, skill_list(sh, flags.has('l'))); return }
-    let out: Vec<u8> = []
-    let missing = false
-    for word in words {
-        match skill_text(sh, word) {
-            .Some(t) => { out.push_bytes(t) },
-            .None => { sh.warn_from(name, joined("no such skill: ", base.tok.metafy(safe(word, false)))); missing = true },
-        }
+    if words.len() == 0 {
+        say(mut sh, name, 1, if flags.has('a') || flags.has('l') { skill_list(sh, [], flags.has('l')) } else { skill_summary(sh) })
+        return
     }
+    let out: Vec<u8> = []
+    let missing: Vec<Vec<u8>> = []
+    if !flags.has('a') && !flags.has('l') {
+        for word in words { match skill_text(sh, word) { .Some(t) => { out.push_bytes(t) }, .None => { missing.push(word.clone()) } } }
+    }
+    if out.len() == 0 {
+        out = skill_list(sh, words, flags.has('l'))
+        missing = if out.len() == 0 { [text.join(words, b" ")] } else { [] }
+    }
+    for word in missing { sh.warn_from(name, joined("no such skill: ", base.tok.metafy(safe(word, false)))) }
     if out.len() > 0 { say(mut sh, name, 1, out) }
-    if missing { sh.status = 1 }
+    if missing.len() > 0 { sh.status = 1 }
 }
 
 /// The text of the first skill with this name. One of bzsh's own goes first, so that no repository can pose as it.
 priv fn skill_text(sh: Shell, name: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     for (own, text) in OWN_SKILLS { if std.bytes.of_str(own) == name { return .Some(std.bytes.of_str(text)) } }
-    for (_, skills) in all_skills(sh) {
-        for s in skills {
+    for g in all_skills(sh) {
+        for s in g.skills {
             if s.name != name { continue }
             return try { .Some(safe(bzsys.read_regular(s.path)?, true)) } catch { std.os.Errno { .. } => .None }
         }
@@ -41,21 +62,76 @@ priv fn skill_text(sh: Shell, name: [u8]) -> Option<Vec<u8>> needs { bzsys.Posix
     .None
 }
 
-priv fn skill_list(sh: Shell, long: bool) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
-    let out = b"Part of bzsh. Read one with `skills NAME`:\n".to_vec()
-    for (own, text) in OWN_SKILLS {
-        let (_, about) = front_matter(std.bytes.of_str(text))
-        push_skill(mut out, std.bytes.of_str(own), [], about, long)
+/// What an agent needs first. It mostly knows the skills in its own folders already, so those are only counted.
+priv fn skill_summary(sh: Shell) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let out = own_list([], false)
+    let others = false
+    for g in all_skills(sh) {
+        let count: u64 = 0
+        for s in g.skills {
+            if !s.old_copy { count += 1; continue }
+            out.push_bytes("\nFrom another version of bzsh; the user can update it with `skills -i`: ")
+            out.push_bytes(safe(s.path, false))
+            out.push('\n')
+        }
+        if count == 0 { continue }
+        out.push_bytes(std.bytes.of_str(if others { ", $count ${g.whose}" } else { "\nNot shown: $count ${g.whose}" }))
+        others = true
     }
-    for (title, skills) in all_skills(sh) {
-        if skills.len() == 0 { continue }
-        out.push('\n')
-        out.push_bytes(std.bytes.of_str(title))
-        out.push_bytes(":\n")
-        for s in skills { push_skill(mut out, s.name, s.path, s.about, long) }
+    if others { out.push_bytes(". `skills WORD` finds some, `skills -a` lists all.\n") }
+    out
+}
+
+/// Every skill that has all the words in its name or description. Empty if there is none.
+priv fn skill_list(sh: Shell, words: Vec<Vec<u8>>, long: bool) -> Vec<u8> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+    let lower = [lowered(w) for w in words]
+    let out = own_list(lower, long)
+    for g in all_skills(sh) {
+        let started = false
+        for s in g.skills {
+            if !has_words(s.name, s.about, lower) { continue }
+            if !started {
+                if out.len() > 0 { out.push('\n') }
+                out.push_bytes(std.bytes.of_str("${g.title}:\n"))
+                started = true
+            }
+            push_skill(mut out, s.name, s.path, s.about, long)
+        }
     }
     out
 }
+
+priv fn own_list(lower: Vec<Vec<u8>>, long: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for (own, text) in OWN_SKILLS {
+        let name = std.bytes.of_str(own)
+        let (_, about) = front_matter(std.bytes.of_str(text))
+        if !has_words(name, about, lower) { continue }
+        if out.len() == 0 { out.push_bytes("Part of bzsh. Read one with `skills NAME`:\n") }
+        push_skill(mut out, name, [], about, long)
+    }
+    out
+}
+
+priv fn has_words(name: [u8], about: [u8], lower: Vec<Vec<u8>>) -> bool {
+    let all = lowered(name)
+    all.push('\n')
+    all.push_bytes(lowered(about))
+    for w in lower { if !holds(all, w) { return false } }
+    true
+}
+
+priv fn holds(all: [u8], part: [u8]) -> bool {
+    let at: u64 = 0
+    while at + part.len() <= all.len() {
+        if all[at..at + part.len()] == part { return true }
+        at += 1
+    }
+    false
+}
+
+/// Only ASCII letters change.
+priv fn lowered(text: [u8]) -> Vec<u8> { [if c >= 'A' && c <= 'Z' { c + 32 } else { c } for c in text] }
 
 priv fn push_skill(mut out: Vec<u8>, name: [u8], path: [u8], about: [u8], long: bool) {
     out.push_bytes(safe(name, false))
@@ -108,7 +184,7 @@ priv fn is_unseen(c: [u8]) -> bool {
 // ---- where they are ----
 
 /// The skills in files, by who put them there. A file that has two names counts once.
-priv fn all_skills(sh: Shell) -> Vec<(str, Vec<Skill>)> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
+priv fn all_skills(sh: Shell) -> Vec<Group> needs { bzsys.Posix, bzsys.Files, bzsys.Dirs } {
     let seen: Vec<(i64, i64)> = []
     let home = base.tok.unmetafy(text_of(sh, "HOME"))
     let yours: Vec<Skill> = []
@@ -119,7 +195,13 @@ priv fn all_skills(sh: Shell) -> Vec<(str, Vec<Skill>)> needs { bzsys.Posix, bzs
     }
     let project: Vec<Skill> = []
     for dir in project_folders(home) { for f in agent_folders(dir) { add_skills(mut project, mut seen, f) } }
-    [("Yours", move yours), ("For everyone on this computer", move machine), ("From this project, by its authors", move project)]
+    // A copy in a project is by its authors, whatever it says.
+    for i in 0..project.len() { project[i].old_copy = false }
+    [
+        Group { title: "Yours", whose: "of the user", skills: yours },
+        Group { title: "For everyone on this computer", whose: "for everyone on this computer", skills: machine },
+        Group { title: "From this project, by its authors", whose: "of this project", skills: project },
+    ]
 }
 
 /// Agents each have a folder with a dot, such as `~/.claude/skills`. Many share `~/.agents/skills`.
@@ -175,7 +257,7 @@ priv fn add_skills(mut out: Vec<Skill>, mut seen: Vec<(i64, i64)>, dir: [u8]) ne
         // What `skills -i` wrote says nothing that the list doesn't.
         if entry == b"bzsh" && text == std.bytes.of_str(BZSH_SKILL) { continue }
         let (name, about) = front_matter(text)
-        out.push(Skill { name: if name.len() > 0 { name } else { entry.clone() }, about, path })
+        out.push(Skill { name: if name.len() > 0 { name } else { entry.clone() }, about, path, old_copy: entry == b"bzsh" && has_mark(text) })
     }
 }
 
